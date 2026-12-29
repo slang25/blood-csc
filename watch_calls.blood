@@ -381,9 +381,17 @@ fn overridden(b: bound.Body, d: code.Program, method: u32) -> u32 {
     let m = d.w.method(method)
     if m.flags & world.VIRTUAL == 0 || m.flags & world.NEW_SLOT != 0 || m.owner >= world.MADE { return NONE }
     let ty = d.w.def(m.owner).base
+    // An accessor is found by what it belongs to.
+    let p = if m.marks & world.ACCESSOR != 0 { d.w.property_of(method) } else { NONE }
     while ty != 0 {
         let def = b.f.types.def(ty)
         if def == types.NO_DEF || def >= world.MADE { return NONE }
+        if p != NONE { for x in d.w.named(def, d.w.properties[p.to_u64()].name) {
+            if world.member_kind(x) != world.PROPERTIES { continue }
+            let y = d.w.properties[world.member_index(x).to_u64()]
+            let o = if d.w.properties[p.to_u64()].getter == method { y.getter } else { y.setter }
+            if o != NONE && d.w.method(o).flags & world.VIRTUAL != 0 && d.w.method(o).count == m.count { return o }
+        } }
         for x in d.w.named(def, m.name) {
             if world.member_kind(x) != world.METHODS { continue }
             let o = d.w.method(world.member_index(x))

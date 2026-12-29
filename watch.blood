@@ -636,11 +636,14 @@ priv fn Walk.field_form(mut w: Walk, mut b: bound.Body, d: code.Program, of: u32
         if world.member_kind(x) != world.PROPERTIES { continue }
         let i = world.member_index(x)
         if d.w.properties[i.to_u64()].field != of { continue }
-        let how = if b.past.probed == i { b.past.probed_as } else { b.past.forgiving.get(i.to_u64()) }
-        if how != 2 || w.marks_of(b, d, marks.FIELD, of) != 0 { return r }
-        return r & ~3u32 | shape.MAYBE
+        return if w.copes(b, d, i) { r & ~3u32 | shape.MAYBE } else { r }
     }
     r
+}
+
+/// Does the getter of a property that uses `field` cope with one that is null?
+fn Walk.copes(mut w: Walk, b: bound.Body, d: code.Program, property: u32) -> bool {
+    (if b.past.probed == property { b.past.probed_as } else { b.past.forgiving.get(property.to_u64()) }) == 2 && w.marks_of(b, d, marks.FIELD, d.w.properties[property.to_u64()].field) == 0
 }
 
 /// What attributes say of a member.
@@ -653,7 +656,7 @@ fn Walk.member_slot(mut w: Walk, mut b: bound.Body, d: code.Program, within: u32
     let kind = kind0
     let of = of0
     if kind == OF_FIELD { let k = w.behind(d, of); kind = (k >> 32).to_u8(); of = (k & 0xFFFFFFFF).to_u32() }
-    else if kind == OF_PROPERTY && of >= d.source.property && of < world.MADE && uses_field_word(d, of) && w.is_ctor { kind = OF_FIELD; of = d.w.properties[of.to_u64()].field }
+    else if kind == OF_PROPERTY && of >= d.source.property && of < world.MADE && uses_field_word(d, of) && w.is_ctor && !w.copes(b, d, of) { kind = OF_FIELD; of = d.w.properties[of.to_u64()].field }
     let r = w.known_slot(kind, of, within)
     if r != 0 || !make { return r }
     let into = me
@@ -1033,7 +1036,7 @@ fn Walk.places_differ(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u
 
 /// Tells if a value that may be null gets to where an attribute forbids it.
 fn Walk.forbids(mut w: Walk, mut b: bound.Body, d: code.Program, value: u32, m: u32, syntax: u32) -> bool {
-    if m & marks.DISALLOW_NULL == 0 || value & 3 == shape.NOT_NULL || value >> 2 == 0 { return false }
+    if m & marks.DISALLOW_NULL == 0 || value & 3 != shape.MAYBE_NULL || value >> 2 == 0 { return false }
     let t = w.traits(mut b, d, w.shapes.ty(value))
     if t & shape.NULLABLE == 0 && (t & shape.PARAM == 0 || t & shape.REFERENCE != 0) { return false }
     w.tell(mut b, d, err.DISALLOW_NULL_ATTRIBUTE_FORBIDS_MAYBE_NULL_ASSIGNMENT, syntax, [])

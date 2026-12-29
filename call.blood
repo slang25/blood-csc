@@ -38,6 +38,11 @@ pub fn bound.Body.arguments(mut b: bound.Body, d: code.Program, list: u32) -> u6
     base
 }
 
+/// What is called with a `dynamic` value is only chosen when it runs, which is refused.
+fn bound.Body.is_late(mut b: bound.Body, base: u64, id: u32) {
+    for i in base..b.s.args.len() { if b.s.args[i].ref_kind == 0 && b.ty(b.s.args[i].node) == types.DYNAMIC && !b.stop { let _ = b.give_up("dynamic", id) } }
+}
+
 pub fn bound.Body.argument(mut b: bound.Body, d: code.Program, id: u32) -> Arg {
     let u = d.units[b.at.file.to_u64()]
     let kids = u.kids(id)
@@ -702,6 +707,7 @@ pub fn bound.Body.invocation(mut b: bound.Body, d: code.Program, id: u32) -> u32
     let m = d.invoke_of(b.f.types.def(ty))
     if m == NONE { return if ty == types.DYNAMIC { b.give_up("dynamic", id) } else { let _ = b.not_callable(d, f, what); b.only_arguments(d, list, id) } }
     let base = b.arguments(d, list)
+    b.is_late(base, id)
     if b.stop { b.s.args.truncate(base); return b.bad(id) }
     let p = b.pick_one(d, bound.Method { method: m, owner: ty }, base)
     if p.method == NONE {
@@ -889,6 +895,7 @@ pub fn bound.Body.call_group(mut b: bound.Body, d: code.Program, f: u32, list: u
         if all { b.facts.push(flow.Fact { syntax: id, what: flow.DROPPED, value: 0 }) }
     }
     let base = b.arguments(d, list)
+    if g.to == g.from || b.found[g.from.to_u64()].method < world.MADE { b.is_late(base, id) }
     if b.stop { b.s.args.truncate(base); return b.bad(id) }
     let r = b.call_with(d, f, base, id)
     b.s.args.truncate(base)
@@ -1084,6 +1091,7 @@ pub fn bound.Body.create(mut b: bound.Body, d: code.Program, ty: u32, list: u32,
         return b.err(d, err.METHOD_NAME_EXPECTED, b.node(e).syntax, [])
     }
     let base = b.arguments(d, list)
+    b.is_late(base, id)
     if b.stop { b.s.args.truncate(base); return b.bad(id) }
     let made = b.def(d, b.f.types.def(ty))
     if (made.kind == world.INTERFACE || made.flags & world.TYPE_ABSTRACT != 0) && !b.is_broken(ty) {
@@ -1323,6 +1331,7 @@ pub fn bound.Body.index(mut b: bound.Body, d: code.Program, e: u32, list: u32, i
     }
     if ty == types.DYNAMIC { return b.give_up("dynamic", id) }
     let base = b.arguments(d, list)
+    b.is_late(base, id)
     if b.stop { b.s.args.truncate(base); return b.bad(id) }
     b.index_with(d, e, base, id)
 }
