@@ -291,7 +291,7 @@ priv fn moved_front(d: [u8], end: u64, l: Layout, way: Way, renames: Renames) ->
     put32(mut r.data, cor + 12, r.shifted(n32(d, cor + 12)?))?
     for k in [24u64, 32] { let v = n32(d, cor + k)?; if v != 0 { put32(mut r.data, cor + k, r.shifted(v))? } }
 
-    if way.from != way.to && way.is_in(r.data) { fail Stuck { why: "it knows its path in a way that we do not" } }
+    if way.is_left(r.data) { fail Stuck { why: "it knows its path in a way that we do not" } }
     let i = std.bytes.find(r.data, 0, r.data.len(), b">F")
     while i < r.data.len() {
         if i + 66 <= r.data.len() {
@@ -335,4 +335,57 @@ pub fn renames_of(debug: [u8]) -> Renames fails { Stuck } {
     let r = Renames.none()
     if debug.len() > 0 { r.paths = documents(debug)? }
     r
+}
+
+test "strings in code" {
+    let way = Way { from: "/a/b", to: "/a/plain" }
+    let h: Vec<u8> = [0]
+    for t in ["x", "/a/b/c.cs", "it's"] { push_packed(mut h, 2 * t.len() + 1); append(mut h, wide(t)); h.push(if t == "it's" { 1 } else { 0 }) }
+    pad(mut h)
+    assert (code_strings(h, Way { from: "/a/b", to: "/a/b" })?).data == h
+    let r = code_strings(h, way)?
+    let want: Vec<u8> = [0]
+    for t in ["x", "/a/plain/c.cs", "it's"] { push_packed(mut want, 2 * t.len() + 1); append(mut want, wide(t)); want.push(if t == "it's" { 1 } else { 0 }) }
+    pad(mut want)
+    assert r.data == want
+    assert r.to.lookup(5) == .Some(5u32) && r.to.lookup(25) == .Some(33u32)
+    // a dash needs care
+    let dash = code_strings(h, Way { from: "/a/b", to: "/a-b" })?
+    assert dash.data[4 + 1 + 19] == 1
+}
+
+test "attributes with a path in them" {
+    let way = Way { from: "/a/b", to: "/longer/one" }
+    let d: Vec<u8> = [1, 0, 6]
+    append(mut d, b"/a/b/c")
+    d.push(0)
+    let want: Vec<u8> = [1, 0, 13]
+    append(mut want, b"/longer/one/c")
+    want.push(0)
+    assert moved_value(d, way)? == want
+    // not at the start of a string
+    let bad: Vec<u8> = [1, 0, 8]
+    append(mut bad, b"x=/a/b/c")
+    assert (try moved_value(bad, way)) is .Err(_)
+}
+
+test "names that share their ends" {
+    let h: Vec<u8> = [0]
+    append(mut h, b"Tail")
+    h.push(0)
+    append(mut h, b"LongName")
+    h.push(0)
+    pad(mut h)
+    let at = Set.new<u32>()
+    for x in [1u32, 6, 10] { at.insert(x) }
+    let r = names(h, at, Renames.none(), Map.new<Vec<u8>, Vec<u8>>())?
+    // by their last letters: "LongName", which "Name" is in, and "Tail"
+    let want: Vec<u8> = [0]
+    append(mut want, b"LongName")
+    want.push(0)
+    append(mut want, b"Tail")
+    want.push(0)
+    pad(mut want)
+    assert r.data == want
+    assert r.to.lookup(6) == .Some(1u32) && r.to.lookup(10) == .Some(5u32) && r.to.lookup(1) == .Some(10u32)
 }

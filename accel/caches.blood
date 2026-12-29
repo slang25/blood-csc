@@ -135,19 +135,22 @@ pub fn Good.studied(mut g: Good, way: Way, hashes: Map<str, (str, bool)>, assets
 /// have been sorted, and then it would come out in another order.
 priv fn Way.lines(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } {
     let new = w.bytes(d)?
-    keeps_order(d, new, "\n")?
+    keeps_order(d, new, "\n", false)?
     new
 }
 
 /// The same for items that each have U+2028 after them.
 priv fn Way.joined(w: Way, items: str) -> str fails { Stuck } {
     let new = w.text(items)?
-    keeps_order(std.bytes.of_str(items), std.bytes.of_str(new), "\u{2028}")?
+    keeps_order(std.bytes.of_str(items), std.bytes.of_str(new), "\u{2028}", true)?
     new
 }
 
 /// Refuses if two parts of `a` that follow each other, with `mark` between them, are in another order in `b`.
-priv fn keeps_order(a: [u8], b: [u8], mark: str) fails { Stuck } {
+/// With `is_list`, a part that has the path in it and one that has not were never sorted together: MSBuild
+/// sorts what one pattern finds, which is all in one folder, and keeps the order in which patterns and
+/// packages were named.
+priv fn keeps_order(a: [u8], b: [u8], mark: str, is_list: bool) fails { Stuck } {
     let m = std.bytes.of_str(mark)
     // where the part before starts and ends in each, and where the next one does
     let from_a: u64 = 0
@@ -161,7 +164,7 @@ priv fn keeps_order(a: [u8], b: [u8], mark: str) fails { Stuck } {
         let to_a = std.bytes.find(a, next_a, a.len(), m)
         let to_b = std.bytes.find(b, next_b, b.len(), m)
         let same = std.slice.eq(a[next_a..to_a], b[next_b..to_b])
-        if !(same && was_same) && std.bytes.cmp(a[from_a..end_a], a[next_a..to_a]) != std.bytes.cmp(b[from_b..end_b], b[next_b..to_b]) { fail Stuck { why: "its parts may come in another order" } }
+        if !(same && was_same) && !(is_list && same != was_same) && std.bytes.cmp(a[from_a..end_a], a[next_a..to_a]) != std.bytes.cmp(b[from_b..end_b], b[next_b..to_b]) { fail Stuck { why: "its parts may come in another order" } }
         was_same = same
         from_a = next_a
         from_b = next_b

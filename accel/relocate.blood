@@ -103,6 +103,22 @@ priv fn Way.replaced(w: Way, d: [u8], from: [u8], to: [u8], unit: u64) -> Vec<u8
 /// The same for UTF-16.
 pub fn Way.wide_bytes(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } { w.replaced(d, wide(w.from), wide(w.to), 2)? }
 
+/// Whether the folder that something was moved from is still named in `d`. It can be the start of the new one,
+/// if that is inside the other checkout.
+pub fn Way.is_left(w: Way, d: [u8]) -> bool {
+    if w.from == w.to { return false }
+    let rest: str = if w.to.starts_with("${w.from}/") { w.to[w.from.len()..].clone() } else { "" }
+    for (from, more) in [(std.bytes.of_str(w.from), std.bytes.of_str(rest)), (wide(w.from), wide(rest))] {
+        let i = std.bytes.find(d, 0, d.len(), from)
+        while i < d.len() {
+            let end = i + from.len()
+            if more.len() == 0 || d.len() - end < more.len() || !std.slice.eq(d[end..end + more.len()], more) { return true }
+            i = std.bytes.find(d, end, d.len(), from)
+        }
+    }
+    false
+}
+
 pub fn Way.text(w: Way, s: str) -> str fails { Stuck } {
     if !s.contains(w.from) && (w.old == "" || !s.contains(w.old)) { return s.clone() }
     std.text.from_utf8_lossy(w.bytes(std.bytes.of_str(s))?)

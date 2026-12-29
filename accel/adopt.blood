@@ -458,6 +458,14 @@ priv fn donate(shelf: Shelf, name: str, at: Where, r: Recording, p: Plan, s: Sta
     ""
 }
 
+/// Removes builds from the shelf that nobody has used since `old`, and what is known of generators from before.
+priv fn tidy_shelf(cache: str, old: i64) needs { std.sys.Fs } {
+    for d in std.sys.Fs.list("$cache/shelf") ?? Vec.new<std.sys.DirEntry>() {
+        let folder = "$cache/shelf/${d.name}"
+        for e in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() { if look("$folder/${e.name}").modified < old { let _ = try std.sys.Fs.remove("$folder/${e.name}") } }
+    }
+}
+
 /// The names of the builds on the shelf: the newest first.
 priv fn on_shelf(shelf: Shelf) -> Vec<str> needs { std.sys.Fs } {
     let all: Vec<(i64, str)> = []
@@ -671,7 +679,7 @@ priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32, notes: str) -> Ta
     if other { p.commit = shelf.commit.clone() }
     if p.checkout != "" { p.checkout = (repository(shelf.root)).0 }
     // the order of files in a command line comes from sorting their paths, mostly
-    for i in 0..p.steps.len() { keeps_order(std.bytes.of_str(std.text.join(d.plan.steps[i].args, "\n")), std.bytes.of_str(std.text.join(p.steps[i].args, "\n")), "\n")? }
+    for i in 0..p.steps.len() { keeps_order(std.bytes.of_str(std.text.join(d.plan.steps[i].args, "\n")), std.bytes.of_str(std.text.join(p.steps[i].args, "\n")), "\n", true)? }
 
     // what the build made, and has to make again
     let good = Map.new<u32, u64>()
@@ -895,7 +903,10 @@ priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks } fails 
 /// Removes what an adoption wrote that did not come to its end.
 priv fn undo(marker: str) needs { std.sys.Fs } {
     if look(marker).is_gone() { return }
-    for f in (std.sys.Fs.read_text(marker) ?? "").lines() { let _ = try std.sys.Fs.remove(f) }
+    let folders = Set.new<str>()
+    for f in (std.sys.Fs.read_text(marker) ?? "").lines() { let _ = try std.sys.Fs.remove(f); folders.insert(std.path.parent(f) ?? "/") }
+    // copies that were not finished
+    for d in folders.items_view() { for e in std.sys.Fs.list(d) ?? Vec.new<std.sys.DirEntry>() { if e.name.starts_with(".") && e.name.contains(".blood-tmp-") { let _ = try std.sys.Fs.remove("$d/${e.name}") } } }
     let _ = try std.sys.Fs.remove(marker)
 }
 
