@@ -18,6 +18,11 @@ pub struct Console {
     /// Held back until something has been done, since until then MSBuild may have to take over.
     held: str
     open: bool
+    /// For `dotnet run`, which only passes on warnings and errors, after what it says itself.
+    run: Option<Notice>
+    sdk: str
+    /// What `keys_mode` said.
+    keys: str
 }
 
 priv const RED: str = "\u{1B}[31;1m"
@@ -28,7 +33,7 @@ priv const BOLD: str = "\u{1B}[1m"
 priv const PLAIN: str = "\u{1B}[m"
 
 pub fn Console.new(quiet: bool, restores: bool, terminal: bool, folder: str, started: u64) -> Console {
-    Console { quiet, restores, terminal, folder: folder.clone(), started, warnings: [], errors: [], pending: Map.new<str, Vec<str>>(), held: "", open: false }
+    Console { quiet, restores, terminal, folder: folder.clone(), started, warnings: [], errors: [], pending: Map.new<str, Vec<str>>(), held: "", open: false, run: .None, sdk: "", keys: "" }
 }
 
 /// Whether `dotnet build` would print for a terminal.
@@ -48,6 +53,7 @@ pub fn Console.line(mut c: Console, text: str) needs { std.sys.Stdio } {
 
 /// Writes what was held back, and from now on writes at once.
 pub fn Console.flush(mut c: Console) needs { std.sys.Stdio } {
+    if !c.open && c.run is .Some(n) { let _ = try std.sys.Stdio.write_out(c.keys); n.say(c.sdk) }
     c.open = true
     if c.held != "" { let _ = try std.sys.Stdio.write_out(c.held) }
     c.held = ""
@@ -86,7 +92,7 @@ priv fn Console.warn_watch(mut c: Console, w: Watch, i: u32) needs { std.sys.Std
     for k in 0..w.warnings.len() {
         if w.warned_by[k] != i { continue }
         let msg = w.warnings[k].clone()
-        if c.terminal { c.line("    ${coloured(msg)}") } else { c.line(msg) }
+        if c.terminal { c.line("${c.indent()}${coloured(msg)}") } else { c.line(msg) }
         c.warnings.push(move msg)
     }
 }
@@ -97,9 +103,18 @@ pub fn Console.warn(mut c: Console, p: Plan, i: u32) needs { std.sys.Stdio } {
     for k in 0..p.warnings.len() {
         if p.warned_by[k] != i { continue }
         let w = p.warnings[k].clone()
-        if c.terminal { c.line("    ${coloured(w)}") } else { c.line(w) }
+        if c.terminal { c.line("${c.indent()}${coloured(w)}") } else { c.line(w) }
         c.warnings.push(move w)
     }
+}
+
+priv fn Console.indent(c: Console) -> str { if c.run is .Some(_) { "" } else { "    " } }
+
+/// What .NET writes to a terminal of this kind before anything else, so that it sends the arrow keys
+/// as programs expect them.
+priv fn keys_mode() -> str needs { std.sys.Stdio, std.sys.Env } {
+    let term = std.sys.Env.var("TERM") ?? ""
+    if std.sys.Stdio.is_tty(1) && (term.starts_with("xterm") || term.starts_with("tmux") || term.starts_with("screen")) { "\u{1B}[?1h\u{1B}=" } else { "" }
 }
 
 /// The compiler's messages for the project `x`.
@@ -116,6 +131,7 @@ pub fn Console.compiled(mut c: Console, text: str, x: Step) needs { std.sys.Stdi
         if warns { c.warnings.push(move whole); warnings += 1 } else { c.errors.push(move whole); errors += 1 }
     }
     if !c.terminal { return }
+    if c.run is .Some(_) { for m in mine { c.line(m) }; return }
     if errors == 0 { if warnings > 0 { c.pending.insert(label(x), move mine) }; return }
     let and = if warnings > 0 { " and $warnings warning(s)" } else { "" }
     c.line("${named(x, "")}${RED}failed with $errors error(s)$and$PLAIN (${c.seconds()})")
@@ -149,6 +165,7 @@ priv fn Console.said_parts(mut c: Console, text: str, x: Option<(str, str)>) nee
 
 pub fn Console.end(mut c: Console) needs { std.sys.Stdio } {
     c.flush()
+    if c.run is .Some(_) { return }
     let warnings = c.warnings.len()
     let errors = c.errors.len()
     if c.terminal {
