@@ -31,7 +31,8 @@ fn Walk.value(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
             let o = if n.flags & bound.GENERATED != 0 { comparison(b, d, n) } else { 0 }
             if o != 0 {
                 r = w.binary(mut b, d, id, bound.Node { op: bound.BINARY, mode: o, flags: 0, ty: n.ty, a: b.old_item(n.c, 0), b: b.old_item(n.c, 1), c: bound.ON_USER, value: n.b, syntax: n.syntax })
-            } else { r = w.call(mut b, d, id); place = w.place }
+            } else if is_event_change(b, d, n) { w.changes_event(mut b, d, n); w.place = NONE; return 0 }
+            else { r = w.call(mut b, d, id); place = w.place }
         }
         bound.CONVERT => r = w.cast(mut b, d, id)
         bound.NEW => r = w.new_(mut b, d, id, aim)
@@ -165,7 +166,9 @@ fn Walk.referred(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, said:
     let v = w.value(mut b, d, id)
     let place = w.place_said(mut b, d, v)
     w.merge()
-    if said >> 2 != 0 && place >> 2 != 0 && !w.is_suppressed(b, d, id) && b.old(peel(b, id, false).operand).op != bound.THROW_VALUE && !w.identical(mut b, d, place, said) { w.differs(mut b, d, syntax_of(b, id), place >> 2, said >> 2, NOBODY) }
+    if said >> 2 != 0 && place >> 2 != 0 && !w.is_suppressed(b, d, id) && b.old(peel(b, id, false).operand).op != bound.THROW_VALUE {
+        if !w.identical(mut b, d, place, said) { w.places_differ(mut b, d, syntax_of(b, id), place, said) } else { w.assigns(mut b, d, id, said, v, false, NOBODY, syntax_of(b, id), NONE) }
+    }
     w.place = place
     v
 }
@@ -230,6 +233,8 @@ fn Walk.member(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: boun
         let _ = w.arguments(mut b, d, id, bound.Node { a: NONE, ..n }, bound.Target { method: accessor, args: 0, ..t }, me, mut handed)
     }
     let said = w.member_said(mut b, d, kind, of, me)
+    // Without a setter it is the field that is set.
+    if !reads && kind == OF_PROPERTY && of < world.MADE && of >= d.source.property && d.w.properties[of.to_u64()].setter == NONE && b.past.forgiving.get(of.to_u64()) == 2 { said = said & ~3u32 | shape.MAYBE }
     if n.ty != types.ERROR && w.shapes.ty(said) != n.ty && same(b, w.shapes.ty(said), n.ty) { said = w.shapes.dressed(b.f.types, said >> 2, n.ty) << 2 | said & 3 }
     let r: u32 = 0
     if reads {
@@ -263,7 +268,7 @@ fn Walk.target_marks(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -
             if n.a.to_u64() >= b.vars.len() || b.vars[n.a.to_u64()].kind != bound.PARAMETER { return 0 }
             let f = b.functions[b.vars[n.a.to_u64()].function.to_u64()]
             let method = if b.vars[n.a.to_u64()].function == 0 { b.home } else if f.is_lambda { NONE } else { f.method }
-            if method == NONE || n.a < f.first { 0 } else { inward(w.param_marks(b, d, method, n.a - f.first)) }
+            if method == NONE || n.a < f.first { 0 } else { inward(w.param_marks(b, d, method, n.a - f.first) & ~marks.NOT_NULL) }
         }
         _ => 0
     }
@@ -285,7 +290,15 @@ fn Walk.adjusted(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, value
 
 priv fn Walk.assign(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) -> u32 {
     let said = w.target(mut b, d, n.a)
-    if n.flags & bound.BY_REF != 0 { let r = w.referred(mut b, d, n.b, said); w.place = said; return r }
+    if n.flags & bound.BY_REF != 0 {
+        let r = w.referred(mut b, d, n.b, said)
+        if said >> 2 == 0 || b.old(n.a).op == bound.DISCARD { return r }
+        let to = w.slot_of(mut b, d, n.a)
+        let from = w.slot_of(mut b, d, n.b)
+        w.track(mut b, d, said, to, r, from, false)
+        w.place = said
+        return r
+    }
     if b.old(n.a).op == bound.DISCARD || said >> 2 == 0 { let v = w.value(mut b, d, n.b); w.merge(); w.place = NONE; return v }
     let m = w.target_marks(mut b, d, n.a)
     let v = w.into(mut b, d, n.b, wanted(said, m), is_plain_variable(b, n.a), NOBODY, true)
@@ -325,10 +338,11 @@ priv fn Walk.coalesce_assign(mut w: Walk, mut b: bound.Body, d: code.Program, id
 priv fn Walk.compound(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) -> u32 {
     let k = b.compounds[n.c.to_u64()]
     if b.old(n.a).op == bound.EVENT {
-        let said = w.target(mut b, d, n.a)
-        let v = w.into(mut b, d, n.b, said & ~3u32 | shape.MAYBE, false, NOBODY, false)
+        let _ = w.target(mut b, d, n.a)
+        let v = w.value(mut b, d, n.b)
+        w.merge()
         let s = w.slot_of(mut b, d, n.a)
-        if s != 0 { w.put(s, if n.mode == bound.SUB { shape.MAYBE_NULL } else { w.get(s) & v & 3 }) }
+        if s != 0 && !is_nothing(b, d, n.b) { w.put(s, if n.mode == bound.SUB { shape.MAYBE_NULL } else { w.get(s) & v & 3 }) }
         return 0
     }
     let left = w.value(mut b, d, n.a)
@@ -348,7 +362,7 @@ priv fn Walk.compound(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, 
     else if k.lifted { r = w.fit(mut b, d, r >> 2, left & 3 | right & 3) }
     let to = wanted(said, m)
     if r >> 2 != 0 && to >> 2 != 0 {
-        let v = w.convert(mut b, d, Cast { id: NONE, operand: NONE, mode: mode_between(b, d, w.shapes.ty(r), w.shapes.ty(to)), said: to, legacy: false, who: NOBODY, top: false, rest: false, track: false, explicit: false, quiet: false, token: NONE }, r)
+        let v = w.convert(mut b, d, Cast { id: NONE, operand: NONE, mode: mode_between(b, d, w.shapes.ty(r), w.shapes.ty(to)), said: to, legacy: false, who: NOBODY, top: false, rest: false, track: false, explicit: false, quiet: false, token: NONE, made: false }, r)
         w.assigns(mut b, d, NONE, to, v, false, NOBODY, n.syntax, NONE)
         let _ = w.forbids(mut b, d, v, m, n.syntax)
         let own = w.adjusted(mut b, d, n.a, v)
@@ -390,7 +404,7 @@ priv fn Walk.operand(mut w: Walk, mut b: bound.Body, d: code.Program, target: u3
     if said >> 2 == 0 || lifted && w.traits(mut b, d, w.shapes.ty(said)) & shape.VALUE != 0 { return }
     let v = value
     let who = Asker { how: AS_ARGUMENT, target, i, me, args: 0 }
-    let r = w.convert(mut b, d, Cast { id: p.id, operand: p.operand, mode: if p.user != NONE { mode_between(b, d, w.shapes.ty(v), w.shapes.ty(said)) } else { p.mode }, said, legacy: false, who, top: true, rest: true, track: false, explicit: false, quiet: false, token: NONE }, v)
+    let r = w.convert(mut b, d, Cast { id: p.id, operand: p.operand, mode: if p.user != NONE { mode_between(b, d, w.shapes.ty(v), w.shapes.ty(said)) } else { p.mode }, said, legacy: false, who, top: true, rest: true, track: false, explicit: false, quiet: false, token: NONE, made: false }, v)
     if w.forbids(mut b, d, r, m, syntax_of(b, id)) { w.learn(mut b, d, p.operand) }
     if m != 0 { w.learn_after(mut b, d, p.operand, m) }
 }
@@ -436,6 +450,37 @@ priv fn comparison(b: bound.Body, d: code.Program, n: bound.Node) -> u8 {
     if b.old_count(n.c) != 2 { return 0 }
     let name = d.names.text(b.method(d, b.targets[n.b.to_u64()].method).name)
     if std.slice.eq(name, "op_Equality") { bound.EQ } else if std.slice.eq(name, "op_Inequality") { bound.NE } else { 0 }
+}
+
+/// Is it `e += x` or `e -= x` for an event?
+priv fn is_event_change(b: bound.Body, d: code.Program, n: bound.Node) -> bool {
+    if b.old_count(n.c) != 1 { return false }
+    let m = b.targets[n.b.to_u64()].method
+    if m >= world.MADE || n.syntax == NONE || n.syntax.to_u64() >= d.units[b.at.file.to_u64()].tree.nodes.len() { return false }
+    let k = d.units[b.at.file.to_u64()].kind(n.syntax)
+    if k != node.ADD_ASSIGNMENT_EXPRESSION && k != node.SUBTRACT_ASSIGNMENT_EXPRESSION { return false }
+    d.w.method(m).ret == types.VOID && std.bytes.starts_with(d.names.text(d.w.method(m).name), std.bytes.of_str(if k == node.ADD_ASSIGNMENT_EXPRESSION { "add_" } else { "remove_" }))
+}
+
+priv fn Walk.changes_event(mut w: Walk, mut b: bound.Body, d: code.Program, n: bound.Node) {
+    let m = b.targets[n.b.to_u64()].method
+    let instance = n.a != NONE && b.old(n.a).op != bound.TYPE
+    if instance {
+        let v = w.value(mut b, d, n.a)
+        w.merge()
+        let _ = w.derefs(mut b, d, n.a, v, false)
+    }
+    let e = b.old_item(n.c, 0)
+    let v = w.value(mut b, d, e)
+    w.merge()
+    if is_nothing(b, d, e) { return }
+    for x in d.w.members_of(d.w.method(m).owner) {
+        if world.member_kind(x) != world.EVENTS { continue }
+        let y = d.w.events[world.member_index(x).to_u64()]
+        if y.adder != m && y.remover != m || y.field == NONE { continue }
+        let s = if instance { w.inside(mut b, d, n.a, OF_FIELD, y.field) } else { w.member_slot(mut b, d, 0, OF_FIELD, y.field, w.plain(b, b.targets[n.b.to_u64()].owner), true) }
+        if s != 0 { w.put(s, if y.adder == m { w.get(s) & v & 3 } else { shape.MAYBE_NULL }) }
+    }
 }
 
 priv fn Walk.binary(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) -> u32 {
@@ -556,13 +601,13 @@ priv fn Walk.coalesce(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, 
             let y = w.shapes.ty(right)
             if n.mode == bound.IDENTITY && !same(b, y, n.ty) {
                 // The right side becomes what the left is.
-                r = w.convert(mut b, d, Cast { id: p.id, operand: p.operand, mode: p.mode, said: left << 2 | shape.MAYBE, legacy: false, who: NOBODY, top: false, rest: true, track: false, explicit: false, quiet: false, token: NONE }, right)
+                r = w.convert(mut b, d, Cast { id: p.id, operand: p.operand, mode: p.mode, said: left << 2 | shape.MAYBE, legacy: false, who: NOBODY, top: false, rest: true, track: false, explicit: false, quiet: false, token: NONE, made: false }, right)
             } else if same(b, x, y) {
                 if !w.shapes.converts(mut b, d, mut w.notes, left, right >> 2) {
                     r = left << 2 | right & 3
-                    if !w.shapes.converts(mut b, d, mut w.notes, right >> 2, left) { w.differs(mut b, d, syntax_of(b, n.b), right >> 2, left, NOBODY) }
+                    if !w.shapes.converts(mut b, d, mut w.notes, right >> 2, left) && !w.is_suppressed(b, d, p.operand) { w.differs(mut b, d, syntax_of(b, n.b), right >> 2, left, NOBODY) }
                 }
-            } else if n.mode != bound.USER && !w.shapes.converts(mut b, d, mut w.notes, left, right >> 2) { w.differs(mut b, d, syntax_of(b, n.a), left, right >> 2, NOBODY) }
+            } else if n.mode != bound.USER && !w.is_suppressed(b, d, n.a) && !w.shapes.converts(mut b, d, mut w.notes, left, right >> 2) { w.differs(mut b, d, syntax_of(b, n.a), left, right >> 2, NOBODY) }
         } else if left != 0 && same(b, w.shapes.all[left.to_u64()].ty, n.ty) { r = left << 2 | right & 3 }
     }
     if two { w.fork() }
@@ -632,10 +677,14 @@ priv fn Walk.choice(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n:
         let q = w.place_said(mut b, d, y)
         w.merge()
         let _ = w.now.join(mut first, w.slots)
-        if !w.identical(mut b, d, p, q) { w.differs(mut b, d, syntax_of(b, n.c), q >> 2, p >> 2, NOBODY) }
         let said = p & ~3u32 | shape.both(p & 3, q & 3, shape.EXACTLY)
+        if !w.identical(mut b, d, p, q) {
+            said = w.best(mut b, d, [p, n.b, q, n.c], n.ty) & ~3u32 | said & 3
+            if !w.identical(mut b, d, p, said) && !w.is_suppressed(b, d, n.b) { w.places_differ(mut b, d, syntax_of(b, n.b), p, said) }
+            if !w.identical(mut b, d, q, said) && !w.is_suppressed(b, d, n.c) { w.places_differ(mut b, d, syntax_of(b, n.c), q, said) }
+        }
         w.place = said
-        return x & ~3u32 | (x | y) & 3
+        return w.fit(mut b, d, said >> 2, (x | y) & 3)
     }
     let one = w.arm(mut b, d, n.b)
     if bools { w.fork() }
@@ -694,7 +743,7 @@ priv fn Walk.arrive_at(mut w: Walk, mut b: bound.Body, d: code.Program, arms: Ve
         }
         if !a.live { continue }
         if !w.now.live { w.now.live = true }
-        let r = w.convert(mut b, d, Cast { id: a.peel.id, operand: a.peel.operand, mode: a.peel.mode, said, legacy: false, who: NOBODY, top: by_target && aim != NONE, rest: true, track: false, explicit: false, quiet: false, token: NONE }, v)
+        let r = w.convert(mut b, d, Cast { id: a.peel.id, operand: a.peel.operand, mode: a.peel.mode, said, legacy: false, who: NOBODY, top: by_target && aim != NONE, rest: true, track: false, explicit: false, quiet: false, token: NONE, made: false }, v)
         state |= r & 3
     }
     w.now = now
@@ -753,7 +802,7 @@ priv fn Walk.array(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: 
     for a in arms {
         let v = if a.waits { w.aimed(mut b, d, a.peel.operand, best & ~3u32) } else { a.value }
         w.merge()
-        state |= w.convert(mut b, d, Cast { id: a.peel.id, operand: a.peel.operand, mode: a.peel.mode, said: best & ~3u32, legacy: false, who: NOBODY, top: false, rest: true, track: false, explicit: false, quiet: false, token: NONE }, v) & 3
+        state |= w.convert(mut b, d, Cast { id: a.peel.id, operand: a.peel.operand, mode: a.peel.mode, said: best & ~3u32, legacy: false, who: NOBODY, top: false, rest: true, track: false, explicit: false, quiet: false, token: NONE, made: false }, v) & 3
     }
     let item = w.said(mut b, d, best & ~3u32 | state, false)
     let r = w.shapes.array_of(mut b.f.types, item)
@@ -783,7 +832,7 @@ priv fn Walk.collection(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32
             let one = w.item_from(mut b, d, v >> 2)
             if one >> 2 != 0 && item >> 2 != 0 && x.c != NONE {
                 let p = peel(b, x.c, false)
-                if b.old(p.operand).op == bound.PLACEHOLDER { let _ = w.convert(mut b, d, Cast { id: p.id, operand: NONE, mode: p.mode, said: item, legacy: false, who: NOBODY, top: false, rest: true, track: false, explicit: false, quiet: false, token: NONE }, w.value_of(mut b, d, one)) }
+                if b.old(p.operand).op == bound.PLACEHOLDER { w.spot = syntax_of(b, x.a); let _ = w.convert(mut b, d, Cast { id: NONE, operand: NONE, mode: p.mode, said: item, legacy: false, who: NOBODY, top: false, rest: true, track: false, explicit: false, quiet: false, token: NONE, made: false }, w.value_of(mut b, d, one)); w.spot = NONE }
             }
             continue
         }
@@ -799,9 +848,24 @@ priv fn Walk.tuple(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: 
     let count = b.old_count(n.a)
     let all: Vec<u32> = []
     let slots: Vec<u32> = []
+    let cast: u32 = 0
+    let cast_whole: u32 = 0
+    if n.flags & bound.EXPLICIT != 0 {
+        cast = w.cast_said(mut b, d, id)
+        cast_whole = cast
+        if cast != 0 && w.shapes.count(cast >> 2) == 1 && count != 1 { cast = w.shapes.arg(cast >> 2, 0) }
+        if w.shapes.count(cast >> 2) != count { cast = 0 }
+    }
     for i in 0..count {
         let e = b.old_item(n.a, i)
-        let v = w.value(mut b, d, e)
+        let v: u32 = 0
+        if cast != 0 && n.mode != bound.TUPLE_CONVERSION {
+            let p = peel(b, e, true)
+            let said = w.shapes.arg(cast >> 2, i)
+            v = w.aimed(mut b, d, p.operand, said)
+            w.merge()
+            v = w.convert(mut b, d, Cast { id: NONE, operand: p.operand, mode: p.mode, said, legacy: true, who: NOBODY, top: true, rest: true, track: false, explicit: true, quiet: false, token: NONE, made: false }, v)
+        } else { v = w.value(mut b, d, e) }
         w.merge()
         all.push(v)
         slots.push(w.slot_of(mut b, d, e))
@@ -822,6 +886,8 @@ priv fn Walk.tuple(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: 
         let at = if f == NONE { 0 } else { w.member_slot(mut b, d, s, OF_FIELD, f, 0, true) }
         if at != 0 { w.track(mut b, d, w.slots[at.to_u64()].said, at, all[i.to_u64()], slots[i.to_u64()], false) }
     }
+    let u = d.units[w.file.to_u64()]
+    if cast != 0 && cast == cast_whole && u.kind(u.kid(inside_parentheses(u, n.syntax), 0)) != node.NULLABLE_TYPE { return w.convert(mut b, d, Cast { id, operand: id, mode: bound.TUPLE_LITERAL, said: cast & ~3u32, legacy: true, who: NOBODY, top: false, rest: true, track: false, explicit: true, quiet: false, token: NONE, made: false }, me << 2) }
     me << 2
 }
 
@@ -974,7 +1040,7 @@ priv fn Walk.parts(mut w: Walk, mut b: bound.Body, d: code.Program, targets: u32
         } else {
             let m = w.target_marks(mut b, d, e)
             let to = wanted(said, m)
-            let legacy = is_plain_variable(b, e)
+            let legacy = !by_method || is_plain_variable(b, e)
             if part != NONE {
                 v = w.into(mut b, d, part, to, legacy, NOBODY, true)
                 part_slot = w.slot_of(mut b, d, part)
@@ -982,7 +1048,7 @@ priv fn Walk.parts(mut w: Walk, mut b: bound.Body, d: code.Program, targets: u32
             } else {
                 let mode = if v >> 2 == 0 { bound.IDENTITY } else { mode_between(b, d, w.shapes.ty(v), w.shapes.ty(to)) }
                 let where_ = if from != NONE { syntax_of(b, from) } else { NONE }
-                let r = w.convert(mut b, d, Cast { id: NONE, operand: NONE, mode, said: to, legacy, who: NOBODY, top: false, rest: false, track: false, explicit: false, quiet: false, token: NONE }, v)
+                let r = w.convert(mut b, d, Cast { id: NONE, operand: NONE, mode, said: to, legacy, who: NOBODY, top: false, rest: false, track: false, explicit: false, quiet: false, token: NONE, made: false }, v)
                 if where_ != NONE && !w.is_suppressed(b, d, from) {
                     w.assigns(mut b, d, NONE, to, r, legacy, NOBODY, where_, NONE)
                     if v >> 2 != 0 && !w.shapes.converts(mut b, d, mut w.notes, v >> 2, to >> 2) { w.differs(mut b, d, where_, v >> 2, to >> 2, NOBODY) }

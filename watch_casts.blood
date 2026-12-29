@@ -2,9 +2,9 @@
 namespace watch
 
 /// A conversion to where `said` is said. `id` is its node or NONE, `operand` what it converts or NONE. `top`: tell of
-/// what the value itself may be; `rest`: of what is inside its type. `token` says where, or NONE.
+/// what the value itself may be; `rest`: of what is inside its type. `made`: an operator made the value of the operand. `token` says where, or NONE.
 @derive(Copy)
-struct Cast { id: u32, operand: u32, mode: u8, said: u32, legacy: bool, who: Asker, top: bool, rest: bool, track: bool, explicit: bool, quiet: bool, token: u32 }
+struct Cast { id: u32, operand: u32, mode: u8, said: u32, legacy: bool, who: Asker, top: bool, rest: bool, track: bool, explicit: bool, quiet: bool, token: u32, made: bool }
 
 /// An expression without the conversion around it. `user` is the node with the operator, if there is one.
 @derive(Copy)
@@ -54,8 +54,9 @@ fn Walk.takes_type(w: Walk, b: bound.Body, d: code.Program, id: u32) -> bool {
     let n = b.old(id)
     let u = d.units[w.file.to_u64()]
     match n.op {
-        bound.CLOSURE | bound.FUNCTION | bound.MADE_COLLECTION | bound.TREE => true
-        bound.NEW_DELEGATE => { let k = u.kind(n.syntax); k != node.OBJECT_CREATION_EXPRESSION && k != node.IMPLICIT_OBJECT_CREATION_EXPRESSION }
+        bound.CLOSURE | bound.TREE => u.kind(inside_parentheses(u, n.syntax)) != node.CAST_EXPRESSION
+        bound.FUNCTION | bound.MADE_COLLECTION => true
+        bound.NEW_DELEGATE => { let k = u.kind(n.syntax); k != node.OBJECT_CREATION_EXPRESSION && k != node.IMPLICIT_OBJECT_CREATION_EXPRESSION && k != node.CAST_EXPRESSION }
         bound.NEW => u.kind(n.syntax) == node.IMPLICIT_OBJECT_CREATION_EXPRESSION
         bound.NEW_ARRAY => u.kind(n.syntax) == node.ARRAY_INITIALIZER_EXPRESSION
         bound.CONDITIONAL => n.flags & bound.BY_REF == 0 && !w.has_arm_of(b, d, n.b, n.ty) && !w.has_arm_of(b, d, n.c, n.ty)
@@ -105,10 +106,12 @@ fn Walk.cast(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     let said: u32 = 0
     if n.flags & bound.EXPLICIT != 0 { said = w.cast_said(mut b, d, id) }
     let explicit = said != 0
+    // A part of a tuple literal that is cast as a whole.
+    if !explicit && n.flags & bound.EXPLICIT != 0 && p.mode == bound.IDENTITY { return w.value(mut b, d, p.operand) }
     if !explicit { said = w.plain(b, n.ty) << 2 }
     let v = w.aimed(mut b, d, p.operand, said)
     if n.ty != types.BOOL || b.old(p.operand).ty != types.BOOL { w.merge() }
-    w.convert(mut b, d, Cast { id: p.id, operand: p.operand, mode: p.mode, said, legacy: explicit, who: NOBODY, top: explicit, rest: true, track: !w.split, explicit, quiet: false, token: NONE }, v)
+    w.convert(mut b, d, Cast { id: p.id, operand: p.operand, mode: p.mode, said, legacy: explicit, who: NOBODY, top: explicit, rest: true, track: !w.split, explicit, quiet: false, token: NONE, made: false }, v)
 }
 
 /// The value of an expression that is given to where `said` is said; the conversion that this takes is told of.
@@ -117,7 +120,7 @@ fn Walk.into(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, said: u32
     let v = w.aimed(mut b, d, p.operand, said)
     w.merge()
     if said >> 2 == 0 { return v }
-    w.convert(mut b, d, Cast { id: p.id, operand: p.operand, mode: p.mode, said, legacy, who, top: true, rest: !is_explicit(p.mode), track, explicit: false, quiet: false, token: NONE }, v)
+    w.convert(mut b, d, Cast { id: p.id, operand: p.operand, mode: p.mode, said, legacy, who, top: true, rest: !is_explicit(p.mode), track, explicit: false, quiet: false, token: NONE, made: false }, v)
 }
 
 /// A state that may be null, of something that need not even be able to.
@@ -175,8 +178,8 @@ fn Walk.convert(mut w: Walk, mut b: bound.Body, d: code.Program, c: Cast, value:
     else if c.explicit && c.said & 3 == shape.MAYBE && !b.is_nullable(d, to) { state = shape.MAYBE_DEFAULT }
     let r = w.fit(mut b, d, c.said >> 2, state)
     if c.operand != NONE && b.old(c.operand).op == bound.BAD { return r }
-    if top { w.assigns(mut b, d, c.operand, c.said, r, c.legacy, c.who, syntax, c.token) }
-    if rest && check && from != 0 && !w.may_become(mut b, d, value >> 2, c.said >> 2, c.mode, c.explicit) { w.differs(mut b, d, syntax, value >> 2, c.said >> 2, c.who) }
+    if top { w.assigns(mut b, d, if c.made { NONE } else { c.operand }, c.said, r, c.legacy, c.who, syntax, c.token) }
+    if rest && check && from != 0 && !w.may_become(mut b, d, value >> 2, c.said >> 2, c.mode, c.explicit) { w.differs_at(mut b, d, if syntax == NONE && c.token == NONE { w.spot } else { syntax }, c.token, value >> 2, c.said >> 2, c.who) }
     r
 }
 
@@ -191,17 +194,34 @@ fn Walk.tell_of(mut w: Walk, mut b: bound.Body, d: code.Program, code: u16, synt
     if token != NONE { w.tell_token(mut b, d, code, token, []) } else if syntax != NONE { w.tell(mut b, d, code, syntax, []) }
 }
 
+fn is_sealed(b: bound.Body, d: code.Program, ty: u32) -> bool { let of = b.f.types.def(ty); of != types.NO_DEF && d.w.any_def(b.f.types, of).flags & world.TYPE_SEALED != 0 }
+
 /// Is there still a conversion if what is said inside of the types counts?
 fn Walk.may_become(mut w: Walk, mut b: bound.Body, d: code.Program, from: u32, to: u32, mode: u8, explicit: bool) -> bool {
     if from == to || to == 0 || !w.shapes.all[to.to_u64()].says || !w.shapes.all[from.to_u64()].says { return true }
     if mode == bound.SPAN { return w.span_converts(mut b, d, from, to) }
     if w.shapes.converts(mut b, d, mut w.notes, from, to) { return true }
     if !explicit { return false }
-    if w.shapes.converts(mut b, d, mut w.notes, to, from) { return true }
-    // What implements or extends it may fit.
     let x = w.shapes.all[from.to_u64()].ty
     let y = w.shapes.all[to.to_u64()].ty
-    b.is_interface(d, x) && !same(b, x, y) || b.is_interface(d, y) && !same(b, x, y)
+    let array = b.f.types.kind(x) == types.SZ_ARRAY || b.f.types.kind(x) == types.MD_ARRAY
+    if array && b.f.types.kind(x) == b.f.types.kind(y) {
+        let a = w.shapes.arg(from, 0)
+        let c = w.shapes.arg(to, 0)
+        return !same(b, w.shapes.ty(a), w.shapes.ty(c)) && w.may_become(mut b, d, a >> 2, c >> 2, mode, true)
+    }
+    if b.is_tuple(d, x) && b.is_tuple(d, y) && w.shapes.count(from) == w.shapes.count(to) {
+        for i in 0..w.shapes.count(from) {
+            let a = w.shapes.arg(from, i)
+            let c = w.shapes.arg(to, i)
+            if !w.shapes.fits_outside(mut b, d, mut w.notes, a, c) || !w.may_become(mut b, d, a >> 2, c >> 2, mode, true) { return false }
+        }
+        return true
+    }
+    if w.shapes.converts(mut b, d, mut w.notes, to, from) { return true }
+    // What implements or extends it may fit.
+    if b.is_interface(d, x) { return b.is_interface(d, y) || !is_sealed(b, d, y) }
+    b.is_interface(d, y) && !is_sealed(b, d, x)
 }
 
 /// The conversions to spans: from arrays and other spans.
@@ -243,7 +263,7 @@ priv fn Walk.by_operator(mut w: Walk, mut b: bound.Body, d: code.Program, c: Cas
     let param = wanted(w.shapes.put(mut b, d, mut w.notes, form, g), m)
     let lifted = v >> 2 != 0 && b.is_nullable(d, w.shapes.ty(v)) && !b.is_nullable(d, w.shapes.ty(param))
     let given = if lifted && w.shapes.count(v >> 2) == 1 { w.shapes.arg(v >> 2, 0) & ~3u32 } else { v }
-    let _ = w.convert(mut b, d, Cast { id: NONE, operand: c.operand, mode: mode_between(b, d, w.shapes.ty(given), w.shapes.ty(param)), said: param, legacy: c.legacy, who: Asker { how: AS_ARGUMENT, target: n.b, i: 0, me: owner, args: 0 }, top: c.rest, rest: c.rest, track: false, explicit: false, quiet: c.quiet, token: NONE }, given)
+    let _ = w.convert(mut b, d, Cast { id: NONE, operand: c.operand, mode: mode_between(b, d, w.shapes.ty(given), w.shapes.ty(param)), said: param, legacy: c.legacy, who: Asker { how: AS_ARGUMENT, target: n.b, i: 0, me: owner, args: 0 }, top: c.rest, rest: c.rest, track: false, explicit: false, quiet: c.quiet, token: NONE, made: false }, given)
     if !lifted && c.operand != NONE && w.forbids(mut b, d, v, m, b.old(c.operand).syntax) { w.learn(mut b, d, c.operand) }
     let own = w.shapes.of_method(mut b, d, mut w.notes, t.method, 0)
     let result = w.shapes.put(mut b, d, mut w.notes, own, g)
@@ -257,7 +277,7 @@ priv fn Walk.by_operator(mut w: Walk, mut b: bound.Body, d: code.Program, c: Cas
     if !lifted || v & 3 == shape.NOT_NULL {
         if v & 3 == shape.NOT_NULL && gives & marks.IF_NOT_NULL != 0 { r = r & ~3u32 } else { r = w.given(mut b, d, r, gives) }
     }
-    let last = w.convert(mut b, d, Cast { id: if c.id != NONE && b.old(c.id).flags & bound.EXPLICIT != 0 { c.id } else { NONE }, operand: c.operand, mode: mode_between(b, d, w.shapes.ty(r), w.shapes.ty(c.said)), said: c.said, legacy: c.legacy, who: c.who, top: c.rest && c.top, rest: c.rest, track: false, explicit: c.explicit, quiet: c.quiet, token: c.token }, r)
+    let last = w.convert(mut b, d, Cast { id: if c.id != NONE && b.old(c.id).flags & bound.EXPLICIT != 0 { c.id } else { NONE }, operand: c.operand, mode: mode_between(b, d, w.shapes.ty(r), w.shapes.ty(c.said)), said: c.said, legacy: c.legacy, who: c.who, top: c.rest && c.top, rest: c.rest, track: false, explicit: c.explicit, quiet: c.quiet, token: c.token, made: true }, r)
     if c.operand != NONE { w.learn_after(mut b, d, c.operand, m) }
     last
 }

@@ -164,6 +164,8 @@ pub struct Walk {
     gathers: bool
     /// What it says of members that a constructor must give a value.
     is_ctor: bool
+    /// Has another constructor of the type done that already?
+    by_others: bool
     /// Lambdas that were gone over in this round.
     seen: Vec<u32>
     on: Vec<(u32, bool)>
@@ -174,6 +176,8 @@ pub struct Walk {
     /// The last value was a `?.`: `skipped` is the state if that did not stop.
     skips: bool
     skipped: State
+    /// Where to tell of what has no syntax of its own, or NONE.
+    spot: u32
     /// Of a `?.` that gives a condition: `skipped` is for true and this for false, if `skipped_split`.
     skipped_no: State
     skipped_split: bool
@@ -189,7 +193,7 @@ pub fn Walk.new() -> Walk {
     Walk {
         shapes: shape.Shapes.new(), notes: notes.Notes.none(), has_notes: false, file: 0, function: 0, now: State.new(), yes: State.new(), no: State.new(), split: false, slots: [], index: world.Table.new(256),
         types: [], cues: world.Table.new(256), vars_at: world.Table.new(256), place: NONE, hushed: 0, receiver: 0, receiver_value: 0, stands: [], stand_slots: [], ever: State.nothing(), tries: false, jumps: [], window: 0, passed: [], passed_from: 0, marks: [], locals: [], names: [],
-        around: NONE, loop_around: NONE, switch: NONE, again: false, ret: 0, ret_marks: 0, ends: 0, body: NONE, marked: [], marks_known: world.Table.new(256), owners: world.Table.new(64), returns: [], gathers: false, is_ctor: false, seen: [], on: [], deep: 0, on_file: NONE, aim: NONE, skips: false, skipped: State.new(), skipped_no: State.new(), skipped_split: false, start: State.new(), has_start: false, temps: world.Table.new(64), met: world.Table.new(64),
+        around: NONE, loop_around: NONE, switch: NONE, again: false, ret: 0, ret_marks: 0, ends: 0, body: NONE, marked: [], marks_known: world.Table.new(256), owners: world.Table.new(64), returns: [], gathers: false, is_ctor: false, by_others: false, seen: [], on: [], deep: 0, on_file: NONE, aim: NONE, skips: false, spot: NONE, skipped: State.new(), skipped_no: State.new(), skipped_split: false, start: State.new(), has_start: false, temps: world.Table.new(64), met: world.Table.new(64),
     }
 }
 
@@ -436,10 +440,17 @@ fn inward(m: u32) -> u32 {
 // ---- Slots ----
 
 /// The slot of something in another, made if it is not there yet.
+priv const DEEPEST: u32 = 5
+
 fn Walk.slot(mut w: Walk, mut b: bound.Body, d: code.Program, kind: u8, of: u32, within: u32, said: u32, start: u32) -> u32 {
     let key = within.to_u64() << 36 | kind.to_u64() << 32 | of.to_u64()
     let r = w.index.get(key)
     if r != NONE { return r }
+    // Not deeper than that, or a loop could go on for ever.
+    let depth: u32 = 0
+    let k = within
+    while k != 0 { depth += 1; k = w.slots[k.to_u64()].within }
+    if depth >= DEEPEST { return 0 }
     r = w.slots.len().to_u32()
     w.index.set(key, r)
     let next: u32 = 0
@@ -491,7 +502,7 @@ fn type_of_local(u: code.Unit, id: u32) -> u32 {
             }
         }
         node.FOR_EACH_STATEMENT => at = u.kid(id, 0)
-        node.CATCH_DECLARATION => at = u.kid(id, 0)
+        node.CATCH_DECLARATION | node.DECLARATION_EXPRESSION => at = u.kid(id, 0)
         _ => return NONE
     }
     if at == NONE { return NONE }
@@ -561,13 +572,18 @@ fn Walk.behind(mut w: Walk, d: code.Program, field: u32) -> u64 {
 }
 
 /// Is `field` used in the accessors of a property?
-fn uses_field_word(d: code.Program, property: u32) -> bool {
+pub fn uses_field_word(d: code.Program, property: u32) -> bool {
     let p = d.w.properties[property.to_u64()]
     if p.field == NONE || p.node == NONE { return false }
     let u = d.units[p.file.to_u64()]
     let list = u.find(p.node, node.ACCESSOR_LIST)
     if list == NONE { return u.find(p.node, node.ARROW_EXPRESSION_CLAUSE) != NONE }
-    for a in u.kids(list) { if u.find(a, node.BLOCK) != NONE || u.find(a, node.ARROW_EXPRESSION_CLAUSE) != NONE { return true } }
+    has_field_word(u, list)
+}
+
+priv fn has_field_word(u: code.Unit, id: u32) -> bool {
+    if u.kind(id) == node.FIELD_EXPRESSION { return true }
+    for k in u.kids(id) { if has_field_word(u, k) { return true } }
     false
 }
 
@@ -583,7 +599,7 @@ fn owner_of(d: code.Program, b: bound.Body, kind: u8, of: u32) -> u32 {
 /// What a member says for a receiver of the shape `me`, or of the type `owner` if that is 0.
 fn Walk.member_said(mut w: Walk, mut b: bound.Body, d: code.Program, kind: u8, of: u32, me: u32) -> u32 {
     let form = match kind {
-        OF_FIELD => w.shapes.of_field(mut b, d, mut w.notes, of)
+        OF_FIELD => w.field_form(mut b, d, of)
         OF_PROPERTY => w.shapes.of_property(mut b, d, mut w.notes, of)
         _ => w.shapes.of_event(mut b, d, mut w.notes, of)
     }
@@ -592,6 +608,21 @@ fn Walk.member_said(mut w: Walk, mut b: bound.Body, d: code.Program, kind: u8, o
     if at == 0 || !w.shapes.all[at.to_u64()].says && w.shapes.all[at.to_u64()].ty == b.def(d, owner_of(d, b, kind, of)).this { return form }
     let g = w.shapes.given_by(b, d, at)
     w.shapes.put(mut b, d, mut w.notes, form, g)
+}
+
+/// What a field says. That of a property that uses `field` may be null if the getter copes with that.
+priv fn Walk.field_form(mut w: Walk, mut b: bound.Body, d: code.Program, of: u32) -> u32 {
+    let r = w.shapes.of_field(mut b, d, mut w.notes, of)
+    if of < d.source.field || of >= world.MADE || r & 3 != shape.NEVER { return r }
+    for x in d.w.members_of(d.w.field(of).owner) {
+        if world.member_kind(x) != world.PROPERTIES { continue }
+        let i = world.member_index(x)
+        if d.w.properties[i.to_u64()].field != of { continue }
+        let how = if b.past.probed == i { b.past.probed_as } else { b.past.forgiving.get(i.to_u64()) }
+        if how != 2 || w.marks_of(b, d, marks.FIELD, of) != 0 { return r }
+        return r & ~3u32 | shape.MAYBE
+    }
+    r
 }
 
 /// What attributes say of a member.
@@ -772,7 +803,7 @@ fn Walk.slot_of(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32
 }
 
 /// `Nullable<T>.Value`
-fn is_value_property(b: bound.Body, d: code.Program, p: u32) -> bool { is_nullable_property(b, d, p, import.VALUE) }
+fn is_value_property(b: bound.Body, d: code.Program, p: u32) -> bool { is_nullable_property(b, d, p, import.VALUE_OF) }
 fn is_nullable_property(b: bound.Body, d: code.Program, p: u32, name: u32) -> bool {
     if p >= d.source.property && p < world.MADE { return false }
     let x = d.w.any_property(b.f.types, p)
@@ -961,10 +992,25 @@ fn Walk.callee_text(mut w: Walk, mut b: bound.Body, d: code.Program, who: Asker)
 fn Walk.shape_text(w: Walk, b: bound.Body, d: code.Program, x: u32) -> str { if x == 0 { "<null>" } else { b.shape_name(d, w.shapes, x) } }
 
 /// Tells that what is inside of two types does not agree.
-fn Walk.differs(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, from: u32, to: u32, who: Asker) {
+fn Walk.differs(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, from: u32, to: u32, who: Asker) { w.differs_at(mut b, d, syntax, NONE, from, to, who) }
+fn Walk.differs_at(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, token: u32, from: u32, to: u32, who: Asker) {
     if !w.speaks() { return }
+    let from = from
+    if syntax != NONE {
+        let u = d.units[w.file.to_u64()]
+        let at = inside_parentheses(u, if u.kind(inside_parentheses(u, syntax)) == node.CAST_EXPRESSION { u.kid(inside_parentheses(u, syntax), 1) } else { syntax })
+        let ty = w.shapes.all[from.to_u64()].ty
+        if u.kind(at) == node.TUPLE_EXPRESSION && b.is_tuple(d, ty) { from = w.shapes.dressed(b.f.types, from, b.with_own_labels(d, ty, at)) }
+    }
+    if token != NONE { w.tell_token(mut b, d, err.NULLABILITY_MISMATCH_IN_ASSIGNMENT, token, [w.shape_text(b, d, from), w.shape_text(b, d, to)]); return }
+    if syntax == NONE { return }
     if who.how == AS_ARGUMENT { let what = w.parameter_text(mut b, d, who); let of = w.callee_text(mut b, d, who); w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_ARGUMENT, syntax, [w.shape_text(b, d, from), w.shape_text(b, d, to), what, of]) }
     else { w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_ASSIGNMENT, syntax, [w.shape_text(b, d, from), w.shape_text(b, d, to)]) }
+}
+
+/// Tells that a place is not of just the type that is wanted.
+fn Walk.places_differ(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, from: u32, to: u32) {
+    if w.speaks() { w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_ASSIGNMENT, syntax, [b.said_name(d, w.shapes, from), b.said_name(d, w.shapes, to)]) }
 }
 
 /// Tells if a value that may be null gets to where an attribute forbids it.

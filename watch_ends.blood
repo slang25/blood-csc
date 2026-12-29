@@ -11,6 +11,32 @@ pub fn bound.Body.watch_null(mut b: bound.Body, d: code.Program, id: u32, body: 
     b.walks.push(w)
 }
 
+/// Goes over the getter of a property twice, with `field` that may be null and one that is not: if there is no more to
+/// tell of the first the getter copes with null.
+pub fn bound.Body.watch_forgiving(mut b: bound.Body, d: code.Program, id: u32, body: u32) {
+    b.remember()
+    let w = b.walks.pop() catch { _ => Walk.new() }
+    let from = b.f.log.all.len()
+    b.past.probed_as = 2
+    w.run(mut b, d, id, body)
+    let copes = b.f.log.all.len() == from
+    if !copes {
+        let first: Vec<diag.Item> = b.f.log.all[from..b.f.log.all.len()].to_vec()
+        b.f.log.all.truncate(from)
+        b.past.probed_as = 1
+        w.run(mut b, d, id, body)
+        copes = true
+        for x in first {
+            let has = false
+            for i in from..b.f.log.all.len() { let y = b.f.log.all[i]; if y.code == x.code && y.start == x.start && y.end == x.end { has = true } }
+            if !has { copes = false }
+        }
+    }
+    b.f.log.all.truncate(from)
+    b.walks.push(w)
+    if copes { b.past.forgiving.set(b.past.probed.to_u64(), 2) }
+}
+
 /// Is there anything to look for in these files?
 pub fn cares(d: code.Program, files: [u32]) -> bool {
     for f in files {
@@ -96,7 +122,9 @@ priv fn Walk.round(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, bod
     w.returns.clear()
     w.result_of(mut b, d, b.home, b.functions[0].waits)
     w.parameters(mut b, d, 0)
-    let others = is_ctor && u.find(id, node.THIS_CONSTRUCTOR_INITIALIZER) != NONE
+    // That of a struct which has no such constructor only makes it empty.
+    let others = is_ctor && u.find(id, node.THIS_CONSTRUCTOR_INITIALIZER) != NONE && (d.w.def(m.owner).kind != world.STRUCT || w.chained_to(b) != NONE)
+    w.by_others = others
     if is_ctor {
         if !others { w.doubts_fields(mut b, d, m.owner, b.me.is_static) }
         for i in 0..b.past.cues.len() {
@@ -110,6 +138,32 @@ priv fn Walk.round(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, bod
     } else { w.doubts_members(mut b, d, b.home) }
     if body != NONE { if u.kind(body) == node.BLOCK { w.block(u, mut b, d, u.kids(body)) } else if u.kind(body) == node.ARROW_EXPRESSION_CLAUSE { w.arrow(mut b, d, u.kid(body, 0)) } }
     w.exits(mut b, d)
+}
+
+/// The constructor that this one calls, or NONE.
+priv fn Walk.chained_to(w: Walk, b: bound.Body) -> u32 {
+    let _ = w
+    for i in 0..b.past.cues.len() {
+        let c = b.past.cues[i]
+        if c.key >> 56 == past.CHAINED && b.old(c.node).op == bound.CALL { return b.targets[b.old(c.node).b.to_u64()].method }
+    }
+    NONE
+}
+
+/// Must who calls this constructor give the required members a value?
+priv fn asks_for_required(d: code.Program, method: u32) -> bool {
+    if method >= world.MADE { return false }
+    method < d.source.method || !write.ctor_says(d, d.w.method(method), "SetsRequiredMembers")
+}
+
+/// Is a property only one that was abstract above and says the same of null?
+priv fn Walk.fills_abstract(mut w: Walk, mut b: bound.Body, d: code.Program, y: Member) -> bool {
+    if y.property == NONE { return false }
+    let p = d.w.properties[y.property.to_u64()]
+    let from = d.w.overridden(mut b.f.types, if p.getter != NONE { p.getter } else { p.setter }).method
+    if from == NONE || from >= world.MADE || d.w.method(from).flags & world.ABSTRACT == 0 { return false }
+    let q = d.w.property_of(from)
+    q != NONE && w.member_said(mut b, d, y.kind, y.of, 0) & 3 == shape.NEVER && w.member_said(mut b, d, OF_PROPERTY, q, 0) & 3 == shape.NEVER
 }
 
 /// Gives a field, or the property or event that it is behind, its first value.
@@ -159,14 +213,30 @@ priv fn Walk.stored(mut w: Walk, b: bound.Body, d: code.Program, owner: u32, is_
         }
         r.push(y)
     }
+    if is_static { return r }
+    for x in d.w.members_of(owner) {
+        if world.member_kind(x) != world.PROPERTIES { continue }
+        let p = d.w.properties[world.member_index(x).to_u64()]
+        if p.marks & world.REQUIRED == 0 || p.field != NONE || p.node == NONE || p.file == d.made.file { continue }
+        r.push(Member { field: NONE, kind: OF_PROPERTY, of: world.member_index(x), name: p.name, file: p.file, node: p.node, marks: p.marks, word: false, property: world.member_index(x) })
+    }
     r
+}
+
+/// The slot of what `stored` gives.
+priv fn Walk.slot_for(mut w: Walk, mut b: bound.Body, d: code.Program, y: Member, within: u32, me: u32) -> u32 {
+    if y.field == NONE { w.member_slot(mut b, d, within, OF_PROPERTY, y.of, me, true) } else { w.member_slot(mut b, d, within, OF_FIELD, y.field, me, true) }
 }
 
 /// At its start a constructor has given nothing a value.
 priv fn Walk.doubts_fields(mut w: Walk, mut b: bound.Body, d: code.Program, owner: u32, is_static: bool) {
     let within = if is_static { 0 } else { w.this_slot(mut b, d) }
     let me = w.this_shape(mut b, d)
+    let u = d.units[w.file.to_u64()]
+    let base = if is_static || w.body == NONE { NONE } else { u.find(w.body, node.BASE_CONSTRUCTOR_INITIALIZER) }
+    let base_asks = base == NONE || w.chained_to(b) == NONE || asks_for_required(d, w.chained_to(b))
     for y in w.stored(b, d, owner, is_static) {
+        if !base_asks && w.fills_abstract(mut b, d, y) { continue }
         // A parameter of the primary constructor has its value already.
         if y.kind == OF_FIELD && d.units[y.file.to_u64()].kind(y.node) == node.PARAMETER { continue }
         let said = w.member_said(mut b, d, y.kind, y.of, 0)
@@ -174,7 +244,7 @@ priv fn Walk.doubts_fields(mut w: Walk, mut b: bound.Body, d: code.Program, owne
         if t & shape.VALUE != 0 && t & shape.NULLABLE == 0 && !is_open(b, d, w.shapes.ty(said)) { continue }
         let m = w.member_marks(b, d, y.kind, y.of)
         if y.kind == OF_PROPERTY && wanted(said, m) & 3 == shape.MAYBE && w.given(mut b, d, w.value_of(mut b, d, said), m) & 3 == 0 { continue }
-        let s = w.member_slot(mut b, d, within, OF_FIELD, y.field, me, true)
+        let s = w.slot_for(mut b, d, y, within, me)
         if s == 0 { continue }
         if t & shape.VALUE != 0 && t & shape.NULLABLE == 0 { w.inherit_struct(mut b, d, w.shapes.ty(said), s, 0, true, s); continue }
         if said & 3 == shape.SILENT && t & shape.NULLABLE == 0 { continue }
@@ -193,13 +263,27 @@ priv fn Walk.owes(mut w: Walk, mut b: bound.Body, d: code.Program) {
     let m = b.method(d, b.home)
     let u = d.units[w.file.to_u64()]
     let written = m.marks & world.IMPLICIT == 0 && m.node != NONE && u.kind(m.node) != node.PARAMETER_LIST
-    let others = written && u.find(m.node, node.THIS_CONSTRUCTOR_INITIALIZER) != NONE
+    let others = w.by_others
     let demands = !b.me.is_static && !write.ctor_says(d, m, "SetsRequiredMembers")
+    // What the setters of required members promise is given too.
+    let enforced: Vec<u32> = []
+    if demands {
+        for x in d.w.members_of(m.owner) {
+            if world.member_kind(x) != world.PROPERTIES { continue }
+            let p = d.w.properties[world.member_index(x).to_u64()]
+            if p.marks & world.REQUIRED == 0 || p.node == NONE { continue }
+            if p.setter != NONE { for n in w.mark_names(b, d, marks.METHOD, p.setter, marks.MEMBERS) { enforced.push(n) } }
+            else { let _ = marks.written(d, d.units[p.file.to_u64()], p.node, "", marks.MEMBERS, mut enforced) }
+        }
+    }
     let within = if b.me.is_static { 0 } else { w.this_slot(mut b, d) }
     let me = w.this_shape(mut b, d)
     for y in w.stored(b, d, m.owner, b.me.is_static) {
-        if !others && has_value(d, y) { continue }
+        if !others && has_value(d, y) && !(written && d.units[y.file.to_u64()].kind(y.node) == node.PARAMETER) { continue }
         if demands && y.marks & world.REQUIRED != 0 { continue }
+        let done = false
+        for n in enforced { if n == y.name { done = true } }
+        if done { continue }
         let said = w.member_said(mut b, d, y.kind, y.of, 0)
         let ty = w.shapes.ty(said)
         let t = w.traits(mut b, d, ty)
@@ -208,7 +292,7 @@ priv fn Walk.owes(mut w: Walk, mut b: bound.Body, d: code.Program) {
         if am & marks.ALLOW_NULL != 0 { continue }
         if am & marks.MAYBE_NULL == marks.MAYBE_NULL { said = said & ~3u32 | shape.MAYBE } else if am & marks.NOT_NULL == marks.NOT_NULL { said = said & ~3u32 | shape.NEVER }
         if said & 3 != shape.NEVER { continue }
-        let s = w.member_slot(mut b, d, within, OF_FIELD, y.field, me, true)
+        let s = w.slot_for(mut b, d, y, within, me)
         if s == 0 { continue }
         let x = w.get(s)
         let bad = if t & shape.OPEN != 0 && t & shape.STRICT == 0 && am & marks.NOT_NULL == 0 { shape.MAYBE_DEFAULT } else { shape.MAYBE_NULL }
@@ -252,6 +336,17 @@ pub fn bound.Body.watch_statics(mut b: bound.Body, d: code.Program, owner: u32) 
         w.tell_token(mut b, d, code, d.units[y.file.to_u64()].node(y.node).main, [what, b.short_name(d, y.name)])
     }
     b.walks.push(w)
+}
+
+/// What there is to tell of a type apart from its bodies.
+pub fn bound.Body.watch_type(mut b: bound.Body, d: code.Program, def: u32) {
+    let parts = d.parts_of(def)
+    let wary = false
+    for p in parts { if b.cares(d, p.file) { wary = true } }
+    if !wary { return }
+    let starts = false
+    for m in d.w.named(def, import.name_of(import.CCTOR)) { if world.member_kind(m) == world.METHODS { starts = true } }
+    if !starts { b.watch_statics(d, def) }
 }
 
 // ---- Promises ----

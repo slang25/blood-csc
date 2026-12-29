@@ -741,7 +741,9 @@ pub fn bound.Body.convert(mut b: bound.Body, d: code.Program, e: u32, c: conv.Co
             }
             if n.op == bound.TUPLE {
                 let r = b.convert_tuple(d, e, to, cast, syntax)
-                if b.stop || b.same_labels(n.ty, to) { return r }
+                // Its parts are not cast each, only the whole is.
+                if b.stop || b.same_labels(n.ty, to) { b.nodes[r.to_u64()].mode = bound.TUPLE_CONVERSION; return r }
+                b.nodes[r.to_u64()].flags &= ~bound.EXPLICIT
                 b.nodes[r.to_u64()].ty = b.with_labels(d, to, n.ty)
                 return b.add_as(bound.CONVERT, bound.IDENTITY, kept, to, r, 0, 0, syntax)
             }
@@ -908,6 +910,38 @@ priv fn bound.Body.is_floating_type(b: bound.Body, ty: u32) -> bool { ty == type
 
 // ---- Tuples ----
 
+/// The name of an element of a tuple literal: a written one or that of what it is.
+priv fn label_of(u: code.Unit, k: u32) -> u32 {
+    let inner = u.kids(k)
+    let e = inner[inner.len() - 1]
+    if inner.len() == 2 { return u.name(u.kid(inner[0], 0)) }
+    let label = if u.kind(e) == node.IDENTIFIER_NAME { u.name(e) } else if u.kind(e) == node.SIMPLE_MEMBER_ACCESS_EXPRESSION { u.name(u.kid(e, 1)) } else { 0 }
+    if label >= import.name_of(import.ITEM_1) && label <= import.name_of(import.REST) { 0 } else { label }
+}
+
+/// Two elements that would get the same name by inference get none.
+priv fn only_once(mut labels: Vec<u32>) {
+    for i in 0..labels.len() { for j in i + 1..labels.len() { if labels[i] == labels[j] && labels[i] != 0 { labels[i] = 0; labels[j] = 0 } } }
+}
+
+/// The type `ty` with the names that a tuple literal gives.
+pub fn bound.Body.with_own_labels(mut b: bound.Body, d: code.Program, ty: u32, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let labels: Vec<u32> = []
+    let parts: Vec<u32> = []
+    let named = false
+    for k in u.kids(id) { let l = label_of(u, k); if l != 0 { named = true }; labels.push(l) }
+    if labels.len() != b.f.types.get(ty).count.to_u64() { return ty }
+    only_once(mut labels)
+    for i in 0..labels.len() {
+        let part = b.f.types.arg(ty, i.to_u32())
+        let inner = u.kids(u.kids(id)[i])
+        let e = inner[inner.len() - 1]
+        parts.push(if u.kind(e) == node.TUPLE_EXPRESSION { b.with_own_labels(d, part, e) } else { part })
+    }
+    b.f.tuple(d.w, parts, if named { labels } else { [] })
+}
+
 priv fn bound.Body.tuple(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     let u = d.units[b.at.file.to_u64()]
     let parts: Vec<u32> = []
@@ -918,21 +952,16 @@ priv fn bound.Body.tuple(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     for k in u.kids(id) {
         let inner = u.kids(k)
         let e = inner[inner.len() - 1]
-        let label: u32 = 0
-        if inner.len() == 2 { label = u.name(u.kid(inner[0], 0)) }
-        else if u.kind(e) == node.IDENTIFIER_NAME { label = u.name(e) }
-        else if u.kind(e) == node.SIMPLE_MEMBER_ACCESS_EXPRESSION { label = u.name(u.kid(e, 1)) }
         if u.kind(e) == node.DECLARATION_EXPRESSION { return b.give_up("deconstruction", id) }
+        let label = label_of(u, k)
         let x = b.expr(d, e)
-        if label != 0 && inner.len() == 1 && label >= import.name_of(import.ITEM_1) && label <= import.name_of(import.REST) { label = 0 }
         labels.push(label)
         parts.push(x)
         tys.push(b.ty(x))
         if b.ty(x) == types.ERROR || b.ty(x) == types.NULL { typed = false }
         if label != 0 { named = true }
     }
-    // Two elements that would get the same name by inference get none.
-    for i in 0..labels.len() { for j in i + 1..labels.len() { if labels[i] == labels[j] && labels[i] != 0 { labels[i] = 0; labels[j] = 0 } } }
+    only_once(mut labels)
     let ty = if typed { b.f.tuple(d.w, tys, if named { labels } else { [] }) } else { types.ERROR }
     b.add(bound.TUPLE, ty, b.list(parts), 0, 0, id)
 }
@@ -985,9 +1014,11 @@ pub fn bound.Body.convert_tuple(mut b: bound.Body, d: code.Program, e: u32, to: 
     for i in 0..count {
         let x = b.item(b.node(e).a, i)
         let ty = b.f.types.arg(target, i)
-        parts.push(if cast { b.cast(d, x, ty, b.node(x).syntax) } else { b.to(d, x, ty, b.node(x).syntax) })
+        let part = if cast { b.cast(d, x, ty, b.node(x).syntax) } else { b.to(d, x, ty, b.node(x).syntax) }
+        if b.past.wary && part != x && (b.op(part) == bound.LITERAL || b.op(part) == bound.DEFAULT) { b.nodes[part.to_u64()].flags |= b.node(x).flags & bound.SUPPRESSED }
+        parts.push(part)
     }
-    let r = b.add(bound.TUPLE, target, b.list(parts), 1, 0, syntax)
+    let r = b.add_as(bound.TUPLE, 0, if cast { bound.EXPLICIT } else { 0 }, target, b.list(parts), 1, 0, syntax)
     if target == to { r } else { b.add_as(bound.CONVERT, bound.NULLABLE, 0, to, r, 0, 0, syntax) }
 }
 

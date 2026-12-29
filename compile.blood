@@ -429,10 +429,20 @@ pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 
         }
         if body == NONE { return b.give_up("no body, kind $what", id) }
     }
-    if is_cctor && m.marks & world.IMPLICIT != 0 && before.len() == 0 && !told { b.nothing = true; return NONE }
+    if is_cctor && m.marks & world.IMPLICIT != 0 && before.len() == 0 && !told {
+        // There is none, but what the fields get is looked at.
+        if b.past.wary && !b.failed && b.untold.len() == 0 && m.file != d.made.file { let _ = b.whole(d, NONE, []); if !b.stop && !b.failed { b.watch_null(d, id, NONE) } }
+        b.nothing = true
+        return NONE
+    }
     let r = b.whole(d, body, before)
     if b.clashes.len() > 0 { b.tell_clashes(d) }
     if body != NONE && m.file != d.made.file { b.follow(d, id, body) }
+    if b.past.probed != NONE {
+        if !b.stop && !b.failed && b.untold.len() == 0 { b.watch_forgiving(d, id, body) }
+        b.stop = true
+        return NONE
+    }
     if b.past.wary && !b.failed && !b.stop && b.untold.len() == 0 && m.file != d.made.file { b.watch_null(d, id, body) }
     if b.failed { b.stop = true }
     b.me.ret = m.ret
@@ -449,6 +459,26 @@ pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 
     if !b.stop && (b.functions.len() > 1 || b.caching) { closures(mut b, d, r, inits) }
     if !b.stop { r = b.iterate_all(d, r) }
     if b.stop { NONE } else { r }
+}
+
+/// Finds out which properties of a type have a getter that copes with null in `field`: that is bound once more for it.
+pub fn find_forgiving(mut b: bound.Body, d: code.Program, all: Fields, def: u32) {
+    if def >= world.MADE { return }
+    for x in d.w.members_of(def) {
+        if world.member_kind(x) != world.PROPERTIES { continue }
+        let i = world.member_index(x)
+        let p = d.w.properties[i.to_u64()]
+        if p.field == NONE || p.file == d.made.file || !watch.uses_field_word(d, i) || !b.cares(d, p.file) { continue }
+        if p.getter != NONE && (d.w.method(p.getter).marks & world.AUTO != 0 || d.w.method(p.getter).node == NONE) { b.past.forgiving.set(i.to_u64(), 1); continue }
+        if p.getter == NONE { b.past.forgiving.set(i.to_u64(), 2); continue }
+        let from = b.f.log.all.len()
+        b.past.forgiving.set(i.to_u64(), 1)
+        b.past.probed = i
+        let _ = tree(mut b, d, all, p.getter)
+        b.past.probed = NONE
+        b.f.log.all.truncate(from)
+    }
+    b.reset()
 }
 
 /// Lambdas and local functions become methods. The initializers of fields, the first `inits` statements,
