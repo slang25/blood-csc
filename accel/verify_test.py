@@ -154,6 +154,8 @@ class Pair:
         # Compiled files hold their path, which differs here; accel/verify.py compares those at one path
         a["files"] = sorted(a["files"]); b["files"] = sorted(b["files"])
         for k in a:
+            # projects tested at once break each other's lines
+            if k == "out" and sorted(" ".join(a[k]).split()) == sorted(" ".join(b[k]).split()): continue
             if a[k] != b[k]:
                 if k == "seen": A, B = [f"{f} {l}" for f in a[k] for l in a[k][f]], [f"{f} {l}" for f in b[k] for l in b[k][f]]
                 elif k == "code": A, B = [str(a[k])], [str(b[k])]

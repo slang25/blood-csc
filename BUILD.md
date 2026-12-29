@@ -1,6 +1,6 @@
 # A fast `dotnet build`
 
-Status: 29 December 2026. **Milestone 1 is built**: a stand-in for `dotnet` in [accel](accel/README.md) that records and replays `dotnet build`. The rest is a proposal, backed by throwaway experiments in [tools/build](tools/build/README.md). **What comes next was decided again on 29 December**: see [Next](#next-builds-that-are-not-edits).
+Status: 29 December 2026. **Milestone 1 is built**: a stand-in for `dotnet` in [accel](accel/README.md) that records and replays `dotnet build`. **Milestone 3 is half built**: [`dotnet run`](#2-dotnet-run-and-dotnet-test) meets its gate, `dotnet test` gives the same results but is not within 50 ms. The rest is a proposal, backed by throwaway experiments in [tools/build](tools/build/README.md). **What comes next was decided again on 29 December**: see [Next](#next-builds-that-are-not-edits).
 
 ## Milestone 1: the gate is met
 
@@ -66,14 +66,53 @@ Roslyn has an experimental cache for the same purpose, `UseRoslynCompilerCache`,
 
 ### 2. `dotnet run` and `dotnet test`
 
-Both are passed on today. For a console program on .NET 11, medians of 5:
+Built on 29 December. **Keep both, and stop there for now**: `run` is done, and what is left of `test` is expensive to win.
 
-| | `dotnet run` | Replay, then start the program |
+| .NET 11.0.101 | Nothing changed: `dotnet` | Stand-in | After an edit: `dotnet` | Stand-in | Program or tests alone |
+|---|---|---|---|---|---|
+| `run`, console program | 653 ms | **18 ms** | 678 ms | **29 ms** | 15 ms |
+| `test`, one small VSTest project | 1,389 ms | 928 ms | 1,413 ms | 932 ms | not measured |
+| `test`, one small Microsoft.Testing.Platform project | 1,260 ms | 1,126 ms | 1,275 ms | 1,051 ms | 227 ms |
+| `test`, JustSaying's 304 unit tests (.NET 10.0.405) | 4.03 s | 2.20 s | 4.33 s | 2.27 s | 1.81 s |
+
+Medians on a shared machine, at a load of 8 to 16 for `run` and 3 to 7 for `test`. `run` on 10.0.405, at a load of 11: 1,003 ms against 21 ms, 1,035 ms against 32 ms after an edit, program alone 17 ms. The first time costs more than `dotnet`, because the build is recorded: 7.9 s for JustSaying's tests in one run, and 14.7 s against 11.5 s for Polly's.
+
+#### `run`
+
+**The build is ours, and so is the start.** What `run` starts depends on launch profiles, run properties and a dozen variables. We work that out ourselves, but do not trust it: the first time, the real `dotnet run --no-build` starts a small witness in place of the program. The witness compares its arguments and environment with what we worked out, and only if they are the same do we start the program ourselves from then on. Otherwise the real `run` starts it every time, after our build.
+
+- **Compared with the real command** by [verify_run.py](accel/verify_run.py): text on a pipe and on a terminal, exit code, arguments, environment, folder, signals, standard input. 135 runs on each of 11.0.101 and 10.0.405, no difference. Of these the stand-in did 78 alone, 41 with the real `run --no-build`, and passed 16 on. The profile cases alone also agree on 10.0.111, 10.0.301, 10.0.404 and 11.0.100.
+- **In a real repository** `verify.py` finds the same files, text and exit code after all 23 changes to GloSharp, run as `run --project src/GloSharp.Cli -- --help`. With nothing changed that took 41 ms instead of 0.81 s.
+- **Projects that hook into `run`** (Aspire, WebAssembly, `ComputeRunArguments`) get our build and the real start.
+- **Passed on unchanged:** other languages than English, profiles that start another program or hold `%` or `$(`, SDKs we have not studied, previews.
+
+Two differences are left, both accidents of version 11:
+
+- After SIGTERM to the whole process group, the real one usually returns 0, by a race in it. We return the program's own code, as version 10 does.
+- It sets `_MSBUILDTLENABLED` for the program in about half of all runs. We never do on 11.
+
+**Programs of one file** (`dotnet run a.cs`) are not worth taking on. The SDK already skips MSBuild for them: 53 ms with nothing changed on 11.0.101, 255 ms after an edit, which is mostly the compiler.
+
+#### `test`
+
+**The build is ours, the tests are the real `dotnet test --no-build`.** `test` builds with targets of its own, so it has a plan of its own, recorded with a test step that does nothing.
+
+- **`--no-build` runs the same tests in the same way.** Its text is the real one less the lines of the build. The two variables that a build leaves for the tests we set ourselves.
+- **Compared** by [verify_test.py](accel/verify_test.py), with VSTest and Microsoft.Testing.Platform, several projects and frameworks, failing tests and failing builds: 116 runs on each of 11.0.101 and 10.0.405. The only differences were lines of the real one, broken by another project that printed at the same time.
+- **In real repositories** JustSaying, Polly.Core (two frameworks, 1,650 tests), Kevlar, FusionCache and LocalSqsSnsMessaging gave the same results. `verify.py` found no difference after all 23 changes to JustSaying. GloSharp's tests and `Kevlar.slnx` are left to the real command, because of what their builds run.
+- **Left to the real command:** a VSTest build with errors, or with warnings on a terminal; coverlet.msbuild; any option not on our list. When such a build has already been done by us, its compiled files are removed first, so that the warnings are printed again.
+- **Different to watch:** nothing is printed until the build has ended, which shows most when it is recorded. VSTest normally tests each project as soon as it is built; now all are built first, so lines come in another order. On a terminal the last line, "Build succeeded in", gives the shorter time.
+
+**Why not go further.** What remains on top of the tests is `dotnet test` itself: about 0.8 s for the small Platform project and 0.4 s for JustSaying.
+
+| | On top of the tests, small / JustSaying | Why not |
 |---|---|---|
-| Nothing changed | 626 ms | 27 ms |
-| After an edit | 675 ms | 41 ms |
+| `dotnet test --no-build`, as now | 790 / 380 ms | |
+| `--test-modules` | 590 / 120 ms | prints other paths, and leaves out variables, launch settings and the layout of the results |
+| Our own Platform runner | not tried | a pipe protocol and a terminal reporter, in 14,303 lines of the SDK that change with each version |
+| VSTest: `dotnet test x.dll` | 325 ms less than `--no-build` | another command, with other output |
 
-The program alone takes 26 ms. For JustSaying's unit tests, `dotnet test` took 3.7 s and the test program alone 2.0 s. `run` needs launch profiles, and `test` its own way of reporting, before either can be taken on.
+So the gate of 50 ms holds for `run` and not for `test`. We would look at a runner of our own again if Microsoft documents the protocol, or if somebody's loop is mostly small Platform projects.
 
 ### 3. One edit should not compile 24 assemblies
 
@@ -227,7 +266,7 @@ The 71 compiles in the three builds, all Debug:
 |---|---|---|
 | 1, built | Recorder and native driver, Roslyn's server for every compile, full validity checks | identical trees on 10 real repositories over a script of edits, commits and branch switches; no-op under 20 ms |
 | 2 | A fresh worktree adopts the output of another, natively, MSBuild's caches included | on the 10 repositories: the same tree as `dotnet build`, and a real `dotnet build` afterwards compiles nothing; at least 3x faster |
-| 3 | `dotnet run` and `dotnet test` | same output and exit codes; 50 ms or less on top of the program |
+| 3, `run` built, `test` in part | `dotnet run` and `dotnet test` | same output and exit codes; 50 ms or less on top of the program. Met by `run`; `test` has the same results but adds 0.4 to 0.8 s |
 | 4 | Do not compile dependents whose references changed only inside | FusionCache's body edit at least 2x faster, trees identical |
 | 5 | Several plans; new files, project edits that change no step, commits; refuse projects rather than builds | recording only for real project and package changes; 18 of 23 repositories taken on |
 | 6 | `csc`: unoptimised code, sources and Source Link in the PDB, reference assemblies, executables; then in the driver, with Roslyn checking behind it | byte-identical to Roslyn on the compiles above; body edits at least 2x faster than milestone 4 |

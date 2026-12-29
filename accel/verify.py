@@ -1,6 +1,6 @@
 """Builds the same edits with the stand-in and with `dotnet`, and compares all that they leave.
 
-    accel/verify.py SHIM_FOLDER REPOSITORY FILE.cs [build arguments | run ...]
+    accel/verify.py SHIM_FOLDER REPOSITORY FILE.cs [build arguments | run ... | test ...]
 
 For every step the edit is made, and both build from exactly the same tree at the same path: first
 `dotnet`, then, with the tree put back as it was, the stand-in. The next step goes on from the tree
@@ -41,7 +41,7 @@ def tree():
 def build(ours):
     e = dict(environment, **({"PATH": shim + ":" + environment["PATH"], "XDG_CACHE_HOME": cache, "BLOOD_DOTNET": "explain"} if ours else {}))
     t = time.time()
-    p = subprocess.run(["dotnet", *(args if args[:1] == ["run"] else ["build", *args])], cwd=repo, env=e, capture_output=True, text=True)
+    p = subprocess.run(["dotnet", *(args if args[:1] in (["run"], ["test"]) else ["build", *args])], cwd=repo, env=e, capture_output=True, text=True)
     return time.time() - t, p.returncode, p.stdout, p.stderr
 
 
@@ -49,6 +49,7 @@ def told(s):
     """What was printed, less times, and in no order: projects are built at the same time."""
     s = re.sub(r"Time Elapsed [\d:.]+", "Time Elapsed", s)
     s = re.sub(r"\(in [\d.,]+ (ms|sec|min)\)", "", s)
+    if args[:1] == ["test"]: s = re.sub(r"\d+(\.\d+)?m?s( \d+ms)?\b|< 1 ms|\d+ ms|\d+ s\b|\d\d:\d\d:\d\d\.\d+", "TIME", s)
     return sorted(s.split("\n"))
 
 
