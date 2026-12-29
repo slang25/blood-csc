@@ -256,8 +256,8 @@ class Pair:
 
     def test(s, name, *given, want=None, signals="", **env):
         theirs = s.pool.submit(s.one, "real", given, env, signals); b, how = s.one("ours", given, env, signals); a, _ = theirs.result(); s.count += 1
-        own = any("handing over" in l or "running the tests" in l or "looking on" in l for l in how); played = any("running the tests" in l for l in how); s.ways["own" if own else "real"] += 1; s.ways["played"] += played
-        if want == "played": want = "own"; expected = played
+        own = any("handing over" in l or "running the tests" in l or "looking on" in l for l in how); played = any(l.startswith("accel: running the tests after") for l in how); s.ways["own" if own else "real"] += 1; s.ways["played"] += played
+        if want == "played": want = "own"; expected = played == s.version.startswith(("10.0.4", "11.0.1"))
         else: expected = True
         differ = []
         # a file for each run
