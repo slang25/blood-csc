@@ -1,6 +1,8 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using Microsoft.Build.Framework;
 
@@ -28,6 +30,7 @@ public sealed class Recorder : ILogger
     {
         to = new StreamWriter(Parameters ?? throw new LoggerException("Recorder needs a file to write to"), false, new UTF8Encoding(false), 1 << 16);
         Say("user", Environment.UserName);
+        (source as IEventSource4)?.IncludeEvaluationPropertiesAndItems();
         source.AnyEventRaised += (_, e) => { lock (line) Take(e); };
     }
 
@@ -83,6 +86,7 @@ public sealed class Recorder : ILogger
                     foreach (var g in p.GlobalProperties) if (g.Key == "TargetFramework") framework = g.Value;
                 Say("project", id, pf, framework);
                 break;
+            case ProjectEvaluationFinishedEventArgs { Properties: not null } v: Program(v); break;
             case ProjectImportedEventArgs i:
                 if (i.ImportedProjectFile != null) SayOnce("import", i.ImportedProjectFile);
                 else SayOnce("noimport", i.Message ?? "");
@@ -104,6 +108,32 @@ public sealed class Recorder : ILogger
                 break;
             case BuildFinishedEventArgs f: Say("finished", f.Succeeded ? "yes" : "no"); break;
         }
+    }
+
+    /// <summary>What `dotnet run` would start.</summary>
+    void Program(ProjectEvaluationFinishedEventArgs e)
+    {
+        var program = Value(e.Properties, "RunCommand");
+        if (program != "") SayOnce("program", e.ProjectFile ?? "", Value(e.GlobalProperties, "TargetFramework"), program);
+    }
+
+    /// <summary>
+    /// MSBuild gives properties as pairs, or from its own process as a type of an assembly that we do not refer to.
+    /// </summary>
+    static string Value(IEnumerable? properties, string name)
+    {
+        PropertyInfo? key = null, value = null;
+        foreach (var o in properties ?? Array.Empty<object>())
+        {
+            if (o == null) continue;
+            if (key?.DeclaringType != o.GetType())
+            {
+                key = o.GetType().GetProperty("Key") ?? o.GetType().GetProperty("Name");
+                value = o.GetType().GetProperty("Value") ?? o.GetType().GetProperty("EvaluatedValue");
+            }
+            if (string.Equals(key?.GetValue(o) as string, name, StringComparison.OrdinalIgnoreCase)) return value?.GetValue(o) as string ?? "";
+        }
+        return "";
     }
 
     static string Text(BuildWarningEventArgs w)
