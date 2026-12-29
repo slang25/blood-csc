@@ -10,13 +10,12 @@ pub fn Implemented.of(x: Implemented, row: u32) -> [world.Impl] from { x } { x.i
 pub fn implemented(mut b: bound.Body, d: code.Program, m: Module) -> Implemented {
     let r = Implemented { impls: [], from: [0], virtual: Vec.filled(m.methods.items.len(), false), slot: Vec.filled(m.methods.items.len(), false) }
     // Explicit ones first: what they are is known from their declarations.
-    b.know_explicit(d)
     for i in 0..m.types.len() {
         let t = m.types[i]
         let x = d.w.any_def(b.f.types, t)
         for k in m.methods.of(i.to_u32() + 1) {
             if k >= world.MADE { continue }
-            if t < world.MADE { for e in b.explicit[(t - d.first).to_u64()] { if e.method == k { r.impls.push(e) } } }
+            if t < world.MADE { for e in d.explicit[(t - d.first).to_u64()] { if e.method == k { r.impls.push(e) } } }
             let y = d.w.method(k)
             if x.kind == world.INTERFACE { continue }
             if y.marks & world.COVARIANT != 0 {
@@ -196,7 +195,6 @@ priv fn bound.Body.lists_interface(mut b: bound.Body, d: code.Program, ty: u32, 
 pub fn bound.Body.forwarders(mut b: bound.Body, d: code.Program, def: u32) {
     let x = d.w.def(def)
     if x.kind != world.CLASS && x.kind != world.STRUCT || x.interface_count == 0 && x.base == types.OBJECT { return }
-    b.know_explicit(d)
     b.reset()
     b.home = d.source.method
     b.at = code.Context { file: 0, scope: NONE, def, method: NONE }
@@ -259,13 +257,11 @@ priv fn bound.Body.other_accessor(mut b: bound.Body, d: code.Program, from: u32,
     bound.Method { method: NONE, owner: 0 }
 }
 
-/// Finds out what each type of the source implements explicitly, once.
-priv fn bound.Body.know_explicit(mut b: bound.Body, d: code.Program) {
-    if b.explicit.len() > 0 { return }
-    for t in d.first..d.w.defs.len().to_u32() {
-        let all = b.explicit_ones(d, t)
-        b.explicit.push(move all)
-    }
+/// Finds out what each type of the source implements explicitly.
+pub fn bound.Body.all_explicit(mut b: bound.Body, d: code.Program) -> Vec<Vec<world.Impl>> {
+    let all: Vec<Vec<world.Impl>> = []
+    for t in d.first..d.w.defs.len().to_u32() { let own = b.explicit_ones(d, t); all.push(move own) }
+    all
 }
 
 /// Does a method of the source that is not declared virtual become so, as it stands for one of an interface?
@@ -284,7 +280,6 @@ pub fn bound.Body.becomes_virtual(mut b: bound.Body, d: code.Program, method: u3
             for c in d.w.named(b.f.types.def(at), y.name).to_vec() {
                 let target = world.member_index(c)
                 if world.member_kind(c) != world.METHODS || d.w.method(target).flags & world.STATIC != 0 { continue }
-                b.know_explicit(d)
                 if b.implementing(d, t, at, target) == method && !b.must_forward(d, t, at, target, method) { return true }
             }
         }
@@ -307,7 +302,7 @@ priv fn bound.Body.implementing(mut b: bound.Body, d: code.Program, def: u32, at
         let mine = b.f.types.subst_of(cur)
         if c < d.first {
             if b.lists_interface(d, cur, plain) { return NONE }
-        } else { for j in 0..b.explicit[(c - d.first).to_u64()].len() { let e = b.explicit[(c - d.first).to_u64()][j]; if e.target == target && b.f.types.plain(b.f.types.subst(e.ty, mine)) == plain { return NONE } } }
+        } else { for j in 0..d.explicit[(c - d.first).to_u64()].len() { let e = d.explicit[(c - d.first).to_u64()][j]; if e.target == target && b.f.types.plain(b.f.types.subst(e.ty, mine)) == plain { return NONE } } }
         let x = d.w.def(c)
         for i in 0..x.interface_count { if b.f.types.plain(b.f.types.subst(b.f.types.lists[(x.interfaces + i).to_u64()], mine)) == plain { seen = true } }
         if seen {

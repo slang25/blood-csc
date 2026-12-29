@@ -55,19 +55,19 @@ One of the fourteen files, MediatR, was identical at first contact. A new projec
 
 ## Time and memory
 
-Whole process, from start to written file. Ryzen 7 8845HS, 16 threads. Ours uses **one thread**. Medians of 9 runs (ours) and 3 runs (Roslyn, cold start, no analyzers).
+Whole process, from start to written file. Ryzen 7 8845HS, 16 threads. Medians of 9 runs (ours) and 3 runs (Roslyn, cold start, no analyzers).
 
-| Assembly | Ours | Memory | Roslyn, cold | CPU time | Memory |
-|---|---|---|---|---|---|
-| Microsoft.CodeAnalysis.CSharp | 0.75 s | 239 MB | 8.7 s | 59 s | 851 MB |
-| Microsoft.CodeAnalysis | 0.30 s | 95 MB | 3.9 s | 24 s | 457 MB |
-| Humanizer | 0.24 s | 94 MB | 3.1 s | 19 s | 440 MB |
-| Npgsql | 0.14 s | 46 MB | 2.4 s | 11 s | 310 MB |
-| Newtonsoft.Json | 0.09 s | 36 MB | 1.6 s | 7.8 s | 259 MB |
+| Assembly | Ours, 1 thread | Ours, 16 threads | Memory | Roslyn, cold | CPU time | Memory |
+|---|---|---|---|---|---|---|
+| Microsoft.CodeAnalysis.CSharp | 0.76 s | **0.42 s** | 275 MB | 8.7 s | 59 s | 851 MB |
+| Microsoft.CodeAnalysis | 0.30 s | **0.20 s** | 118 MB | 3.9 s | 24 s | 457 MB |
+| Humanizer | 0.25 s | **0.15 s** | 134 MB | 3.1 s | 19 s | 440 MB |
+| Npgsql | 0.14 s | **0.09 s** | 63 MB | 2.4 s | 11 s | 310 MB |
+| Newtonsoft.Json | 0.09 s | **0.06 s** | 47 MB | 1.6 s | 7.8 s | 259 MB |
 
-- **Cold Roslyn is mostly the JIT.** The fair opponent is a warm compiler server: 2.1 s for the first row, on 16 threads. Against that we are about **2.8x** faster on one thread.
+- **Cold Roslyn is mostly the JIT.** The fair opponent is a warm compiler server: 2.1 s for the first row, on 16 threads. Against that we are about **2.8x** faster on one thread and **5x** on 16.
 - **We do less work.** No flow analysis, nullable analysis, ref safety or error reporting. Roslyn's time includes them, and ours will grow when they are added.
-- **Not used yet:** the other 15 cores. The design allows bodies to be compiled in parallel, but this has not been built or measured.
+- **Only bodies are compiled in parallel:** 0.42 s of work takes 0.07 s, plus 0.01 s to merge. Everything else (reading, parsing, declarations, writing the file) still runs on one thread and is most of what is left. The machine has 8 cores, and going from 8 threads to 16 gains nothing.
 
 ## What is proven phase by phase
 
@@ -112,7 +112,7 @@ Whole process, from start to written file. Ryzen 7 8845HS, 16 threads. Ours uses
 
 **Node kinds keep Roslyn's numbers**, and children come before parents, so a tree is one array that can be walked from front to back without recursion. An earlier draft had 13-byte nodes with two operands. The larger node costs little and makes every tree directly comparable with Roslyn's.
 
-**Types made inside bodies.** Bodies create new constructed types after the type table is frozen. Each worker therefore has a small private extension to it, marked by the id's top bit. It always checks the frozen table first, so equality remains an integer compare inside a worker. Only types that reach the output are merged.
+**Types made inside bodies.** Bodies create new constructed types after the type table is frozen. Each worker therefore goes on from its own copy of the table, so equality remains an integer compare inside a worker, and what it added is merged afterwards.
 
 ## Phases
 
@@ -138,7 +138,7 @@ Roslyn builds a syntax tree, a bound tree, several flow analyses over that tree,
 4. **Lower and emit** in one pass where possible. Closures, iterators and async methods take an extra step that uses liveness to decide which locals to hoist.
 5. **Output** is IL bytes plus a fix-up list. Final tokens are only known in phase 7.
 
-Compiler-generated types are numbered by method order, not by completion order, so output is deterministic at any thread count.
+**In parallel** the unit of work is a type, because what the compiler makes inside a type (closure classes, delegate caches, their numbers) depends only on that type. Workers take types from the largest to the smallest and note how long their tables were before each one. One thread then takes the pieces over in that same fixed order and renumbers them, so the output does not depend on who did what. Checked byte for byte with 1, 2, 3 and 16 threads on all 16 assemblies, and with 5, 8 and 32 on the largest.
 
 ## No compiler server
 
@@ -187,8 +187,8 @@ Phases have explicit inputs, so a body's IL can be cached by its tokens plus the
 | 3 | Phases 3 to 5, plus a binder for a small subset: locals, calls, generics, overloads | **Done**: about 16x, at least 5x like for like; gate was 3x |
 | 4 | IL for everything outside milestone 5, then an assembly writer | **Done** |
 | 5 | Lambdas, patterns, iterators, async, nullable attributes, expression trees; grow by corpus pass rate | **Done** for the 16 assemblies above |
-| 6 | Compile Roslyn's C# project | **Done**: 0.75 s on one thread; target 0.5 s |
-| 7 | Bodies on all cores | still byte-identical at any thread count, and under 0.5 s |
+| 6 | Compile Roslyn's C# project | **Done**: 0.76 s on one thread |
+| 7 | Bodies on all cores | **Done**: still byte-identical at any thread count, 0.42 s; gate was 0.5 s |
 | 8 | Flow analysis and diagnostics | same codes and positions as Roslyn's tests; still at least 3x |
 | 9 | Executables, PDB, resources; run in a real `dotnet build` | |
 

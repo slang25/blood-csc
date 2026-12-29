@@ -8,12 +8,15 @@ const NONE: u32 = 0xFFFFFFFF
 
 @derive(Copy)
 /// `from` is the method in the source that it was compiled with.
-pub struct Kept { pub method: u32, pub from: u32, pub code: u32, pub code_to: u32, pub slots: u32, pub slots_to: u32, pub regions: u32, pub regions_to: u32, pub max: u32, pub grows: bool }
+pub struct Kept { pub method: u32, pub from: u32, pub code: u32, pub code_to: u32, pub slots: u32, pub slots_to: u32, pub regions: u32, pub regions_to: u32, pub max: u32, pub grows: bool
+    /// Which of `Bodies.symbols` its instructions speak of.
+    pub part: u32 }
 
-/// `bare` are methods made without a body.
-pub struct Bodies { pub all: Vec<Kept>, pub bare: Vec<u32>, pub code: Vec<u8>, pub slots: Vec<emit.Slot>, pub regions: Vec<il.Region> }
+/// `bare` are methods made without a body. What symbols are called in the code of each part: the first
+/// is the program's own numbers.
+pub struct Bodies { pub symbols: Vec<Vec<u32>>, pub all: Vec<Kept>, pub bare: Vec<u32>, pub code: Vec<u8>, pub slots: Vec<emit.Slot>, pub regions: Vec<il.Region> }
 
-pub fn Bodies.new() -> Bodies { Bodies { all: [], bare: [], code: [], slots: [], regions: [] } }
+pub fn Bodies.new() -> Bodies { Bodies { symbols: Vec.filled(1, []), all: [], bare: [], code: [], slots: [], regions: [] } }
 
 /// Keeps the body just emitted for `method`.
 pub fn Bodies.keep(mut k: Bodies, mut b: bound.Body, method: u32, from: u32) {
@@ -23,9 +26,13 @@ pub fn Bodies.keep(mut k: Bodies, mut b: bound.Body, method: u32, from: u32) {
     b.il.realize(mut k.code, mut k.regions)
     for s in b.e.slots { k.slots.push(s) }
     k.all.push(Kept {
-        method, from, code, code_to: k.code.len().to_u32(), slots, slots_to: k.slots.len().to_u32(), regions, regions_to: k.regions.len().to_u32(), max: b.il.max.to_u32(), grows: b.il.grows,
+        method, from, code, code_to: k.code.len().to_u32(), slots, slots_to: k.slots.len().to_u32(), regions, regions_to: k.regions.len().to_u32(), max: b.il.max.to_u32(), grows: b.il.grows, part: 0,
     })
 }
+
+/// The symbol that the code of body `i` calls `s`.
+@inline
+pub fn Bodies.symbol(k: Bodies, i: u64, s: u32) -> u32 { let p = k.all[i].part; if p == 0 { s } else { k.symbols[p.to_u64()][s.to_u64()] } }
 
 pub fn Bodies.code_of(k: Bodies, i: u64) -> [u8] from { k } { k.code[k.all[i].code.to_u64()..k.all[i].code_to.to_u64()] }
 pub fn Bodies.slots_of(k: Bodies, i: u64) -> [emit.Slot] from { k } { k.slots[k.all[i].slots.to_u64()..k.all[i].slots_to.to_u64()] }
