@@ -246,7 +246,21 @@ pub struct Notice {
 }
 
 /// Whether we know how `run` behaves in this version of the SDK.
-priv fn is_followed(sdk: str) -> bool { (sdk.starts_with("10.0.") || sdk.starts_with("11.0.")) && !sdk.contains("-") }
+priv fn is_followed(sdk: str) -> bool {
+    if sdk.contains("-") || sdk.len() != 8 { return false }
+    for band in ["10.0.1", "10.0.3", "10.0.4", "11.0.1"] { if sdk.starts_with(band) { return true } }
+    false
+}
+
+/// What the build of version 10 leaves in the environment for the program. Version 11 does so too in
+/// about half of all runs, whatever is asked, so there it is nothing that a program can count on.
+priv fn left_by_build(sdk: str) -> Vec<(str, str)> needs { std.sys.Stdio, std.sys.Env } {
+    let all: Vec<(str, str)> = []
+    if !sdk.starts_with("10.") { return all }
+    all.push(("_MSBUILDTLENABLED", if prints_for_terminal() { "1" } else { "0" }))
+    if !sdk.starts_with("10.0.4") { all.push(("MSBuildLoadMicrosoftTargetsReadOnly", "true")) }
+    all
+}
 
 /// Version 11 names the launch settings on standard error, version 10 did so on standard output.
 pub fn Notice.say(n: Notice, sdk: str) needs { std.sys.Stdio } {
@@ -299,11 +313,24 @@ priv fn hook_in(path: str, text: str, root: str) -> str {
         let i = next(text, h, 0)
         while i < text.len() {
             let end = i + h.len()
+            if in_comment(text, i) { i = next(text, h, end); continue }
             if (i == 0 || !is_word(text.byte(i - 1)) || h == "ComputeRunArguments") && (end == text.len() || !is_word(text.byte(end))) { return h.clone() }
             i = next(text, h, end)
         }
     }
     ""
+}
+
+/// Whether the place `at` is within an XML comment.
+priv fn in_comment(text: str, at: u64) -> bool {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if text.byte(i) != '-' && text.byte(i) != '<' { continue }
+        if text[i..].starts_with("-->") { return false }
+        if text[i..].starts_with("<!--") { return true }
+    }
+    false
 }
 
 /// How the program was started when the SDK did it.
@@ -338,7 +365,7 @@ priv struct Errand {
 
 /// The variables that the SDK sets for a program. It can set others in some case that we have not
 /// seen, and then we leave it to that.
-priv const SET_BY_SDK: [str; 8] = ["DOTNET_HOST_PATH", "DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64", "MSBUILDFAILONDRIVEENUMERATINGWILDCARD", "MSBuildExtensionsPath", "MSBuildSDKsPath", "MSBuildLoadMicrosoftTargetsReadOnly"]
+priv const SET_BY_SDK: [str; 7] = ["DOTNET_HOST_PATH", "DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64", "MSBUILDFAILONDRIVEENUMERATINGWILDCARD", "MSBuildExtensionsPath", "MSBuildSDKsPath"]
 
 /// Whether messages are in English, which is all we have.
 priv fn speaks_english() -> bool needs { std.sys.Env } {
@@ -422,8 +449,7 @@ priv fn run_program(given: Vec<str>, dotnet: str, log: str, here: str, home: str
     let place = "${kept.folder}/launch-${id.a}-${id.b}"
     if why == "" && plain_env() {
         if kept_launch(place) is .Some(l) && l.plan == made && l.command == command && can_run(path) {
-            // as MSBuild leaves it behind
-            if ask.builds && sdk.starts_with("10.") { l.set.push(("_MSBUILDTLENABLED", if prints_for_terminal() { "1" } else { "0" })) }
+            if ask.builds { for v in left_by_build(sdk) { l.set.push((v.0.clone(), v.1.clone())) } }
             for s in sets { l.set.push((s.0.clone(), s.1.clone())) }
             for a in ask.args { l.args.push(a.clone()) }
             if explain { std.sys.Stdio.eprintln("accel: starting ${l.command} after ${(std.perf.now_ns() - t0) / 1000} us, of which ${(t1 - t0) / 1000} us for the build") }
@@ -449,7 +475,7 @@ priv fn run_program(given: Vec<str>, dotnet: str, log: str, here: str, home: str
     }
     if ask.args.len() > 0 { argv.push("--"); for a in ask.args { argv.push(a.clone()) } }
     let env = std.sys.Env.snapshot()
-    if ask.builds && sdk.starts_with("10.") { env = std.sys.EnvMap.set(move env, "_MSBUILDTLENABLED", if prints_for_terminal() { "1" } else { "0" }) ?? { return .None } }
+    if ask.builds { for v in left_by_build(sdk) { env = std.sys.EnvMap.set(move env, v.0, v.1) ?? { return .None } } }
     let _ = try std.sys.exec_replace(dotnet, argv, env)
     std.sys.Stdio.eprintln("$dotnet could not be started")
     .Some(127)
@@ -649,5 +675,7 @@ test "say in what is run" {
     assert hook_in("/d/sdk/11.0.101/Sdks/Microsoft.NET.Sdk/targets/Microsoft.NET.Sdk.targets", "<Target Name=\"ComputeRunArguments\" />", root) == ""
     assert hook_in("/p/a.targets", "<Target Name=\"X\" BeforeTargets=\"ComputeRunArguments\" />", root) == "ComputeRunArguments"
     assert hook_in("/p/a.targets", "<MvcRazorRunCommand>x</MvcRazorRunCommand>", root) == ""
+    assert hook_in("/p/a.targets", "<!-- a --><!-- the RunCommand --> <A />", root) == ""
+    assert hook_in("/p/a.targets", "<!-- a --><A B=\"$$(RunCommand)\" />", root) == "RunCommand"
     assert hook_in("/p/a.csproj", "<RunCommand>x</RunCommand>", root) == "RunCommand"
 }
