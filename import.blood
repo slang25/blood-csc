@@ -2,7 +2,7 @@
 namespace import
 
 /// Names with a meaning of their own, interned right after the C# words.
-priv const KNOWN: [str; 147] = [
+priv const KNOWN: [str; 149] = [
     "", "ExtensionAttribute", "ParamArrayAttribute", "ParamCollectionAttribute", "DefaultMemberAttribute", "IsReadOnlyAttribute",
     "TupleElementNamesAttribute", "DynamicAttribute", "ConditionalAttribute", "OverloadResolutionPriorityAttribute",
     "DecimalConstantAttribute", "IsByRefLikeAttribute", "CallerArgumentExpressionAttribute", "CallerMemberNameAttribute",
@@ -26,6 +26,7 @@ priv const KNOWN: [str; 147] = [
     // From ALLOW_NULL on: in the order of the bits in `marks`.
     "AllowNullAttribute", "DisallowNullAttribute", "MaybeNullAttribute", "NotNullAttribute", "MaybeNullWhenAttribute", "NotNullWhenAttribute",
     "NotNullIfNotNullAttribute", "DoesNotReturnAttribute", "DoesNotReturnIfAttribute", "MemberNotNullAttribute", "MemberNotNullWhenAttribute", "FlagsAttribute",
+    "UnscopedRefAttribute", "RefSafetyRulesAttribute",
 ]
 /// The empty name.
 pub const UNNAMED: u32 = 0
@@ -130,6 +131,9 @@ pub const EXPERIMENTAL: u32 = 134
 pub const ALLOW_NULL: u32 = 135
 pub const MEMBER_NOT_NULL_WHEN: u32 = 145
 pub const FLAGS: u32 = 146
+pub const UNSCOPED: u32 = 147
+/// On a module: its signatures follow the rules for references that came with `ref` fields.
+pub const SAFETY_RULES: u32 = 148
 
 /// The name id of a `KNOWN` entry.
 @inline
@@ -235,7 +239,7 @@ pub fn open(mut w: world.World, d: [u8], mut names: intern.Names) -> Loaded fail
     }
     let has_name = im.count(metadata.ASSEMBLY) > 0
     let name = if has_name { name_at(d, im, im.get(d, metadata.ASSEMBLY, 1, 7), mut names) } else { 0 }
-    let a = world.Assembly { name, version: [0u32; 4], flags: 0, token: [] }
+    let a = world.Assembly { name, version: [0u32; 4], flags: 0, token: [], new_rules: false }
     if has_name {
         for i in 0..4u64 { a.version[i] = im.get(d, metadata.ASSEMBLY, 1, 1 + i) }
         // Only what kind of contents it has, and whether another version may take its place.
@@ -664,7 +668,7 @@ priv fn Loaded.attribute_name(l: Loaded, w: world.World, d: [u8], v: u32) -> u32
     }
     if def == world.NONE { return 0 }
     let n = w.def(def).name
-    if n > kind.KNOWN && (n < kind.KNOWN + 30 || n == name_of(HANDLER_ARGUMENT) || n == name_of(COLLECTION_BUILDER) || n == name_of(METHOD_BUILDER) || n == name_of(NULLABLE_NOTE) || n == name_of(NULLABLE_CONTEXT) || n == name_of(PRESERVE) || n == name_of(OBSOLETE) || n >= name_of(EXPERIMENTAL) && n <= name_of(FLAGS)) { n - kind.KNOWN } else { 0 }
+    if n > kind.KNOWN && (n < kind.KNOWN + 30 || n == name_of(HANDLER_ARGUMENT) || n == name_of(COLLECTION_BUILDER) || n == name_of(METHOD_BUILDER) || n == name_of(NULLABLE_NOTE) || n == name_of(NULLABLE_CONTEXT) || n == name_of(PRESERVE) || n == name_of(OBSOLETE) || n >= name_of(EXPERIMENTAL) && n <= name_of(SAFETY_RULES)) { n - kind.KNOWN } else { 0 }
 }
 
 /// How many arguments the constructor of an attribute takes.
@@ -747,6 +751,13 @@ priv fn Loaded.attributes(l: Loaded, mut w: world.World, d: [u8], us: str, place
         p += 2
         if k == OBSOLETE || k == EXPERIMENTAL { l.old(mut w, d, on, k, l.arguments_of(d, t), p, len, mut names); continue }
         if k == FLAGS { if on.table == metadata.TYPE_DEF { w.defs[(l.def + on.row - 1).to_u64()].marks |= world.FLAGS }; continue }
+        if k == UNSCOPED {
+            if on.table == metadata.METHOD { w.methods[(l.method + on.row - 1).to_u64()].marks |= world.UNSCOPED }
+            else if on.table == metadata.PROPERTY { w.properties[(l.property + on.row - 1).to_u64()].marks |= world.UNSCOPED }
+            else if on.table == metadata.PARAM && place[on.row.to_u64()] != world.NONE { w.params[place[on.row.to_u64()].to_u64()].marks |= world.FREE }
+            continue
+        }
+        if k == SAFETY_RULES { if on.table == 0 && std.bytes.load_u32_le(d, p) == 11 { w.assemblies[l.id.to_u64()].new_rules = true }; continue }
         if k >= ALLOW_NULL { l.flows(mut w, d, on, k - ALLOW_NULL, l.arguments_of(d, t), p, place, mut names); continue }
         if k == NULLABLE_NOTE || k == NULLABLE_CONTEXT { l.note(mut w, d, on, k, p, len, place, lists); continue }
         if on.table == metadata.METHOD {
@@ -813,6 +824,7 @@ priv fn Loaded.attributes(l: Loaded, mut w: world.World, d: [u8], us: str, place
                 DECIMAL_CONSTANT => w.fields[i].value = w.decimal_at(d, p)
                 TUPLE_NAMES | DYNAMIC => w.fields[i].ty = w.relabel(d, p, k, w.fields[i].ty, mut names)
                 REQUIRED => w.fields[i].marks |= world.REQUIRED
+                IS_READONLY => w.fields[i].marks |= world.READONLY
                 _ => ()
             }
         } else if on.table == metadata.PROPERTY {
@@ -976,6 +988,8 @@ priv fn world.World.relabel(mut w: world.World, d: [u8], p: u64, k: u32, ty: u32
 
 priv fn world.World.relabelled(mut w: world.World, ty: u32, k: u32, given: Vec<u32>, mut i: u64) -> u32 {
     let t = w.types.get(ty)
+    // Only for fields; what is said does not count their `ref`.
+    if t.kind == types.BYREF { let of = w.relabelled(t.of, k, given, mut i); return w.types.make(t.kind, t.rank, of, 0, 0) }
     if k == DYNAMIC {
         let yes = i < given.len() && given[i] == 1
         i += 1
@@ -1001,7 +1015,7 @@ priv fn world.World.relabelled(mut w: world.World, ty: u32, k: u32, given: Vec<u
             }
             w.types.make(t.kind, t.rank, t.of, t.count, labels)
         }
-        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER | types.BYREF => {
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER => {
             let of = w.relabelled(t.of, k, given, mut i)
             w.types.make(t.kind, t.rank, of, 0, 0)
         }

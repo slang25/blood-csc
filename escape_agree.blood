@@ -1,0 +1,225 @@
+/// `scoped` and `[UnscopedRef]` of what stands for something else: overrides, what implements an interface, and what is
+/// given for a delegate. Who calls the other one relies on what that says, so no more may get out than it admits.
+namespace escape
+
+/// Can it matter what the parameters say, which are in `Walk.sides` from `from` to `to`? Only if there is something
+/// that can hold a reference, and a reference to put there. `gives`: the result can. `me` is `this` of what stands in.
+priv fn Walk.has_say(w: Walk, from: u64, to: u64, gives: bool, me: Param) -> bool {
+    let refs: u32 = 0
+    let any_like = false
+    let holds = false
+    for i in from..to {
+        let p = w.sides[i]
+        let writes = p.ref_kind == world.REF || p.ref_kind == world.OUT
+        if p.is_like && writes {
+            if p.ref_kind == world.REF && p.scope == NOT_SCOPED || p.ref_kind == world.OUT && p.scope == REF_SCOPED { return true }
+            holds = true
+        }
+        if p.ref_kind != 0 { refs += 1 } else if p.is_like { any_like = true }
+    }
+    if gives || me.is_like && (me.ref_kind == world.REF || me.ref_kind == world.OUT) { return refs >= 1 || any_like }
+    holds && (refs >= 2 || any_like)
+}
+
+/// Does `mine` admit all that `other` does? What stands for another method may promise more than that.
+priv fn admits(other: Param, mine: Param, may_promise: bool) -> bool {
+    if other.scope != mine.scope { return may_promise && other.scope == NOT_SCOPED }
+    other.is_free == mine.is_free || may_promise && !mine.is_free
+}
+
+/// Puts the parameters of a method on `Walk.sides`.
+priv fn Walk.put_sides(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Target) {
+    for i in 0..b.method(d, t.method).count { let p = w.param_of(mut b, d, t, i); w.sides.push(p) }
+}
+
+/// Is there something among the parameters that can be `scoped`?
+priv fn Walk.has_refs(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Target) -> bool {
+    for i in 0..b.method(d, t.method).count { let p = w.param_of(mut b, d, t, i); if p.ref_kind != 0 || p.is_like { return true } }
+    false
+}
+
+/// Does a method give something back that can hold a reference?
+priv fn Walk.gives_refs(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Target) -> bool {
+    let m = b.method(d, t.method)
+    if m.ret_ref != 0 { return true }
+    let s = call.subst_for(b.f.types, t.owner, t.args)
+    let ret = b.f.types.subst(m.ret, s)
+    w.is_like(b, d, ret)
+}
+
+// ---- Members ----
+
+priv fn in_type(method: u32, owner: u32) -> bound.Target { bound.Target { method, owner, args: 0, ret: 0, ret_ref: 0 } }
+
+/// Compares `mine` with the method that it stands for, which is in the type `at`.
+priv fn Walk.stands_for(mut w: Walk, mut b: bound.Body, d: code.Program, mine: u32, other: u32, at: u32, p: watch.Place) {
+    let count = b.method(d, other).count.to_u64()
+    b.at.method = other
+    if count != b.method(d, mine).count.to_u64() || !w.has_refs(mut b, d, in_type(other, at)) { return }
+    let t = in_type(mine, d.w.def(d.w.method(mine).owner).this)
+    w.sides.clear()
+    w.put_sides(mut b, d, in_type(other, at))
+    let me = if b.method(d, mine).flags & world.STATIC != 0 { NO_PARAM } else { w.this_of(b, d, t) }
+    let gives = w.gives_refs(mut b, d, in_type(other, at))
+    if !w.has_say(0, count, gives, me) { return }
+    b.at.method = mine
+    w.put_sides(mut b, d, t)
+    let code = if is_updated(b, d, mine) && is_updated(b, d, other) { err.SCOPED_MISMATCH_IN_PARAMETER_OF_OVERRIDE_OR_IMPLEMENTATION } else { err.WRN_SCOPED_MISMATCH_IN_PARAMETER_OF_OVERRIDE_OR_IMPLEMENTATION }
+    for i in 0..count { if !admits(w.sides[i], w.sides[count + i], true) { tell_place(mut b, d, code, p, b.escaped_name(d, w.sides[count + i].name)) } }
+}
+
+priv fn tell_place(mut b: bound.Body, d: code.Program, code: u16, p: watch.Place, name: str) {
+    if p.token != NONE { let t = d.units[p.file.to_u64()].tokens; b.f.log.add(code, p.file, t.starts[p.token.to_u64()], t.ends[p.token.to_u64()], [name.clone()]) }
+    else if p.node != NONE { let at = d.span(p.file, p.node); b.f.log.add(code, p.file, at.start, at.end, [name.clone()]) }
+}
+
+/// Says a partial method the same of its parameters where it has a body as where it is declared?
+priv fn Walk.halves_agree(mut w: Walk, mut b: bound.Body, d: code.Program, method: u32) {
+    let h = d.half_of(method)
+    let m = d.w.method(method)
+    if h.node == NONE || m.node == NONE { return }
+    let u = d.units[m.file.to_u64()]
+    let v = d.units[h.file.to_u64()]
+    b.at.method = method
+    for i in 0..m.count {
+        let q = d.w.param(m, i)
+        let is_like = w.is_like(b, d, q.ty)
+        if q.ref_kind == 0 && !is_like { continue }
+        let x = parameter_at(u, m.node, i)
+        let y = parameter_at(v, h.node, i)
+        if x == NONE || y == NONE { return }
+        // Attributes are those of both halves.
+        let is_free = says_unscoped(u, x) || says_unscoped(v, y)
+        let one = said_at(u, x, q.ref_kind, is_like, is_free)
+        let two = said_at(v, y, q.ref_kind, is_like, is_free)
+        if admits(one, two, false) { continue }
+        // The half with the body is told.
+        let body_here = u.find(m.node, node.BLOCK) != NONE || u.find(m.node, node.ARROW_EXPRESSION_CLAUSE) != NONE
+        let p = if body_here { watch.Place { file: m.file, token: u.node(m.node).main, node: NONE } } else { watch.Place { file: h.file, token: v.node(h.node).main, node: NONE } }
+        tell_place(mut b, d, err.SCOPED_MISMATCH_IN_PARAMETER_OF_PARTIAL, p, b.escaped_name(d, if body_here { u.name(x) } else { v.name(y) }))
+    }
+}
+
+/// What a PARAMETER says itself.
+priv fn said_at(u: code.Unit, at: u32, ref_kind: u8, is_like: bool, is_free: bool) -> Param {
+    let is_params = u.token(u.after_attributes(at)) == kind.PARAMS_KW
+    Param { is_known: true, is_like, ref_kind, is_free, is_params, scope: scope_of(declare.says_scoped(u, at), is_free, ref_kind, is_like, is_params, true), ..NO_PARAM }
+}
+
+/// The method that a member is, or those that a property has.
+priv fn methods_in(d: code.Program, m: u64) -> [u32; 2] {
+    let i = world.member_index(m)
+    match world.member_kind(m) {
+        world.METHODS => if d.w.method(i).marks & world.ACCESSOR == 0 { [i, NONE] } else { [NONE, NONE] }
+        world.PROPERTIES => { let p = d.w.properties[i.to_u64()]; [p.getter, p.setter] }
+        _ => [NONE, NONE]
+    }
+}
+
+/// Compares the members of a type with those that they stand for.
+pub fn bound.Body.check_scopes(mut b: bound.Body, d: code.Program, def: u32) {
+    let x = d.w.def(def)
+    let w = b.escapes.pop() catch { _ => Walk.new() }
+    w.freed.clear()
+    // Type parameters are those of the method that is looked at.
+    let around = b.at.method
+    b.at.def = def
+    for m in d.w.members_of(def) {
+        for i in methods_in(d, m) {
+            if i == NONE { continue }
+            let y = d.w.method(i)
+            if y.count == 0 || y.node == NONE || y.marks & world.SYNTHESIZED != 0 { continue }
+            if y.marks & world.PARTIAL != 0 { w.halves_agree(mut b, d, i) }
+            b.at.method = i
+            if y.marks & world.OVERRIDE == 0 || !w.has_refs(mut b, d, in_type(i, x.this)) { continue }
+            let o = d.w.overridden(mut b.f.types, i)
+            if o.method != NONE { w.stands_for(mut b, d, i, o.method, o.ty, watch.place_of(d, i)) }
+        }
+    }
+    for e in d.explicit[(def - d.first).to_u64()] {
+        if e.method >= world.MADE || e.target >= world.MADE || d.w.method(e.method).marks & world.SYNTHESIZED != 0 { continue }
+        w.stands_for(mut b, d, e.method, e.target, e.ty, watch.place_of(d, e.method))
+    }
+    if x.kind == world.CLASS || x.kind == world.STRUCT {
+        for at in b.interfaces_in(d, x.this) {
+            let i = b.f.types.def(at)
+            if i == types.NO_DEF || i >= world.MADE { continue }
+            for m in d.w.members_of(i) {
+                for j in methods_in(d, m) {
+                    b.at.method = j
+                    if j == NONE || d.w.method(j).count == 0 || !w.has_refs(mut b, d, in_type(j, at)) { continue }
+                    let mine = b.implementing(d, def, at, j)
+                    if mine == NONE || mine >= world.MADE || d.w.method(mine).marks & world.SYNTHESIZED != 0 { continue }
+                    let place = if d.w.method(mine).owner == def { watch.place_of(d, mine) } else { b.place_in_list(d, def, at) }
+                    w.stands_for(mut b, d, mine, j, at, place)
+                }
+            }
+        }
+    }
+    b.at.method = around
+    b.escapes.push(w)
+}
+
+// ---- Delegates ----
+
+/// Compares a method or lambda with the delegate that it is made for.
+fn Walk.fits(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) {
+    let n = b.old(id)
+    let to = b.delegate_of(d, n.ty)
+    let invoke = d.invoke_of(b.f.types.def(to))
+    if invoke == NONE { return }
+    let from = w.sides.len()
+    w.put_sides(mut b, d, in_type(invoke, to))
+    let count = w.sides.len() - from
+    // Where the own ones start; the receiver of an extension is not for the delegate.
+    let mine = from + count
+    let me = NO_PARAM
+    let updated = is_updated(b, d, invoke)
+    if n.op == bound.NEW_DELEGATE {
+        let t = b.targets[n.b.to_u64()]
+        w.put_sides(mut b, d, t)
+        if n.flags & bound.EXTENSION != 0 { mine += 1 }
+        if b.method(d, t.method).flags & world.STATIC == 0 { me = w.this_of(b, d, t) }
+        updated = updated && is_updated(b, d, t.method)
+    } else {
+        let f = b.functions[n.a.to_u64()]
+        for i in 0..count.to_u32() { let p = w.param_of_var(mut b, d, f.first + i); w.sides.push(p) }
+    }
+    let gives = w.gives_refs(mut b, d, in_type(invoke, to))
+    if w.sides.len() == mine + count && w.has_say(from, from + count, gives, me) {
+        let code = if updated { err.SCOPED_MISMATCH_IN_PARAMETER_OF_TARGET } else { err.WRN_SCOPED_MISMATCH_IN_PARAMETER_OF_TARGET }
+        let at = target_syntax(d.units[w.file.to_u64()], n)
+        for i in 0..count {
+            let p = w.sides[mine + i]
+            if !admits(w.sides[from + i], p, true) { w.tell(mut b, d, code, at, [w.side_name(b, d, n, p, i.to_u32()), b.type_name(d, n.ty)]) }
+        }
+    }
+    w.sides.truncate(from)
+}
+
+/// What is told of: what stands in `new D(x)`, but all of `(D)(x => y)`.
+priv fn target_syntax(u: code.Unit, n: bound.Node) -> u32 {
+    let k = u.kind(n.syntax)
+    if n.op == bound.NEW_DELEGATE {
+        let list = if k == node.OBJECT_CREATION_EXPRESSION || k == node.IMPLICIT_OBJECT_CREATION_EXPRESSION { u.find(n.syntax, node.ARGUMENT_LIST) } else { NONE }
+        if list == NONE || u.kids(list).len() == 0 { return n.syntax }
+        let written = u.kids(u.kid(list, 0))
+        return written[written.len() - 1]
+    }
+    let around = NONE
+    // The outermost comes first.
+    for p in u.path(n.syntax) { if p != n.syntax && u.kind(p) != node.PARENTHESIZED_EXPRESSION { around = p } }
+    if around != NONE && u.kind(around) == node.CAST_EXPRESSION { around } else { n.syntax }
+}
+
+/// The name of parameter `i`, which a lambda may not have or not want.
+priv fn Walk.side_name(w: Walk, b: bound.Body, d: code.Program, n: bound.Node, p: Param, i: u32) -> str {
+    if n.op != bound.NEW_DELEGATE {
+        let u = d.units[w.file.to_u64()]
+        let syntax = b.functions[n.a.to_u64()].syntax
+        let at = if u.kind(syntax) == node.SIMPLE_LAMBDA_EXPRESSION { NONE } else { parameter_at(u, syntax, i) }
+        if at != NONE { return b.escaped_name(d, u.name(at)) }
+        if u.find(syntax, node.PARAMETER_LIST) == NONE && u.kind(syntax) == node.ANONYMOUS_METHOD_EXPRESSION { return "<p${i}>" }
+    }
+    b.escaped_name(d, p.name)
+}

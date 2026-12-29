@@ -1,0 +1,493 @@
+/// Looks after references: nothing may refer to a variable that is gone by then. Each expression has two answers to how
+/// far it may go: the reference to where it is, and the value, if that is a `ref struct` which holds references itself.
+/// This goes over a body once it is bound, as `watch` does, but in the order of the source and only once.
+namespace escape
+
+const NONE: u32 = 0xFFFFFFFF
+
+// How far something may go; the higher, the less. What is deeper counts on from HERE by one for each block.
+const ANYWHERE: u32 = 0
+/// Out of the method, but only by `return`.
+const RETURNED: u32 = 1
+/// Not out of the method.
+const HERE: u32 = 2
+
+// What `scoped` holds back.
+const NOT_SCOPED: u8 = 0
+const REF_SCOPED: u8 = 1
+const VALUE_SCOPED: u8 = 2
+
+/// What a PLACEHOLDER stands for: the expression `node`, or if that is NONE something that may go as far as `value`.
+/// `syntax` is where that is, if it matters.
+@derive(Copy)
+struct Stand { number: u32, node: u32, value: u32, syntax: u32 = NONE }
+
+/// `cues` and `vars_at` find what binding left of the source, as in `watch.Walk`. `refs` and `values` are by variable, NONE
+/// for one that is not declared yet.
+pub struct Walk {
+    cues: world.Table
+    vars_at: world.Table
+    function: u32
+    file: u32
+    depth: u32
+    is_unsafe: bool
+    /// Does what is returned have a type?
+    gives: bool
+    /// How far the value goes that a pattern is for.
+    input: u32
+    refs: Vec<u32>
+    values: Vec<u32>
+    stands: Vec<Stand>
+    /// Arguments of the calls that are looked at, the innermost last.
+    args: Vec<Arg>
+    /// Parameters that are compared.
+    sides: Vec<Param>
+    /// By member of the source: is it `[UnscopedRef]`? 1 no, 2 yes.
+    freed: world.Table
+    /// The node of the item of a loop, and how far its value goes.
+    one: u32
+    one_value: u32
+    /// By type: 1 is no `ref struct`, 2 is one.
+    likes: Vec<u8>
+}
+
+pub fn Walk.new() -> Walk {
+    Walk {
+        cues: world.Table.new(256), vars_at: world.Table.new(256), function: 0, file: 0, depth: HERE, is_unsafe: false, gives: false, input: ANYWHERE, refs: [], values: [], stands: [], args: [], sides: [],
+        freed: world.Table.new(64), one: NONE, one_value: ANYWHERE, likes: [],
+    }
+}
+
+/// Goes over a body that is bound but not lowered yet, or over what a constructor does without one. `id` is what was
+/// written for it and `body` a BLOCK or ARROW_EXPRESSION_CLAUSE, or NONE.
+pub fn bound.Body.watch_escapes(mut b: bound.Body, d: code.Program, id: u32, body: u32) {
+    if !matters(b, d) { return }
+    b.remember()
+    let w = b.escapes.pop() catch { _ => Walk.new() }
+    w.run(mut b, d, id, body)
+    b.escapes.push(w)
+}
+
+/// Is there a reference or `ref struct` at all? Most bodies have none.
+priv fn matters(b: bound.Body, d: code.Program) -> bool {
+    if b.me.ret_ref != 0 || b.past.refers || b.is_ref_like(d, b.me.ty) || b.home != NONE && b.is_ref_like(d, b.method(d, b.home).ret) { return true }
+    for f in b.functions {
+        // What the delegate wants of a lambda matters too.
+        if f.is_lambda && f.first != NONE { for i in 0..f.count { if b.vars[(f.first + i).to_u64()].ref_kind != 0 { return true } } }
+        if f.ret_ref != 0 || f.ret != 0 && f.ret != lambda.GUESS && b.is_ref_like(d, f.ret) { return true }
+    }
+    for v in b.vars { if v.ref_kind != 0 && v.kind != bound.PARAMETER || b.is_ref_like(d, v.ty) { return true } }
+    for t in b.targets {
+        if t.ret_ref != 0 { return true }
+        let k = b.f.types.kind(t.ret)
+        if (k == types.NAMED || k == types.VAR || k == types.MVAR) && b.is_ref_like(d, t.ret) { return true }
+    }
+    false
+}
+
+priv fn Walk.run(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, body: u32) {
+    w.cues.clear()
+    for i in 0..b.past.cues.len() { w.cues.set(b.past.cues[i].key, i.to_u32()) }
+    w.vars_at.clear()
+    for v in 0..b.vars.len() { let x = b.vars[v]; if x.name != 0 && x.syntax != NONE { w.vars_at.set(x.function.to_u64() << 32 | x.syntax.to_u64(), v.to_u32()) } }
+    w.refs.clear()
+    w.values.clear()
+    for _ in 0..b.vars.len() { w.refs.push(NONE); w.values.push(NONE) }
+    w.stands.clear()
+    w.args.clear()
+    w.sides.clear()
+    w.freed.clear()
+    w.function = 0
+    w.input = ANYWHERE
+    w.depth = HERE
+    let file = b.at.file
+    let is_ctor = b.me.is_ctor || b.me.is_cctor
+    if is_ctor {
+        w.depth = HERE + 1
+        for i in 0..b.past.cues.len() {
+            let c = b.past.cues[i]
+            if c.key >> 56 != past.OF_FIELD { continue }
+            w.file = c.extra
+            b.at.file = c.extra
+            w.is_unsafe = is_unsafe(d.units[c.extra.to_u64()], b.field_row(d, (c.key & 0xFFFFFFFF).to_u32()).node)
+            w.visit(mut b, d, c.node)
+            // As if a constructor said `this.f = x`.
+            let n = b.old(c.node)
+            if w.is_like(b, d, n.ty) { let _ = w.check_value(mut b, d, watch.syntax_of(b, c.node), c.node, if b.me.is_cctor { ANYWHERE } else { value_level(w.own_this(b, d), true) }, false) }
+        }
+        w.depth = HERE
+    }
+    w.file = file
+    b.at.file = file
+    let u = d.units[file.to_u64()]
+    w.is_unsafe = !b.functions[0].iterates && is_unsafe(u, id)
+    w.gives = !is_ctor && b.method(d, b.home).ret != types.VOID
+    if is_ctor { for i in 0..b.past.cues.len() { if b.past.cues[i].key >> 56 == past.CHAINED { w.visit(mut b, d, b.past.cues[i].node) } } }
+    if body != NONE { w.body(u, mut b, d, body) }
+}
+
+/// Is a declaration `unsafe`, or one around it?
+priv fn is_unsafe(u: code.Unit, id: u32) -> bool {
+    if id == NONE { return false }
+    if can_be_unsafe(u.kind(id)) && u.modifiers(id) & code.UNSAFE != 0 { return true }
+    for k in u.path(id) { if can_be_unsafe(u.kind(k)) && u.modifiers(k) & code.UNSAFE != 0 { return true } }
+    false
+}
+
+/// Is it something with modifiers?
+priv fn can_be_unsafe(k: u16) -> bool {
+    match k {
+        node.METHOD_DECLARATION | node.CONSTRUCTOR_DECLARATION | node.DESTRUCTOR_DECLARATION | node.OPERATOR_DECLARATION | node.CONVERSION_OPERATOR_DECLARATION => true
+        node.PROPERTY_DECLARATION | node.INDEXER_DECLARATION | node.EVENT_DECLARATION | node.EVENT_FIELD_DECLARATION | node.FIELD_DECLARATION => true
+        node.CLASS_DECLARATION | node.STRUCT_DECLARATION | node.INTERFACE_DECLARATION | node.RECORD_DECLARATION | node.RECORD_STRUCT_DECLARATION => true
+        _ => false
+    }
+}
+
+/// A BLOCK, ARROW_EXPRESSION_CLAUSE or expression as the body of a function; the block is no deeper than its parameters.
+priv fn Walk.body(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    match u.kind(id) {
+        node.BLOCK => w.block(u, mut b, d, id)
+        node.ARROW_EXPRESSION_CLAUSE => w.returned(u, mut b, d, u.kid(id, 0))
+        _ => w.returned(u, mut b, d, id)
+    }
+}
+
+// ---- Statements ----
+
+fn Walk.cue(w: Walk, b: bound.Body, what: u64, syntax: u32) -> past.Cue {
+    let i = w.cues.get(past.cue_key(what, w.function, syntax))
+    if i == NONE { past.Cue { key: 0, node: NONE, extra: 0 } } else { b.past.cues[i.to_u64()] }
+}
+
+/// The expression at `syntax`, if it was bound; its node.
+priv fn Walk.whole(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32) -> u32 {
+    let c = w.cue(b, past.WHOLE, syntax)
+    if c.node != NONE { w.visit(mut b, d, c.node) }
+    c.node
+}
+
+fn Walk.var_at(w: Walk, syntax: u32) -> u32 { w.vars_at.get(w.function.to_u64() << 32 | syntax.to_u64()) }
+
+fn Walk.set(mut w: Walk, v: u32, ref_: u32, value: u32) {
+    if v.to_u64() >= w.refs.len() { return }
+    w.refs[v.to_u64()] = ref_
+    w.values[v.to_u64()] = value
+}
+
+/// What `scoped` before a type holds back.
+priv fn scoped_type(u: code.Unit, id: u32) -> u8 {
+    if u.kind(id) != node.SCOPED_TYPE { NOT_SCOPED } else if u.kind(u.kid(id, 0)) == node.REF_TYPE { REF_SCOPED } else { VALUE_SCOPED }
+}
+
+/// A variable comes to be: at most `ref_` and `value` if nothing is `scoped`.
+fn Walk.begins(mut w: Walk, v: u32, scoped: u8, ref_: u32, value: u32) {
+    match scoped {
+        REF_SCOPED => w.set(v, w.depth, ANYWHERE)
+        VALUE_SCOPED => w.set(v, HERE, w.depth)
+        _ => w.set(v, ref_, value)
+    }
+}
+
+priv fn Walk.block(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) { for k in u.kids(id) { w.statement(u, mut b, d, k) } }
+
+/// A statement in another one is a level deeper, a block there two.
+priv fn Walk.inner(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    w.depth += 1
+    w.statement(u, mut b, d, id)
+    w.depth -= 1
+}
+
+priv fn Walk.declaration(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kids = u.kids(id)
+    let scoped = scoped_type(u, kids[0])
+    for i in 1..kids.len() {
+        let v = w.var_at(kids[i])
+        if v != NONE { w.begins(v, scoped, w.depth, ANYWHERE) }
+    }
+    for i in 1..kids.len() {
+        let c = w.cue(b, past.WHOLE, kids[i])
+        if c.node == NONE { continue }
+        w.visit(mut b, d, c.node)
+        let v = c.extra
+        if v.to_u64() >= w.refs.len() { continue }
+        if scoped != NOT_SCOPED {
+            if w.is_like(b, d, b.vars[v.to_u64()].ty) { let _ = w.check_value(mut b, d, watch.syntax_of(b, c.node), c.node, w.values[v.to_u64()], false) }
+            continue
+        }
+        let ref_ = w.refs[v.to_u64()]
+        w.set(v, w.depth, w.depth)
+        let value = w.value_of(mut b, d, c.node)
+        if b.vars[v.to_u64()].ref_kind != 0 { ref_ = w.ref_of(mut b, d, c.node) }
+        w.set(v, ref_, value)
+    }
+}
+
+/// `return e;` or `=> e`
+priv fn Walk.returned(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, e: u32) {
+    let x = w.whole(mut b, d, e)
+    if x == NONE || !w.gives { return }
+    let at = watch.syntax_of(b, x)
+    if u.kind(e) == node.REF_EXPRESSION { let _ = w.check_ref(mut b, d, at, x, RETURNED, false) } else { let _ = w.check_value(mut b, d, at, x, RETURNED, false) }
+}
+
+priv fn Walk.statement(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    match u.kind(id) {
+        node.BLOCK => { w.depth += 1; w.block(u, mut b, d, id); w.depth -= 1 }
+        node.UNSAFE_STATEMENT => {
+            let was = w.is_unsafe
+            w.is_unsafe = true
+            w.statement(u, mut b, d, u.kid(id, 0))
+            w.is_unsafe = was
+        }
+        node.CHECKED_STATEMENT | node.UNCHECKED_STATEMENT | node.LABELED_STATEMENT => w.statement(u, mut b, d, u.kid(id, 0))
+        node.LOCAL_FUNCTION_STATEMENT => w.local_function(u, mut b, d, id)
+        node.THROW_STATEMENT => if u.kids(id).len() > 0 { let _ = w.whole(mut b, d, u.kid(id, 0)) }
+        node.EXPRESSION_STATEMENT => { let _ = w.whole(mut b, d, u.kid(id, 0)) }
+        node.LOCAL_DECLARATION_STATEMENT => { let v = u.find(id, node.VARIABLE_DECLARATION); if v != NONE { w.declaration(u, mut b, d, v) } }
+        node.IF_STATEMENT => w.if_(u, mut b, d, id)
+        node.WHILE_STATEMENT => {
+            w.depth += 1
+            let _ = w.whole(mut b, d, u.kid(id, 0))
+            w.inner(u, mut b, d, u.kid(id, 1))
+            w.depth -= 1
+        }
+        node.DO_STATEMENT => {
+            w.depth += 1
+            let _ = w.whole(mut b, d, u.kid(id, 1))
+            w.inner(u, mut b, d, u.kid(id, 0))
+            w.depth -= 1
+        }
+        node.FOR_STATEMENT => w.for_(u, mut b, d, id)
+        node.FOR_EACH_STATEMENT | node.FOR_EACH_VARIABLE_STATEMENT => w.foreach(u, mut b, d, id)
+        node.RETURN_STATEMENT => if u.kids(id).len() > 0 { w.returned(u, mut b, d, u.kid(id, 0)) }
+        node.YIELD_RETURN_STATEMENT => {
+            let x = w.whole(mut b, d, u.kid(id, 0))
+            if x != NONE { let _ = w.check_value(mut b, d, watch.syntax_of(b, x), x, RETURNED, false) }
+        }
+        node.TRY_STATEMENT => {
+            let kids = u.kids(id)
+            w.statement(u, mut b, d, kids[0])
+            for i in 1..kids.len() {
+                if u.kind(kids[i]) == node.FINALLY_CLAUSE { w.statement(u, mut b, d, u.kid(kids[i], 0)); continue }
+                w.depth += 1
+                let what = u.find(kids[i], node.CATCH_DECLARATION)
+                if what != NONE { let v = w.var_at(what); if v != NONE { w.set(v, w.depth, ANYWHERE) } }
+                let when = u.find(kids[i], node.CATCH_FILTER_CLAUSE)
+                if when != NONE { let _ = w.whole(mut b, d, u.kid(when, 0)) }
+                w.statement(u, mut b, d, u.find(kids[i], node.BLOCK))
+                w.depth -= 1
+            }
+        }
+        node.USING_STATEMENT | node.FIXED_STATEMENT => {
+            w.depth += 1
+            let what = u.kid(id, 0)
+            if u.kind(what) == node.VARIABLE_DECLARATION { w.declaration(u, mut b, d, what) } else { let _ = w.whole(mut b, d, what) }
+            w.inner(u, mut b, d, u.kid(id, 1))
+            w.depth -= 1
+        }
+        node.LOCK_STATEMENT => { let _ = w.whole(mut b, d, u.kid(id, 0)); w.inner(u, mut b, d, u.kid(id, 1)) }
+        node.SWITCH_STATEMENT => w.switch_(u, mut b, d, id)
+        _ => {}
+    }
+}
+
+priv fn Walk.if_(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let at = id
+    let depth = w.depth
+    while true {
+        let kids = u.kids(at)
+        let _ = w.whole(mut b, d, kids[0])
+        w.inner(u, mut b, d, kids[1])
+        if kids.len() == 2 { break }
+        w.depth += 1
+        at = u.kid(kids[2], 0)
+        if u.kind(at) != node.IF_STATEMENT { w.statement(u, mut b, d, at); break }
+    }
+    w.depth = depth
+}
+
+priv fn Walk.for_(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kids = u.kids(id)
+    let parts = u.node(id).parts
+    let at: u64 = 0
+    w.depth += 1
+    if parts & parse.FOR_DECLARES != 0 { w.depth += 1; w.declaration(u, mut b, d, kids[0]); at = 1 }
+    else { w.depth += 1; for _ in 0..parts >> parse.FOR_INITIALIZERS_SHIFT { let _ = w.whole(mut b, d, kids[at]); at += 1 } }
+    let last = kids.len() - 1
+    while at < last { let _ = w.whole(mut b, d, kids[at]); at += 1 }
+    w.inner(u, mut b, d, kids[last])
+    w.depth -= 2
+}
+
+/// How far the reference and the value go that a loop finds, for the item as it comes.
+priv fn Walk.item(mut w: Walk, mut b: bound.Body, d: code.Program, over: past.Cue, start: past.Cue, item: u32, by_ref: bool) -> (u32, u32) {
+    let n = b.old(item)
+    if over.node == NONE && start.node == NONE { return (ANYWHERE, ANYWHERE) }
+    if n.op == bound.ELEMENT { return (ANYWHERE, ANYWHERE) }
+    if !by_ref && !w.is_like(b, d, n.ty) { return (ANYWHERE, ANYWHERE) }
+    let from = ANYWHERE
+    if start.node != NONE {
+        // `GetEnumerator` on what is gone through, not on what that was lowered to.
+        let e = over.node
+        if e != NONE { while b.old(e).op == bound.CONVERT && b.old(e).flags & bound.EXPLICIT == 0 { e = b.old(e).a } }
+        from = w.start_value(mut b, d, start.node, e)
+    } else { from = w.value_of(mut b, d, over.node) }
+    // The item is a member of what is in a hidden variable.
+    if n.op != bound.CALL { return (from, from) }
+    w.item_from(mut b, d, item, from, by_ref)
+}
+
+priv fn Walk.foreach(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let over = w.cue(b, past.WALKED, id)
+    let start = w.cue(b, past.STARTED, id)
+    let item = w.cue(b, past.ITEM, id)
+    if over.node != NONE { w.visit(mut b, d, over.node) } else if start.node != NONE { w.visit(mut b, d, start.node) }
+    w.depth += 1
+    let v = if u.kind(id) == node.FOR_EACH_STATEMENT { w.var_at(id) } else { NONE }
+    let by_ref = v != NONE && b.vars[v.to_u64()].ref_kind != 0
+    let r = (ANYWHERE, ANYWHERE)
+    if item.node != NONE {
+        r = w.item(mut b, d, over, start, item.extra, by_ref)
+        // A conversion of the item by a method of its own holds on to what that is given.
+        if v != NONE && item.node != item.extra && w.is_like(b, d, b.old(item.node).ty) && b.old(item.node).op == bound.CONVERT {
+            let x = b.old(item.node)
+            if x.mode == bound.USER || x.mode == bound.USER_EXPLICIT { w.one = item.extra; w.one_value = r.1; r.1 = w.value_of(mut b, d, item.node); w.one = NONE }
+        }
+    }
+    if v != NONE {
+        let scoped = scoped_type(u, u.kid(id, 0))
+        w.begins(v, scoped, if by_ref { r.0 } else { w.depth }, r.1)
+        if scoped == REF_SCOPED && w.is_like(b, d, b.vars[v.to_u64()].ty) && r.1 > w.values[v.to_u64()] {
+            let token = u.node(id).main
+            w.note_token(mut b, d, if w.is_unsafe { err.WRN_ESCAPE_VARIABLE } else { err.ESCAPE_VARIABLE }, token, [b.escaped_name(d, b.vars[v.to_u64()].name)])
+        }
+    } else if item.node != NONE && b.old(item.node).op == bound.DECONSTRUCT {
+        let h = b.old(b.old(item.node).b)
+        if h.op == bound.PLACEHOLDER { w.stands.push(Stand { number: h.a, node: NONE, value: r.1 }) }
+        w.visit(mut b, d, item.node)
+        if h.op == bound.PLACEHOLDER { w.stands.truncate(w.stands.len() - 1) }
+    }
+    w.inner(u, mut b, d, u.kid(id, 2))
+    w.depth -= 1
+}
+
+priv fn Walk.switch_(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kids = u.kids(id)
+    let x = w.whole(mut b, d, kids[0])
+    w.depth += 1
+    let was = w.input
+    w.input = if x == NONE { ANYWHERE } else { w.value_of(mut b, d, x) }
+    for i in 1..kids.len() {
+        w.depth += 1
+        for k in u.kids(kids[i]) {
+            match u.kind(k) {
+                node.CASE_SWITCH_LABEL | node.CASE_PATTERN_SWITCH_LABEL => {
+                    let p = w.cue(b, past.WHOLE, k)
+                    if p.node != NONE { w.pattern(mut b, d, p.node) }
+                    if u.kind(k) == node.CASE_PATTERN_SWITCH_LABEL && u.kids(k).len() > 1 { let _ = w.whole(mut b, d, u.kid(k, 1)) }
+                }
+                node.DEFAULT_SWITCH_LABEL => {}
+                _ => w.statement(u, mut b, d, k)
+            }
+        }
+        w.depth -= 1
+    }
+    w.input = was
+    w.depth -= 1
+}
+
+// ---- Patterns ----
+
+/// The variables of a pattern for a value that may go as far as `input`.
+fn Walk.pattern(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) {
+    if id == NONE { return }
+    let p = b.pat_at(id)
+    if p.var != NONE { w.set(p.var, w.depth, w.input) }
+    match p.kind {
+        pattern.NOT => w.pattern(mut b, d, p.a)
+        pattern.AND | pattern.OR => { w.pattern(mut b, d, p.a); w.pattern(mut b, d, p.b) }
+        pattern.DECLARE => if p.var != NONE && !w.is_like(b, d, b.vars[p.var.to_u64()].ty) { w.values[p.var.to_u64()] = ANYWHERE }
+        pattern.LIST => if p.a != NONE { for i in 0..b.count(p.a) { w.pattern(mut b, d, b.item(p.a, i)) } }
+        pattern.SLICE => if p.a != NONE { w.pattern(mut b, d, p.a) }
+        pattern.RECURSIVE => {
+            let was = w.input
+            if p.c != NONE && !w.holds_receiver(mut b, d, p.c) { w.input = w.depth }
+            let inner = w.input
+            if p.a != NONE {
+                let parts: Vec<u32> = if p.c == NONE { [] } else { b.outs(d, p.c) }
+                for i in 0..b.count(p.a) {
+                    if p.c == NONE || i.to_u64() < parts.len() && !w.is_like(b, d, parts[i.to_u64()]) { w.input = ANYWHERE }
+                    w.pattern(mut b, d, b.item(p.a, i))
+                    w.input = inner
+                }
+            }
+            if p.b != NONE {
+                for i in 0..b.count(p.b) / 2 {
+                    let at = b.item(p.b, i * 2)
+                    while at != NONE {
+                        let n = b.node(at)
+                        if !w.is_like(b, d, n.ty) { w.input = ANYWHERE; break }
+                        if n.op != bound.FIELD && n.op != bound.PROPERTY { break }
+                        at = n.a
+                        while at != NONE && b.node(at).op == bound.CONVERT { at = b.node(at).a }
+                        if at == NONE || b.node(at).op != bound.PLACEHOLDER { break }
+                        at = b.node(at).a
+                        if at != NONE && at.to_u64() >= b.nodes.len() { break }
+                    }
+                    w.pattern(mut b, d, b.item(p.b, i * 2 + 1))
+                    w.input = inner
+                }
+            }
+            w.input = was
+        }
+        _ => {}
+    }
+}
+
+// ---- Functions ----
+
+/// What belongs to the function that is gone over.
+@derive(Copy)
+priv struct Around { function: u32, depth: u32, is_unsafe: bool, gives: bool, input: u32 }
+
+priv fn Walk.enters(mut w: Walk, function: u32) -> Around {
+    let r = Around { function: w.function, depth: w.depth, is_unsafe: w.is_unsafe, gives: w.gives, input: w.input }
+    w.function = function
+    w.depth = HERE
+    w.input = ANYWHERE
+    r
+}
+
+priv fn Walk.leaves(mut w: Walk, x: Around) {
+    w.function = x.function
+    w.depth = x.depth
+    w.is_unsafe = x.is_unsafe
+    w.gives = x.gives
+    w.input = x.input
+}
+
+priv fn Walk.local_function(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let f = NONE
+    for i in 1..b.functions.len() { if b.functions[i].syntax == id && !b.functions[i].is_lambda && b.functions[i].parent == w.function { f = i.to_u32() } }
+    if f == NONE { return }
+    let x = b.functions[f.to_u64()]
+    let around = w.enters(f)
+    w.is_unsafe = !x.iterates && (around.is_unsafe || u.modifiers(id) & code.UNSAFE != 0)
+    w.gives = x.ret != types.VOID
+    let body = u.find(id, node.BLOCK)
+    if body == NONE { body = u.find(id, node.ARROW_EXPRESSION_CLAUSE) }
+    if body != NONE { w.body(u, mut b, d, body) }
+    w.leaves(around)
+}
+
+/// A lambda, where it stands.
+fn Walk.lambda(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) {
+    let n = b.old(id)
+    if n.a.to_u64() >= b.functions.len() { return }
+    let x = b.functions[n.a.to_u64()]
+    let around = w.enters(n.a)
+    w.gives = x.ret != types.VOID
+    w.body(d.units[w.file.to_u64()], mut b, d, x.block)
+    w.leaves(around)
+}

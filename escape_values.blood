@@ -1,0 +1,804 @@
+/// Expressions: how far the reference to one goes and how far its value, and what is told if that is not far enough.
+namespace escape
+
+// ---- Going over them ----
+
+fn Walk.all(mut w: Walk, mut b: bound.Body, d: code.Program, list: u32) { for i in 0..b.old_count(list) { w.visit(mut b, d, b.old_item(list, i)) } }
+
+/// Looks at an expression and what is in it, once.
+fn Walk.visit(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) {
+    if id == NONE { return }
+    let n = b.old(id)
+    match n.op {
+        bound.LOCAL => w.declares(b, d, n)
+        bound.FIELD | bound.EVENT => if n.a != NONE { w.visit(mut b, d, n.a) }
+        bound.PROPERTY => w.property(mut b, d, id, n, true)
+        bound.CALL => {
+            if n.a != NONE { w.visit(mut b, d, n.a) }
+            let c = w.open(mut b, d, id)
+            w.arguments(mut b, d, n)
+            w.mixes(mut b, d, n.syntax, c)
+            w.args.truncate(c.from)
+        }
+        bound.CALL_POINTER => {
+            w.visit(mut b, d, n.a)
+            w.all(mut b, d, n.c)
+            let c = w.open(mut b, d, id)
+            w.mixes(mut b, d, n.syntax, c)
+            w.args.truncate(c.from)
+        }
+        bound.NEW => w.new_(mut b, d, id, n)
+        bound.NOTHING => if n.c != 0 && n.ty == types.VOID { w.visit(mut b, d, n.c) }
+        bound.CLOSURE | bound.TREE => { w.fits(mut b, d, id); w.lambda(mut b, d, id) }
+        bound.ASSIGN => w.assign(mut b, d, id, n)
+        bound.COMPOUND => w.compound(mut b, d, id, n)
+        bound.INCREMENT => {
+            w.visit(mut b, d, n.a)
+            w.gives_to(mut b, d, w.place_syntax(b, n.a, n.syntax), n.a, id)
+        }
+        bound.CONDITIONAL => {
+            w.visit(mut b, d, n.a)
+            w.visit(mut b, d, n.b)
+            w.visit(mut b, d, n.c)
+            if n.flags & bound.BY_REF != 0 { w.either(mut b, d, n) }
+        }
+        bound.IS_PATTERN => {
+            w.visit(mut b, d, n.a)
+            let was = w.input
+            w.input = w.value_of(mut b, d, n.a)
+            w.pattern(mut b, d, n.b)
+            w.input = was
+        }
+        bound.SWITCH_VALUE => {
+            w.visit(mut b, d, n.a)
+            let was = w.input
+            w.input = w.value_of(mut b, d, n.a)
+            w.depth += 1
+            for i in 0..b.old_count(n.b) / 4 {
+                w.pattern(mut b, d, b.old_item(n.b, i * 4))
+                w.visit(mut b, d, b.old_item(n.b, i * 4 + 1))
+                w.visit(mut b, d, b.old_item(n.b, i * 4 + 2))
+            }
+            w.depth -= 1
+            w.input = was
+        }
+        bound.CONVERT | bound.IS | bound.AS | bound.LENGTH | bound.THROW_VALUE | bound.HOLE | bound.QUERY_VARIABLE | bound.FROM_END | bound.ADDRESS_OF | bound.DEREF | bound.REF_ACCESS | bound.UNARY | bound.LIFTED_UNARY => w.visit(mut b, d, n.a)
+        bound.NEW_DELEGATE => { w.fits(mut b, d, id); if n.a != NONE { w.visit(mut b, d, n.a) } }
+        bound.DYNAMIC_OP => if n.a != NONE { w.visit(mut b, d, n.a) }
+        bound.AWAIT => w.visit(mut b, d, n.a)
+        bound.BINARY | bound.LIFTED_BINARY | bound.USER_LOGICAL | bound.COALESCE | bound.COALESCE_ASSIGN | bound.RANGE | bound.TUPLE_EQUAL => { w.visit(mut b, d, n.a); w.visit(mut b, d, n.b) }
+        bound.CONDITIONAL_ACCESS => { w.visit(mut b, d, n.a); w.visit(mut b, d, n.b) }
+        bound.ELEMENT => { w.visit(mut b, d, n.a); w.all(mut b, d, n.b) }
+        bound.NEW_ARRAY => { w.all(mut b, d, n.a); if n.b != NONE { w.visit(mut b, d, n.b) } }
+        bound.STACK_ALLOC => { w.visit(mut b, d, n.a); if n.b != NONE { w.visit(mut b, d, n.b) } }
+        bound.ARRAY_INIT | bound.TUPLE | bound.INTERPOLATED => w.all(mut b, d, n.a)
+        bound.MADE_COLLECTION => w.collection(mut b, d, id, n)
+        bound.DECONSTRUCT => {
+            w.visit(mut b, d, n.a)
+            w.visit(mut b, d, n.b)
+            let from = w.value_of(mut b, d, n.b)
+            w.takes_apart(mut b, d, n.a, from, n.c, n.syntax, watch.syntax_of(b, n.b))
+        }
+        bound.HANDLER => {
+            for i in n.mode.to_u32() * 2..b.old_count(n.b) {
+                let x = b.old(b.old_item(n.b, i))
+                if x.op == bound.CALL { w.all(mut b, d, x.c) } else { w.visit(mut b, d, b.old_item(n.b, i)) }
+            }
+        }
+        bound.WITH => { w.visit(mut b, d, n.a); w.initializer(mut b, d, n.b) }
+        bound.IMPLICIT_INDEX => { w.visit(mut b, d, n.a); w.visit(mut b, d, n.b) }
+        _ => {}
+    }
+}
+
+/// A variable that an expression declares: `out var x`, `(var x, int y) = `.
+priv fn Walk.declares(mut w: Walk, b: bound.Body, d: code.Program, n: bound.Node) {
+    let v = n.a.to_u64()
+    if v >= w.refs.len() || w.refs[v] != NONE || b.vars[v].function.to_u32() != w.function { return }
+    let u = d.units[w.file.to_u64()]
+    let scoped = NOT_SCOPED
+    if n.syntax.to_u64() < u.tree.nodes.len() {
+        if u.kind(n.syntax) == node.DECLARATION_EXPRESSION { scoped = scoped_type(u, u.kid(n.syntax, 0)) }
+        else if u.kind(n.syntax) == node.SINGLE_VARIABLE_DESIGNATION { for k in u.path(n.syntax) { if u.kind(k) == node.DECLARATION_EXPRESSION && scoped_type(u, u.kid(k, 0)) != NOT_SCOPED { scoped = scoped_type(u, u.kid(k, 0)) } } }
+    }
+    w.begins(n.a, scoped, w.depth, ANYWHERE)
+}
+
+/// `reads`: is the getter called too, not only the setter?
+priv fn Walk.property(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node, reads: bool) {
+    if n.a != NONE { w.visit(mut b, d, n.a) }
+    if b.old_count(n.c) == 0 { return }
+    w.arguments(mut b, d, n)
+    if !reads { return }
+    let c = w.open(mut b, d, id)
+    w.mixes(mut b, d, n.syntax, c)
+    w.args.truncate(c.from)
+}
+
+/// The arguments of the call `n`. String handlers among them know of those before and of the receiver.
+priv fn Walk.arguments(mut w: Walk, mut b: bound.Body, d: code.Program, n: bound.Node) {
+    for i in 0..b.old_count(n.c) {
+        let e = b.old_item(n.c, i)
+        let x = b.old(e)
+        if x.op == bound.HANDLER {
+            for k in 0..x.mode.to_u32() {
+                let of = b.old_item(x.b, k * 2 + 1)
+                if of != NONE { of = b.old_item(n.c, of) }
+                let value = ANYWHERE
+                if of != NONE { value = w.value_of(mut b, d, of) }
+                else if n.a != NONE { value = if is_reference(b, d, n.a) { w.ref_of(mut b, d, n.a) } else { w.value_of(mut b, d, n.a) } }
+                w.stands.push(Stand { number: b.old_item(x.b, k * 2), node: NONE, value, syntax: if of != NONE { watch.syntax_of(b, of) } else if n.a != NONE { watch.syntax_of(b, n.a) } else { NONE } })
+            }
+        }
+        w.visit(mut b, d, e)
+    }
+}
+
+/// Is an expression a reference that can be written through?
+priv fn is_reference(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let n = b.old(id)
+    let how = match n.op {
+        bound.LOCAL | bound.PARAM => b.vars[n.a.to_u64()].ref_kind
+        bound.CALL => b.targets[n.b.to_u64()].ret_ref
+        bound.PROPERTY => d.w.any_property(b.f.types, b.targets[n.b.to_u64()].method).ref_kind
+        bound.FIELD => b.field_ref(d, n.b)
+        _ => 0
+    }
+    how == world.REF || how == world.OUT
+}
+
+priv fn Walk.new_(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) {
+    w.arguments(mut b, d, n)
+    if n.a != NONE { w.initializer(mut b, d, n.a) }
+    let c = w.open(mut b, d, id)
+    w.mixes(mut b, d, n.syntax, c)
+    if n.a != NONE { let far = w.initializer_value(mut b, d, n.a); w.filled(mut b, d, c, far) }
+    w.args.truncate(c.from)
+}
+
+/// What a constructor was given by reference may keep what the initializer puts into the object.
+priv fn Walk.filled(mut w: Walk, mut b: bound.Body, d: code.Program, c: Call, from: u32) {
+    for i in c.from..w.args.len() {
+        let a = w.args[i]
+        if !a.p.is_known || !a.p.is_like || a.ref_kind != world.REF && a.ref_kind != world.OUT { continue }
+        let k = levels(a, c.is_new)
+        if k.ref_ == NONE { continue }
+        if from > w.arg_value(mut b, d, a) { w.tell(mut b, d, err.CALL_ARG_MIXING, a.syntax, [w.call_text(b, d, c), w.param_text(b, d, a.p)]); return }
+    }
+}
+
+/// `{ A = a, B = { .. }, [c] = d }` or `{ a, b }`
+priv fn Walk.initializer(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) {
+    let n = b.old(id)
+    if n.op != bound.INITIALIZER { return }
+    for i in 0..b.old_count(n.a) {
+        let e = b.old_item(n.a, i)
+        let x = b.old(e)
+        if x.op != bound.ASSIGN { w.visit(mut b, d, e); continue }
+        let to = b.old(x.a)
+        if to.op == bound.PROPERTY { w.all(mut b, d, to.c) } else if to.op == bound.ELEMENT { w.all(mut b, d, to.b) }
+        if b.old(x.b).op == bound.INITIALIZER { w.initializer(mut b, d, x.b) } else { w.visit(mut b, d, x.b) }
+    }
+}
+
+priv fn Walk.collection(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) {
+    let _ = id
+    if n.b != NONE { w.visit(mut b, d, n.b) }
+    let receiver = if n.b != NONE { w.value_of(mut b, d, n.b) } else { w.depth }
+    w.stands.push(Stand { number: 0, node: NONE, value: receiver })
+    for i in 0..b.old_count(n.a) {
+        let e = b.old_item(n.a, i)
+        let x = b.old(e)
+        if x.op != bound.SPREAD { w.visit(mut b, d, e); continue }
+        w.visit(mut b, d, x.a)
+        if x.b == NONE || x.c == NONE { continue }
+        w.depth += 1
+        w.stands.push(Stand { number: b.old(x.b).a, node: NONE, value: if w.is_like(b, d, x.ty) { w.value_of(mut b, d, x.a) } else { ANYWHERE } })
+        let y = b.old(x.c)
+        if y.op == bound.CALL {
+            w.all(mut b, d, y.c)
+            let c = w.open(mut b, d, x.c)
+            w.mixes(mut b, d, x.syntax, c)
+            w.args.truncate(c.from)
+        }
+        w.stands.truncate(w.stands.len() - 1)
+        w.depth -= 1
+    }
+    w.stands.truncate(w.stands.len() - 1)
+}
+
+/// Gives the parts of a value that goes as far as `from` to variables by `Deconstruct`. `whole` is what does that and
+/// `syntax` the value.
+priv fn Walk.takes_apart(mut w: Walk, mut b: bound.Body, d: code.Program, targets: u32, from: u32, step: u32, whole: u32, syntax: u32) {
+    if step == NONE { return }
+    let s = b.steps[step.to_u64()]
+    if s.target == NONE { return }
+    let t = b.targets[s.target.to_u64()]
+    let m = b.method(d, t.method)
+    let is_static = m.flags & world.STATIC != 0
+    let list = b.old(targets).a
+    let count = b.old_count(list)
+    let c = Call { from: w.args.len(), is_new: is_updated(b, d, t.method), is_like: false, gives_ref: false, shown: METHOD, of: t.method, owner: t.owner, args: t.args }
+    let me = NO_ARG
+    me.syntax = whole
+    me.held = from
+    me.p = if is_static { w.param_of(mut b, d, t, 0) } else { w.this_of(b, d, t) }
+    me.ref_kind = if me.p.ref_kind == world.IN || me.p.ref_kind == world.REF_READONLY || !is_static { me.p.ref_kind } else { 0 }
+    me.is_receiver = !is_static
+    w.args.push(me)
+    for i in 0..count {
+        let e = b.old_item(list, i)
+        let a = NO_ARG
+        a.syntax = syntax
+        a.p = w.param_of(mut b, d, t, if is_static { i + 1 } else { i })
+        a.ref_kind = world.OUT
+        a.is_new = is_new_variable(b, d, w.file, e)
+        a.held = if b.old(e).op == bound.TUPLE { w.depth } else { w.value_of(mut b, d, e) }
+        a.is_discard = b.old(e).op == bound.DISCARD
+        if a.is_new { a.v = b.old(e).a }
+        w.args.push(a)
+    }
+    w.mixes(mut b, d, syntax, c)
+    w.args.truncate(c.from)
+    let last = s.parts
+    for i in 0..count {
+        let e = b.old_item(list, i)
+        if b.old(e).op != bound.TUPLE { continue }
+        if i * 2 + 1 < b.old_count(last) && b.old_item(last, i * 2) == NONE { w.takes_apart(mut b, d, e, w.depth, b.old_item(last, i * 2 + 1), whole, syntax) }
+    }
+}
+
+/// Is it a variable that is declared right there in a deconstruction or as an argument?
+fn is_new_variable(b: bound.Body, d: code.Program, file: u32, id: u32) -> bool {
+    let n = b.old(id)
+    if n.op != bound.LOCAL || n.a.to_u64() >= b.vars.len() { return false }
+    let at = b.vars[n.a.to_u64()].syntax
+    let u = d.units[file.to_u64()]
+    if at == NONE || n.syntax.to_u64() >= u.tree.nodes.len() || at.to_u64() >= u.tree.nodes.len() { return false }
+    let k = u.kind(n.syntax)
+    if k != node.DECLARATION_EXPRESSION && k != node.SINGLE_VARIABLE_DESIGNATION { return false }
+    let q = u.node(at)
+    let p = u.node(n.syntax)
+    q.first >= p.first && q.end <= p.end
+}
+
+// ---- Assignments ----
+
+/// What to point at for what is written to: a property itself, else the whole.
+priv fn Walk.place_syntax(w: Walk, b: bound.Body, to: u32, whole: u32) -> u32 { let _ = w; let n = b.old(to); if n.op == bound.PROPERTY { n.syntax } else { whole } }
+
+priv fn Walk.assign(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) {
+    let _ = id
+    let to = b.old(n.a)
+    if to.op == bound.PROPERTY { w.property(mut b, d, n.a, to, to.b != NONE && d.w.any_property(b.f.types, b.targets[to.b.to_u64()].method).ref_kind != 0) } else { w.visit(mut b, d, n.a) }
+    w.visit(mut b, d, n.b)
+    if to.op == bound.DISCARD { return }
+    let at = w.place_syntax(b, n.a, n.syntax)
+    if n.flags & bound.BY_REF == 0 { w.gives_to(mut b, d, at, n.a, n.b); return }
+    let left = w.ref_of(mut b, d, n.a)
+    let right = w.ref_of(mut b, d, n.b)
+    let wrong: u16 = 0
+    if right > left { wrong = if right == RETURNED { if w.is_unsafe { err.WRN_REF_ASSIGN_RETURN_ONLY } else { err.REF_ASSIGN_RETURN_ONLY } } else if w.is_unsafe { err.WRN_REF_ASSIGN_NARROWER } else { err.REF_ASSIGN_NARROWER } }
+    else if (to.op == bound.LOCAL || to.op == bound.PARAM) && w.value_of(mut b, d, n.a) > w.value_of(mut b, d, n.b) { wrong = if w.is_unsafe { err.WRN_REF_ASSIGN_VAL_ESCAPE_WIDER } else { err.REF_ASSIGN_VAL_ESCAPE_WIDER } }
+    if wrong != 0 {
+        w.tell(mut b, d, wrong, at, [w.place_name(b, d, n.a), b.text_at(d, watch.syntax_of(b, n.b))])
+        if !w.is_unsafe { return }
+    }
+    if w.is_like(b, d, to.ty) { let far = w.value_of(mut b, d, n.a); let _ = w.check_value(mut b, d, watch.syntax_of(b, n.b), n.b, far, false) }
+}
+
+priv fn Walk.place_name(w: Walk, b: bound.Body, d: code.Program, id: u32) -> str {
+    let _ = w
+    let n = b.old(id)
+    match n.op {
+        bound.LOCAL | bound.PARAM => b.short_name(d, b.vars[n.a.to_u64()].name)
+        bound.FIELD => b.short_name(d, b.field_row(d, n.b).name)
+        bound.PROPERTY => b.short_name(d, d.w.any_property(b.f.types, b.targets[n.b.to_u64()].method).name)
+        bound.CALL => b.short_name(d, b.method(d, b.targets[n.b.to_u64()].method).name)
+        bound.ELEMENT => "array access"
+        bound.DEREF => "pointer element access"
+        _ => ""
+    }
+}
+
+/// The value of `from` goes to `to`; `syntax` is what to point at.
+priv fn Walk.gives_to(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, to: u32, from: u32) {
+    let n = b.old(to)
+    if n.op == bound.EVENT { return }
+    if n.op == bound.PROPERTY {
+        let t = b.closest(d, n)
+        let p = d.w.any_property(b.f.types, t.method)
+        if p.setter != NONE {
+            let c = w.open_setter(mut b, d, n, t, p.setter, from)
+            w.mixes(mut b, d, syntax, c)
+            w.args.truncate(c.from)
+            return
+        }
+    }
+    if !w.is_like(b, d, n.ty) { return }
+    let far = w.value_of(mut b, d, to)
+    let _ = w.check_value(mut b, d, watch.syntax_of(b, from), from, far, false)
+}
+
+priv fn Walk.compound(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) {
+    w.visit(mut b, d, n.a)
+    w.visit(mut b, d, n.b)
+    let k = b.compounds[n.c.to_u64()]
+    if b.old(n.a).op == bound.EVENT { return }
+    if k.kind == bound.ON_USER && k.target != NONE {
+        let c = w.open(mut b, d, id)
+        w.mixes(mut b, d, n.syntax, c)
+        w.args.truncate(c.from)
+        if b.method(d, b.targets[k.target.to_u64()].method).flags & world.STATIC == 0 { return }
+    }
+    w.gives_to(mut b, d, n.syntax, n.a, id)
+}
+
+/// `c ? ref x : ref y`: both must go equally far.
+priv fn Walk.either(mut w: Walk, mut b: bound.Body, d: code.Program, n: bound.Node) {
+    let x = w.value_of(mut b, d, n.b)
+    let y = w.value_of(mut b, d, n.c)
+    if x == y { return }
+    if x < y { let _ = w.check_value(mut b, d, watch.syntax_of(b, n.c), n.c, x, false) } else { let _ = w.check_value(mut b, d, watch.syntax_of(b, n.b), n.b, y, false) }
+    w.tell(mut b, d, if w.is_unsafe { err.WRN_MISMATCHED_REF_ESCAPE_IN_TERNARY } else { err.MISMATCHED_REF_ESCAPE_IN_TERNARY }, n.syntax, [])
+}
+
+// ---- How far they go ----
+
+fn Walk.is_like(mut w: Walk, b: bound.Body, d: code.Program, ty: u32) -> bool {
+    while w.likes.len() <= ty.to_u64() { if ty.to_u64() > 0xFFFFFF { return b.is_ref_like(d, ty) }; w.likes.push(0) }
+    if w.likes[ty.to_u64()] == 0 {
+        let is = b.is_ref_like(d, ty)
+        // Type parameters mean something else in another method.
+        let k = b.f.types.kind(ty)
+        if k == types.VAR || k == types.MVAR { return is }
+        w.likes[ty.to_u64()] = if is { 2 } else { 1 }
+    }
+    w.likes[ty.to_u64()] == 2
+}
+
+/// Is it a variable of the function that is gone over? Those around it only go as far as this one.
+priv fn Walk.is_own(w: Walk, b: bound.Body, v: u32) -> bool { b.vars[v.to_u64()].function.to_u32() == w.function && w.refs[v.to_u64()] != NONE }
+
+/// What a PLACEHOLDER stands for.
+fn Walk.stand(w: Walk, number: u32) -> Stand {
+    let i = w.stands.len()
+    while i > 0 { i -= 1; if w.stands[i].number == number { return w.stands[i] } }
+    Stand { number, node: NONE, value: if number == 0 { w.depth } else { ANYWHERE } }
+}
+
+/// Is a field what is kept of a parameter of a primary constructor? To the source it still is that parameter.
+priv fn is_captured(d: code.Program, field: u32) -> bool {
+    for k in d.captured { if k.field == field { return true } }
+    false
+}
+
+priv fn Walk.captured_name(w: Walk, d: code.Program, field: u32) -> u32 {
+    let _ = w
+    for k in d.captured { if k.field == field { return k.name } }
+    0
+}
+
+/// How far the reference to an expression goes.
+fn Walk.ref_of(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    // What a loop finds is given to a conversion as a value.
+    if id == w.one { return w.depth }
+    let n = b.old(id)
+    if n.ty == types.ERROR || n.ty == types.VOID { return ANYWHERE }
+    match n.op {
+        bound.ELEMENT | bound.DEREF => ANYWHERE
+        bound.LOCAL => if w.is_own(b, n.a) { w.refs[n.a.to_u64()] } else { HERE }
+        bound.PARAM => ref_level(w.param_of_var(mut b, d, n.a), true)
+        bound.THIS => ref_level(w.own_this(b, d), true)
+        bound.PLACEHOLDER => { let s = w.stand(n.a); if s.node != NONE { w.ref_of(mut b, d, s.node) } else { w.depth } }
+        bound.CONDITIONAL => if n.flags & bound.BY_REF != 0 { std.num.max(w.ref_of(mut b, d, n.b), w.ref_of(mut b, d, n.c)) } else { w.depth }
+        bound.FIELD => {
+            let f = b.field_row(d, n.b)
+            if f.flags & world.STATIC != 0 || n.a == NONE { return ANYWHERE }
+            if b.field_ref(d, n.b) != 0 { return w.value_of(mut b, d, n.a) }
+            if is_captured(d, n.b) { return HERE }
+            if b.def(d, f.owner).kind != world.STRUCT { return ANYWHERE }
+            w.ref_of(mut b, d, n.a)
+        }
+        bound.EVENT => if n.a == NONE || b.is_reference(d, b.old(n.a).ty) { ANYWHERE } else { w.ref_of(mut b, d, n.a) }
+        bound.CALL | bound.CALL_POINTER | bound.PROPERTY => {
+            let c = w.open(mut b, d, id)
+            let r = if c.gives_ref || n.op == bound.PROPERTY { w.reach(mut b, d, c, true) } else { w.depth }
+            w.args.truncate(c.from)
+            r
+        }
+        bound.IMPLICIT_INDEX => {
+            let a = b.implicit_accesses[n.c.to_u64()]
+            w.stands.push(Stand { number: a.me, node: n.a, value: ANYWHERE })
+            let r = w.ref_of(mut b, d, a.item)
+            w.stands.truncate(w.stands.len() - 1)
+            r
+        }
+        bound.ASSIGN => if n.flags & bound.BY_REF != 0 { w.ref_of(mut b, d, n.b) } else { w.depth }
+        bound.QUERY_VARIABLE | bound.REF_ACCESS => w.ref_of(mut b, d, n.a)
+        bound.THROW_VALUE => ANYWHERE
+        bound.CONVERT => if n.mode == bound.THROWING { ANYWHERE } else { w.depth }
+        _ => w.depth
+    }
+}
+
+/// How far the value of an expression goes.
+fn Walk.value_of(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    if id == w.one { return w.one_value }
+    let n = b.old(id)
+    if n.ty == types.ERROR || !w.is_like(b, d, n.ty) { return ANYWHERE }
+    match n.op {
+        bound.LITERAL | bound.DEFAULT | bound.DEFAULT_LITERAL | bound.DISCARD | bound.DEREF | bound.FROM_END | bound.THROW_VALUE => ANYWHERE
+        bound.LOCAL => if w.is_own(b, n.a) { w.values[n.a.to_u64()] } else { ANYWHERE }
+        bound.PARAM => value_level(w.param_of_var(mut b, d, n.a), true)
+        bound.THIS => value_level(w.own_this(b, d), true)
+        bound.PLACEHOLDER => { let s = w.stand(n.a); if s.node != NONE { w.value_of(mut b, d, s.node) } else { s.value } }
+        bound.STACK_ALLOC => HERE
+        bound.CONVERT => {
+            if n.mode == bound.STACK_TARGET { return HERE }
+            if n.mode == bound.USER || n.mode == bound.USER_EXPLICIT { w.invoked(mut b, d, id) } else { w.value_of(mut b, d, n.a) }
+        }
+        bound.CONDITIONAL => { let x = w.value_of(mut b, d, n.b); if n.flags & bound.BY_REF != 0 { x } else { std.num.max(x, w.value_of(mut b, d, n.c)) } }
+        bound.RANGE => std.num.max(if n.a == NONE { ANYWHERE } else { w.value_of(mut b, d, n.a) }, if n.b == NONE { ANYWHERE } else { w.value_of(mut b, d, n.b) })
+        bound.COALESCE | bound.COALESCE_ASSIGN => std.num.max(w.value_of(mut b, d, n.a), w.value_of(mut b, d, n.b))
+        bound.FIELD => if n.a == NONE || !w.is_like(b, d, b.old(n.a).ty) { ANYWHERE } else { w.value_of(mut b, d, n.a) }
+        bound.CALL | bound.CALL_POINTER | bound.PROPERTY => w.invoked(mut b, d, id)
+        bound.NEW => { let r = w.invoked(mut b, d, id); if n.a != NONE { std.num.max(r, w.initializer_value(mut b, d, n.a)) } else { r } }
+        bound.WITH => std.num.max(w.value_of(mut b, d, n.a), w.initializer_value(mut b, d, n.b))
+        bound.MADE_COLLECTION => w.collection_value(mut b, d, n)
+        bound.HANDLER => {
+            let r = w.value_of(mut b, d, n.a)
+            for i in n.mode.to_u32() * 2..b.old_count(n.b) { let e = b.old_item(n.b, i); if b.old(e).op == bound.CALL { r = std.num.max(r, w.kept_by(mut b, d, e)) } }
+            r
+        }
+        bound.UNARY | bound.LIFTED_UNARY => if n.c == bound.ON_USER { w.invoked(mut b, d, id) } else { w.value_of(mut b, d, n.a) }
+        bound.BINARY | bound.LIFTED_BINARY => if n.c == bound.ON_USER { w.invoked(mut b, d, id) } else if n.c == bound.ON_UTF8 { ANYWHERE } else { std.num.max(w.value_of(mut b, d, n.a), w.value_of(mut b, d, n.b)) }
+        bound.USER_LOGICAL => w.invoked(mut b, d, id)
+        bound.ASSIGN => w.value_of(mut b, d, n.b)
+        bound.COMPOUND => {
+            let k = b.compounds[n.c.to_u64()]
+            if k.kind == bound.ON_USER && k.target != NONE { if w.is_static_target(b, d, k.target) { return w.invoked(mut b, d, id) }; return w.value_of(mut b, d, n.a) }
+            std.num.max(w.value_of(mut b, d, n.a), w.value_of(mut b, d, n.b))
+        }
+        bound.INCREMENT => {
+            let k = b.compounds[n.c.to_u64()]
+            if k.target != NONE && (n.mode == bound.PRE_INC || n.mode == bound.PRE_DEC) && w.is_static_target(b, d, k.target) { w.invoked(mut b, d, id) } else { w.value_of(mut b, d, n.a) }
+        }
+        bound.SWITCH_VALUE => {
+            let r = ANYWHERE
+            for i in 0..b.old_count(n.b) / 4 { r = std.num.max(r, w.value_of(mut b, d, b.old_item(n.b, i * 4 + 2))) }
+            r
+        }
+        bound.IMPLICIT_INDEX => {
+            let a = b.implicit_accesses[n.c.to_u64()]
+            w.stands.push(Stand { number: a.me, node: n.a, value: ANYWHERE })
+            let r = w.value_of(mut b, d, a.item)
+            w.stands.truncate(w.stands.len() - 1)
+            r
+        }
+        bound.QUERY_VARIABLE | bound.REF_ACCESS => w.value_of(mut b, d, n.a)
+        _ => w.depth
+    }
+}
+
+fn Walk.is_static_target(w: Walk, b: bound.Body, d: code.Program, target: u32) -> bool { let _ = w; b.method(d, b.targets[target.to_u64()].method).flags & world.STATIC != 0 }
+
+/// How far what a call gives goes as a value.
+priv fn Walk.invoked(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let c = w.open(mut b, d, id)
+    let r = w.reach(mut b, d, c, false)
+    w.args.truncate(c.from)
+    r
+}
+
+/// How far what a call leaves in its receiver goes.
+priv fn Walk.kept_by(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let c = w.open(mut b, d, id)
+    let r = w.reach_receiver(mut b, d, c)
+    w.args.truncate(c.from)
+    r
+}
+
+/// Is a span of these elements one of constant data?
+priv fn Walk.is_data(w: Walk, b: bound.Body, d: code.Program, n: bound.Node) -> bool {
+    let _ = w
+    if !collect.is_blob(b.under(d, n.c)) { return false }
+    for i in 0..b.old_count(n.a) { if b.old(b.old_item(n.a, i)).op != bound.LITERAL { return false } }
+    true
+}
+
+priv fn Walk.collection_value(mut w: Walk, mut b: bound.Body, d: code.Program, n: bound.Node) -> u32 {
+    let count = b.old_count(n.a)
+    if count == 0 { return ANYWHERE }
+    match n.mode {
+        collect.READONLY_SPAN => if w.is_data(b, d, n) { ANYWHERE } else { w.depth }
+        collect.SPAN => w.depth
+        collect.BUILDER => {
+            // What the builder makes of the span of the elements.
+            let m = b.builder_of(d, n.ty)
+            if m == NONE { return w.depth }
+            let list = b.f.types.list_of(b.type_args_of(n.ty))
+            let t = bound.Target { method: m, owner: b.def_type(d, m), args: list, ret: n.ty, ret_ref: 0 }
+            let p = w.param_of(mut b, d, t, 0)
+            if value_level(p, is_updated(b, d, m)) > RETURNED || w.is_data(b, d, n) { ANYWHERE } else { w.depth }
+        }
+        _ => {
+            let r = if n.b != NONE { w.value_of(mut b, d, n.b) } else { w.depth }
+            w.stands.push(Stand { number: 0, node: NONE, value: r })
+            for i in 0..count {
+                let e = b.old_item(n.a, i)
+                let x = b.old(e)
+                if x.op != bound.SPREAD { r = std.num.max(r, if x.op == bound.CALL { w.kept_by(mut b, d, e) } else { w.value_of(mut b, d, e) }); continue }
+                if x.b == NONE || x.c == NONE { continue }
+                w.stands.push(Stand { number: b.old(x.b).a, node: NONE, value: if w.is_like(b, d, x.ty) { w.value_of(mut b, d, x.a) } else { ANYWHERE } })
+                r = std.num.max(r, if b.old(x.c).op == bound.CALL { w.kept_by(mut b, d, x.c) } else { w.value_of(mut b, d, x.c) })
+                w.stands.truncate(w.stands.len() - 1)
+            }
+            w.stands.truncate(w.stands.len() - 1)
+            r
+        }
+    }
+}
+
+/// How far what an initializer puts into the object goes.
+fn Walk.initializer_value(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.old(id)
+    let r = ANYWHERE
+    if n.op != bound.INITIALIZER { return r }
+    for i in 0..b.old_count(n.a) { r = std.num.max(r, w.member_value(mut b, d, b.old_item(n.a, i))) }
+    r
+}
+
+/// The same for one member of it.
+priv fn Walk.member_value(mut w: Walk, mut b: bound.Body, d: code.Program, e: u32) -> u32 {
+    let x = b.old(e)
+    if x.op == bound.CALL { return w.kept_by(mut b, d, e) }
+    if x.op != bound.ASSIGN { return w.value_of(mut b, d, e) }
+    let right = if b.old(x.b).op == bound.INITIALIZER { if w.is_like(b, d, b.old(x.a).ty) { w.initializer_value(mut b, d, x.b) } else { ANYWHERE } } else if x.flags & bound.BY_REF != 0 { w.ref_of(mut b, d, x.b) } else { w.value_of(mut b, d, x.b) }
+    let to = b.old(x.a)
+    if to.op != bound.PROPERTY { return right }
+    let t = b.closest(d, to)
+    let p = d.w.any_property(b.f.types, t.method)
+    let by = if p.ref_kind == 0 { p.setter } else { p.getter }
+    if by == NONE || is_readonly(b, d, by) { return ANYWHERE }
+    let count = b.old_count(to.c)
+    let is_new = is_updated(b, d, by)
+    for i in 0..count {
+        let a = w.argument(mut b, d, to, bound.Target { method: by, ..t }, i)
+        let k = levels(a, is_new)
+        if k.value != NONE { right = std.num.max(right, w.arg_value(mut b, d, a)) }
+        if k.ref_ == ANYWHERE { right = std.num.max(right, w.arg_ref(mut b, d, a)) }
+    }
+    right
+}
+
+// ---- Asking ----
+
+/// Says that the reference to `id` does not go as far as `to` if so, at `syntax`. `inner`: something in it is wanted. False
+/// if that is an error.
+fn Walk.check_ref(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, id: u32, to: u32, inner: bool) -> bool {
+    if w.depth <= to { return true }
+    let n = b.old(id)
+    if n.ty == types.ERROR || n.ty == types.VOID { return true }
+    match n.op {
+        bound.ELEMENT | bound.DEREF | bound.THROW_VALUE => true
+        bound.LOCAL => {
+            if (if w.is_own(b, n.a) { w.refs[n.a.to_u64()] } else { HERE }) <= to { return true }
+            let v = b.vars[n.a.to_u64()]
+            let name = b.escaped_name(d, v.name)
+            if to > RETURNED { w.tell(mut b, d, if w.is_unsafe { err.WRN_ESCAPE_VARIABLE } else { err.ESCAPE_VARIABLE }, syntax, [name]); return w.is_unsafe }
+            let code = if v.ref_kind == 0 { if inner { if w.is_unsafe { err.WRN_REF_RETURN_LOCAL2 } else { err.REF_RETURN_LOCAL2 } } else if w.is_unsafe { err.WRN_REF_RETURN_LOCAL } else { err.REF_RETURN_LOCAL } }
+                else if inner { if w.is_unsafe { err.WRN_REF_RETURN_NONRETURNABLE_LOCAL2 } else { err.REF_RETURN_NONRETURNABLE_LOCAL2 } } else if w.is_unsafe { err.WRN_REF_RETURN_NONRETURNABLE_LOCAL } else { err.REF_RETURN_NONRETURNABLE_LOCAL }
+            w.tell(mut b, d, code, if inner { n.syntax } else { syntax }, [name])
+            w.is_unsafe
+        }
+        bound.THIS => {
+            if ref_level(w.own_this(b, d), true) <= to { return true }
+            w.tell(mut b, d, if w.is_unsafe { err.WRN_REF_RETURN_STRUCT_THIS } else { err.REF_RETURN_STRUCT_THIS }, syntax, [])
+            w.is_unsafe
+        }
+        bound.PARAM => {
+            let p = w.param_of_var(mut b, d, n.a)
+            let level = ref_level(p, true)
+            if level <= to { return true }
+            let u = w.is_unsafe
+            let code = if p.scope == REF_SCOPED { if inner { if u { err.WRN_REF_RETURN_SCOPED_PARAMETER2 } else { err.REF_RETURN_SCOPED_PARAMETER2 } } else if u { err.WRN_REF_RETURN_SCOPED_PARAMETER } else { err.REF_RETURN_SCOPED_PARAMETER } }
+                else if level == RETURNED { if inner { if u { err.WRN_REF_RETURN_ONLY_PARAMETER2 } else { err.REF_RETURN_ONLY_PARAMETER2 } } else if u { err.WRN_REF_RETURN_ONLY_PARAMETER } else { err.REF_RETURN_ONLY_PARAMETER } }
+                else if inner { if u { err.WRN_REF_RETURN_PARAMETER2 } else { err.REF_RETURN_PARAMETER2 } } else if u { err.WRN_REF_RETURN_PARAMETER } else { err.REF_RETURN_PARAMETER }
+            w.tell(mut b, d, code, if inner { n.syntax } else { syntax }, [b.short_name(d, b.vars[n.a.to_u64()].name)])
+            u
+        }
+        bound.CONDITIONAL => {
+            if n.flags & bound.BY_REF == 0 { return w.no_place(mut b, d, syntax, to) }
+            w.check_ref(mut b, d, watch.syntax_of(b, n.b), n.b, to, false) && w.check_ref(mut b, d, watch.syntax_of(b, n.c), n.c, to, false)
+        }
+        bound.FIELD => {
+            let f = b.field_row(d, n.b)
+            if f.flags & world.STATIC != 0 || n.a == NONE { return true }
+            if b.field_ref(d, n.b) != 0 { return w.check_value(mut b, d, syntax, n.a, to, true) }
+            if is_captured(d, n.b) {
+                if to >= HERE { return true }
+                let u = w.is_unsafe
+                w.tell(mut b, d, if inner { if u { err.WRN_REF_RETURN_PARAMETER2 } else { err.REF_RETURN_PARAMETER2 } } else if u { err.WRN_REF_RETURN_PARAMETER } else { err.REF_RETURN_PARAMETER }, if inner { n.syntax } else { syntax }, [b.short_name(d, w.captured_name(d, n.b))])
+                return u
+            }
+            if b.def(d, f.owner).kind != world.STRUCT { return true }
+            w.check_ref(mut b, d, syntax, n.a, to, true)
+        }
+        bound.EVENT => if n.a == NONE || b.is_reference(d, b.old(n.a).ty) { true } else { w.check_ref(mut b, d, syntax, n.a, to, true) }
+        bound.CALL | bound.CALL_POINTER | bound.PROPERTY => {
+            let c = w.open(mut b, d, id)
+            let r = if c.gives_ref { w.check_reach(mut b, d, n.syntax, c, to, inner, true) } else { w.no_place(mut b, d, syntax, to) }
+            w.args.truncate(c.from)
+            r
+        }
+        bound.IMPLICIT_INDEX => {
+            let a = b.implicit_accesses[n.c.to_u64()]
+            w.stands.push(Stand { number: a.me, node: n.a, value: ANYWHERE })
+            let r = w.check_ref(mut b, d, syntax, a.item, to, inner)
+            w.stands.truncate(w.stands.len() - 1)
+            r
+        }
+        bound.PLACEHOLDER => { let s = w.stand(n.a); if s.node != NONE { w.check_ref(mut b, d, syntax, s.node, to, inner) } else { w.no_place(mut b, d, syntax, to) } }
+        bound.ASSIGN => if n.flags & bound.BY_REF != 0 { w.check_ref(mut b, d, syntax, n.b, to, false) } else { w.no_place(mut b, d, syntax, to) }
+        bound.QUERY_VARIABLE | bound.REF_ACCESS => w.check_ref(mut b, d, syntax, n.a, to, inner)
+        bound.CONVERT => n.mode == bound.THROWING || w.no_place(mut b, d, syntax, to)
+        _ => w.no_place(mut b, d, syntax, to)
+    }
+}
+
+/// It is a value, which is only kept for as long as it is used.
+fn Walk.no_place(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, to: u32) -> bool {
+    w.tell(mut b, d, if to <= RETURNED { err.REF_RETURN_LVALUE_EXPECTED } else { err.ESCAPE_OTHER }, syntax, [])
+    false
+}
+
+/// The same as `check_ref` for the value of an expression.
+fn Walk.check_value(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, id: u32, to: u32, inner: bool) -> bool {
+    if w.depth <= to { return true }
+    let n = b.old(id)
+    if n.ty == types.ERROR || !w.is_like(b, d, n.ty) { return true }
+    match n.op {
+        bound.LITERAL | bound.DEFAULT | bound.DEFAULT_LITERAL | bound.DISCARD | bound.FROM_END | bound.THROW_VALUE => true
+        bound.RANGE => (n.a == NONE || w.check_value(mut b, d, watch.syntax_of(b, n.a), n.a, to, false)) && (n.b == NONE || w.check_value(mut b, d, watch.syntax_of(b, n.b), n.b, to, false))
+        bound.THIS | bound.PARAM => {
+            let p = if n.op == bound.THIS { w.own_this(b, d) } else { w.param_of_var(mut b, d, n.a) }
+            if value_level(p, true) <= to { return true }
+            w.lets_out(mut b, d, syntax, w.whole_param(b, d, p))
+        }
+        bound.LOCAL => if !w.is_own(b, n.a) || w.values[n.a.to_u64()] <= to { true } else { w.lets_out(mut b, d, syntax, b.escaped_name(d, b.vars[n.a.to_u64()].name)) }
+        bound.PLACEHOLDER => {
+            let s = w.stand(n.a)
+            if s.node != NONE { return w.check_value(mut b, d, syntax, s.node, to, inner) }
+            s.value <= to || w.lets_out(mut b, d, syntax, b.text_at(d, n.syntax))
+        }
+        bound.STACK_ALLOC => w.stack(mut b, d, syntax, n.ty, to)
+        bound.CONVERT => {
+            if n.mode == bound.STACK_TARGET { return w.stack(mut b, d, syntax, n.ty, to) }
+            if n.mode == bound.USER || n.mode == bound.USER_EXPLICIT { return w.check_invoked(mut b, d, watch.syntax_of(b, id), id, to, inner) }
+            w.check_value(mut b, d, syntax, n.a, to, false)
+        }
+        bound.CONDITIONAL => {
+            let r = w.check_value(mut b, d, watch.syntax_of(b, n.b), n.b, to, false)
+            if !r || n.flags & bound.BY_REF != 0 { return r }
+            w.check_value(mut b, d, watch.syntax_of(b, n.c), n.c, to, false)
+        }
+        bound.COALESCE => w.check_value(mut b, d, watch.syntax_of(b, n.a), n.a, to, inner) && w.check_value(mut b, d, watch.syntax_of(b, n.b), n.b, to, inner)
+        bound.COALESCE_ASSIGN => w.check_value(mut b, d, syntax, n.a, to, false) && w.check_value(mut b, d, syntax, n.b, to, false)
+        bound.FIELD => if n.a == NONE || !w.is_like(b, d, b.old(n.a).ty) { true } else { w.check_value(mut b, d, syntax, n.a, to, true) }
+        bound.CALL | bound.CALL_POINTER | bound.PROPERTY | bound.USER_LOGICAL => w.check_invoked(mut b, d, n.syntax, id, to, inner)
+        bound.NEW => w.check_invoked(mut b, d, n.syntax, id, to, inner) && (n.a == NONE || w.check_initializer(mut b, d, n.a, to))
+        bound.WITH => w.check_value(mut b, d, syntax, n.a, to, false) && w.check_initializer(mut b, d, n.b, to)
+        bound.MADE_COLLECTION => {
+            if w.collection_value(mut b, d, n) <= to { return true }
+            w.tell(mut b, d, err.COLLECTION_EXPRESSION_ESCAPE, syntax, [b.type_name(d, n.ty)])
+            false
+        }
+        bound.HANDLER => {
+            if !w.check_value(mut b, d, n.syntax, n.a, to, false) { return false }
+            // Of `$".." + $".."` the last string comes first.
+            let end = b.old_count(n.b)
+            let first = n.mode.to_u32() * 2
+            while end > first {
+                let from = end - 1
+                let whole = w.string_around(b, d, b.old_item(n.b, from))
+                while from > first && w.string_around(b, d, b.old_item(n.b, from - 1)) == whole { from -= 1 }
+                for i in from..end { let e = b.old_item(n.b, i); if b.old(e).op == bound.CALL && !w.check_kept(mut b, d, b.old(e).syntax, e, to) { return false } }
+                end = from
+            }
+            true
+        }
+        bound.UNARY | bound.LIFTED_UNARY => if n.c == bound.ON_USER { w.check_invoked(mut b, d, n.syntax, id, to, inner) } else { w.check_value(mut b, d, syntax, n.a, to, false) }
+        bound.BINARY | bound.LIFTED_BINARY => {
+            if n.c == bound.ON_UTF8 { return true }
+            if n.c == bound.ON_USER { return w.check_invoked(mut b, d, n.syntax, id, to, inner) }
+            w.check_value(mut b, d, watch.syntax_of(b, n.a), n.a, to, false) && w.check_value(mut b, d, watch.syntax_of(b, n.b), n.b, to, false)
+        }
+        bound.ASSIGN => w.check_value(mut b, d, syntax, n.b, to, false)
+        bound.COMPOUND => {
+            let k = b.compounds[n.c.to_u64()]
+            let own = k.kind == bound.ON_USER && k.target != NONE
+            if own && w.is_static_target(b, d, k.target) { return w.check_invoked(mut b, d, n.syntax, id, to, inner) }
+            w.check_value(mut b, d, watch.syntax_of(b, n.a), n.a, to, false) && (own || w.check_value(mut b, d, watch.syntax_of(b, n.b), n.b, to, false))
+        }
+        bound.INCREMENT => {
+            let k = b.compounds[n.c.to_u64()]
+            if k.target != NONE && (n.mode == bound.PRE_INC || n.mode == bound.PRE_DEC) && w.is_static_target(b, d, k.target) { return w.check_invoked(mut b, d, n.syntax, id, to, inner) }
+            w.check_value(mut b, d, syntax, n.a, to, false)
+        }
+        bound.SWITCH_VALUE => {
+            for i in 0..b.old_count(n.b) / 4 { let e = b.old_item(n.b, i * 4 + 2); if !w.check_value(mut b, d, watch.syntax_of(b, e), e, to, false) { return false } }
+            true
+        }
+        bound.IMPLICIT_INDEX => {
+            let a = b.implicit_accesses[n.c.to_u64()]
+            w.stands.push(Stand { number: a.me, node: n.a, value: ANYWHERE })
+            let r = w.check_value(mut b, d, syntax, a.item, to, inner)
+            w.stands.truncate(w.stands.len() - 1)
+            r
+        }
+        bound.QUERY_VARIABLE | bound.REF_ACCESS => w.check_value(mut b, d, syntax, n.a, to, inner)
+        bound.DEREF => true
+        _ => false
+    }
+}
+
+/// The interpolated string that a part is in.
+priv fn Walk.string_around(w: Walk, b: bound.Body, d: code.Program, e: u32) -> u32 {
+    let u = d.units[w.file.to_u64()]
+    let r = NONE
+    for k in u.path(b.old(e).syntax) { if u.kind(k) == node.INTERPOLATED_STRING_EXPRESSION && (r == NONE || u.node(k).first > u.node(r).first) { r = k } }
+    r
+}
+
+priv fn Walk.lets_out(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, name: str) -> bool {
+    w.tell(mut b, d, if w.is_unsafe { err.WRN_ESCAPE_VARIABLE } else { err.ESCAPE_VARIABLE }, syntax, [name.clone()])
+    w.is_unsafe
+}
+
+priv fn Walk.stack(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, ty: u32, to: u32) -> bool {
+    if HERE <= to { return true }
+    w.tell(mut b, d, if w.is_unsafe { err.WRN_ESCAPE_STACK_ALLOC } else { err.ESCAPE_STACK_ALLOC }, syntax, [b.type_name(d, ty)])
+    w.is_unsafe
+}
+
+priv fn Walk.check_invoked(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, id: u32, to: u32, inner: bool) -> bool {
+    let c = w.open(mut b, d, id)
+    let r = w.check_reach(mut b, d, syntax, c, to, inner, false)
+    w.args.truncate(c.from)
+    r
+}
+
+priv fn Walk.check_kept(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, id: u32, to: u32) -> bool {
+    let c = w.open(mut b, d, id)
+    let r = w.check_receiver(mut b, d, syntax, c, to)
+    w.args.truncate(c.from)
+    r
+}
+
+priv fn Walk.check_initializer(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, to: u32) -> bool {
+    let n = b.old(id)
+    if n.op != bound.INITIALIZER { return true }
+    for i in 0..b.old_count(n.a) {
+        let e = b.old_item(n.a, i)
+        let x = b.old(e)
+        if x.op == bound.CALL { if !w.check_kept(mut b, d, x.syntax, e, to) { return false }; continue }
+        if w.member_value(mut b, d, e) <= to { continue }
+        w.tell(mut b, d, if w.is_unsafe { err.WRN_ESCAPE_VARIABLE } else { err.ESCAPE_VARIABLE }, n.syntax, [b.text_at(d, x.syntax)])
+        return false
+    }
+    true
+}
+
+// ---- Telling ----
+
+fn Walk.tell(mut w: Walk, mut b: bound.Body, d: code.Program, code: u16, syntax: u32, parts: [str]) {
+    let _ = w
+    b.note(d, code, syntax, parts)
+}
+
+fn Walk.note_token(mut w: Walk, mut b: bound.Body, d: code.Program, code: u16, token: u32, parts: [str]) {
+    let t = d.units[w.file.to_u64()].tokens
+    b.f.log.add(code, w.file, t.starts[token.to_u64()], t.ends[token.to_u64()], parts)
+    if diag.level(code) == 0 { b.failed = true }
+}

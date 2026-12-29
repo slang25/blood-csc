@@ -539,6 +539,7 @@ priv fn bound.Body.result(mut b: bound.Body, d: code.Program, e: u32, id: u32) -
     let u = d.units[b.at.file.to_u64()]
     if b.me.ret == lambda.GUESS {
         let x = b.expr(d, if u.kind(e) == node.REF_EXPRESSION { u.kid(e, 0) } else { e })
+        if u.kind(e) == node.REF_EXPRESSION && !b.stop && !b.settable(d, x, settable.GIVE, call.bare(u, u.kid(e, 0))) { return b.bad(id) }
         b.s.returns.push(x)
         return b.add(bound.RETURN, 0, NONE, 0, 0, id)
     }
@@ -552,7 +553,7 @@ priv fn bound.Body.result(mut b: bound.Body, d: code.Program, e: u32, id: u32) -
     }
     if by_ref {
         let x = b.expr(d, u.kid(e, 0))
-        if b.stop || !b.settable(d, x, if b.me.ret_ref == world.REF { settable.GIVE } else { settable.PASS_ANY }, u.kid(e, 0)) { return b.bad(id) }
+        if b.stop || !b.settable(d, x, if b.me.ret_ref == world.REF { settable.GIVE } else { settable.PASS_ANY }, call.bare(u, u.kid(e, 0))) { return b.bad(id) }
         if b.f.types.plain(b.ty(x)) != b.f.types.plain(b.me.ret) { return b.err(d, err.REF_RETURN_MUST_HAVE_IDENTITY_CONVERSION, u.kid(e, 0), [b.type_name(d, b.me.ret)]) }
         b.cue(past.WHOLE, e, x, 0)
         return b.add_as(bound.RETURN, b.me.ret_ref, 0, 0, b.lower(d, x, true), 0, 0, id)
@@ -648,7 +649,14 @@ priv fn bound.Body.declarations(mut b: bound.Body, d: code.Program, id: u32) -> 
             }
             if !b.stop && b.ty(x) == types.VOID || b.ty(x) == types.NULL { let _ = b.err(d, err.IMPLICITLY_TYPED_VARIABLE_ASSIGNED_BAD_VALUE, k, [b.shown(d, x)]); continue }
             if !b.stop { b.vars[v.to_u64()].ty = b.ty(x) }
-        } else { x = b.expr_as(d, e, ty) }
+        } else {
+            x = b.expr(d, e)
+            if how != 0 && !b.stop {
+                let at = call.bare(u, e)
+                if !b.settable(d, x, if how == world.REF { settable.PASS } else { settable.PASS_ANY }, at) || !b.is_exactly(d, x, ty, at) { continue }
+            }
+            if how == 0 { x = b.to(d, x, ty, e) }
+        }
         if b.stop { continue }
         if is_const {
             if b.op(x) != bound.LITERAL { let _ = b.err(d, err.NOT_CONSTANT_EXPRESSION, e, [b.short_name(d, u.name(k))]); continue }
@@ -659,7 +667,7 @@ priv fn bound.Body.declarations(mut b: bound.Body, d: code.Program, id: u32) -> 
             continue
         }
         b.vars[v.to_u64()].ref_kind = how
-        if how != 0 && !b.settable(d, x, if how == world.REF { settable.PASS } else { settable.PASS_ANY }, e) { continue }
+        if how != 0 && ty == types.ERROR && !b.settable(d, x, if how == world.REF { settable.PASS } else { settable.PASS_ANY }, call.bare(u, e)) { continue }
         b.cue(past.WHOLE, k, x, v)
         let y = b.lower(d, x, true)
         if b.stop { continue }
@@ -922,6 +930,7 @@ priv fn bound.Body.foreach(mut b: bound.Body, d: code.Program, id: u32, mut out:
     let at = kids[0]
     let how = world.BY_VALUE
     let apart = u.kind(id) == node.FOR_EACH_VARIABLE_STATEMENT
+    while u.kind(at) == node.SCOPED_TYPE { at = u.kid(at, 0) }
     if u.kind(at) == node.REF_TYPE {
         how = if u.token(u.node(at).first + 1) == kind.READONLY_KW { world.REF_READONLY } else { world.REF }
         at = u.kid(at, 0)

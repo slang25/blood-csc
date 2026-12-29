@@ -43,6 +43,16 @@ fn bound.Body.is_late(mut b: bound.Body, base: u64, id: u32) {
     for i in base..b.s.args.len() { if b.s.args[i].ref_kind == 0 && b.ty(b.s.args[i].node) == types.DYNAMIC && !b.stop { let _ = b.give_up("dynamic", id) } }
 }
 
+/// What is in parentheses.
+pub fn bare(u: code.Unit, id: u32) -> u32 {
+    let e = id
+    while u.kind(e) == node.PARENTHESIZED_EXPRESSION { e = u.kid(e, 0) }
+    e
+}
+
+/// `x` of `ref x`.
+pub fn inside_ref(u: code.Unit, id: u32) -> u32 { if u.kind(id) == node.REF_EXPRESSION { u.kid(id, 0) } else { id } }
+
 pub fn bound.Body.argument(mut b: bound.Body, d: code.Program, id: u32) -> Arg {
     let u = d.units[b.at.file.to_u64()]
     let kids = u.kids(id)
@@ -51,7 +61,7 @@ pub fn bound.Body.argument(mut b: bound.Body, d: code.Program, id: u32) -> Arg {
     let how: u8 = match u.token(u.node(id).main) { kind.REF_KW => world.REF, kind.OUT_KW => world.OUT, kind.IN_KW => world.IN, _ => 0 }
     if u.kind(e) == node.DECLARATION_EXPRESSION { return Arg { node: b.declared_out(d, e), ref_kind: how, name, syntax: e } }
     let x = b.value(d, e)
-    if !b.stop && (how == world.REF || how == world.OUT) { let _ = b.settable(d, x, settable.PASS, e) }
+    if !b.stop && how != 0 { let _ = b.settable(d, x, if how == world.IN { settable.PASS_ANY } else { settable.PASS }, bare(u, e)) }
     Arg { node: x, ref_kind: how, name, syntax: e }
 }
 
@@ -949,7 +959,7 @@ pub fn bound.Body.call_with(mut b: bound.Body, d: code.Program, f: u32, base: u6
             if q.ref_kind != 0 { b.s.args[base].ref_kind = if q.ref_kind == world.REF { world.REF } else { 0 } }
             let r = b.finish_call(d, p, bound.CALL, NONE, base, id)
             b.nodes[r.to_u64()].flags |= bound.EXTENSION
-            return if b.omitted(d, p.method) { b.add(bound.NOTHING, types.VOID, 0, 0, if b.past.wary { r } else { 0 }, id) } else { r }
+            return if b.omitted(d, p.method) { b.add(bound.NOTHING, types.VOID, 0, 0, if b.past.wary || b.past.heeds { r } else { 0 }, id) } else { r }
         }
     }
     if p.method == NONE && !b.stop && g.statically {
@@ -966,7 +976,7 @@ pub fn bound.Body.call_with(mut b: bound.Body, d: code.Program, f: u32, base: u6
     }
     // It is still looked through for what may be null.
     let left_out = b.omitted(d, p.method)
-    if left_out && !(b.past.wary && b.plain_args(base)) { return b.add(bound.NOTHING, types.VOID, 0, 0, 0, id) }
+    if left_out && !((b.past.wary || b.past.heeds) && b.plain_args(base)) { return b.add(bound.NOTHING, types.VOID, 0, 0, 0, id) }
     let m = b.method(d, p.method)
     if m.flags & world.STATIC != 0 { receiver = b.on_param(d, m, g.ty, id) }
     else if receiver == NONE {
@@ -1186,9 +1196,15 @@ priv fn bound.Body.initializer(mut b: bound.Body, d: code.Program, ty: u32, id: 
             let inner = b.initializer(d, b.ty(target), right, settable.SET)
             parts.push(b.add(bound.ASSIGN, b.ty(target), target, inner, 0, k))
         } else {
-            if !b.settable(d, target, how, left) { return b.bad(id) }
-            let x = b.expr_as(d, right, b.ty(target))
-            parts.push(b.add(bound.ASSIGN, b.ty(target), target, x, 0, k))
+            let by_ref = u.kind(right) == node.REF_EXPRESSION
+            if !b.settable(d, target, if by_ref { settable.REFER } else { how }, left) { return b.bad(id) }
+            let x = b.expr(d, right)
+            if by_ref {
+                let at = bare(u, u.kid(right, 0))
+                if b.stop || !b.settable(d, x, b.taken_as(d, target), at) || !b.is_exactly(d, x, b.ty(target), at) { return b.bad(id) }
+            }
+            if !by_ref { x = b.to(d, x, b.ty(target), right) }
+            parts.push(b.add_as(bound.ASSIGN, 0, if by_ref { bound.BY_REF } else { 0 }, b.ty(target), target, x, 0, k))
         }
     }
     b.add_as(bound.INITIALIZER, if u.kind(id) == node.COLLECTION_INITIALIZER_EXPRESSION { 1 } else { 0 }, 0, ty, b.list(parts), 0, 0, id)
@@ -1562,6 +1578,8 @@ pub fn bound.Body.group_to(mut b: bound.Body, d: code.Program, e: u32, to: u32, 
         if m.flags & (world.ABSTRACT | world.VIRTUAL) != 0 { return b.give_up("address of an abstract method", id) }
         return b.add(bound.FUNCTION, to, NONE, target, 0, id)
     }
+    // Only then can what it says of them be less than the delegate wants.
+    if b.past.heeds { for i in 0..m.count { let q = b.param(d, m, i); if q.ref_kind != 0 || b.is_ref_like(d, q.ty) { b.past.refers = true } } }
     let receiver = b.node(e).a
     if m.flags & world.STATIC != 0 && b.f.types.def(to) != types.NO_DEF && m.count == b.method(d, d.invoke_of(b.f.types.def(to))).count + 1 {
         return b.add_as(bound.NEW_DELEGATE, 0, bound.EXTENSION, to, receiver, target, 0, id)

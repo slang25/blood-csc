@@ -1142,13 +1142,14 @@ priv fn code.Program.fields(mut d: code.Program, mut f: find.Finder, c: code.Con
     let declaration = all[all.len() - 1]
     let kids = u.kids(declaration).to_vec()
     let ty = d.ty(mut f, c, kids[0])
-    let by_ref = ref_kind_of(d.units[c.file.to_u64()], kids[0]) != 0
-    if by_ref { ty = f.types.wrap(types.BYREF, ty) }
+    let by_ref = ref_kind_of(d.units[c.file.to_u64()], kids[0])
+    if by_ref != 0 { ty = f.types.wrap(types.BYREF, ty) }
     let flags = access_flags(mods, x, false)
     if mods & (code.STATIC | code.CONST) != 0 { flags |= world.STATIC }
     if mods & code.CONST != 0 { flags |= if ty == types.DECIMAL { world.INIT_ONLY } else { world.LITERAL | 0x8000 } }
     if mods & code.READONLY != 0 { flags |= world.INIT_ONLY }
     let marks: u32 = 0
+    if by_ref == world.REF_READONLY { marks |= world.READONLY }
     if mods & code.VOLATILE != 0 { marks |= world.VOLATILE }
     if mods & code.REQUIRED != 0 { marks |= world.REQUIRED }
     if mods & code.CONST != 0 && ty == types.DECIMAL { marks |= world.CONST_DECIMAL }
@@ -1449,4 +1450,17 @@ priv fn code.Program.inherit_bounds(mut d: code.Program, mut f: find.Finder, ind
         d.w.type_params[(m.type_params + i).to_u64()] = g
         d.repeats.push((m.type_params + i, o.type_params + i))
     }
+}
+
+/// Is a parameter `scoped`?
+fn says_scoped(u: code.Unit, id: u32) -> bool {
+    let at = u.after_attributes(id)
+    let end = u.node(id).main
+    while at < end {
+        let k = u.token(at)
+        if k == kind.C_SCOPED { return true }
+        if k != kind.THIS_KW && k != kind.REF_KW && k != kind.IN_KW && k != kind.OUT_KW && k != kind.READONLY_KW && k != kind.PARAMS_KW { return false }
+        at += 1
+    }
+    false
 }

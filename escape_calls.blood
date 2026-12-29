@@ -1,0 +1,599 @@
+/// Calls: what a method may keep of what it is given, by `scoped`, `ref` and `[UnscopedRef]` alone, for its body is not
+/// looked at. So its result goes no further than each argument that it may be made of.
+namespace escape
+
+/// A parameter. `scope` is what is held back, by `scoped` or because of what the parameter is; `is_free` is `[UnscopedRef]`.
+@derive(Copy)
+struct Param { is_known: bool, ty: u32, is_like: bool, ref_kind: u8, scope: u8, is_free: bool, is_this: bool, is_params: bool, name: u32, at: u32 }
+
+const NO_PARAM: Param = Param { is_known: false, ty: 0, is_like: false, ref_kind: 0, scope: 0, is_free: false, is_this: false, is_params: false, name: 0, at: 0 }
+
+/// An argument: the expression `node`, or if that is NONE something whose value goes as far as `held`. `is_copied`: the
+/// receiver is copied to call something on it. `is_new`: it declares the variable `v`.
+@derive(Copy)
+struct Arg { node: u32, syntax: u32, held: u32, p: Param, ref_kind: u8, is_receiver: bool, is_copied: bool, is_new: bool, is_discard: bool, v: u32 }
+
+const NO_ARG: Arg = Arg { node: NONE, syntax: NONE, held: ANYWHERE, p: NO_PARAM, ref_kind: 0, is_receiver: false, is_copied: false, is_new: false, is_discard: false, v: NONE }
+
+const METHOD: u8 = 0
+const PROPERTY: u8 = 1
+const POINTER: u8 = 2
+
+/// A call; its arguments are in `Walk.args` from `from` on. `is_new`: the rules that came with `ref` fields are those of
+/// the method. `of` is the method or property to name.
+@derive(Copy)
+struct Call { from: u64, is_new: bool, is_like: bool, gives_ref: bool, shown: u8, of: u32, owner: u32, args: u32, syntax: u32 = NONE }
+
+/// How far the value and the reference of an argument may go, NONE if nothing keeps them.
+@derive(Copy)
+struct Levels { value: u32, ref_: u32 }
+
+/// How far a value may go that a parameter has.
+fn value_level(p: Param, is_new: bool) -> u32 { if p.scope == VALUE_SCOPED { HERE } else if p.ref_kind == world.OUT && is_new { RETURNED } else { ANYWHERE } }
+
+/// How far a reference to a parameter may go.
+fn ref_level(p: Param, is_new: bool) -> u32 {
+    if p.ref_kind == 0 || p.scope == REF_SCOPED { return HERE }
+    if p.is_free && is_new && !p.is_this { if p.ref_kind == world.OUT { RETURNED } else { ANYWHERE } } else { RETURNED }
+}
+
+fn levels(a: Arg, is_new: bool) -> Levels {
+    let r = Levels { value: NONE, ref_: NONE }
+    let p = a.p
+    if !p.is_known { return r }
+    if !is_new { return Levels { value: if p.is_like { ANYWHERE } else { NONE }, ref_: if p.ref_kind != 0 && !p.is_this { ANYWHERE } else { NONE } } }
+    if p.is_like && p.ref_kind != world.OUT { let x = value_level(p, true); if x <= RETURNED { r.value = x } }
+    if p.ref_kind != 0 { let x = ref_level(p, true); if x <= RETURNED { r.ref_ = x } }
+    r
+}
+
+// ---- Parameters ----
+
+/// Does a method follow the rules that came with `ref` fields? All of the source does.
+fn is_updated(b: bound.Body, d: code.Program, method: u32) -> bool {
+    if method >= world.MADE { return true }
+    let owner = d.w.method(method).owner
+    if owner >= d.first { return true }
+    let image = d.w.def(owner).image.to_u64()
+    let _ = b
+    image >= d.w.assemblies.len() || d.w.assemblies[image].new_rules
+}
+
+/// Does a method leave `this` as it is?
+fn is_readonly(b: bound.Body, d: code.Program, method: u32) -> bool {
+    let m = b.method(d, method)
+    let x = b.def(d, m.owner)
+    (m.marks | x.marks) & world.READONLY != 0 && m.flags & world.STATIC == 0 && x.kind == world.STRUCT && m.name != import.name_of(import.CTOR) && m.marks & world.INIT == 0
+}
+
+/// Is `[UnscopedRef]` among the attributes of a declaration?
+priv fn says_unscoped(u: code.Unit, id: u32) -> bool {
+    for l in u.kids(id) {
+        if u.kind(l) != node.ATTRIBUTE_LIST { continue }
+        for a in u.kids(l) { if u.kind(a) == node.ATTRIBUTE && std.slice.eq(declare.attribute_name(u, a), "UnscopedRef") { return true } }
+    }
+    false
+}
+
+priv fn says_unscoped_member(u: code.Unit, id: u32, is_accessor: bool) -> bool {
+    if says_unscoped(u, id) { return true }
+    if is_accessor { for k in u.path(id) { if (u.kind(k) == node.PROPERTY_DECLARATION || u.kind(k) == node.INDEXER_DECLARATION) && says_unscoped(u, k) { return true } } }
+    false
+}
+
+/// Is a method, or the property it is of, `[UnscopedRef]`?
+priv fn Walk.is_unscoped(mut w: Walk, b: bound.Body, d: code.Program, method: u32) -> bool {
+    if method >= world.MADE { return false }
+    let m = d.w.method(method)
+    let is_accessor = m.marks & world.ACCESSOR != 0
+    if method < d.source.method {
+        if m.marks & world.UNSCOPED != 0 { return true }
+        let p = if is_accessor { d.w.property_of(method) } else { NONE }
+        return p != NONE && d.w.properties[p.to_u64()].marks & world.UNSCOPED != 0
+    }
+    if m.node == NONE || m.file.to_u64() >= d.units.len() { return false }
+    let _ = b
+    let key = method.to_u64() << 16
+    let known = w.freed.get(key)
+    if known != NONE { return known == 2 }
+    let yes = says_unscoped_member(d.units[m.file.to_u64()], m.node, is_accessor)
+    let h = d.half_of(method)
+    if !yes && h.node != NONE { yes = says_unscoped_member(d.units[h.file.to_u64()], h.node, is_accessor) }
+    w.freed.set(key, if yes { 2 } else { 1 })
+    yes
+}
+
+/// Is parameter `i` of a method `[UnscopedRef]`?
+priv fn Walk.is_free(mut w: Walk, b: bound.Body, d: code.Program, method: u32, m: world.Method, i: u32, q: world.Param) -> bool {
+    if method >= world.MADE { return false }
+    if method < d.source.method { return q.marks & world.FREE != 0 }
+    let _ = b
+    let key = method.to_u64() << 16 | (i + 1).to_u64()
+    let known = w.freed.get(key)
+    if known != NONE { return known == 2 }
+    let at = watch.parameter_node(d, m, i, q.name)
+    let yes = at != NONE && says_unscoped(d.units[m.file.to_u64()], at)
+    w.freed.set(key, if yes { 2 } else { 1 })
+    yes
+}
+
+/// The PARAMETER node `i` of a lambda or local function, or NONE.
+priv fn parameter_at(u: code.Unit, syntax: u32, i: u32) -> u32 {
+    if u.kind(syntax) == node.SIMPLE_LAMBDA_EXPRESSION { return NONE }
+    let list = u.find(syntax, node.PARAMETER_LIST)
+    if list == NONE || i.to_u64() >= u.kids(list).len() { NONE } else { u.kid(list, i.to_u64()) }
+}
+
+/// What is held back of a parameter that says so much.
+priv fn scope_of(is_scoped: bool, is_free: bool, ref_kind: u8, is_like: bool, is_params: bool, is_new: bool) -> u8 {
+    if is_free && is_new { NOT_SCOPED }
+    else if is_scoped { if ref_kind != 0 { REF_SCOPED } else { VALUE_SCOPED } }
+    else if ref_kind == world.OUT && is_new { REF_SCOPED }
+    else if is_params && is_like { VALUE_SCOPED }
+    else { NOT_SCOPED }
+}
+
+/// Parameter `i` of a method as it is called.
+fn Walk.param_of(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Target, i: u32) -> Param {
+    let m = b.method(d, t.method)
+    if i >= m.count { return NO_PARAM }
+    let q = b.param(d, m, i)
+    let ty = q.ty
+    let k = b.f.types.kind(ty)
+    if k == types.VAR || k == types.MVAR { let s = call.subst_for(b.f.types, t.owner, t.args); ty = b.f.types.subst(ty, s) }
+    let is_like = w.is_like(b, d, ty)
+    let is_free = (q.ref_kind != 0 || is_like) && w.is_free(b, d, t.method, m, i, q)
+    let is_scoped = q.marks & world.SCOPED != 0
+    if t.method >= world.MADE && (q.ref_kind != 0 || is_like) {
+        for f in b.functions {
+            if f.is_lambda || f.method != t.method || f.syntax == NONE { continue }
+            let u = d.units[f.file.to_u64()]
+            let at = parameter_at(u, f.syntax, i)
+            if at != NONE { is_free = says_unscoped(u, at) }
+        }
+    }
+    let is_params = q.marks & world.PARAMS != 0
+    Param { is_known: true, ty, is_like, ref_kind: q.ref_kind, scope: scope_of(is_scoped, is_free, q.ref_kind, is_like, is_params, is_updated(b, d, t.method)), is_free, is_this: false, is_params, name: q.name, at: i }
+}
+
+/// `this` as a parameter of a method.
+fn Walk.this_of(mut w: Walk, b: bound.Body, d: code.Program, t: bound.Target) -> Param {
+    let m = b.method(d, t.method)
+    let x = b.def(d, m.owner)
+    let p = Param { is_known: true, ty: t.owner, is_like: x.marks & world.BYREF_LIKE != 0, is_this: true, ..NO_PARAM }
+    if x.kind != world.STRUCT { return p }
+    p.ref_kind = if m.name == import.name_of(import.CTOR) { world.OUT } else if is_readonly(b, d, t.method) { world.IN } else { world.REF }
+    p.scope = if w.is_unscoped(b, d, t.method) && is_updated(b, d, t.method) { NOT_SCOPED } else { REF_SCOPED }
+    p
+}
+
+/// `this` of the method that is gone over.
+fn Walk.own_this(mut w: Walk, b: bound.Body, d: code.Program) -> Param { w.this_of(b, d, bound.Target { method: b.home, owner: b.me.ty, args: 0, ret: 0, ret_ref: 0 }) }
+
+/// Does the receiver of a method not get out of it?
+fn Walk.holds_receiver(mut w: Walk, mut b: bound.Body, d: code.Program, target: u32) -> bool {
+    let t = b.targets[target.to_u64()]
+    let p = if b.method(d, t.method).flags & world.STATIC != 0 { w.param_of(mut b, d, t, 0) } else { w.this_of(b, d, t) }
+    p.scope != NOT_SCOPED
+}
+
+/// A parameter of the body that is gone over, or of a function in it.
+fn Walk.param_of_var(mut w: Walk, mut b: bound.Body, d: code.Program, v: u32) -> Param {
+    let x = b.vars[v.to_u64()]
+    let f = b.functions[x.function.to_u64()]
+    if v < f.first { return NO_PARAM }
+    let i = v - f.first
+    let is_like = w.is_like(b, d, x.ty)
+    let r = Param { is_known: true, ty: x.ty, is_like, ref_kind: x.ref_kind, name: x.name, at: i, ..NO_PARAM }
+    if !f.is_lambda {
+        let method = if x.function == 0 { b.home } else { f.method }
+        if i >= b.method(d, method).count { return r }
+        return Param { ty: x.ty, is_like, name: x.name, ..w.param_of(mut b, d, bound.Target { method, owner: b.me.ty, args: 0, ret: 0, ret_ref: 0 }, i) }
+    }
+    let u = d.units[f.file.to_u64()]
+    let at = parameter_at(u, f.syntax, i)
+    // What the delegate says of it is another matter; see `fits`.
+    if at != NONE {
+        r.is_free = says_unscoped(u, at)
+        r.is_params = u.token(u.after_attributes(at)) == kind.PARAMS_KW
+        r.scope = scope_of(declare.says_scoped(u, at), r.is_free, x.ref_kind, is_like, r.is_params, true)
+        return r
+    }
+    if x.ref_kind == world.OUT { r.scope = REF_SCOPED }
+    r
+}
+
+// ---- What is called ----
+
+/// Argument `i` of the call `n` of `t`.
+fn Walk.argument(mut w: Walk, mut b: bound.Body, d: code.Program, n: bound.Node, t: bound.Target, i: u32) -> Arg {
+    let e = b.old_item(n.c, i)
+    let a = w.given(b, d, e)
+    a.p = w.param_of(mut b, d, t, b.param_of(n, i))
+    a.ref_kind = b.old_ref(n.c, i)
+    if a.ref_kind == 0 { a.ref_kind = a.p.ref_kind }
+    a
+}
+
+/// An expression as an argument.
+priv fn Walk.given(w: Walk, b: bound.Body, d: code.Program, e: u32) -> Arg {
+    let a = NO_ARG
+    a.node = e
+    a.syntax = watch.syntax_of(b, e)
+    if b.old(e).op == bound.PLACEHOLDER { let s = w.stand(b.old(e).a); if s.syntax != NONE { a.syntax = s.syntax } }
+    a.is_discard = b.old(e).op == bound.DISCARD
+    a.is_new = is_new_variable(b, d, w.file, e)
+    if a.is_new { a.v = b.old(e).a }
+    a
+}
+
+/// The operands of an operator of a type's own.
+priv fn Walk.operands(mut w: Walk, mut b: bound.Body, d: code.Program, target: u32, is_like: bool, all: [u32]) -> Call {
+    let t = b.targets[target.to_u64()]
+    let c = Call { from: w.args.len(), is_new: is_updated(b, d, t.method), is_like, gives_ref: false, shown: METHOD, of: t.method, owner: t.owner, args: t.args }
+    let is_static = b.method(d, t.method).flags & world.STATIC != 0
+    for i in 0..all.len() {
+        let e = all[i]
+        // `(S)x` has the operand as the parameter takes it, at the place of the whole.
+        while b.old(e).op == bound.CONVERT && b.old(e).ty == b.old(b.old(e).a).ty { e = b.old(e).a }
+        let a = w.given(b, d, e)
+        a.is_receiver = !is_static && i == 0
+        a.p = if a.is_receiver { w.this_of(b, d, t) } else { w.param_of(mut b, d, t, if is_static { i.to_u32() } else { i.to_u32() - 1 }) }
+        a.ref_kind = a.p.ref_kind
+        let u = d.units[w.file.to_u64()]
+        if a.syntax.to_u64() < u.tree.nodes.len() && u.kind(a.syntax) == node.CAST_EXPRESSION && b.old(e).op == bound.LITERAL { a.syntax = call.bare(u, u.kid(a.syntax, 1)) }
+        w.args.push(a)
+    }
+    c
+}
+
+/// What `id` calls, with its arguments put after the others.
+fn Walk.open(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> Call {
+    let n = b.old(id)
+    let is_like = w.is_like(b, d, n.ty)
+    match n.op {
+        bound.CONVERT => return w.operands(mut b, d, n.b, is_like, [n.a])
+        bound.UNARY | bound.LIFTED_UNARY => return w.operands(mut b, d, n.value, is_like, [n.a])
+        bound.BINARY | bound.LIFTED_BINARY => return w.operands(mut b, d, n.value, is_like, [n.a, n.b])
+        bound.INCREMENT => return w.operands(mut b, d, b.compounds[n.c.to_u64()].target, is_like, [n.a])
+        bound.COMPOUND | bound.USER_LOGICAL => return w.operands(mut b, d, b.compounds[n.c.to_u64()].target, is_like, [n.a, n.b])
+        bound.CALL_POINTER => {
+            let ty = b.old(n.a).ty
+            let c = Call { from: w.args.len(), is_new: true, is_like, gives_ref: b.f.types.kind(b.f.types.arg(ty, 0)) == types.BYREF, shown: POINTER, of: NONE, owner: ty, args: 0 }
+            for i in 0..b.old_count(n.c) {
+                let a = w.given(b, d, b.old_item(n.c, i))
+                let t = b.f.types.arg(ty, i + 1)
+                let by_ref = b.f.types.kind(t) == types.BYREF
+                if by_ref { t = b.f.types.get(t).of }
+                let how = b.old_ref(n.c, i)
+                if by_ref && how == 0 { how = world.IN }
+                a.p = Param { is_known: true, ty: t, is_like: w.is_like(b, d, t), ref_kind: how, scope: if how == world.OUT { REF_SCOPED } else { NOT_SCOPED }, at: i, ..NO_PARAM }
+                a.ref_kind = how
+                w.args.push(a)
+            }
+            return c
+        }
+        _ => {}
+    }
+    let c = Call { from: w.args.len(), is_new: true, is_like, gives_ref: false, shown: METHOD, of: NONE, owner: 0, args: 0 }
+    if n.b == NONE || b.targets[n.b.to_u64()].method == NONE { return c }
+    let t = b.closest(d, n)
+    c.of = t.method
+    c.owner = t.owner
+    c.args = t.args
+    c.syntax = n.syntax
+    c.gives_ref = t.ret_ref != 0
+    let via = t
+    if n.op == bound.PROPERTY {
+        let p = d.w.any_property(b.f.types, t.method)
+        c.shown = PROPERTY
+        c.gives_ref = p.ref_kind != 0
+        via.method = if p.getter != NONE { p.getter } else { p.setter }
+        if via.method == NONE { return c }
+    }
+    c.is_new = is_updated(b, d, via.method)
+    if n.op != bound.NEW { w.receiver(mut b, d, n.a, via, via.method) }
+    for i in 0..b.old_count(n.c) { let a = w.argument(mut b, d, n, via, i); w.args.push(a) }
+    c
+}
+
+/// The call of the setter that `n`, a PROPERTY, is given `value` by.
+fn Walk.open_setter(mut w: Walk, mut b: bound.Body, d: code.Program, n: bound.Node, t: bound.Target, setter: u32, value: u32) -> Call {
+    let c = Call { from: w.args.len(), is_new: is_updated(b, d, setter), is_like: false, gives_ref: false, shown: PROPERTY, of: t.method, owner: t.owner, args: t.args }
+    let via = bound.Target { method: setter, ..t }
+    let p = d.w.any_property(b.f.types, t.method)
+    w.receiver(mut b, d, n.a, via, if p.getter != NONE { p.getter } else { setter })
+    let count = b.old_count(n.c)
+    for i in 0..count { let a = w.argument(mut b, d, n, via, i); w.args.push(a) }
+    let a = w.given(b, d, value)
+    a.p = w.param_of(mut b, d, via, count)
+    w.args.push(a)
+    c
+}
+
+/// What a method is called on, as its first argument; `how` is the one that decides if it is copied for that.
+priv fn Walk.receiver(mut w: Walk, mut b: bound.Body, d: code.Program, e: u32, t: bound.Target, how: u32) {
+    if e == NONE || b.old(e).op == bound.TYPE || b.method(d, t.method).flags & world.STATIC != 0 { return }
+    let a = w.given(b, d, e)
+    a.is_receiver = true
+    a.is_new = false
+    a.p = w.this_of(b, d, t)
+    let ty = b.old(e).ty
+    let k = b.f.types.kind(ty)
+    if k == types.VAR || k == types.MVAR {
+        a.p.ty = ty
+        a.p.is_like = w.is_like(b, d, ty)
+        if a.p.ref_kind == 0 && b.def(d, b.method(d, t.method).owner).kind == world.INTERFACE && !b.is_reference(d, ty) {
+            a.p.ref_kind = world.REF
+            a.p.scope = if w.is_unscoped(b, d, t.method) && is_updated(b, d, t.method) { NOT_SCOPED } else { REF_SCOPED }
+        }
+    }
+    a.ref_kind = a.p.ref_kind
+    if (a.p.ref_kind != 0 || a.p.is_like) && !b.is_reference(d, ty) { a.is_copied = w.copies(b, d, e, is_readonly(b, d, how)) }
+    w.args.push(a)
+}
+
+/// Is a receiver copied, so that the method cannot change it?
+priv fn Walk.copies(w: Walk, b: bound.Body, d: code.Program, e: u32, only_reads: bool) -> bool {
+    let n = b.old(e)
+    match n.op {
+        bound.PLACEHOLDER | bound.RECEIVER => false
+        bound.LOCAL => { let v = b.vars[n.a.to_u64()]; if v.ref_kind == 0 && (v.held == bound.BY_USING || v.held == bound.BY_FOREACH) { false } else { !w.is_place(b, d, e, !only_reads) } }
+        bound.CONDITIONAL => if n.flags & bound.BY_REF != 0 { w.copies(b, d, n.b, only_reads) || w.copies(b, d, n.c, only_reads) } else { true }
+        _ => !w.is_place(b, d, e, !only_reads)
+    }
+}
+
+/// Is an expression a variable, and if `writes` one that can be changed?
+fn Walk.is_place(w: Walk, b: bound.Body, d: code.Program, e: u32, writes: bool) -> bool {
+    let n = b.old(e)
+    match n.op {
+        bound.ELEMENT | bound.DEREF | bound.PLACEHOLDER | bound.DISCARD => true
+        bound.LOCAL => { let v = b.vars[n.a.to_u64()]; !writes || v.ref_kind != world.REF_READONLY && v.ref_kind != world.IN && (v.ref_kind != 0 || v.held == 0) && v.kind != bound.CONST_LOCAL }
+        bound.PARAM => { let r = b.vars[n.a.to_u64()].ref_kind; !writes || r != world.IN && r != world.REF_READONLY }
+        bound.THIS => b.is_value(d, n.ty) && (!writes || !b.me.is_readonly || w.function != 0)
+        bound.FIELD => {
+            let f = b.field_row(d, n.b)
+            let in_ctor = b.home != NONE && f.owner == b.method(d, b.home).owner && w.function == 0
+            if f.flags & world.STATIC != 0 { return !writes || f.flags & world.INIT_ONLY == 0 || in_ctor && b.me.is_cctor }
+            if n.a == NONE { return true }
+            let on_this = b.old(n.a).op == bound.THIS
+            if b.field_ref(d, n.b) != 0 { return !writes || true }
+            if writes && f.flags & world.INIT_ONLY != 0 && !(in_ctor && on_this && (b.me.is_ctor || b.me.is_init)) { return false }
+            b.is_reference(d, b.old(n.a).ty) || w.is_place(b, d, n.a, writes)
+        }
+        bound.CALL => { let r = b.targets[n.b.to_u64()].ret_ref; r == world.REF || r != 0 && !writes }
+        bound.PROPERTY => { let r = d.w.any_property(b.f.types, b.targets[n.b.to_u64()].method).ref_kind; r == world.REF || r != 0 && !writes }
+        bound.CALL_POINTER => b.f.types.kind(b.f.types.arg(b.old(n.a).ty, 0)) == types.BYREF
+        bound.CONDITIONAL => n.flags & bound.BY_REF != 0 && w.is_place(b, d, n.b, writes) && w.is_place(b, d, n.c, writes)
+        bound.ASSIGN => n.flags & bound.BY_REF != 0 && w.is_place(b, d, n.a, writes)
+        bound.IMPLICIT_INDEX => w.is_place(b, d, b.implicit_accesses[n.c.to_u64()].item, writes)
+        bound.REF_ACCESS => true
+        _ => false
+    }
+}
+
+// ---- Of arguments ----
+
+fn Walk.arg_value(mut w: Walk, mut b: bound.Body, d: code.Program, a: Arg) -> u32 { if a.node == NONE { a.held } else { w.value_of(mut b, d, a.node) } }
+fn Walk.arg_ref(mut w: Walk, mut b: bound.Body, d: code.Program, a: Arg) -> u32 { if a.node == NONE || a.is_copied { w.depth } else { w.ref_of(mut b, d, a.node) } }
+
+priv fn Walk.check_arg_value(mut w: Walk, mut b: bound.Body, d: code.Program, a: Arg, to: u32) -> bool {
+    if a.node != NONE { return w.check_value(mut b, d, a.syntax, a.node, to, false) }
+    if w.depth <= to || a.held <= to || !a.p.is_like { return true }
+    w.tell(mut b, d, if w.is_unsafe { err.WRN_ESCAPE_VARIABLE } else { err.ESCAPE_VARIABLE }, a.syntax, [b.text_at(d, a.syntax)])
+    w.is_unsafe
+}
+priv fn Walk.check_arg_ref(mut w: Walk, mut b: bound.Body, d: code.Program, a: Arg, to: u32) -> bool {
+    if w.depth <= to { return true }
+    if a.node == NONE || a.is_copied { return w.no_place(mut b, d, a.syntax, to) }
+    w.check_ref(mut b, d, a.syntax, a.node, to, false)
+}
+
+// ---- What calls give ----
+
+/// Does an argument count for what is given: for a reference to a `ref struct` only references to such do.
+priv fn counts(c: Call, a: Arg) -> bool { !(c.gives_ref && c.is_like) || !a.p.is_known || a.p.ref_kind != 0 && a.p.is_like }
+
+/// How far what a call gives goes.
+fn Walk.reach(mut w: Walk, mut b: bound.Body, d: code.Program, c: Call, by_ref: bool) -> u32 {
+    if !by_ref && !c.is_like { return ANYWHERE }
+    let r = ANYWHERE
+    let both = !(c.gives_ref && c.is_like)
+    for i in c.from..w.args.len() {
+        let a = w.args[i]
+        let k = levels(a, c.is_new)
+        if !c.is_new {
+            if by_ref { if k.ref_ != NONE { r = std.num.max(r, w.arg_ref(mut b, d, a)) } } else if k.value != NONE { r = std.num.max(r, w.arg_value(mut b, d, a)) }
+            if by_ref && a.is_receiver && k.value != NONE { r = std.num.max(r, w.arg_value(mut b, d, a)) }
+            continue
+        }
+        if !counts(c, a) { continue }
+        if k.value != NONE && (both || !by_ref) { r = std.num.max(r, w.arg_value(mut b, d, a)) }
+        if k.ref_ != NONE && (both || by_ref) { r = std.num.max(r, w.arg_ref(mut b, d, a)) }
+        if r >= w.depth { break }
+    }
+    r
+}
+
+fn Walk.check_reach(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, c: Call, to: u32, inner: bool, by_ref: bool) -> bool {
+    if !by_ref && !c.is_like { return true }
+    let both = !(c.gives_ref && c.is_like)
+    for i in c.from..w.args.len() {
+        let a = w.args[i]
+        let fits = true
+        if !c.is_new {
+            if a.is_receiver { continue }
+            fits = if a.ref_kind != 0 && by_ref { w.check_arg_ref(mut b, d, a, to) } else { w.check_arg_value(mut b, d, a, to) }
+        } else {
+            if !counts(c, a) { continue }
+            let k = levels(a, true)
+            if k.value != NONE && (both || !by_ref) { fits = w.check_arg_value(mut b, d, a, to) }
+            if fits && k.ref_ != NONE && (both || by_ref) { fits = w.check_arg_ref(mut b, d, a, to) }
+        }
+        if fits { continue }
+        if !a.is_receiver { w.tell(mut b, d, if inner { err.ESCAPE_CALL2 } else { err.ESCAPE_CALL }, syntax, [w.call_text(b, d, c), w.param_text(b, d, a.p)]) }
+        return false
+    }
+    if !c.is_new { for i in c.from..w.args.len() { let a = w.args[i]; if a.is_receiver && a.node != NONE && w.is_like(b, d, b.old(a.node).ty) { return w.check_arg_value(mut b, d, a, to) } } }
+    true
+}
+
+/// Can what a call is given stay in its receiver? That has to be a `ref struct` which the method can change.
+priv fn takes_in(a: Arg) -> bool { a.p.ref_kind == world.REF && a.p.is_like }
+
+/// How far what a call leaves in its receiver goes.
+fn Walk.reach_receiver(mut w: Walk, mut b: bound.Body, d: code.Program, c: Call) -> u32 {
+    let r = ANYWHERE
+    if c.from >= w.args.len() || !takes_in(w.args[c.from]) { return r }
+    for i in c.from + 1..w.args.len() {
+        let a = w.args[i]
+        let k = levels(a, c.is_new)
+        if k.value == ANYWHERE { r = std.num.max(r, w.arg_value(mut b, d, a)) }
+        if k.ref_ == ANYWHERE { r = std.num.max(r, w.arg_ref(mut b, d, a)) }
+        if r >= w.depth { break }
+    }
+    r
+}
+
+fn Walk.check_receiver(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, c: Call, to: u32) -> bool {
+    if c.from >= w.args.len() || !takes_in(w.args[c.from]) { return true }
+    for i in c.from + 1..w.args.len() {
+        let a = w.args[i]
+        let k = levels(a, c.is_new)
+        let fits = k.value != ANYWHERE || w.check_arg_value(mut b, d, a, to)
+        if fits && k.ref_ == ANYWHERE { fits = w.check_arg_ref(mut b, d, a, to) }
+        if fits { continue }
+        w.tell(mut b, d, err.ESCAPE_CALL, syntax, [w.call_text(b, d, c), w.param_text(b, d, a.p)])
+        return false
+    }
+    true
+}
+
+// ---- Arguments that may get into each other ----
+
+/// What a method is given by reference may keep the other arguments: each has to go as far as that. New variables among
+/// the arguments get what is left.
+fn Walk.mixes(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, c: Call) {
+    let news = false
+    let writes = false
+    for i in c.from..w.args.len() {
+        let a = w.args[i]
+        if a.is_new && w.values[a.v.to_u64()] == ANYWHERE { news = true }
+        if a.p.is_like && (a.p.ref_kind == world.REF || a.p.ref_kind == world.OUT) { writes = true }
+    }
+    if !news && !writes { return }
+    let said = false
+    if !c.is_new {
+        let to = w.depth
+        for i in c.from..w.args.len() {
+            let a = w.args[i]
+            if a.is_new && w.values[a.v.to_u64()] == ANYWHERE || a.is_discard || a.ref_kind != world.REF && a.ref_kind != world.OUT || !a.p.is_like { continue }
+            to = std.num.min(to, w.arg_value(mut b, d, a))
+        }
+        for i in c.from..w.args.len() {
+            let a = w.args[i]
+            if w.check_arg_value(mut b, d, a, to) { continue }
+            w.tell(mut b, d, err.CALL_ARG_MIXING, syntax, [w.call_text(b, d, c), w.param_text(b, d, a.p)])
+            break
+        }
+    } else {
+        for i in c.from..w.args.len() {
+            let x = w.args[i]
+            if said { break }
+            if x.is_new || x.is_discard || !x.p.is_like || x.p.ref_kind != world.REF && x.p.ref_kind != world.OUT { continue }
+            let to = w.arg_value(mut b, d, x)
+            let all = value_level(x.p, true) == RETURNED
+            for k in c.from..w.args.len() {
+                let a = w.args[k]
+                let l = levels(a, true)
+                let fits = l.value == NONE || l.value == RETURNED && !all || w.check_arg_value(mut b, d, a, to)
+                if fits && l.ref_ != NONE && (l.ref_ == ANYWHERE || all) { fits = w.check_arg_ref(mut b, d, a, to) }
+                if fits { continue }
+                w.tell(mut b, d, err.CALL_ARG_MIXING, syntax, [w.call_text(b, d, c), w.param_text(b, d, a.p)])
+                said = true
+                break
+            }
+        }
+    }
+    if !news { return }
+    let r = ANYWHERE
+    for i in c.from..w.args.len() {
+        let a = w.args[i]
+        if !c.is_new { r = std.num.max(r, w.arg_value(mut b, d, a)); continue }
+        let l = levels(a, true)
+        if l.value != NONE { r = std.num.max(r, w.arg_value(mut b, d, a)) }
+        if l.ref_ != NONE { r = std.num.max(r, w.arg_ref(mut b, d, a)) }
+    }
+    for i in c.from..w.args.len() { let a = w.args[i]; if a.is_new && w.values[a.v.to_u64()] == ANYWHERE { w.set(a.v, w.depth, r) } }
+}
+
+// ---- Loops ----
+
+/// How far the enumerator goes that `start` gives for what is gone through, `e`.
+fn Walk.start_value(mut w: Walk, mut b: bound.Body, d: code.Program, start: u32, e: u32) -> u32 {
+    let n = b.old(start)
+    if n.op != bound.CALL || !w.is_like(b, d, n.ty) { return ANYWHERE }
+    if e == NONE { return w.value_of(mut b, d, start) }
+    let t = b.targets[n.b.to_u64()]
+    let c = Call { from: w.args.len(), is_new: is_updated(b, d, t.method), is_like: true, gives_ref: false, shown: METHOD, of: t.method, owner: t.owner, args: t.args }
+    w.receiver(mut b, d, e, t, t.method)
+    let r = w.reach(mut b, d, c, false)
+    w.args.truncate(c.from)
+    r
+}
+
+/// How far `item`, a call on an enumerator whose value goes as far as `from`, goes: the reference and the value.
+fn Walk.item_from(mut w: Walk, mut b: bound.Body, d: code.Program, item: u32, from: u32, by_ref: bool) -> (u32, u32) {
+    let n = b.old(item)
+    let t = b.targets[n.b.to_u64()]
+    if b.method(d, t.method).flags & world.STATIC != 0 { return (from, from) }
+    let c = Call { from: w.args.len(), is_new: is_updated(b, d, t.method), is_like: w.is_like(b, d, n.ty), gives_ref: t.ret_ref != 0, shown: METHOD, of: t.method, owner: t.owner, args: t.args }
+    let a = NO_ARG
+    a.held = from
+    a.is_receiver = true
+    a.p = w.this_of(b, d, t)
+    a.ref_kind = a.p.ref_kind
+    w.args.push(a)
+    let r = (if by_ref { w.reach(mut b, d, c, true) } else { ANYWHERE }, w.reach(mut b, d, c, false))
+    w.args.truncate(c.from)
+    r
+}
+
+// ---- Names ----
+
+fn Walk.call_text(w: Walk, b: bound.Body, d: code.Program, c: Call) -> str {
+    if c.shown == METHOD {
+        let block = w.block_of(b, d, c)
+        if block != NONE { return b.block_member_name(d, block, c.of, c.owner, c.args) }
+    }
+    if c.shown == PROPERTY { b.property_name(d, c.of, c.owner) } else if c.shown == POINTER { b.type_name(d, c.owner) } else { b.method_name(d, c.of, c.owner, c.args) }
+}
+
+/// The `extension` block of what is called, unless it is called as the static method that this becomes.
+priv fn Walk.block_of(w: Walk, b: bound.Body, d: code.Program, c: Call) -> u32 {
+    let m = b.method(d, c.of)
+    if c.of >= world.MADE || m.flags & world.STATIC == 0 || m.file.to_u64() >= d.units.len() || m.node == NONE { return NONE }
+    let block = NONE
+    for k in d.units[m.file.to_u64()].path(m.node) { if d.units[m.file.to_u64()].kind(k) == node.EXTENSION_BLOCK_DECLARATION { block = k } }
+    if block == NONE || c.from >= w.args.len() || m.count == 0 || past.receiver_node(d.units[m.file.to_u64()], m, b.param(d, m, 0).name) == NONE { return block }
+    let u = d.units[w.file.to_u64()]
+    let first = w.args[c.from].syntax
+    if c.syntax.to_u64() >= u.tree.nodes.len() || first.to_u64() >= u.tree.nodes.len() || u.kind(c.syntax) != node.INVOCATION_EXPRESSION { return block }
+    let list = u.find(c.syntax, node.ARGUMENT_LIST)
+    if list != NONE && u.node(first).first >= u.node(list).first { NONE } else { block }
+}
+
+fn Walk.param_text(w: Walk, b: bound.Body, d: code.Program, p: Param) -> str {
+    let _ = w
+    if !p.is_known { "__arglist" } else if p.is_this { "this" } else if p.name == 0 { "${p.at}" } else { b.short_name(d, p.name) }
+}
+
+/// `scoped ref C<int> x`
+fn Walk.whole_param(w: Walk, b: bound.Body, d: code.Program, p: Param) -> str {
+    let _ = w
+    let name = if p.is_this { "this" } else { b.escaped_name(d, p.name) }
+    let first = if p.scope == REF_SCOPED && p.ref_kind != world.OUT && !p.is_this || p.scope == VALUE_SCOPED && p.ref_kind == 0 && !p.is_params { "scoped " } else { "" }
+    let how = match p.ref_kind { world.REF => "ref ", world.OUT => "out ", world.IN => "in ", world.REF_READONLY => "ref readonly ", _ => "" }
+    "$first$how${if p.is_params { "params " } else { "" }}${b.type_name(d, p.ty)} $name"
+}
