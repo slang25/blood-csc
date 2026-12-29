@@ -23,6 +23,8 @@ pub struct Tokens {
     pub pragmas: Vec<(u32, u32, bool)>
     /// What cannot be read, and what `#error` and `#warning` say.
     pub flaws: Vec<Flaw>
+    /// Byte offset where each 1-based line begins (`[0, pos_after_nl_1, ...]`).
+    pub line_starts: Vec<u32>
 }
 
 /// `code` for the bytes `from..to`, with the bytes `a..b` as its text.
@@ -43,13 +45,14 @@ pub fn Tokens.clear(mut t: Tokens) {
     t.cautions.clear()
     t.pragmas.clear()
     t.flaws.clear()
+    t.line_starts.clear()
 }
 
 /// The number of tokens, END_OF_FILE included.
 pub fn Tokens.count(t: Tokens) -> u64 { t.starts.len() }
 
 pub fn Tokens.new(cap: u64) -> Tokens {
-    Tokens { kinds: Vec.with_capacity(cap), starts: Vec.with_capacity(cap), ends: Vec.with_capacity(cap), names: Vec.with_capacity(cap), nullable: [], cautions: [], pragmas: [], flaws: [], marks: [], odd: false }
+    Tokens { kinds: Vec.with_capacity(cap), starts: Vec.with_capacity(cap), ends: Vec.with_capacity(cap), names: Vec.with_capacity(cap), nullable: [], cautions: [], pragmas: [], flaws: [], marks: [], odd: false, line_starts: [] }
 }
 
 @inline
@@ -588,11 +591,32 @@ priv fn next_directive(d: [u8], from: u64, n: u64) -> u64 {
 
 // ---- Main scanner ----
 
+/// Records the byte offset of the start of every line (after each `\n`).
+priv fn find_lines(d: [u8], n: u64, mut out: Vec<u32>) {
+    out.push(0)
+    let lf = std.simd.u8x32.splat('\n')
+    let i: u64 = 0
+    while i + 32 <= n {
+        let m = (std.simd.u8x32.load(d, i) == lf).bitmask()
+        while m != 0 {
+            let bit = std.u32.trailing_zeros(m).to_u64()
+            out.push((i + bit + 1).to_u32())
+            m &= m - 1
+        }
+        i += 32
+    }
+    while i < n {
+        if d[i] == '\n' { out.push((i + 1).to_u32()) }
+        i += 1
+    }
+}
+
 /// Lexes `d[..n]`, appending to `out`. `d` must have `PADDING` zero bytes after `n`.
 pub fn lex(d: [u8], n: u64, symbols: Vec<str>, mut names: intern.Names, mut out: Tokens) {
     let p = Pre { open: [], parent_live: [], taken: [], live: true, symbols: symbols.clone(), marks: [], odd: false }
     let from = if n >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF { 3 } else { 0 }
     scan(d, from, n, true, mut p, mut names, mut out)
+    find_lines(d, n, mut out.line_starts)
     out.marks = std.mem.replace(mut p.marks, [])
     out.odd = p.odd
     if p.open.len() > 0 { out.flaw(if p.open[p.open.len() - 1] == 1 { err.ENDIF_DIRECTIVE_EXPECTED } else { err.END_REGION_DIRECTIVE_EXPECTED }, n, n, n, n) }

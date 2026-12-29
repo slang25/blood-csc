@@ -105,14 +105,24 @@ pub fn annotate(mut b: bound.Body, d: code.Program, m: Module, has: Implemented)
     // What the compiler's own methods implement.
     let impls: Vec<u32> = Vec.filled(m.methods.items.len(), NONE)
     for i in 0..has.impls.len() { let e = has.impls[i]; impls[m.method_rows.at(e.method).to_u64() - 1] = i.to_u32() }
+    let wrap_map = world.Table.new(64)
+    let seal_map = world.Table.new(64)
+    let fwd_map = world.Table.new(64)
+    for k in 0..b.f.types.made.wrappers.len() { wrap_map.set(b.f.types.made.wrappers[k].method.to_u64(), k.to_u32()) }
+    for k in 0..b.f.types.made.sealed.len() { seal_map.set(b.f.types.made.sealed[k].method.to_u64(), k.to_u32()) }
+    for k in 0..b.f.types.made.forwarders.len() { fwd_map.set(b.f.types.made.forwarders[k].method.to_u64(), k.to_u32()) }
     for i in 0..m.methods.items.len() {
         let id = m.methods.items[i]
         let block = if id < world.MADE && (id - d.source.method).to_u64() < blocks.len() { blocks[(id - d.source.method).to_u64()] } else { NONE }
         s.methods.push(s.next())
         let wraps: Option<world.Impl> = .None
-        if id >= world.MADE { for y in b.f.types.made.wrappers { if y.method == id { wraps = .Some(y) } }; for y in b.f.types.made.sealed { if y.method == id { wraps = .Some(y) } } }
+        if id >= world.MADE {
+            let si = seal_map.get(id.to_u64())
+            if si != NONE { wraps = .Some(b.f.types.made.sealed[si.to_u64()]) }
+            else { let wi = wrap_map.get(id.to_u64()); if wi != NONE { wraps = .Some(b.f.types.made.wrappers[wi.to_u64()]) } }
+        }
         let forwards: Option<world.Impl> = .None
-        if id >= world.MADE { for y in b.f.types.made.forwarders { if y.method == id { forwards = .Some(y) } } }
+        if id >= world.MADE { let fi = fwd_map.get(id.to_u64()); if fi != NONE { forwards = .Some(b.f.types.made.forwarders[fi.to_u64()]) } }
         if forwards is .Some(w) {
             let x = d.w.any_def(b.f.types, d.w.any_method(b.f.types, id).owner)
             let own: Vec<u8> = []

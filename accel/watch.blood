@@ -67,7 +67,9 @@ priv fn outline(d: [u8]) -> Digest fails { metadata.BadImage } {
     // the version that Windows shows, which is also written to .deps.json; it is at the end of the resources
     let mark: Vec<u8> = []
     for c in std.bytes.of_str("VS_VERSION_INFO") { mark.push(c); mark.push(0) }
-    let at = std.bytes.find(d, 0, d.len(), mark)
+    let tail_from = if d.len() > 16384 { d.len() - 16384 } else { 0 }
+    let at = std.bytes.find(d, tail_from, d.len(), mark)
+    if at >= d.len() && tail_from > 0 { at = std.bytes.find(d, 0, tail_from + mark.len(), mark) }
     if at < d.len() {
         let len = metadata.u16_at(d, at - 6)
         b.push_bytes(d[at - 6..at - 6 + len])
@@ -143,12 +145,19 @@ priv fn listing(folder: str, f: Filter, mut below: Vec<str>) -> Digest needs { s
 
 /// A folder and every one below it that matters.
 priv fn folders_below(folder: str, f: Filter, mut all: Vec<str>, mut digests: Vec<Digest>) needs { std.sys.Fs } {
-    if all.contains(folder) { return }
+    let seen = Set.new<str>()
+    for x in all { seen.insert(x.clone()) }
+    folders_below_seen(folder, f, mut seen, mut all, mut digests)
+}
+
+priv fn folders_below_seen(folder: str, f: Filter, mut seen: Set<str>, mut all: Vec<str>, mut digests: Vec<Digest>) needs { std.sys.Fs } {
+    if seen.contains(folder) { return }
+    seen.insert(folder.clone())
     let below: Vec<str> = []
     let d = listing(folder, f, mut below)
     all.push(folder.clone())
     digests.push(d)
-    for b in below { folders_below(b, f, mut all, mut digests) }
+    for b in below { folders_below_seen(b, f, mut seen, mut all, mut digests) }
 }
 
 /// The repository that `folder` is in: the folder for this checkout, and the one that all

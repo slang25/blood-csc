@@ -178,8 +178,11 @@ const IL_AT: u32 = 0x2050
 /// Writes all bodies; the address of each method's by row, or 0.
 fn Refs.instructions(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, kept: Bodies, mut out: Vec<u8>) -> Vec<u32> {
     let known: Vec<u32> = Vec.filled(b.symbols.len(), 0u32)
-    let places: Vec<u32> = []
+    let places: Vec<u32> = Vec.with_capacity(m.body.len())
     let dirty = r.dirty(d, b.f.types, m, kept)
+    let buf = std.bytes.Bytes.from_vec(std.mem.take(mut out))
+    buf.reserve(kept.code.len() + m.body.len() * 16)
+    let s: Vec<u8> = []
     for at in 0..m.body.len() {
         let body = m.body[at]
         if body == 0 { places.push(0); r.local_rows.push(0); continue }
@@ -188,7 +191,8 @@ fn Refs.instructions(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module,
         let locals: u32 = 0
         let slots = kept.slots_of(i)
         if slots.len() > 0 {
-            let s: Vec<u8> = [7u8]
+            s.clear()
+            s.push(7u8)
             tables.push_number(mut s, slots.len())
             for x in slots {
                 if x.how & 2 != 0 { s.push(0x45) }
@@ -198,52 +202,72 @@ fn Refs.instructions(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module,
             locals = metadata.STANDALONE_SIG << 24 | r.signature_row(s)
         }
         r.local_rows.push(locals & 0xFFFFFF)
-        let code = kept.code_of(i).to_vec()
-        for p in dis.token_places(code) {
-            let s = kept.symbol(i, std.bytes.load_u32_le(code, p))
-            if known[s.to_u64()] == 0 { known[s.to_u64()] = r.symbol(mut b, d, m, s) }
-            let v = known[s.to_u64()]
-            for k in 0..4u32 { code[p + k.to_u64()] = (v >> (k * 8) & 0xFF).to_u8() }
-        }
+        let raw = kept.code_of(i)
         let regions = kept.regions_of(i)
+        let code_start: u64 = 0
         if kept.is_tiny(i) {
-            places.push(IL_AT + out.len().to_u32())
-            out.push((code.len() << 2 | 2).to_u8())
-            for c in code { out.push(c) }
-            continue
+            places.push(IL_AT + buf.len().to_u32())
+            buf.push_byte((raw.len() << 2 | 2).to_u8())
+            code_start = buf.len()
+            buf.push_bytes(raw)
+        } else {
+            pad_bytes(mut buf, 4)
+            places.push(IL_AT + buf.len().to_u32())
+            // The body before counted already.
+            let clean: u32 = if dirty.len() > 0 && dirty[places.len() - 1] { 0 } else { 0x10 }
+            buf.push_u16_le(((if regions.len() > 0 { 0x300Bu32 } else { 0x3003u32 }) | clean).to_u16())
+            buf.push_u16_le(kept.all[i].max.to_u16())
+            buf.push_u32_le(raw.len().to_u32())
+            buf.push_u32_le(locals)
+            code_start = buf.len()
+            buf.push_bytes(raw)
         }
-        pad(mut out, 4)
-        places.push(IL_AT + out.len().to_u32())
-        // The body before counted already.
-        let clean: u32 = if dirty.len() > 0 && dirty[places.len() - 1] { 0 } else { 0x10 }
-        put_u16(mut out, (if regions.len() > 0 { 0x300B } else { 0x3003 }) | clean)
-        put_u16(mut out, kept.all[i].max)
-        put_u32(mut out, code.len().to_u32())
-        put_u32(mut out, locals)
-        for c in code { out.push(c) }
-        if regions.len() == 0 { continue }
-        pad(mut out, 4)
+        // Patch tokens directly in `buf[code_start..code_start + raw.len()]` with zero extra allocations.
+        let p: u64 = 0
+        let clen = raw.len()
+        while p < clen {
+            let o = raw[p].to_u64()
+            p += 1
+            if o == 0xFE { o = 0x100 + raw[p].to_u64(); p += 1 }
+            match op.OPERANDS[o] {
+                1 | 6 => p += 1
+                2 => p += 2
+                4 | 7 => p += 4
+                5 => {
+                    let sym = kept.symbol(i, std.bytes.load_u32_le(raw, p))
+                    if known[sym.to_u64()] == 0 { known[sym.to_u64()] = r.symbol(mut b, d, m, sym) }
+                    buf.put_u32_le(code_start + p, known[sym.to_u64()])
+                    p += 4
+                }
+                8 => p += 8
+                9 => p += 4 + metadata.u32_at(raw, p) * 4
+                _ => {}
+            }
+        }
+        if kept.is_tiny(i) || regions.len() == 0 { continue }
+        pad_bytes(mut buf, 4)
         let small = regions.len() <= 20
         for x in regions { if x.try_from > 0xFFFF || x.from > 0xFFFF || x.try_to - x.try_from > 0xFF || x.to - x.from > 0xFF { small = false } }
         let size = (if small { 12 } else { 24 }) * regions.len().to_u32() + 4
-        put_u32(mut out, size << 8 | (if small { 1 } else { 0x41 }))
+        buf.push_u32_le(size << 8 | (if small { 1 } else { 0x41 }))
         for x in regions {
             let kind: u32 = match x.kind { il.CATCH => 0, il.FILTER => 1, il.FINALLY => 2, _ => 4 }
             if small {
-                put_u16(mut out, kind)
-                put_u16(mut out, x.try_from)
-                out.push((x.try_to - x.try_from).to_u8())
-                put_u16(mut out, x.from)
-                out.push((x.to - x.from).to_u8())
-            } else { for v in [kind, x.try_from, x.try_to - x.try_from, x.from, x.to - x.from] { put_u32(mut out, v) } }
+                buf.push_u16_le(kind.to_u16())
+                buf.push_u16_le(x.try_from.to_u16())
+                buf.push_byte((x.try_to - x.try_from).to_u8())
+                buf.push_u16_le(x.from.to_u16())
+                buf.push_byte((x.to - x.from).to_u8())
+            } else { for v in [kind, x.try_from, x.try_to - x.try_from, x.from, x.to - x.from] { buf.push_u32_le(v) } }
             let last: u32 = 0
             if x.kind == il.CATCH {
                 let v = metadata.target(metadata.TYPE_DEF_OR_REF, r.type_token(d, b.f.types, m, b.symbols[x.ty.to_u64()].a))
                 last = v.table << 24 | v.row
             } else if x.kind == il.FILTER { last = x.filter }
-            put_u32(mut out, last)
+            buf.push_u32_le(last)
         }
     }
+    out = std.bytes.Bytes.into_vec(move buf)
     places
 }
 

@@ -16,6 +16,7 @@ public sealed class Recorder : ILogger
     readonly StringBuilder line = new();
     readonly HashSet<string> said = new();
     readonly Dictionary<int, string> projects = new();
+    readonly Dictionary<int, string> projectDirs = new();
     readonly Dictionary<(int, int), string> targets = new();
     readonly Dictionary<(int, int), string> tasks = new();
     readonly Dictionary<string, bool> exists = new();
@@ -32,7 +33,7 @@ public sealed class Recorder : ILogger
 
     public void Shutdown() { to?.Dispose(); to = null; }
 
-    void Say(params string[] fields)
+    void Format(params string[] fields)
     {
         line.Clear();
         for (var i = 0; i < fields.Length; i++)
@@ -48,12 +49,22 @@ public sealed class Recorder : ILogger
                     default: line.Append(c); break;
                 }
         }
-        to?.Write(line.Append('\n'));
+        line.Append('\n');
     }
 
-    void SayOnce(params string[] fields) { if (said.Add(string.Join("\t", fields))) Say(fields); }
+    void Say(params string[] fields)
+    {
+        Format(fields);
+        to?.Write(line);
+    }
 
-    string Project(BuildEventContext? c) => c != null && projects.TryGetValue(c.ProjectContextId, out var p) ? p : "";
+    void SayOnce(params string[] fields)
+    {
+        Format(fields);
+        if (said.Add(line.ToString())) to?.Write(line);
+    }
+
+    string ProjectDir(BuildEventContext? c) => c != null && projectDirs.TryGetValue(c.ProjectContextId, out var d) ? d : "";
     string Task(BuildEventContext? c) => c != null && tasks.TryGetValue((c.NodeId, c.TaskId), out var t) ? t : "";
     string Target(BuildEventContext? c) => c != null && targets.TryGetValue((c.NodeId, c.TargetId), out var t) ? t : "";
 
@@ -64,11 +75,13 @@ public sealed class Recorder : ILogger
         switch (e)
         {
             case ProjectStartedEventArgs p:
-                projects[c!.ProjectContextId] = p.ProjectFile ?? "";
+                var pf = p.ProjectFile ?? "";
+                projects[c!.ProjectContextId] = pf;
+                projectDirs[c.ProjectContextId] = Path.GetDirectoryName(pf) ?? "";
                 var framework = "";
                 if (p.GlobalProperties != null)
                     foreach (var g in p.GlobalProperties) if (g.Key == "TargetFramework") framework = g.Value;
-                Say("project", id, p.ProjectFile ?? "", framework);
+                Say("project", id, pf, framework);
                 break;
             case ProjectImportedEventArgs i:
                 if (i.ImportedProjectFile != null) SayOnce("import", i.ImportedProjectFile);
@@ -86,7 +99,7 @@ public sealed class Recorder : ILogger
             case BuildWarningEventArgs w: Say("warning", id, Task(c), Text(w), w.ProjectFile ?? "", c != null && referencesDone.Contains(c.ProjectContextId) ? "" : "early"); break;
             case BuildMessageEventArgs m:
                 var task = Task(c);
-                if (task == "Copy") Say("copy", id, Target(c), Path.GetDirectoryName(Project(c)) ?? "", m.Message ?? "");
+                if (task == "Copy") Say("copy", id, Target(c), ProjectDir(c), m.Message ?? "");
                 else if (m.Importance == MessageImportance.High) Say("said", id, task, m.Message ?? "");
                 break;
             case BuildFinishedEventArgs f: Say("finished", f.Succeeded ? "yes" : "no"); break;
@@ -105,7 +118,7 @@ public sealed class Recorder : ILogger
     {
         if (p.Kind != TaskParameterMessageKind.TaskInput || p.Items == null) return;
         var task = Task(c);
-        var dir = Path.GetDirectoryName(Project(c)) ?? "";
+        var dir = ProjectDir(c);
         foreach (var o in p.Items)
         {
             if (o is not ITaskItem i || i.ItemSpec.Length is 0 or > 4096 || i.ItemSpec.IndexOf('\n') >= 0) continue;

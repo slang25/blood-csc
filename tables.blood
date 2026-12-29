@@ -5,7 +5,7 @@ namespace tables
 
 /// Pieces of text or data, each kept once, numbered from 1 in the order they came; 0 is the empty one.
 pub struct Pool {
-    data: Vec<u8>
+    data: std.bytes.Bytes
     starts: Vec<u32>
     hashes: Vec<u32>
     slots: Vec<u32>
@@ -14,15 +14,16 @@ pub struct Pool {
     end: u32
 }
 
-pub fn Pool.new() -> Pool { Pool { data: [], starts: [0u32], hashes: [], slots: Vec.filled(1 << 12, 0u32), offsets: [0u32], end: 1 } }
+pub fn Pool.new() -> Pool { Pool { data: std.bytes.Bytes.with_capacity(1 << 14), starts: [0u32], hashes: [], slots: Vec.filled(1 << 12, 0u32), offsets: [0u32], end: 1 } }
 
 pub fn Pool.count(p: Pool) -> u64 { p.hashes.len() }
 
 @inline
 pub fn Pool.get(p: Pool, id: u32) -> [u8] from { p } {
-    if id == 0 { return p.data[0..0] }
+    let v = p.data.view_of()
+    if id == 0 { return v[0..0] }
     let i = id.to_u64()
-    p.data[p.starts[i - 1].to_u64()..p.starts[i].to_u64()]
+    v[p.starts[i - 1].to_u64()..p.starts[i].to_u64()]
 }
 
 @overflow(wrap)
@@ -54,7 +55,7 @@ pub fn Pool.add(mut p: Pool, d: [u8]) -> u32 {
     p.hashes.push(h)
     let id = p.hashes.len().to_u32()
     p.slots[i] = id
-    for c in d { p.data.push(c) }
+    p.data.push_bytes(d)
     p.starts.push(p.data.len().to_u32())
     p.offsets.push(p.end)
     p.end += (number_size(d.len()) + d.len()).to_u32()
@@ -77,14 +78,23 @@ pub fn push_number(mut out: Vec<u8>, n: u64) {
     else { out.push((n >> 24 | 0xC0).to_u8()); out.push((n >> 16 & 0xFF).to_u8()); out.push((n >> 8 & 0xFF).to_u8()); out.push((n & 0xFF).to_u8()) }
 }
 
+priv fn push_number_bytes(mut out: std.bytes.Bytes, n: u64) {
+    if n < 0x80 { out.push_byte(n.to_u8()) }
+    else if n < 0x4000 { out.push_byte((n >> 8 | 0x80).to_u8()); out.push_byte((n & 0xFF).to_u8()) }
+    else { out.push_byte((n >> 24 | 0xC0).to_u8()); out.push_byte((n >> 16 & 0xFF).to_u8()); out.push_byte((n >> 8 & 0xFF).to_u8()); out.push_byte((n & 0xFF).to_u8()) }
+}
+
 /// The #Blob or #US heap.
 pub fn Pool.heap(p: Pool, mut out: Vec<u8>) {
-    out.push(0)
+    let b = std.bytes.Bytes.from_vec(std.mem.take(mut out))
+    b.reserve(p.end.to_u64() + 4)
+    b.push_byte(0)
     for i in 1..=p.count() {
         let d = p.get(i.to_u32())
-        push_number(mut out, d.len())
-        for c in d { out.push(c) }
+        push_number_bytes(mut b, d.len())
+        b.push_bytes(d)
     }
+    out = std.bytes.Bytes.into_vec(move b)
 }
 
 /// The character that has byte `i`, as UTF-16 with the last half on top.
@@ -141,21 +151,24 @@ pub fn Pool.strings(p: Pool, mut out: Vec<u8>) -> Vec<u32> {
         } else { keys[from] = keys[from] & 0xFFFFFF }
         from = to
     }
-    out.push(0)
+    let b = std.bytes.Bytes.from_vec(std.mem.take(mut out))
+    b.reserve(p.data.len() + n + 8)
+    b.push_byte(0)
     let at: Vec<u32> = Vec.filled(n + 1, 0u32)
     let last: u32 = 0
     for k in keys {
         let id = (k & 0xFFFFFF).to_u32()
         let d = p.get(id)
         let e = p.get(last)
-        if d.len() <= e.len() && std.slice.eq(e[e.len() - d.len()..e.len()], d) { at[id.to_u64()] = (out.len() - d.len() - 1).to_u32() }
+        if d.len() <= e.len() && std.slice.eq(e[e.len() - d.len()..e.len()], d) { at[id.to_u64()] = (b.len() - d.len() - 1).to_u32() }
         else {
-            at[id.to_u64()] = out.len().to_u32()
-            for c in d { out.push(c) }
-            out.push(0)
+            at[id.to_u64()] = b.len().to_u32()
+            b.push_bytes(d)
+            b.push_byte(0)
         }
         last = id
     }
+    out = std.bytes.Bytes.into_vec(move b)
     at
 }
 
@@ -249,42 +262,53 @@ priv fn push_u16(mut out: Vec<u8>, v: u32) { for k in 0..2u32 { out.push((v >> (
 
 priv fn align(mut out: Vec<u8>, n: u64) { while out.len() % n != 0 { out.push(0) } }
 
+priv fn align_bytes(mut out: std.bytes.Bytes, n: u64) { while out.len() % n != 0 { out.push_byte(0) } }
+
 /// Tables that have to be in the order of a column, as Roslyn's library says it.
 priv const SORTED: u64 = 0x16003301FA00
 
 /// The metadata: root, tables and heaps. The module's version id is left blank, `guid` says where.
-pub fn Tables.write(t: Tables, mut out: Vec<u8>, mut guid: u64) {
+/// `field_rva_at` and `field_rva_stride` give the byte offset and row stride of the FieldRVA table inside `out`.
+pub fn Tables.write(t: Tables, mut out: Vec<u8>, mut guid: u64, mut field_rva_at: u64, mut field_rva_stride: u64) {
     let root = out.len()
     let strings: Vec<u8> = []
     let places = t.strings.strings(mut strings)
     let rows: [u32; 64] = [0u32; 64]
     let valid: u64 = 0
-    for i in 0..45u64 { rows[i] = t.count(i.to_u32()); if rows[i] > 0 { valid |= 1u64 << i.to_u32() } }
+    let est_s: u64 = 256
+    for i in 0..45u64 {
+        rows[i] = t.count(i.to_u32())
+        if rows[i] > 0 { valid |= 1u64 << i.to_u32(); est_s += rows[i].to_u64() * t.width[i] * 4 }
+    }
     let heaps: u8 = (if strings.len() > 0xFFFF { 1u8 } else { 0 }) | (if t.blobs.end > 0xFFFF { 4u8 } else { 0 })
 
-    let s: Vec<u8> = []
-    push_u32(mut s, 0)
-    s.push(2)
-    s.push(0)
-    s.push(heaps)
-    s.push(1)
-    for v in [valid, SORTED] { push_u32(mut s, (v & 0xFFFFFFFF).to_u32()); push_u32(mut s, (v >> 32).to_u32()) }
-    for i in 0..45u64 { if rows[i] > 0 { push_u32(mut s, rows[i]) } }
+    let s = std.bytes.Bytes.with_capacity(est_s)
+    s.push_u32_le(0)
+    s.push_byte(2)
+    s.push_byte(0)
+    s.push_byte(heaps)
+    s.push_byte(1)
+    for v in [valid, SORTED] { s.push_u32_le((v & 0xFFFFFFFF).to_u32()); s.push_u32_le((v >> 32).to_u32()) }
+    for i in 0..45u64 { if rows[i] > 0 { s.push_u32_le(rows[i]) } }
+    let rva_in_s: u64 = 0
+    field_rva_stride = 0
     for i in 0..45u64 {
         let w = t.width[i]
         let kinds: [u8; 9] = [0u8; 9]
         let sizes: [u64; 9] = [0u64; 9]
-        for c in 0..w { kinds[c] = metadata.SCHEMA[i * 9 + c]; sizes[c] = metadata.column_width(kinds[c], heaps, rows) }
+        let row_bytes: u64 = 0
+        for c in 0..w { kinds[c] = metadata.SCHEMA[i * 9 + c]; sizes[c] = metadata.column_width(kinds[c], heaps, rows); row_bytes += sizes[c] }
+        if i == metadata.FIELD_RVA.to_u64() { rva_in_s = s.len(); field_rva_stride = row_bytes }
         let c: u64 = 0
         for x in t.cells[i] {
             let v = match kinds[c] { metadata.STR => places[x.to_u64()], metadata.BLOB => t.blobs.offsets[x.to_u64()], _ => x }
-            if sizes[c] == 2 { push_u16(mut s, v) } else { push_u32(mut s, v) }
+            if sizes[c] == 2 { s.push_u16_le(v.to_u16()) } else { s.push_u32_le(v) }
             c += 1
             if c == w { c = 0 }
         }
     }
-    s.push(0)
-    align(mut s, 4)
+    s.push_byte(0)
+    align_bytes(mut s, 4)
     align(mut strings, 4)
     let user: Vec<u8> = []
     t.user.heap(mut user)
@@ -293,31 +317,35 @@ pub fn Tables.write(t: Tables, mut out: Vec<u8>, mut guid: u64) {
     t.blobs.heap(mut blobs)
     align(mut blobs, 4)
 
-    push_u32(mut out, 0x424A5342)
-    push_u32(mut out, 0x10001)
-    push_u32(mut out, 0)
-    push_u32(mut out, 12)
-    for c in std.bytes.of_str("v4.0.30319") { out.push(c) }
-    push_u16(mut out, 0)
-    push_u32(mut out, 0x50000)
+    let b = std.bytes.Bytes.from_vec(std.mem.take(mut out))
+    b.reserve(128 + s.len() + strings.len() + user.len() + 16 + blobs.len())
+    b.push_u32_le(0x424A5342)
+    b.push_u32_le(0x10001)
+    b.push_u32_le(0)
+    b.push_u32_le(12)
+    b.push_str("v4.0.30319")
+    b.push_u16_le(0)
+    b.push_u32_le(0x50000)
     let sizes = [s.len(), strings.len(), user.len(), 16, blobs.len()]
     // The root itself, then a header for each stream with its name.
     let at: u64 = 32 + 12 + 20 + 12 + 16 + 16
     let names = ["#~", "#Strings", "#US", "#GUID", "#Blob"]
     for k in 0..5u64 {
-        push_u32(mut out, at.to_u32())
-        push_u32(mut out, sizes[k].to_u32())
-        for c in std.bytes.of_str(names[k]) { out.push(c) }
-        out.push(0)
-        while (out.len() - root) % 4 != 0 { out.push(0) }
+        b.push_u32_le(at.to_u32())
+        b.push_u32_le(sizes[k].to_u32())
+        b.push_str(names[k])
+        b.push_byte(0)
+        while (b.len() - root) % 4 != 0 { b.push_byte(0) }
         at += sizes[k]
     }
-    for c in s { out.push(c) }
-    for c in strings { out.push(c) }
-    for c in user { out.push(c) }
-    guid = out.len()
-    for _ in 0..16 { out.push(0) }
-    for c in blobs { out.push(c) }
+    field_rva_at = b.len() + rva_in_s
+    b.push_bytes(s.view_of())
+    b.push_bytes(strings)
+    b.push_bytes(user)
+    guid = b.len()
+    for _ in 0..16 { b.push_byte(0) }
+    b.push_bytes(blobs)
+    out = std.bytes.Bytes.into_vec(move b)
 }
 
 test "texts share their ends" {

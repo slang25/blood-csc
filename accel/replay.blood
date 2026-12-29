@@ -83,6 +83,7 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console) 
     let again = Set.new<u32>()
     let temporary = temporary_folder()
     let servers = Map.new<str, str>()
+    for h in p.server_hashes { servers.insert(h.0.clone(), h.1.clone()) }
 
     // those that the server will not do, for compilers of their own
     let alone_steps: Vec<u32> = []
@@ -93,15 +94,14 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console) 
         while w.ready.len() > 0 && steps.len() < AT_ONCE && lost == "" {
             let i = w.ready.pop() ?? 0
             if !again.contains(i) { out.warn(p, i) }
-            let x = p.steps[i.to_u64()].clone()
-            let d = inputs_digest(x, s.seen)
+            let d = inputs_digest(p.steps[i.to_u64()], s.seen)
             let stale = d != s.done[i.to_u64()]
-            for o in x.writes { if changed[o.to_u64()] || s.seen[o.to_u64()].is_gone() { stale = true } }
+            for o in p.steps[i.to_u64()].writes { if changed[o.to_u64()] || s.seen[o.to_u64()].is_gone() { stale = true } }
             if !stale { lost = w.finished(i, p, mut s, mut changed); out.after(p, i, mut said); continue }
-            let bincore = std.path.parent(x.csc) ?? "/"
+            let bincore = std.path.parent(p.steps[i.to_u64()].csc) ?? "/"
             if !servers.contains(bincore) { servers.insert(bincore.clone(), compiler_hash(std.sys.Fs.read("$bincore/VBCSCompiler.dll") ?? Vec.new<u8>())) }
             let name = pipe_name(p.user, bincore)
-            let ask = request(x.args, std.path.parent(x.project) ?? "/", temporary, servers.lookup(bincore) ?? "", "accel-${std.sys.Process.pid()}-$i-${std.perf.now_ns()}")
+            let ask = request(p.steps[i.to_u64()].args, std.path.parent(p.steps[i.to_u64()].project) ?? "/", temporary, servers.lookup(bincore) ?? "", "accel-${std.sys.Process.pid()}-$i-${std.perf.now_ns()}")
             // always there, so that the path does not get too long for a socket
             match try connect("/tmp/$name", bincore, name) {
                 .Ok(fd) => {
@@ -172,17 +172,24 @@ fn Work.compiled(mut w: Work, i: u32, d: Digest, answer: Reply, p: Plan, mut s: 
     out.flush()
     out.compiled(answer.text, x)
     if answer.code != 0 { return if out.errors.len() == errors { "the compiler failed without an error" } else { "" } }
-    for o in x.writes {
-        let k = o.to_u64()
+    let main_bytes: Vec<u8> = []
+    for idx in 0..x.writes.len() {
+        let k = x.writes[idx].to_u64()
         let now = look(p.files[k])
         if now.is_gone() { return "${p.files[k]} was not made" }
-        now.digest = read_digest(p.files[k])
+        if idx == 0 {
+            main_bytes = std.sys.Fs.read(p.files[k]) ?? Vec.new<u8>()
+            now.digest = if main_bytes.len() == 0 && now.len > 0 { GONE } else { digest(main_bytes) }
+        } else {
+            now.digest = read_digest(p.files[k])
+        }
         changed[k] = changed[k] || now.digest != s.seen[k].digest
         s.seen[k] = now
     }
     s.done[i.to_u64()] = d
     let main = p.files[x.writes[0].to_u64()].clone()
-    if outline_digest(main) != s.outlines[i.to_u64()] { return "$main has another version, or refers to other assemblies" }
+    let out_dig = try { outline(main_bytes)? } catch { _ => GONE }
+    if out_dig != s.outlines[i.to_u64()] { return "$main has another version, or refers to other assemblies" }
     let why = w.finished(i, p, mut s, mut changed)
     if why == "" { out.after(p, i, mut said) }
     why
