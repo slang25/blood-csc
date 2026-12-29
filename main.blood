@@ -160,15 +160,28 @@ priv fn declared(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us:
         let tree = parse.parse(t)
         units.push(code.Unit { path: p.clone(), text: s.bytes, tokens: move t, tree: move tree })
     }
-    let broken: Vec<(u32, u32, u32)> = []
-    for i in 0..units.len() { let e = units[i].tree.error; if e != parse.NO_ERROR { broken.push((i.to_u32(), units[i].tokens.starts[e.to_u64()], units[i].tokens.ends[e.to_u64()])) } }
+    let slips: Vec<(u32, broken.Broken, str)> = []
+    for i in 0..units.len() {
+        let words = std.bytes.Bytes.new()
+        if broken.first(units[i].text, units[i].tokens, units[i].tree, mut words) is .Some(b) { slips.push((i.to_u32(), b, std.bytes.Bytes.into_str_lossy(move words))) }
+    }
     // A program that cannot be read says nothing of what it declares.
-    if broken.len() > 0 { let none = lex.Tokens.new(1); lex.lex([], 0, [], mut names, mut none); for i in 0..units.len() { units[i].tree = parse.parse(none) } }
+    if slips.len() > 0 { let none = lex.Tokens.new(1); lex.lex([], 0, [], mut names, mut none); for i in 0..units.len() { units[i].tree = parse.parse(none) } }
     units.push(generated.unit(symbols, mut names, w, units))
     let t0 = std.perf.now_ns()
     f = find.Finder { nullable: f.nullable, ..find.Finder.new(std.mem.replace(mut w.types, types.Types.new())) }
     let d = declare.run(move w, move names, move units, mut f)
-    for x in broken { f.log.add(0, x.0, x.1, x.2, ["syntax error"]) }
+    if slips.len() > 0 { f.log.all.truncate(0) }
+    // One of each file: what comes after it may only follow from it.
+    for x in slips { f.log.add(x.1.code, x.0, x.1.from, x.1.to, if x.1.code == err.IDENTIFIER_EXPECTED_KW { ["", x.2.clone()].to_vec() } else { [x.2.clone()].to_vec() }) }
+    for i in 0..d.units.len() {
+        for w in d.units[i].tokens.flaws.clone() {
+            if w.code != err.WARNING_DIRECTIVE { continue }
+            let words = std.bytes.Bytes.new()
+            words.push_bytes(d.units[i].text[w.a.to_u64()..w.b.to_u64()])
+            f.log.add(w.code, i.to_u32(), w.from, w.to, [std.bytes.Bytes.into_str_lossy(move words)])
+        }
+    }
     let t1 = std.perf.now_ns()
     let first = d.source
     if times { std.sys.Stdio.write_out("${(t1 - t0) / 1000} us, ${f.log.all.len()} errors: ${d.w.defs.len() - d.first.to_u64()} types, ${d.w.methods.len() - first.method.to_u64()} methods\n")? }

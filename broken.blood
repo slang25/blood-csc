@@ -1,0 +1,86 @@
+/// The first thing in a file that keeps it from being read, as csc puts it.
+namespace broken
+
+@derive(Copy)
+pub struct Broken { pub code: u16, pub from: u32, pub to: u32 }
+
+/// What is first: something the lexer could not read, or something the parser did not expect.
+pub fn first(d: [u8], t: lex.Tokens, tree: parse.Tree, mut text: std.bytes.Bytes) -> Option<Broken> {
+    let best: Option<Broken> = .None
+    let at: u32 = 0xFFFFFFFF
+    if tree.error != parse.NO_ERROR {
+        let b = place(d, t, tree)
+        at = b.from
+        words(d, t, tree, mut text)
+        best = .Some(b)
+    }
+    for f in t.flaws {
+        if f.code == err.WARNING_DIRECTIVE || f.from > at { continue }
+        at = f.from
+        text.clear()
+        text.push_bytes(d[f.a.to_u64()..f.b.to_u64()])
+        best = .Some(Broken { code: f.code, from: f.from, to: f.to })
+    }
+    best
+}
+
+priv fn code_of(s: parse.Slip) -> u16 {
+    if s.code != err.SYNTAX_ERROR { return s.code }
+    match s.wanted {
+        kind.SEMICOLON => err.SEMICOLON_EXPECTED
+        kind.CLOSE_PAREN => err.CLOSE_PAREN_EXPECTED
+        kind.OPEN_BRACE => err.LBRACE_EXPECTED
+        kind.CLOSE_BRACE => err.RBRACE_EXPECTED
+        kind.IN_KW => err.IN_EXPECTED
+        _ => err.SYNTAX_ERROR
+    }
+}
+
+/// Where something is missing: at the next token, or after the last one if that is on another line.
+priv fn place(d: [u8], t: lex.Tokens, tree: parse.Tree) -> Broken {
+    let i = tree.error.to_u64()
+    let from = t.starts[i]
+    let code = code_of(tree.slip)
+    if !tree.slip.exact && i > 0 {
+        let end = t.ends[i - 1]
+        if breaks(d, end.to_u64(), from.to_u64()) { return Broken { code, from: end, to: end } }
+    }
+    let last = std.num.min(std.num.max(tree.slip.until.to_u64(), i + 1), t.ends.len()) - 1
+    Broken { code, from, to: t.ends[last] }
+}
+
+/// Is there the end of a line in `d[from..to]`, one that is not in a comment?
+priv fn breaks(d: [u8], from: u64, to: u64) -> bool {
+    let k = from
+    while k < to {
+        if d[k] == '\n' || d[k] == '\r' { return true }
+        if d[k] == '/' && d[k + 1] == '*' { k += 2; while k < to && !(d[k] == '*' && d[k + 1] == '/') { k += 1 }; k += 1 }
+        k += 1
+    }
+    false
+}
+
+/// What the message puts in quotes.
+priv fn words(d: [u8], t: lex.Tokens, tree: parse.Tree, mut out: std.bytes.Bytes) {
+    let i = tree.error.to_u64()
+    if tree.slip.code == err.SYNTAX_ERROR { out.push_str(spelling(tree.slip.wanted)); return }
+    out.push_bytes(d[t.starts[i].to_u64()..t.ends[i].to_u64()])
+}
+
+priv fn spelling(k: u8) -> str {
+    if k.to_u32() < kind.RESERVED { return kind.WORDS[k.to_u64()].clone() }
+    if k >= kind.C_PARTIAL && (k - kind.C_PARTIAL).to_u32() < kind.KNOWN - kind.RESERVED { return kind.WORDS[(kind.RESERVED + (k - kind.C_PARTIAL).to_u32()).to_u64()].clone() }
+    match k {
+        kind.COMMA => ","
+        kind.COLON => ":"
+        kind.OPEN_PAREN => "("
+        kind.OPEN_BRACKET => "["
+        kind.CLOSE_BRACKET => "]"
+        kind.GREATER_THAN => ">"
+        kind.LESS_THAN => "<"
+        kind.EQUALS => "="
+        kind.EQUALS_GREATER_THAN => "=>"
+        kind.HOLE_CLOSE => "}"
+        _ => ""
+    }
+}

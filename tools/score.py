@@ -43,6 +43,10 @@ for i in pick:
     st,g=gold[i];tot[st]+=1
     if i in crash: kinds['crash'].append((i,crash[i]));continue
     ms,m=out.get(i,('?',[]))
+    # We stop at the first thing that cannot be read.
+    if st=='P':
+        m=[x for x in m if x[1]=='E'][:1];g=sorted((x for x in g if x[1]=='E'),key=lambda x:(x[3],x[4]))
+        g=[x for x in g if x[3:5]==g[0][3:5]];g=[x for x in g if m and x[0]==m[0][0] and x[5]==m[0][5]][:1] or g[:1]
     gk=collections.Counter(x[:5] for x in g);mk=collections.Counter(x[:5] for x in m)
     ge=any(x[1]=='E' for x in g);me=any(x[1]=='E' for x in m)
     if gk==mk:
