@@ -114,7 +114,7 @@ fn Walk.value(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
         bound.ARRAY_INIT => { w.all(mut b, d, n.a); r = w.plain(b, n.ty) << 2 }
         bound.STACK_ALLOC => { let _ = w.value(mut b, d, n.a); if n.b != NONE { w.all(mut b, d, b.old(n.b).a) }; r = w.plain(b, n.ty) << 2 }
         bound.MADE_COLLECTION => r = w.collection(mut b, d, id, n, aim)
-        bound.TUPLE => r = w.tuple(mut b, d, id, n)
+        bound.TUPLE => r = w.tuple(mut b, d, id, n, aim)
         bound.TUPLE_EQUAL => { let _ = w.value(mut b, d, n.a); w.merge(); let _ = w.value(mut b, d, n.b); w.merge(); r = w.plain(b, n.ty) << 2 }
         bound.DECONSTRUCT => { let v = w.deconstruct(mut b, d, id, n); r = v }
         bound.COMPOUND => r = w.compound(mut b, d, id, n)
@@ -916,7 +916,7 @@ priv fn Walk.collection(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32
     said & ~3u32
 }
 
-priv fn Walk.tuple(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) -> u32 {
+priv fn Walk.tuple(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node, aim: u32) -> u32 {
     let count = b.old_count(n.a)
     let all: Vec<u32> = []
     let slots: Vec<u32> = []
@@ -937,6 +937,9 @@ priv fn Walk.tuple(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: 
             v = w.aimed(mut b, d, p.operand, said)
             w.merge()
             v = w.convert(mut b, d, Cast { id: NONE, operand: p.operand, mode: p.mode, said, legacy: true, who: NOBODY, top: true, rest: true, track: false, explicit: true, quiet: false, token: NONE, made: false }, v)
+        } else if aim != NONE && b.old(peel(b, e, false).operand).op == bound.TUPLE && b.old(peel(b, e, false).operand).flags & bound.EXPLICIT == 0 && w.shapes.arg(aim >> 2, i) >> 2 != 0 {
+            // A tuple in a tuple is converted by itself.
+            v = w.into(mut b, d, e, w.shapes.arg(aim >> 2, i), false, NOBODY, true)
         } else { v = w.value(mut b, d, e) }
         w.merge()
         all.push(v)

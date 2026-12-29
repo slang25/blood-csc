@@ -130,7 +130,7 @@ fn elements_of(b: bound.Body, id: u32) -> u32 {
     NONE
 }
 
-fn Walk.hand(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, param: u32, ref_kind: u8, m: u32, item: bool, silent: bool, mut starts: Vec<State>) -> Handed {
+fn Walk.hand(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, param: u32, ref_kind: u8, m: u32, item: bool, silent: bool, said: u32, mut starts: Vec<State>) -> Handed {
     let r = Handed { id, operand: id, mode: bound.IDENTITY, conversion: NONE, param, ref_kind, value: 0, place: NONE, start: NONE, waits: false, silent, item }
     if silent { w.hushed += 1 }
     if ref_kind == world.OUT { r.place = w.target(mut b, d, id); w.merge() }
@@ -144,7 +144,7 @@ fn Walk.hand(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, param: u3
             r.waits = true
             if b.old(p.operand).op == bound.CLOSURE || b.old(p.operand).op == bound.TREE { r.start = starts.len().to_u32(); starts.push(w.now.clone()) }
         } else {
-            r.value = w.value(mut b, d, p.operand)
+            r.value = if said != 0 { w.aimed(mut b, d, p.operand, said) } else { w.value(mut b, d, p.operand) }
             if m & (marks.ENDS_WHEN_TRUE | marks.ENDS_WHEN_FALSE) != 0 { let c = constant_of(b, p.operand); if c != 0 { w.fork(); if c == 1 { w.no = w.no.dead() } else { w.yes = w.yes.dead() } } }
             if w.split && m & marks.ENDS_WHEN_TRUE != 0 { w.split = false; w.now = std.mem.replace(mut w.no, State.new()) }
             else if w.split && m & marks.ENDS_WHEN_FALSE != 0 { w.on_yes() }
@@ -167,14 +167,15 @@ fn Walk.arguments(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: b
         if spread {
             let list = elements_of(b, a)
             if list != NONE {
-                for q in 0..b.old_count(list) { let h = w.hand(mut b, d, b.old_item(list, q), i, 0, 0, true, false, mut starts); handed.push(h) }
+                for q in 0..b.old_count(list) { let h = w.hand(mut b, d, b.old_item(list, q), i, 0, 0, true, false, 0, mut starts); handed.push(h) }
                 continue
             }
         }
         // One of an initializer is an argument itself.
         let first = k < 2 && (if k == 0 { n.a != NONE && b.old(n.a).op == bound.PLACEHOLDER } else { b.old(b.old_item(n.c, 0)).op == bound.PLACEHOLDER })
         let silent = !first && b.old(a).syntax == n.syntax && b.old(a).op != bound.THIS && b.old(a).op != bound.PLACEHOLDER && b.old(a).op != bound.RECEIVER
-        let h = w.hand(mut b, d, a, i, b.old_ref(n.c, k), w.param_marks(b, d, t.method, i), false, silent, mut starts)
+        let said = if t.args == 0 && b.old(peel(b, a, false).operand).op == bound.TUPLE { w.method_said(mut b, d, t.method, i + 1, me, 0) } else { 0 }
+        let h = w.hand(mut b, d, a, i, b.old_ref(n.c, k), w.param_marks(b, d, t.method, i), false, silent, said, mut starts)
         handed.push(h)
     }
     let args: u32 = 0

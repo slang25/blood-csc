@@ -77,13 +77,17 @@ priv fn Walk.has_arm_of(w: Walk, b: bound.Body, d: code.Program, id: u32, ty: u3
     b.old(e).op != bound.THROW_VALUE && same(b, b.old(e).ty, ty) && !w.takes_type(b, d, e)
 }
 
-/// The value of an expression that knows where it goes.
+/// The value of an expression that knows where it goes: also what a tuple is for, for those in it.
 fn Walk.aimed(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, said: u32) -> u32 {
     if said >> 2 != 0 && w.takes_type(b, d, id) {
         let ty = b.old(id).ty
         let to = w.shapes.ty(said)
         if same(b, ty, to) { w.aim = said }
         else if b.is_nullable(d, to) && w.shapes.count(said >> 2) == 1 && same(b, ty, b.f.types.arg(to, 0)) { w.aim = w.shapes.arg(said >> 2, 0) }
+    }
+    if b.old(id).op == bound.TUPLE && said >> 2 != 0 {
+        let to = if b.is_nullable(d, w.shapes.ty(said)) && w.shapes.count(said >> 2) == 1 { w.shapes.arg(said >> 2, 0) } else { said }
+        if b.is_tuple(d, w.shapes.ty(to)) && w.shapes.count(to >> 2) == b.old_count(b.old(id).a) { w.aim = to }
     }
     let r = w.value(mut b, d, id)
     w.aim = NONE
@@ -200,12 +204,13 @@ fn is_sealed(b: bound.Body, d: code.Program, ty: u32) -> bool { let of = b.f.typ
 
 /// Is there still a conversion if what is said inside of the types counts?
 fn Walk.may_become(mut w: Walk, mut b: bound.Body, d: code.Program, from: u32, to: u32, mode: u8, explicit: bool) -> bool {
-    if from == to || to == 0 || !w.shapes.all[to.to_u64()].says || !w.shapes.all[from.to_u64()].says { return true }
+    if from == to || to == 0 || !w.shapes.all[to.to_u64()].says && (!explicit || !w.shapes.all[from.to_u64()].says) { return true }
     if mode == bound.SPAN { return w.span_converts(mut b, d, from, to) }
-    if w.shapes.converts(mut b, d, mut w.notes, from, to) { return true }
-    if !explicit { return false }
+    let fits = w.shapes.converts(mut b, d, mut w.notes, from, to)
+    if !explicit { return fits }
     let x = w.shapes.all[from.to_u64()].ty
     let y = w.shapes.all[to.to_u64()].ty
+    if fits && (x == y || mode != bound.REFERENCE_EXPLICIT) { return true }
     let array = b.f.types.kind(x) == types.SZ_ARRAY || b.f.types.kind(x) == types.MD_ARRAY
     if array && b.f.types.kind(x) == b.f.types.kind(y) {
         let a = w.shapes.arg(from, 0)
@@ -220,7 +225,16 @@ fn Walk.may_become(mut w: Walk, mut b: bound.Body, d: code.Program, from: u32, t
         }
         return true
     }
-    if w.shapes.converts(mut b, d, mut w.notes, to, from) { return true }
+    // Up to a base, or down from one.
+    let (p, q) = (b.f.types.def(x), b.f.types.def(y))
+    if p == types.NO_DEF && b.f.types.kind(x) != types.SZ_ARRAY || q == types.NO_DEF && b.f.types.kind(y) != types.SZ_ARRAY || x == types.OBJECT || x == types.DYNAMIC { return fits || w.shapes.converts(mut b, d, mut w.notes, to, from) }
+    let up: Vec<u32> = []
+    if q != types.NO_DEF { w.shapes.gather(mut b, d, mut w.notes, from, q, mut up) }
+    if up.len() > 0 && fits { return true }
+    let down: Vec<u32> = []
+    if p != types.NO_DEF { w.shapes.gather(mut b, d, mut w.notes, to, p, mut down) }
+    if down.len() > 0 && w.shapes.converts(mut b, d, mut w.notes, to, from) { return true }
+    if down.len() == 0 && up.len() == 0 { return true }
     // What implements or extends it may fit.
     if b.is_interface(d, x) { return b.is_interface(d, y) || !is_sealed(b, d, y) }
     b.is_interface(d, y) && !is_sealed(b, d, x)
