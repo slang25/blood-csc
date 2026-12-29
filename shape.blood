@@ -1,0 +1,641 @@
+/// Types with what is said of null at each of their parts: `List<string?>`. A shape is a type with, for each thing in it,
+/// a `Said`: a shape and in the lowest two bits what is said of that. The same shape always has the same number, and 0 is
+/// that of no type at all. What is said of the whole is not part of a shape; where that matters a `Said` stands for it.
+/// A value has a state in place of what a type says: also a shape and two bits, but those of NOT_NULL and what follows.
+namespace shape
+
+const NONE: u32 = 0xFFFFFFFF
+
+// What a type says of itself; as in `notes`.
+pub const SILENT: u32 = 0
+pub const NEVER: u32 = 1
+pub const MAYBE: u32 = 2
+
+// The state of a value. Of two ways that lead somewhere the states are put together with `|`.
+pub const NOT_NULL: u32 = 0
+pub const MAYBE_NULL: u32 = 1
+/// Of a type parameter that may stand for something that is never null: even so it may be null.
+pub const MAYBE_DEFAULT: u32 = 3
+
+/// `says`: is anything said in it?
+@derive(Copy)
+pub struct Shape { pub ty: u32, pub args: u32, pub count: u32, pub says: bool }
+
+pub struct Shapes {
+    pub all: Vec<Shape>
+    pub lists: Vec<u32>
+    slots: Vec<u32>
+    hashes: Vec<u32>
+    stack: Vec<u32>
+    /// By type, its shape that says nothing; 0 if there is none yet.
+    plains: Vec<u32>
+    /// By definition: `from << 32 | count + 1` in `lists`, for what it inherits.
+    bases: Vec<u64>
+    /// What declarations say of what they declare; see `key`.
+    forms: world.Table
+    /// Do conversions exist: `from << 32 | to`. Only for what has no type parameters.
+    pairs: world.Table
+    /// The type parameters asked about in the current method.
+    params: Vec<u64>
+}
+
+pub fn Shapes.new() -> Shapes {
+    let s = Shapes { all: [Shape { ty: 0, args: 0, count: 0, says: false }], lists: [], slots: Vec.filled(1024, 0u32), hashes: [0u32], stack: [], plains: [], bases: [], forms: world.Table.new(1024), pairs: world.Table.new(256), params: [] }
+    s
+}
+
+/// Forgets what depends on the method.
+pub fn Shapes.elsewhere(mut s: Shapes) { s.params.clear() }
+
+@inline
+pub fn Shapes.ty(s: Shapes, x: u32) -> u32 { s.all[(x >> 2).to_u64()].ty }
+@inline
+pub fn Shapes.arg(s: Shapes, shape: u32, i: u32) -> u32 { s.lists[(s.all[shape.to_u64()].args + i).to_u64()] }
+@inline
+pub fn Shapes.count(s: Shapes, shape: u32) -> u32 { s.all[shape.to_u64()].count }
+
+@inline @overflow(wrap)
+priv fn mix(h: u32, x: u32) -> u32 { (h ^ x) * 0x9E3779B1 ^ (h >> 15) }
+
+/// The shape of `ty` with the top `count` entries of the stack for what is in it; they are taken off.
+pub fn Shapes.make(mut s: Shapes, ty: u32, count: u32) -> u32 {
+    let base = s.stack.len() - count.to_u64()
+    let h = mix(ty, count)
+    for i in base..s.stack.len() { h = mix(h, s.stack[i]) }
+    let mask = s.slots.len() - 1
+    let k = (h ^ h >> 13).to_u64() & mask
+    while s.slots[k] != 0 {
+        let id = s.slots[k].to_u64()
+        let x = s.all[id]
+        if s.hashes[id] == h && x.ty == ty && x.count == count {
+            let same = true
+            for i in 0..count.to_u64() { if s.lists[x.args.to_u64() + i] != s.stack[base + i] { same = false; break } }
+            if same { s.stack.truncate(base); return id.to_u32() }
+        }
+        k = (k + 1) & mask
+    }
+    let says = false
+    let args = s.lists.len().to_u32()
+    for i in base..s.stack.len() {
+        let a = s.stack[i]
+        s.lists.push(a)
+        if a & 3 != SILENT || s.all[(a >> 2).to_u64()].says { says = true }
+    }
+    s.stack.truncate(base)
+    let id = s.all.len().to_u32()
+    s.slots[k] = id
+    s.hashes.push(h)
+    s.all.push(Shape { ty, args, count, says })
+    if s.all.len() * 2 > s.slots.len() {
+        let next: Vec<u32> = Vec.filled(s.slots.len() * 2, 0u32)
+        let mask = next.len() - 1
+        for i in 1..s.all.len() {
+            let q = (s.hashes[i] ^ s.hashes[i] >> 13).to_u64() & mask
+            while next[q] != 0 { q = (q + 1) & mask }
+            next[q] = i.to_u32()
+        }
+        s.slots = move next
+    }
+    id
+}
+
+/// The shape of a type of which nothing is said.
+pub fn Shapes.plain(mut s: Shapes, ts: types.Types, ty: u32) -> u32 {
+    if ty == types.ERROR || ty == types.NULL || ty == NONE { return 0 }
+    let i = ty.to_u64()
+    while s.plains.len() <= i { s.plains.push(0) }
+    if s.plains[i] != 0 { return s.plains[i] }
+    let t = ts.get(ty)
+    let count: u32 = 0
+    match t.kind {
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER | types.BYREF => { let x = s.plain(ts, t.of) << 2; s.stack.push(x); count = 1 }
+        types.NAMED | types.FN_POINTER | types.LIST => { for k in 0..t.count { let x = s.plain(ts, ts.arg(ty, k)) << 2; s.stack.push(x) }; count = t.count }
+        _ => ()
+    }
+    let r = s.make(ty, count)
+    s.plains[i] = r
+    r
+}
+
+/// What the notes from `at` on say of `ty`.
+pub fn Shapes.read(mut s: Shapes, d: code.Program, ts: types.Types, ty: u32, all: [u8], mut at: u64) -> u32 {
+    let own = SILENT
+    if !notes.is_bare(d, ts, ty) { if at < all.len() { own = all[at].to_u32() }; at += 1 }
+    let t = ts.get(ty)
+    let count: u32 = 0
+    match t.kind {
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER => { let x = s.read(d, ts, t.of, all, mut at); s.stack.push(x); count = 1 }
+        types.NAMED | types.FN_POINTER => { for i in 0..t.count { let x = s.read(d, ts, ts.arg(ty, i), all, mut at); s.stack.push(x) }; count = t.count }
+        types.SPECIAL => if ty != types.DYNAMIC { return 0 }
+        _ => ()
+    }
+    s.make(ty, count) << 2 | own
+}
+
+pub fn Shapes.read_all(mut s: Shapes, d: code.Program, ts: types.Types, ty: u32, all: [u8]) -> u32 { let at: u64 = 0; s.read(d, ts, ty, all, mut at) }
+
+/// An array of these.
+pub fn Shapes.array_of(mut s: Shapes, mut ts: types.Types, item: u32) -> u32 {
+    let ty = ts.array_of(s.ty(item))
+    s.stack.push(item)
+    s.make(ty, 1)
+}
+
+/// `def` with these arguments.
+pub fn Shapes.named(mut s: Shapes, mut ts: types.Types, def: u32, args: [u32]) -> u32 {
+    for a in args { ts.stack.push(s.ty(a)) }
+    let ty = ts.make(types.NAMED, 0, def, args.len().to_u32(), 0)
+    for a in args { s.stack.push(a) }
+    s.make(ty, args.len().to_u32())
+}
+
+/// A list, such as of the type arguments of a method; 0 if there are none.
+pub fn Shapes.list_of(mut s: Shapes, mut ts: types.Types, all: [u32]) -> u32 {
+    if all.len() == 0 { return 0 }
+    for a in all { ts.stack.push(s.ty(a)) }
+    let ty = ts.make(types.LIST, 0, 0, all.len().to_u32(), 0)
+    for a in all { s.stack.push(a) }
+    s.make(ty, all.len().to_u32())
+}
+
+/// The same with the names of tuple elements, and `dynamic`, that `ty` has; both are the same type otherwise.
+pub fn Shapes.dressed(mut s: Shapes, ts: types.Types, shape: u32, ty: u32) -> u32 {
+    let x = s.all[shape.to_u64()]
+    if x.ty == ty { return shape }
+    if shape == 0 { return s.plain(ts, ty) }
+    let t = ts.get(ty)
+    match t.kind {
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER => if x.count == 1 {
+            let a = s.arg(shape, 0)
+            let r = s.dressed(ts, a >> 2, t.of) << 2 | a & 3
+            s.stack.push(r)
+            return s.make(ty, 1)
+        }
+        types.NAMED => if x.count == t.count {
+            for i in 0..t.count {
+                let a = s.arg(shape, i)
+                let r = s.dressed(ts, a >> 2, ts.arg(ty, i)) << 2 | a & 3
+                s.stack.push(r)
+            }
+            return s.make(ty, t.count)
+        }
+        _ => ()
+    }
+    s.plain(ts, ty)
+}
+
+// ---- What a type can be ----
+
+pub const VALUE: u8 = 1
+pub const REFERENCE: u8 = 2
+/// `T?` of a value type, or a type parameter that must be one.
+pub const NULLABLE: u8 = 4
+pub const PARAM: u8 = 8
+/// A type parameter that may stand for `string?`.
+pub const POSSIBLY: u8 = 16
+/// A type parameter that is not known to be a reference that is never null: `T?` says more of it than `T`.
+pub const OPEN: u8 = 32
+/// A type parameter that is said to be never null.
+pub const STRICT: u8 = 64
+
+/// What there is to know of a type in the context of the current method.
+pub fn Shapes.traits(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, ty: u32) -> u8 {
+    let t = b.f.types.get(ty)
+    match t.kind {
+        types.NAMED => {
+            let k = b.def(d, t.of).kind
+            return if k == world.STRUCT || k == world.ENUM || ty == types.VOID { if t.of == d.w.known[import.NULLABLE.to_u64()] { VALUE | NULLABLE } else { VALUE } } else { REFERENCE }
+        }
+        types.VAR | types.MVAR => {}
+        types.POINTER | types.FN_POINTER | types.BYREF => return VALUE
+        _ => return REFERENCE
+    }
+    for x in s.params { if x >> 32 == ty.to_u64() { return (x & 0xFF).to_u8() } }
+    let r = PARAM
+    if b.is_value(d, ty) { r |= VALUE } else if b.is_reference(d, ty) { r |= REFERENCE }
+    let g = b.type_param(d, ty)
+    for i in 0..g.bound_count { if b.is_nullable(d, b.f.types.lists[(g.bounds + i).to_u64()]) { r |= NULLABLE } }
+    let row = if t.kind == types.VAR { b.def(d, b.at.def).type_params + t.of } else { b.method(d, b.at.method).type_params + t.of }
+    if r & VALUE == 0 {
+        if n.is_strict(d, b.f.types, row) { r |= STRICT; if r & REFERENCE == 0 { r |= OPEN } }
+        else { r |= OPEN; if n.speaks(d, b.f.types, row) { r |= POSSIBLY } }
+    }
+    s.params.push(ty.to_u64() << 32 | r.to_u64())
+    r
+}
+
+/// Can a value of the type be null at all?
+pub fn holds_null(traits: u8) -> bool { traits & VALUE == 0 || traits & NULLABLE != 0 }
+
+/// The state of a value of a type that says `said`.
+pub fn state_of(traits: u8, said: u32) -> u32 {
+    if traits & POSSIBLY != 0 { return match said { MAYBE => MAYBE_DEFAULT, NEVER => MAYBE_NULL, _ => NOT_NULL } }
+    if traits & OPEN != 0 { return if said == MAYBE { MAYBE_DEFAULT } else { NOT_NULL } }
+    if traits & NULLABLE != 0 { return MAYBE_NULL }
+    if said == MAYBE && traits & VALUE == 0 { MAYBE_NULL } else { NOT_NULL }
+}
+
+/// `state` as far as a type can be in it.
+pub fn fitting(traits: u8, state: u32) -> u32 {
+    if state == NOT_NULL { return state }
+    if state == MAYBE_DEFAULT && traits & OPEN != 0 { return state }
+    if holds_null(traits) { MAYBE_NULL } else { NOT_NULL }
+}
+
+/// What the type of a value in `state` says, as `var` would have it. `widely`: whatever the state is.
+pub fn said_of(traits: u8, state: u32, widely: bool) -> u32 {
+    if traits & OPEN != 0 { return if state == MAYBE_DEFAULT || widely { MAYBE } else { NEVER } }
+    if widely { return if traits & VALUE != 0 { NEVER } else { MAYBE } }
+    if state == NOT_NULL || !holds_null(traits) { NEVER } else { MAYBE }
+}
+
+// ---- Putting types into others ----
+
+/// What stands for type parameters: `owner` is the shape that has those of the type and `args` a list for those of the
+/// method, or 0. `class` and `own` are the first of the type parameters that `form` is written with, or NONE.
+@derive(Copy)
+pub struct Given { pub owner: u32, pub args: u32, pub class: u32, pub own: u32 }
+
+pub fn Shapes.put(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, form: u32, g: Given) -> u32 {
+    let ty = s.ty(form)
+    let t = b.f.types.get(ty)
+    if t.has & (types.HAS_VAR | types.HAS_MVAR) == 0 { return form }
+    if t.kind == types.VAR || t.kind == types.MVAR {
+        let from = if t.kind == types.VAR { g.owner } else { g.args }
+        if from == 0 || t.of >= s.count(from) { return form }
+        let r = s.arg(from, t.of)
+        let own = form & 3
+        let said = r & 3
+        if own == MAYBE { said = MAYBE }
+        else if own == NEVER && said == SILENT {
+            let row = if t.kind == types.VAR { g.class } else { g.own }
+            if row != NONE && n.is_strict(d, b.f.types, row + t.of) { said = NEVER }
+        }
+        let k = b.f.types.kind(s.ty(r))
+        if k == types.NAMED && s.traits(mut b, d, mut n, s.ty(r)) & VALUE != 0 { said = SILENT }
+        return r & ~3u32 | said
+    }
+    let x = s.all[(form >> 2).to_u64()]
+    for i in 0..x.count { let a = s.put(mut b, d, mut n, s.lists[(x.args + i).to_u64()], g); s.stack.push(a) }
+    let sub = types.NOTHING
+    if g.owner != 0 { sub = b.f.types.subst_of(s.all[g.owner.to_u64()].ty) }
+    if g.args != 0 { let l = b.f.types.get(s.all[g.args.to_u64()].ty); sub.method_at = l.args; sub.method_count = l.count }
+    let into = b.f.types.subst(ty, sub)
+    s.make(into, x.count) << 2 | form & 3
+}
+
+// ---- What a type inherits ----
+
+/// What the type parameters of `def` stand for in a shape of it. A type seen from inside of itself gives none.
+pub fn Shapes.given_by(s: Shapes, b: bound.Body, d: code.Program, shape: u32) -> Given {
+    let def = b.f.types.def(s.all[shape.to_u64()].ty)
+    if def == types.NO_DEF { return Given { owner: shape, args: 0, class: NONE, own: NONE } }
+    let x = b.def(d, def)
+    let itself = s.all[shape.to_u64()].ty == x.this && !s.all[shape.to_u64()].says
+    Given { owner: if itself { 0 } else { shape }, args: 0, class: x.type_params, own: NONE }
+}
+
+/// The base class and the interfaces of a definition: a range of `lists`.
+priv fn Shapes.bases_of(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, def: u32) -> u64 {
+    let k = def.to_u64()
+    while s.bases.len() <= k { s.bases.push(0) }
+    if s.bases[k] != 0 { return s.bases[k] }
+    // One that asks for itself has none.
+    s.bases[k] = 1
+    let x = d.w.def(def)
+    let all: Vec<u32> = []
+    let r: Vec<u8> = []
+    if x.base != 0 && b.f.types.def(x.base) != types.NO_DEF {
+        n.of_base(d, b.f.types, def, x.base, mut r)
+        all.push(s.read_all(d, b.f.types, x.base, r))
+    }
+    if def < d.first {
+        for i in 0..x.interface_count {
+            let form = b.f.types.lists[(x.interfaces + i).to_u64()]
+            r.clear()
+            notes.library(d, b.f.types, world.ON_INTERFACE, x.interfaces + i, def, NONE, form, mut r)
+            all.push(s.read_all(d, b.f.types, form, r))
+        }
+    } else {
+        let olds = b.f.olds.len()
+        let said = b.f.log.all.len()
+        for p in d.parts_of(def).to_vec() {
+            let u = d.units[p.file.to_u64()]
+            let list = u.find(p.node, node.BASE_LIST)
+            if list == NONE { continue }
+            for q in u.kids(list) {
+                let t = b.f.ty(d, code.Context { file: p.file, scope: p.scope, def, method: NONE }, u.kid(q, 0))
+                if b.f.types.def(t) == types.NO_DEF || d.w.any_def(b.f.types, b.f.types.def(t)).kind != world.INTERFACE { continue }
+                r.clear()
+                n.of(d, b.f.types, notes.At { file: p.file, def, method: NONE }, u.kid(q, 0), t, mut r)
+                all.push(s.read_all(d, b.f.types, t, r))
+            }
+        }
+        b.f.olds.truncate(olds)
+        b.f.log.all.truncate(said)
+        // What a record has without saying so.
+        let own = all.len()
+        for i in 0..x.interface_count {
+            let form = b.f.types.lists[(x.interfaces + i).to_u64()]
+            let known = false
+            for a in all[0..own].to_vec() {
+                if b.f.types.plain(s.ty(a)) == b.f.types.plain(form) { known = true; break }
+                let found: Vec<u32> = []
+                s.gather(mut b, d, mut n, a >> 2, b.f.types.def(form), mut found)
+                for y in found { if b.f.types.plain(s.ty(y << 2)) == b.f.types.plain(form) { known = true } }
+                if known { break }
+            }
+            if !known { all.push(s.plain(b.f.types, form) << 2) }
+        }
+    }
+    let from = s.lists.len()
+    for a in all { s.lists.push(a) }
+    s.bases[k] = from << 32 | (all.len() + 1)
+    s.bases[k]
+}
+
+/// The base class of a definition and all interfaces that it has, each as it is said first.
+pub fn Shapes.inherited(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, def: u32) -> Vec<u32> {
+    let r: Vec<u32> = []
+    let all = s.bases_of(mut b, d, mut n, def)
+    for i in 0..(all & 0xFFFFFFFF) - 1 { let x = s.lists[(all >> 32) + i] >> 2; s.spread(mut b, d, mut n, x, mut r) }
+    r
+}
+
+/// A shape, and after it what it inherits if it is an interface.
+priv fn Shapes.spread(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, shape: u32, mut out: Vec<u32>) {
+    for x in out { if x == shape { return } }
+    out.push(shape)
+    let t = b.f.types.def(s.all[shape.to_u64()].ty)
+    if t == types.NO_DEF || t >= world.MADE || d.w.def(t).kind != world.INTERFACE { return }
+    let more = s.bases_of(mut b, d, mut n, t)
+    let g = s.given_by(b, d, shape)
+    for i in 0..(more & 0xFFFFFFFF) - 1 {
+        let form = s.lists[(more >> 32) + i]
+        let up = s.put(mut b, d, mut n, form, g) >> 2
+        s.spread(mut b, d, mut n, up, mut out)
+    }
+}
+
+/// All that a shape is or inherits of the definition `def`.
+pub fn Shapes.gather(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, shape: u32, def: u32, mut out: Vec<u32>) {
+    let x = s.all[shape.to_u64()]
+    let t = b.f.types.get(x.ty)
+    match t.kind {
+        types.SZ_ARRAY => if b.is_array_interface(d, def) { let r = s.named(mut b.f.types, def, [s.arg(shape, 0)]); out.push(r) }
+        types.VAR | types.MVAR => {
+            if t.kind == types.VAR && b.at.def == NONE || t.kind == types.MVAR && b.at.method == NONE { return }
+            let k = n.limits(d, b.f.types, if t.kind == types.VAR { b.def(d, b.at.def).type_params + t.of } else { b.method(d, b.at.method).type_params + t.of })
+            for i in 0..k.types.len() {
+                let a = s.read_all(d, b.f.types, k.types[i], k.notes[i])
+                if s.ty(a) != x.ty { s.gather(mut b, d, mut n, a >> 2, def, mut out) }
+            }
+        }
+        types.NAMED => {
+            if t.of == def { for o in out { if o == shape { return } }; out.push(shape); return }
+            if t.of >= world.MADE { return }
+            let want = d.w.any_def(b.f.types, def).kind
+            if want == world.INTERFACE && d.w.def(t.of).interface_count == 0 && d.w.def(t.of).base <= types.OBJECT { return }
+            let all = s.bases_of(mut b, d, mut n, t.of)
+            let g = s.given_by(b, d, shape)
+            for i in 0..(all & 0xFFFFFFFF) - 1 {
+                let form = s.lists[(all >> 32) + i]
+                let f = b.f.types.def(s.ty(form))
+                if want != world.INTERFACE && d.w.any_def(b.f.types, f).kind == world.INTERFACE { continue }
+                let up = s.put(mut b, d, mut n, form, g)
+                s.gather(mut b, d, mut n, up >> 2, def, mut out)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// The shape seen as the first of its bases that `def` defines, or 0.
+pub fn Shapes.seen_as(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, shape: u32, def: u32) -> u32 {
+    if b.f.types.def(s.all[shape.to_u64()].ty) == def { return shape }
+    let all: Vec<u32> = []
+    s.gather(mut b, d, mut n, shape, def, mut all)
+    if all.len() > 0 { all[0] } else { 0 }
+}
+
+// ---- Do two types agree on null? ----
+
+/// Is the same said of two types that are the same otherwise? What says nothing agrees with all.
+pub fn Shapes.identical(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, p: u32, q: u32) -> bool {
+    if p == q { return true }
+    let x = s.all[p.to_u64()]
+    let y = s.all[q.to_u64()]
+    if !x.says || !y.says || x.count != y.count { return true }
+    for i in 0..x.count {
+        let a = s.lists[(x.args + i).to_u64()]
+        let c = s.lists[(y.args + i).to_u64()]
+        if a == c { continue }
+        if a & 3 != c & 3 && a & 3 != SILENT && c & 3 != SILENT && s.traits(mut b, d, mut n, s.ty(a)) & (VALUE | NULLABLE) != VALUE { return false }
+        if !s.identical(mut b, d, mut n, a >> 2, c >> 2) { return false }
+    }
+    true
+}
+
+/// Do the outsides of two types agree?
+pub fn Shapes.same_outside(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, a: u32, c: u32) -> bool {
+    if a & 3 == SILENT || c & 3 == SILENT { return true }
+    let x = s.traits(mut b, d, mut n, s.ty(a)) & (POSSIBLY | NULLABLE) != 0
+    let y = s.traits(mut b, d, mut n, s.ty(c)) & (POSSIBLY | NULLABLE) != 0
+    if x && !y { return c & 3 == MAYBE }
+    if y && !x { return a & 3 == MAYBE }
+    (a & 3 == MAYBE) == (c & 3 == MAYBE)
+}
+
+/// Can what `a` says of itself be given to what says `c`?
+pub fn Shapes.fits_outside(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, a: u32, c: u32) -> bool {
+    if a & 3 == SILENT || c & 3 == SILENT || c & 3 == MAYBE { return true }
+    if s.traits(mut b, d, mut n, s.ty(a)) & (POSSIBLY | NULLABLE) != 0 && s.traits(mut b, d, mut n, s.ty(c)) & (POSSIBLY | NULLABLE) == 0 { return false }
+    a & 3 != MAYBE
+}
+
+/// Is there an identity or implicit reference conversion, as far as null goes? That there is one otherwise is known.
+pub fn Shapes.converts(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, p: u32, q: u32) -> bool {
+    if p == q || p == 0 { return true }
+    let y = s.all[q.to_u64()]
+    if !y.says { return true }
+    let x = s.all[p.to_u64()]
+    let whole = b.f.types.get(x.ty).has | b.f.types.get(y.ty).has == 0
+    let key = p.to_u64() << 32 | q.to_u64()
+    if whole { let known = s.pairs.get(key); if known != NONE { return known == 1 } }
+    let r = s.converts_in(mut b, d, mut n, p, q)
+    if whole { s.pairs.set(key, if r { 1 } else { 0 }) }
+    r
+}
+
+priv fn Shapes.converts_in(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, p: u32, q: u32) -> bool {
+    let x = s.all[p.to_u64()]
+    let y = s.all[q.to_u64()]
+    if b.f.types.plain(x.ty) == b.f.types.plain(y.ty) && s.identical(mut b, d, mut n, p, q) { return true }
+    let t = b.f.types.get(y.ty)
+    match t.kind {
+        types.SZ_ARRAY | types.MD_ARRAY => {
+            if b.f.types.kind(x.ty) != t.kind { return true }
+            return s.item_converts(mut b, d, mut n, s.arg(p, 0), s.arg(q, 0))
+        }
+        types.NAMED => {
+            if b.f.types.kind(x.ty) == types.SZ_ARRAY && y.count == 1 && b.is_array_interface(d, t.of) {
+                let a = s.arg(p, 0)
+                let c = s.arg(q, 0)
+                return s.fits_outside(mut b, d, mut n, a, c) && s.converts(mut b, d, mut n, a >> 2, c >> 2)
+            }
+            if b.is_nullable(d, y.ty) && y.count == 1 {
+                let c = s.arg(q, 0) >> 2
+                let a = if b.is_nullable(d, x.ty) && x.count == 1 { s.arg(p, 0) >> 2 } else { p }
+                return s.converts(mut b, d, mut n, a, c)
+            }
+            if b.is_tuple(d, y.ty) && x.count == y.count && b.is_tuple(d, x.ty) {
+                for i in 0..y.count {
+                    let a = s.arg(p, i)
+                    let c = s.arg(q, i)
+                    if !s.fits_outside(mut b, d, mut n, a, c) || !s.converts(mut b, d, mut n, a >> 2, c >> 2) { return false }
+                }
+                return true
+            }
+            let all: Vec<u32> = []
+            s.gather(mut b, d, mut n, p, t.of, mut all)
+            if all.len() == 0 { return true }
+            for a in all {
+                let ty = s.all[a.to_u64()].ty
+                if b.f.types.plain(ty) == b.f.types.plain(y.ty) && s.identical(mut b, d, mut n, a, q) || b.varies(d, ty, y.ty) && s.varies(mut b, d, mut n, a, q) { return true }
+            }
+            return false
+        }
+        types.FN_POINTER | types.POINTER => return true
+        _ => return true
+    }
+}
+
+/// Is there an implicit reference conversion between what is in two types?
+priv fn Shapes.item_converts(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, a: u32, c: u32) -> bool {
+    if !s.fits_outside(mut b, d, mut n, a, c) { return false }
+    if s.traits(mut b, d, mut n, s.ty(a)) & REFERENCE == 0 { return b.f.types.plain(s.ty(a)) != b.f.types.plain(s.ty(c)) || s.identical(mut b, d, mut n, a >> 2, c >> 2) }
+    s.converts(mut b, d, mut n, a >> 2, c >> 2)
+}
+
+/// The same for two shapes of one definition, by how its type parameters vary.
+priv fn Shapes.varies(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, p: u32, q: u32) -> bool {
+    let def = b.def(d, b.f.types.def(s.all[p.to_u64()].ty))
+    let varies = def.kind == world.INTERFACE || def.kind == world.DELEGATE
+    for i in 0..s.count(p) {
+        let a = s.arg(p, i)
+        let c = s.arg(q, i)
+        if a == c { continue }
+        if b.f.types.plain(s.ty(a)) == b.f.types.plain(s.ty(c)) && s.identical(mut b, d, mut n, a >> 2, c >> 2) && s.same_outside(mut b, d, mut n, a, c) { continue }
+        if !varies { return false }
+        match b.type_param_row(d, def.type_params + i).flags & 3 {
+            1 => if !s.item_converts(mut b, d, mut n, a, c) { return false }
+            2 => if !s.item_converts(mut b, d, mut n, c, a) { return false }
+            _ => return is_equatable(d, def) && s.fits_outside(mut b, d, mut n, c, a) && s.converts(mut b, d, mut n, c >> 2, a >> 2)
+        }
+    }
+    true
+}
+
+/// `System.IEquatable<T>`, which can take anything that converts to `T`, though it does not say so.
+priv fn is_equatable(d: code.Program, x: world.Def) -> bool {
+    x.kind == world.INTERFACE && x.arity == 1 && x.outer == NONE && std.slice.eq(d.names.text(x.name), "IEquatable") && x.space != 0 && std.slice.eq(d.names.text(d.w.spaces[x.space.to_u64()].name), "System") && d.w.spaces[x.space.to_u64()].parent == 0
+}
+
+// ---- Putting two together ----
+
+pub const EXACTLY: u8 = 0
+pub const OUT: u8 = 1
+pub const IN: u8 = 2
+
+/// What two types say together.
+pub fn both(p: u32, q: u32, how: u8) -> u32 {
+    if p == q { return p }
+    match how {
+        OUT => if p == MAYBE || q == MAYBE { MAYBE } else { SILENT }
+        IN => if p == NEVER || q == NEVER { NEVER } else { SILENT }
+        _ => if p == SILENT { q } else if q == SILENT { p } else { NEVER }
+    }
+}
+
+/// Two shapes of the same type as one.
+pub fn Shapes.merge(mut s: Shapes, mut b: bound.Body, d: code.Program, p: u32, q: u32, how: u8) -> u32 {
+    if p == q { return p }
+    let x = s.all[p.to_u64()]
+    let y = s.all[q.to_u64()]
+    if x.count != y.count || b.f.types.plain(x.ty) != b.f.types.plain(y.ty) { return p }
+    let ty = b.f.types.merged(x.ty, y.ty)
+    let t = b.f.types.get(x.ty)
+    for i in 0..x.count {
+        let inner = how
+        if t.kind == types.NAMED {
+            let varies = b.type_param_row(d, b.def(d, t.of).type_params + i).flags & 3
+            if t.count >= 2 && b.is_tuple(d, x.ty) { varies = 1 }
+            inner = match how { EXACTLY => EXACTLY, OUT => match varies { 1 => OUT, 2 => IN, _ => EXACTLY }, _ => match varies { 1 => IN, 2 => OUT, _ => EXACTLY } }
+        }
+        let a = s.lists[(x.args + i).to_u64()]
+        let c = s.lists[(y.args + i).to_u64()]
+        let r = s.merge(mut b, d, a >> 2, c >> 2, inner) << 2 | both(a & 3, c & 3, inner)
+        s.stack.push(r)
+    }
+    let r = s.make(if b.f.types.get(ty).count == t.count { ty } else { x.ty }, x.count)
+    r
+}
+
+// ---- What declarations say ----
+
+pub const OF_METHOD: u64 = 1
+pub const OF_PROPERTY: u64 = 3
+pub const OF_FIELD: u64 = 4
+pub const OF_EVENT: u64 = 5
+
+/// What the result (`i` 0) or a parameter of a method says, with its own type parameters.
+pub fn Shapes.of_method(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, method: u32, i: u32) -> u32 { s.of_method_at(mut b, d, mut n, method, i, false) }
+
+/// The same as its own body sees it.
+pub fn Shapes.of_method_at(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, method: u32, i: u32, inside: bool) -> u32 {
+    let key = OF_METHOD << 58 | (if inside && b.method(d, method).marks & world.PARTIAL != 0 { 1u64 << 57 } else { 0 }) | i.to_u64() << 40 | method.to_u64()
+    let r = s.forms.get(key)
+    if r != NONE { return r }
+    let k = b.form_at(mut n, d, method, i, inside)
+    r = s.read_form(d, b.f.types, k.ty, k.notes)
+    s.forms.set(key, r)
+    r
+}
+
+pub fn Shapes.of_property(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, property: u32) -> u32 {
+    let key = OF_PROPERTY << 58 | property.to_u64()
+    let r = s.forms.get(key)
+    if r != NONE { return r }
+    let k = b.form_of_property(mut n, d, property)
+    r = s.read_form(d, b.f.types, k.ty, k.notes)
+    s.forms.set(key, r)
+    r
+}
+
+pub fn Shapes.of_field(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, field: u32) -> u32 {
+    let key = OF_FIELD << 58 | field.to_u64()
+    let r = s.forms.get(key)
+    if r != NONE { return r }
+    let k = b.form_of_field(mut n, d, field)
+    r = s.read_form(d, b.f.types, k.ty, k.notes)
+    s.forms.set(key, r)
+    r
+}
+
+pub fn Shapes.of_event(mut s: Shapes, mut b: bound.Body, d: code.Program, mut n: notes.Notes, event: u32) -> u32 {
+    let key = OF_EVENT << 58 | event.to_u64()
+    let r = s.forms.get(key)
+    if r != NONE { return r }
+    let x = d.w.events[event.to_u64()]
+    let all: Vec<u8> = []
+    if event < d.source.event { notes.library(d, b.f.types, world.ON_EVENT, event, x.owner, NONE, x.ty, mut all) }
+    else { n.of(d, b.f.types, notes.At { file: x.file, def: x.owner, method: NONE }, write.type_node(d, x.file, x.node), x.ty, mut all) }
+    r = s.read_form(d, b.f.types, x.ty, all)
+    s.forms.set(key, r)
+    r
+}
+
+/// What `ref` returns is what it refers to.
+priv fn Shapes.read_form(mut s: Shapes, d: code.Program, ts: types.Types, ty: u32, all: [u8]) -> u32 {
+    if ts.kind(ty) == types.BYREF { s.read_all(d, ts, ts.get(ty).of, all) } else { s.read_all(d, ts, ty, all) }
+}

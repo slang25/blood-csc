@@ -1,0 +1,93 @@
+/// Warnings that need nothing but the syntax: names that may become keywords, and attributes on what cannot have them.
+namespace plain
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// Where an attribute may go, in the order in which a message lists them.
+priv const ASSEMBLY: u32 = 1
+priv const MODULE: u32 = 2
+priv const TYPE: u32 = 4
+priv const METHOD: u32 = 8
+priv const FIELD: u32 = 16
+priv const PROPERTY: u32 = 32
+priv const EVENT: u32 = 64
+priv const PARAM: u32 = 128
+priv const RETURN: u32 = 256
+priv const TYPE_VAR: u32 = 512
+priv const PLACES: [str; 10] = ["assembly", "module", "type", "method", "field", "property", "event", "param", "return", "typevar"]
+
+pub fn diag.Log.plain(mut l: diag.Log, u: code.Unit, file: u32) {
+    for id in 0..u.tree.nodes.len().to_u32() {
+        match u.kind(id) {
+            node.CLASS_DECLARATION | node.STRUCT_DECLARATION | node.INTERFACE_DECLARATION | node.ENUM_DECLARATION | node.DELEGATE_DECLARATION | node.RECORD_DECLARATION | node.RECORD_STRUCT_DECLARATION => {
+                l.plain_name(u, file, u.node(id).main)
+                l.places(u, file, id)
+            }
+            node.TYPE_PARAMETER => { l.plain_name(u, file, u.node(id).main); l.places(u, file, id) }
+            node.USING_DIRECTIVE => { let n = u.find(id, node.NAME_EQUALS); if n != NONE { l.plain_name(u, file, u.node(n).main) } }
+            node.FIELD_DECLARATION | node.EVENT_FIELD_DECLARATION | node.METHOD_DECLARATION | node.OPERATOR_DECLARATION | node.CONVERSION_OPERATOR_DECLARATION | node.CONSTRUCTOR_DECLARATION | node.DESTRUCTOR_DECLARATION
+            | node.PROPERTY_DECLARATION | node.EVENT_DECLARATION | node.INDEXER_DECLARATION | node.GET_ACCESSOR_DECLARATION | node.SET_ACCESSOR_DECLARATION | node.INIT_ACCESSOR_DECLARATION | node.ADD_ACCESSOR_DECLARATION
+            | node.REMOVE_ACCESSOR_DECLARATION | node.ENUM_MEMBER_DECLARATION | node.LOCAL_FUNCTION_STATEMENT => l.places(u, file, id)
+            node.PARAMETER => if u.kids(id).len() > 0 && u.kind(u.kid(id, 0)) == node.ATTRIBUTE_LIST { l.places(u, file, id) }
+            _ => {}
+        }
+    }
+}
+
+priv fn diag.Log.plain_name(mut l: diag.Log, u: code.Unit, file: u32, token: u32) {
+    let text = u.token_text(token)
+    if text.len() == 0 { return }
+    for c in text { if c < 'a' || c > 'z' { return } }
+    for w in ["record", "required", "file", "closed", "scoped", "extension"] { if std.slice.eq(text, std.bytes.of_str(w)) { return } }
+    l.add(err.LOWER_CASE_TYPE_NAME, file, u.tokens.starts[token.to_u64()], u.tokens.ends[token.to_u64()], [std.bytes.Bytes.into_str_lossy(bytes_of(text))])
+}
+
+priv fn bytes_of(text: [u8]) -> std.bytes.Bytes { let out = std.bytes.Bytes.new(); out.push_bytes(text); out }
+
+/// Which places the attributes in front of `id` may name.
+priv fn allowed(u: code.Unit, id: u32) -> u32 {
+    match u.kind(id) {
+        node.DELEGATE_DECLARATION => TYPE | RETURN
+        node.ENUM_DECLARATION | node.INTERFACE_DECLARATION => TYPE
+        node.CLASS_DECLARATION | node.STRUCT_DECLARATION | node.RECORD_DECLARATION | node.RECORD_STRUCT_DECLARATION => if u.find(id, node.PARAMETER_LIST) != NONE { TYPE | METHOD } else { TYPE }
+        node.TYPE_PARAMETER => TYPE_VAR
+        node.FIELD_DECLARATION | node.ENUM_MEMBER_DECLARATION => FIELD
+        node.EVENT_FIELD_DECLARATION => if u.modifiers(id) & (code.ABSTRACT | code.EXTERN) != 0 { EVENT | METHOD } else { EVENT | METHOD | FIELD }
+        node.EVENT_DECLARATION => EVENT
+        node.CONSTRUCTOR_DECLARATION | node.DESTRUCTOR_DECLARATION => METHOD
+        node.METHOD_DECLARATION | node.OPERATOR_DECLARATION | node.CONVERSION_OPERATOR_DECLARATION | node.LOCAL_FUNCTION_STATEMENT | node.GET_ACCESSOR_DECLARATION => METHOD | RETURN
+        node.SET_ACCESSOR_DECLARATION | node.INIT_ACCESSOR_DECLARATION | node.ADD_ACCESSOR_DECLARATION | node.REMOVE_ACCESSOR_DECLARATION => METHOD | RETURN | PARAM
+        node.INDEXER_DECLARATION => PROPERTY
+        node.PROPERTY_DECLARATION => {
+            let list = u.find(id, node.ACCESSOR_LIST)
+            let auto = false
+            if list != NONE && u.modifiers(id) & (code.ABSTRACT | code.EXTERN) == 0 {
+                for a in u.kids(list) { if u.find(a, node.BLOCK) == NONE && u.find(a, node.ARROW_EXPRESSION_CLAUSE) == NONE { auto = true } }
+            }
+            // Which it also is if it only mentions `field`.
+            for i in u.node(id).first..u.node(id).end { if u.token(i) == kind.C_FIELD && !(i > 0 && u.token(i - 1) == kind.OPEN_BRACKET) { auto = true } }
+            if auto { PROPERTY | FIELD } else { PROPERTY }
+        }
+        node.PARAMETER => PARAM | PROPERTY | FIELD
+        _ => 0
+    }
+}
+
+priv fn diag.Log.places(mut l: diag.Log, u: code.Unit, file: u32, id: u32) {
+    for k in u.kids(id) {
+        if u.kind(k) != node.ATTRIBUTE_LIST { continue }
+        let t = u.find(k, node.ATTRIBUTE_TARGET_SPECIFIER)
+        if t == NONE { continue }
+        let token = u.node(t).first
+        let word = u.token_text(token)
+        let place: u32 = 0
+        for i in 0..10u64 { if std.slice.eq(word, std.bytes.of_str(PLACES[i])) || word.len() > 0 && word[0] == '@' && std.slice.eq(word[1..word.len()], std.bytes.of_str(PLACES[i])) { place = 1u32 << i.to_u32() } }
+        let fits = allowed(u, id)
+        if place & fits != 0 || fits == 0 { continue }
+        // Only those of records make properties, which is not looked at here.
+        let list = std.bytes.Bytes.new()
+        let some = if u.kind(id) == node.PARAMETER { PARAM } else { fits }
+        for i in 0..10u64 { if some & 1u32 << i.to_u32() != 0 { if list.len() > 0 { list.push_str(", ") }; list.push_str(PLACES[i]) } }
+        l.add(if place == 0 { err.INVALID_ATTRIBUTE_LOCATION } else { err.ATTRIBUTE_LOCATION_ON_BAD_DECLARATION }, file, u.tokens.starts[token.to_u64()], u.tokens.ends[token.to_u64()], [std.bytes.Bytes.into_str_lossy(bytes_of(word)), std.bytes.Bytes.into_str_lossy(move list)])
+    }
+}

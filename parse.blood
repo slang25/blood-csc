@@ -28,7 +28,13 @@ pub struct Tree {
     pub anonymous: Vec<u32>
     /// The token of the first syntax error, or `NO_ERROR`.
     pub error: u32
+    pub slip: Slip
 }
+
+/// What is wrong at `Tree.error`: a code, the kind of token that was wanted (for SYNTAX_ERROR), and whether it is the
+/// token there itself that is wrong, up to and without token `until`, or that something is missing before it.
+@derive(Copy)
+pub struct Slip { pub code: u16, pub wanted: u8, pub exact: bool, pub until: u32 }
 
 pub const NO_ERROR: u32 = 0xFFFFFFFF
 
@@ -51,6 +57,7 @@ priv struct P {
     anonymous: Vec<u32>
     last: u64
     error: u32
+    slip: Slip
     in_async: bool
     in_query: bool
     /// Inside a property accessor, where `field` is an expression.
@@ -66,15 +73,16 @@ pub fn parse(t: lex.Tokens) -> Tree {
     let p = P {
         kinds: t.kinds, starts: t.starts, ends: t.ends, names: t.names, pos: 0,
         nodes: Vec.with_capacity(count * 3 / 4 + 16), kids: Vec.with_capacity(count * 3 / 4 + 16), stack: Vec.with_capacity(256),
-        anonymous: [], last: count - 1, error: NO_ERROR,
+        anonymous: [], last: count - 1, error: NO_ERROR, slip: Slip { code: 0, wanted: 0, exact: true, until: 0 },
         in_async: false, in_query: false, in_field: false, in_attribute: false, force_access: false,
     }
     p.members_of_namespace(true)
-    if p.pos != p.last { p.fail() }
+    if p.pos != p.last { p.slipped(err.EOF_EXPECTED, 0, true) }
     p.pos = count
     p.finish(node.COMPILATION_UNIT, 0, 0, 0)
     let error = p.error
-    Tree { nodes: move p.nodes, kids: move p.kids, anonymous: move p.anonymous, error }
+    let slip = p.slip
+    Tree { nodes: move p.nodes, kids: move p.kids, anonymous: move p.anonymous, error, slip }
 }
 
 // ---- Tokens ----
@@ -113,7 +121,7 @@ priv fn P.spelled(p: P, n: u64, word: u8) -> bool { p.names[p.pos + n] == kind.R
 priv fn P.next(mut p: P) { if p.kinds[p.pos] != kind.END_OF_FILE { p.pos += 1 } }
 
 @inline
-priv fn P.eat(mut p: P, k: u8) { if p.kinds[p.pos] == k { p.pos += 1 } else { p.fail() } }
+priv fn P.eat(mut p: P, k: u8) { if p.kinds[p.pos] == k { p.pos += 1 } else { p.slipped(err.SYNTAX_ERROR, k, false) } }
 
 @inline
 priv fn P.take(mut p: P, k: u8) -> bool {
@@ -123,9 +131,48 @@ priv fn P.take(mut p: P, k: u8) -> bool {
 }
 
 @cold
-priv fn P.fail(mut p: P) {
-    if p.error == NO_ERROR { p.error = p.pos.to_u32() }
+priv fn P.fail(mut p: P) { p.slipped(err.UNEXPECTED_TOKEN, 0, true) }
+
+/// Notes the first thing that is wrong, and goes to the end.
+@cold
+priv fn P.slipped(mut p: P, code: u16, wanted: u8, exact: bool) {
+    if p.error == NO_ERROR { p.error = p.pos.to_u32(); p.slip = Slip { code, wanted, exact, until: p.pos.to_u32() + 1 } }
     p.pos = p.last
+}
+
+/// After an item of a list that `close` ends: is there a comma, and with it another item?
+priv fn P.comma(mut p: P, close: u8) -> bool {
+    let k = p.k()
+    if k == kind.COMMA { p.pos += 1; return true }
+    if k != close && p.starts_item(k) { p.slipped(err.SYNTAX_ERROR, kind.COMMA, false) }
+    false
+}
+
+/// If nothing in a list could be read, and it is not for something that could be an item, its end was expected at `from`.
+priv fn P.no_item(mut p: P, start: u8, from: u32, close: u8) {
+    if p.error != from || p.starts_item(start) || start == kind.COMMA || kind.BINARY[start.to_u64()] != 0 || in_set(start, kind.PARAMETER_MODIFIER | kind.TYPE_START) { return }
+    p.slip = Slip { code: err.SYNTAX_ERROR, wanted: close, exact: false, until: from + 1 }
+}
+
+/// Can `k` start an expression, or a parameter or the like?
+priv fn P.starts_item(p: P, k: u8) -> bool { in_set(k, kind.EXPRESSION_START | kind.PREDEFINED) || is_name(k) || kind.LITERAL[k.to_u64()] != 0 }
+
+/// Can `k` start a statement?
+priv fn P.starts_statement(p: P, k: u8) -> bool {
+    match k {
+        kind.FIXED_KW | kind.BREAK_KW | kind.CONTINUE_KW | kind.TRY_KW | kind.CONST_KW | kind.DO_KW | kind.FOR_KW | kind.FOREACH_KW | kind.GOTO_KW | kind.IF_KW | kind.ELSE_KW | kind.LOCK_KW | kind.RETURN_KW | kind.SWITCH_KW
+        | kind.UNSAFE_KW | kind.USING_KW | kind.WHILE_KW | kind.OPEN_BRACE | kind.SEMICOLON | kind.STATIC_KW | kind.READONLY_KW | kind.VOLATILE_KW | kind.REF_KW | kind.EXTERN_KW | kind.OPEN_BRACKET | kind.CATCH_KW | kind.FINALLY_KW
+        | kind.PUBLIC_KW | kind.INTERNAL_KW | kind.PROTECTED_KW | kind.PRIVATE_KW => true
+        _ => p.starts_item(k) || kind.BINARY[k.to_u64()] != 0 || kind.ASSIGN[k.to_u64()] != 0
+    }
+}
+
+/// The statements of a block, up to its `}`.
+priv fn P.block_statements(mut p: P) {
+    while !p.at(kind.CLOSE_BRACE) && !p.failed() {
+        if !p.starts_statement(p.k()) && !p.at(kind.CASE_KW) { p.slipped(err.SYNTAX_ERROR, kind.CLOSE_BRACE, false); return }
+        p.statement()
+    }
 }
 
 @inline
@@ -161,7 +208,8 @@ priv fn P.empty(mut p: P, k: u16) { p.finish(k, p.pos, p.pos, p.base()) }
 /// Reports an error where a node was needed, and leaves one so that parents still add up.
 @cold
 priv fn P.missing(mut p: P) {
-    p.fail()
+    let k = p.k()
+    p.slipped(err.INVALID_EXPR_TERM, 0, k == kind.VOID_KW || in_set(k, kind.PREDEFINED) || kind.BINARY[k.to_u64()] != 0 || kind.ASSIGN[k.to_u64()] != 0)
     p.empty(node.IDENTIFIER_NAME)
 }
 
@@ -197,10 +245,10 @@ priv fn P.drop_leaf(mut p: P) {
 }
 
 @derive(Copy)
-priv struct Mark { pos: u64, nodes: u64, kids: u64, stack: u64, error: u32 }
+priv struct Mark { pos: u64, nodes: u64, kids: u64, stack: u64, anonymous: u64, error: u32 }
 
 @inline
-priv fn P.mark(p: P) -> Mark { Mark { pos: p.pos, nodes: p.nodes.len(), kids: p.kids.len(), stack: p.stack.len(), error: p.error } }
+priv fn P.mark(p: P) -> Mark { Mark { pos: p.pos, nodes: p.nodes.len(), kids: p.kids.len(), stack: p.stack.len(), anonymous: p.anonymous.len(), error: p.error } }
 
 /// Back to `m`. What was on the stack at `m` must not have been wrapped since.
 priv fn P.reset(mut p: P, m: Mark) {
@@ -208,6 +256,7 @@ priv fn P.reset(mut p: P, m: Mark) {
     p.nodes.truncate(m.nodes)
     p.kids.truncate(m.kids)
     p.stack.truncate(m.stack)
+    p.anonymous.truncate(m.anonymous)
     p.error = m.error
 }
 
@@ -240,11 +289,16 @@ priv fn P.name(mut p: P) -> u64 {
     let at = p.pos
     let k = p.k()
     if k == kind.IDENTIFIER { p.pos += 1 }
-    else if k < kind.IDENTIFIER || k == kind.C_PARTIAL && p.at_partial_modifier() || p.in_query && in_set(k, kind.QUERY_WORD) { p.fail() }
+    else if k < kind.IDENTIFIER || k == kind.C_PARTIAL && p.at_partial_modifier() || p.in_query && in_set(k, kind.QUERY_WORD) { p.no_name() }
     else {
-        if k == kind.C_AWAIT && p.in_async { p.fail() } else { p.pos += 1 }
+        if k == kind.C_AWAIT && p.in_async { p.no_name() } else { p.pos += 1 }
     }
     at
+}
+
+@cold
+priv fn P.no_name(mut p: P) {
+    p.slipped(err.IDENTIFIER_EXPECTED, 0, false)
 }
 
 priv fn P.at_any_modifier(p: P) -> bool { in_set(p.k(), kind.MODIFIER | kind.SOFT_MODIFIER) }
@@ -542,12 +596,12 @@ priv fn P.unref_type(mut p: P, mode: u8) {
     let first = p.pos
     let base = p.base()
     let k = p.k()
-    if k == kind.VOID_KW && p.peek(1) != kind.ASTERISK { return p.missing() }
+    if k == kind.VOID_KW && p.peek(1) != kind.ASTERISK { p.slipped(err.NO_VOID_HERE, 0, true) }
     if in_set(k, kind.PREDEFINED) { p.leaf(node.PREDEFINED_TYPE) }
     else if p.at_name() { p.qualified_name(NAME_PLACE[mode.to_u64()]) }
     else if k == kind.OPEN_PAREN { p.tuple_type() }
     else if p.at_function_pointer() { p.function_pointer() }
-    else { return p.missing() }
+    else { p.slipped(err.TYPE_EXPECTED, 0, false); return p.missing() }
     while true {
         let c = p.k()
         if c == kind.QUESTION {
@@ -637,7 +691,7 @@ priv fn P.tuple_type(mut p: P) {
         p.finish(node.TUPLE_ELEMENT, name, at, inner)
         if !p.take(kind.COMMA) { break }
     }
-    if p.base() < base + 2 { p.fail() }
+    if p.base() < base + 2 { p.slipped(err.TUPLE_TOO_FEW_ELEMENTS, 0, false) }
     p.eat(kind.CLOSE_PAREN)
     p.finish(node.TUPLE_TYPE, first, first, base)
 }
@@ -1147,11 +1201,15 @@ priv fn P.arguments(mut p: P, made: u16, close: u8) {
     let base = p.base()
     p.pos += 1
     if !p.at(close) {
+        let start = p.k()
+        let from = p.pos.to_u32()
         while true {
+            if p.at(kind.PARAMS_KW) { p.slipped(err.IDENTIFIER_EXPECTED_KW, 0, false) }
             p.argument()
-            if !p.take(kind.COMMA) { break }
+            if !p.comma(close) { break }
         }
-    } else if close == kind.CLOSE_BRACKET { p.fail() }
+        p.no_item(start, from, close)
+    } else if close == kind.CLOSE_BRACKET { p.slipped(err.VALUE_EXPECTED, 0, true) }
     p.eat(close)
     p.finish(made, open, open, base)
 }
@@ -1272,7 +1330,7 @@ priv fn P.designation(mut p: P) {
 priv fn P.simple_designation(mut p: P) {
     if p.at(kind.C_UNDERSCORE) { p.leaf(node.DISCARD_DESIGNATION) }
     else if is_name(p.k()) { p.leaf(node.SINGLE_VARIABLE_DESIGNATION) }
-    else { p.missing() }
+    else { p.no_name(); p.missing() }
 }
 
 // ---- Parentheses ----
@@ -1306,7 +1364,7 @@ priv fn P.parenthesized(mut p: P) {
         mode = TUPLE_NEXT
         if !p.take(kind.COMMA) { break }
     }
-    if mode == TUPLE_NEXT && p.base() < base + 2 { p.fail() }
+    if mode == TUPLE_NEXT && p.base() < base + 2 { p.slipped(err.TUPLE_TOO_FEW_ELEMENTS, 0, false) }
     p.eat(kind.CLOSE_PAREN)
     p.finish(if mode == TUPLE_FIRST { node.PARENTHESIZED_EXPRESSION } else { node.TUPLE_EXPRESSION }, first, first, base)
 }
@@ -1583,7 +1641,7 @@ priv fn P.new_expression(mut p: P) {
     let from = p.pos
     if p.at(kind.OPEN_PAREN) { p.arguments(node.ARGUMENT_LIST, kind.CLOSE_PAREN) }
     if p.at(kind.OPEN_BRACE) { p.object_initializer() }
-    if p.pos == from { p.fail() }
+    if p.pos == from { p.slipped(err.BAD_NEW_EXPR, 0, false) }
     p.finish(made, first, first, base)
 }
 
@@ -1833,7 +1891,7 @@ priv fn P.query_body(mut p: P) {
                 p.finish(node.GROUP_CLAUSE, first, first, base)
                 break
             }
-            _ => { p.fail(); break }
+            _ => { p.slipped(err.EXPECTED_SELECT_OR_GROUP, 0, false); break }
         }
     }
     if p.at(kind.C_INTO) {
@@ -2152,7 +2210,7 @@ priv fn P.attributed_block(mut p: P) {
 priv fn P.block_from(mut p: P, first: u64, base: u64) {
     let open = p.pos
     p.eat(kind.OPEN_BRACE)
-    while !p.at(kind.CLOSE_BRACE) && !p.failed() { p.statement() }
+    p.block_statements()
     p.eat(kind.CLOSE_BRACE)
     p.finish(node.BLOCK, open, first, base)
 }
@@ -2458,7 +2516,7 @@ priv fn P.foreach_statement(mut p: P, first: u64, base: u64) {
     if d == NO_DECLARATION {
         made = node.FOR_EACH_VARIABLE_STATEMENT
         p.expression()
-        if !p.at_foreach_variable() { p.fail() }
+        if !p.at_foreach_variable() { p.slipped(err.BAD_FOREACH_DECL, 0, true) }
     } else {
         let from = p.pos
         let inner = p.base()
@@ -2552,7 +2610,7 @@ priv fn P.try_statement(mut p: P, first: u64, base: u64) {
         p.attributed_block()
         p.finish(node.FINALLY_CLAUSE, from, from, inner)
     }
-    if !handled { p.fail() }
+    if !handled { p.slipped(err.EXPECTED_END_TRY, 0, false) }
     p.finish(node.TRY_STATEMENT, at, first, base)
 }
 
@@ -2563,13 +2621,13 @@ priv fn P.switch_statement(mut p: P, first: u64, base: u64) {
     p.pos += 1
     p.expression()
     // The parentheses belong to the statement, unless they are a tuple's.
-    if p.top_kind() == node.PARENTHESIZED_EXPRESSION { p.unwrap() } else if p.top_kind() != node.TUPLE_EXPRESSION { p.fail() }
+    if p.top_kind() == node.PARENTHESIZED_EXPRESSION { p.unwrap() } else if p.top_kind() != node.TUPLE_EXPRESSION { p.slipped(err.SWITCH_GOVERNING_EXPRESSION_REQUIRES_PARENS, 0, true) }
     p.eat(kind.OPEN_BRACE)
     while p.at_switch_label() {
         let from = p.pos
         let inner = p.base()
         while p.at_switch_label() { p.switch_label() }
-        while !p.at(kind.CLOSE_BRACE) && !p.at_switch_label() && !p.failed() { p.statement() }
+        while !p.at(kind.CLOSE_BRACE) && !p.at_switch_label() && !p.failed() { if p.starts_statement(p.k()) { p.statement() } else { p.slipped(err.SYNTAX_ERROR, kind.CLOSE_BRACE, false) } }
         p.finish(node.SWITCH_SECTION, from, from, inner)
     }
     p.eat(kind.CLOSE_BRACE)
@@ -2668,7 +2726,8 @@ priv fn P.local_declaration(mut p: P, first: u64, base: u64) {
         if on_function { p.fail() }
         return p.local_function(first, base, is_async, doubtful)
     }
-    if on_variable || p.top_kind() == node.PREDEFINED_TYPE && p.kinds[p.pos - 1] == kind.VOID_KW { p.fail() }
+    if p.top_kind() == node.PREDEFINED_TYPE && p.kinds[p.pos - 1] == kind.VOID_KW && !p.failed() { p.pos -= 1; p.slipped(err.NO_VOID_HERE, 0, true) }
+    if on_variable { p.fail() }
     if scoped { p.finish(node.SCOPED_TYPE, from, from, inner) }
     p.declarators(!constant, constant)
     p.finish(node.VARIABLE_DECLARATION, from, from, inner)
@@ -2729,7 +2788,8 @@ priv fn P.declarators(mut p: P, may_ref: bool, valued: bool) {
             if p.at(kind.OPEN_BRACE) { p.array_initializer() } else { p.expression() }
             if referred { p.finish(node.REF_EXPRESSION, from, from, base) }
             p.finish(node.EQUALS_VALUE_CLAUSE, at, at, base)
-        } else if valued { p.fail() }
+        } else if valued { p.slipped(err.CONST_VALUE_REQUIRED, 0, true) }
+        else if p.at(kind.OPEN_BRACKET) { p.slipped(err.C_STYLE_ARRAY, 0, true) }
         p.finish(node.VARIABLE_DECLARATOR, name, name, base)
         if !p.take(kind.COMMA) { break }
     }
@@ -2861,6 +2921,8 @@ priv fn P.parameters(mut p: P, made: u16, close: u8, unnamed: bool) {
     p.eat(if close == kind.CLOSE_PAREN { kind.OPEN_PAREN } else { kind.OPEN_BRACKET })
     if unnamed && p.at(close) { p.fail() }
     if !p.at(close) {
+        let start = p.k()
+        let from = p.pos.to_u32()
         while true {
             let first = p.pos
             let inner = p.base()
@@ -2874,8 +2936,9 @@ priv fn P.parameters(mut p: P, made: u16, close: u8, unnamed: bool) {
                 if p.at(kind.EQUALS) { p.equals_value() }
             }
             p.finish(node.PARAMETER, name, first, inner)
-            if !p.take(kind.COMMA) { break }
+            if !p.comma(close) { break }
         }
+        p.no_item(start, from, close)
     }
     p.eat(close)
     p.finish(made, open, open, base)
@@ -2973,15 +3036,19 @@ priv fn P.members_of_namespace(mut p: P, whole_file: bool) {
             p.in_attribute = false
             part = if whole_file { GLOBAL_ATTRIBUTES } else { 0 }
         } else {
-            if whole_file { p.member_or_statement() } else { p.member(IN_NAMESPACE) }
+            if !p.starts_member(k) && !(whole_file && p.starts_statement(k)) { p.slipped(err.EOF_EXPECTED, 0, true) }
+            else if whole_file { p.member_or_statement() } else { p.member(IN_NAMESPACE) }
+            if p.failed() { return }
             let made = p.top_kind()
             if made == node.GLOBAL_STATEMENT || made < node.NAMESPACE_DECLARATION || made > node.DELEGATE_DECLARATION && made < node.RECORD_DECLARATION && made != node.UNION_DECLARATION {
                 part = if made == node.GLOBAL_STATEMENT || seen < STATEMENTS { STATEMENTS } else { seen }
             }
         }
-        if part < seen {
+        if part < seen && !p.failed() {
+            let until = p.pos.to_u32()
             p.pos = at
-            p.fail()
+            p.slipped(match part { USINGS => err.USING_AFTER_ELEMENTS, EXTERNS => err.EXTERN_AFTER_ELEMENTS, GLOBAL_ATTRIBUTES => err.GLOBAL_ATTRIBUTES_NOT_FIRST, _ => err.TOP_LEVEL_STATEMENT_AFTER_NAMESPACE_OR_TYPE }, 0, true)
+            p.slip.until = until
         }
         seen = part
     }
@@ -3055,22 +3122,54 @@ priv fn P.member_or_statement(mut p: P) {
         if !found.scoped && p.at_type_declaration() { return p.type_declaration(first, base) }
         p.pos = from
     }
+    let declares = in_set(k, kind.MODIFIER) && k != kind.STATIC_KW && k != kind.UNSAFE_KW && k != kind.NEW_KW
     let was = p.in_async
     p.in_async = true
     p.statement_from(first, base)
     p.in_async = was
     if !p.failed() { return p.finish(node.GLOBAL_STATEMENT, first, first, base) }
     // A field, method or the like outside a type. Binding rejects it, but it does parse.
+    if p.slip.code == err.NO_VOID_HERE && k == kind.VOID_KW { return }
+    let more = false
+    if p.slip.code == err.SYNTAX_ERROR && p.slip.wanted == kind.SEMICOLON && !p.starts_member(p.kinds[p.error.to_u64()]) && p.kinds[p.error.to_u64()] != kind.CLOSE_BRACE && !is_end(p.kinds[p.error.to_u64()]) {
+        // `T name` with something else after it: more names were expected.
+        let error = p.error
+        let slip = p.slip
+        p.reset(m)
+        let named = p.scan_type(NORMAL) != NOT_TYPE && is_name(p.k()) && p.pos + 1 == error.to_u64()
+        p.error = error
+        p.slip = Slip { wanted: if named { kind.COMMA } else { slip.wanted }, ..slip }
+        p.pos = p.last
+        more = named
+    }
     let error = p.error
+    let slip = p.slip
     p.stack.truncate(base)
     p.reset(m)
     p.member(IN_FILE)
-    if p.failed() { p.error = error }
+    if p.failed() && !declares { p.error = error; p.slip = slip }
+    else if p.failed() { return }
+    else if p.top_kind() == node.METHOD_DECLARATION && more { p.error = error; p.slip = slip; p.pos = p.last }
+    else if (p.top_kind() == node.METHOD_DECLARATION || p.top_kind() == node.CONSTRUCTOR_DECLARATION) && (k == kind.PUBLIC_KW || k == kind.PRIVATE_KW || k == kind.PROTECTED_KW || k == kind.INTERNAL_KW) {
+        // Read as a local function, which has no use for these.
+        let at = m.pos
+        while p.kinds[at] == kind.PUBLIC_KW || p.kinds[at] == kind.PRIVATE_KW || p.kinds[at] == kind.PROTECTED_KW || p.kinds[at] == kind.INTERNAL_KW || p.kinds[at] == kind.STATIC_KW || p.kinds[at] == kind.UNSAFE_KW || p.kinds[at] == kind.EXTERN_KW || p.kinds[at] == kind.C_ASYNC { at += 1 }
+        if !in_set(p.kinds[at], kind.MODIFIER) { p.pos = m.pos; p.slipped(err.BAD_MEMBER_FLAG, 0, true) }
+    }
 }
 
 priv const IN_CLASS: u8 = 0
 priv const IN_NAMESPACE: u8 = 1
 priv const IN_FILE: u8 = 2
+
+/// Can `k` start a member of a type?
+priv fn P.starts_member(p: P, k: u8) -> bool {
+    is_name(k) || in_set(k, kind.PREDEFINED | kind.MODIFIER | kind.SOFT_MODIFIER | kind.TYPE_START) || match k {
+        kind.OPEN_BRACKET | kind.OPEN_PAREN | kind.TILDE | kind.CONST_KW | kind.EVENT_KW | kind.FIXED_KW | kind.IMPLICIT_KW | kind.EXPLICIT_KW | kind.CLASS_KW | kind.STRUCT_KW | kind.INTERFACE_KW | kind.ENUM_KW | kind.DELEGATE_KW | kind.OPERATOR_KW
+        | kind.VOID_KW | kind.REF_KW | kind.NEW_KW | kind.EXTERN_KW | kind.NAMESPACE_KW => true
+        _ => false
+    }
+}
 
 /// A member of a type, or a type in a namespace.
 priv fn P.member(mut p: P, place: u8) {
@@ -3114,6 +3213,11 @@ priv fn P.member(mut p: P, place: u8) {
         _ => ()
     }
     if !m.scoped && p.at_type_declaration() { return p.type_declaration(first, base) }
+    if !is_name(k) && !in_set(k, kind.PREDEFINED | kind.TYPE_START) && k != kind.OPEN_PAREN && k != kind.VOID_KW && k != kind.REF_KW && k != kind.DELEGATE_KW && k != kind.OPERATOR_KW && !p.failed() {
+        if is_end(k) && place == IN_CLASS { p.slipped(err.SYNTAX_ERROR, kind.CLOSE_BRACE, false) }
+        else if place == IN_CLASS || at == first { p.slipped(err.INVALID_MEMBER_DECL, 0, true) }
+        else { p.pos -= 1; p.slipped(err.NAMESPACE_UNEXPECTED, 0, true) }
+    }
     let from = p.pos
     let inner = p.base()
     p.type_or_void()
@@ -3123,6 +3227,7 @@ priv fn P.member(mut p: P, place: u8) {
             _ => {
                 if m.scoped { p.finish(node.SCOPED_TYPE, from - 1, from - 1, inner) }
                 p.declarators(true, false)
+                if !p.at(kind.SEMICOLON) && !p.at(kind.CLOSE_BRACE) && !is_end(p.k()) && !p.starts_member(p.k()) { p.slipped(err.SYNTAX_ERROR, kind.COMMA, false) }
                 p.finish(node.VARIABLE_DECLARATION, from, if m.scoped { from - 1 } else { from }, inner)
                 p.eat(kind.SEMICOLON)
                 return p.finish(node.FIELD_DECLARATION, from, first, base)
@@ -3131,6 +3236,10 @@ priv fn P.member(mut p: P, place: u8) {
     }
     let _ = p.explicit_interface()
     let name = p.pos
+    // Only a type, with nothing after it.
+    if p.base() == inner + 1 && !p.failed() && !is_name(p.k()) && !p.at(kind.THIS_KW) && !p.at(kind.OPERATOR_KW) {
+        if place == IN_CLASS { p.slipped(err.INVALID_MEMBER_DECL, 0, true) } else { p.pos -= 1; p.slipped(err.NAMESPACE_UNEXPECTED, 0, true) }
+    }
     if p.at(kind.OPERATOR_KW) { return p.operator_declaration(first, base) }
     if p.take(kind.THIS_KW) {
         p.parameters(node.BRACKETED_PARAMETER_LIST, kind.CLOSE_BRACKET, false)
@@ -3192,8 +3301,8 @@ priv fn P.constructor(mut p: P, first: u64, base: u64) {
         let inner = p.base()
         p.pos += 1
         let to_base = p.at(kind.BASE_KW)
-        if to_base || p.at(kind.THIS_KW) { p.pos += 1 } else { p.fail() }
-        if p.at(kind.OPEN_PAREN) { p.arguments(node.ARGUMENT_LIST, kind.CLOSE_PAREN) } else { p.fail() }
+        if to_base || p.at(kind.THIS_KW) { p.pos += 1 } else { p.slipped(err.THIS_OR_BASE_EXPECTED, 0, false) }
+        if p.at(kind.OPEN_PAREN) { p.arguments(node.ARGUMENT_LIST, kind.CLOSE_PAREN) } else { p.slipped(err.SYNTAX_ERROR, kind.OPEN_PAREN, false) }
         p.finish(if to_base { node.BASE_CONSTRUCTOR_INITIALIZER } else { node.THIS_CONSTRUCTOR_INITIALIZER }, at, at, inner)
     }
     p.body()
@@ -3209,7 +3318,7 @@ priv fn P.operator_declaration(mut p: P, first: u64, base: u64) {
     let k = p.k()
     let named = if o.made != 0 { o.precedence > kind.P_COALESCING && (o.precedence < kind.P_SWITCH && o.made != node.IS_EXPRESSION && o.made != node.AS_EXPRESSION && o.made != node.LOGICAL_AND_EXPRESSION && o.made != node.LOGICAL_OR_EXPRESSION) || o.assigns && k != kind.EQUALS && k != kind.QUESTION_QUESTION_EQUALS }
         else { k == kind.EXCLAMATION || k == kind.TILDE || k == kind.PLUS_PLUS || k == kind.MINUS_MINUS || k == kind.TRUE_KW || k == kind.FALSE_KW }
-    if named { p.pos += std.num.max(o.tokens, 1) } else { p.fail() }
+    if named { p.pos += std.num.max(o.tokens, 1) } else { p.slipped(err.OVL_OPERATOR_EXPECTED, 0, false) }
     let list = p.pos
     p.parameters(node.PARAMETER_LIST, kind.CLOSE_PAREN, false)
     if !p.failed() {
@@ -3247,7 +3356,9 @@ priv fn P.property(mut p: P, name: u64, first: u64, base: u64) {
     p.finish(node.PROPERTY_DECLARATION, name, first, base)
 }
 
-priv fn P.accessors(mut p: P, of_property: bool) {
+priv fn P.accessors(mut p: P, of_property: bool) { p.accessors_of(of_property, false) }
+
+priv fn P.accessors_of(mut p: P, of_property: bool, of_event: bool) {
     let open = p.pos
     let outer = p.base()
     let was = p.in_field
@@ -3265,7 +3376,7 @@ priv fn P.accessors(mut p: P, of_property: bool) {
             kind.C_INIT => node.INIT_ACCESSOR_DECLARATION
             kind.C_ADD => node.ADD_ACCESSOR_DECLARATION
             kind.C_REMOVE => node.REMOVE_ACCESSOR_DECLARATION
-            _ => { p.fail(); node.UNKNOWN_ACCESSOR_DECLARATION }
+            _ => { p.slipped(if is_end(p.k()) { err.SYNTAX_ERROR } else if of_event { err.ADD_OR_REMOVE_EXPECTED } else { err.GET_OR_SET_EXPECTED }, kind.CLOSE_BRACE, false); node.UNKNOWN_ACCESSOR_DECLARATION }
         }
         p.next()
         p.body()
@@ -3290,7 +3401,7 @@ priv fn P.event(mut p: P, first: u64, base: u64) {
     }
     let explicit = p.explicit_interface()
     let name = p.name()
-    if !(explicit && p.take(kind.SEMICOLON)) { p.accessors(false) }
+    if !(explicit && p.take(kind.SEMICOLON)) { p.accessors_of(false, true) }
     p.finish(node.EVENT_DECLARATION, name, first, base)
 }
 
@@ -3355,7 +3466,11 @@ priv fn P.type_declaration(mut p: P, first: u64, base: u64) {
     p.constraints()
     if !p.take(kind.SEMICOLON) {
         p.eat(kind.OPEN_BRACE)
-        while !p.at(kind.CLOSE_BRACE) && !p.failed() { p.member(IN_CLASS) }
+        while !p.at(kind.CLOSE_BRACE) && !p.failed() {
+            if is_end(p.k()) { break }
+            if !p.starts_member(p.k()) { p.slipped(err.INVALID_MEMBER_DECL, 0, true); break }
+            p.member(IN_CLASS)
+        }
         p.eat(kind.CLOSE_BRACE)
         let _ = p.take(kind.SEMICOLON)
     }
@@ -3390,7 +3505,7 @@ priv fn P.enum_declaration(mut p: P, first: u64, base: u64) {
             let member = p.name()
             if p.at(kind.EQUALS) { p.equals_value() }
             p.finish(node.ENUM_MEMBER_DECLARATION, member, at, inner)
-            if !p.take(kind.COMMA) { break }
+            if !p.comma(kind.CLOSE_BRACE) { break }
         }
         p.eat(kind.CLOSE_BRACE)
         let _ = p.take(kind.SEMICOLON)

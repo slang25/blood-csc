@@ -1,0 +1,202 @@
+/// What is wrong with the program, or may be. While a body is compiled for the first time only errors stop
+/// it; it is then bound once more, slowly, to say all there is to say.
+namespace diag
+
+/// `id` is 0, or the number of a code that is not one of the compiler; `word` is then its text.
+/// `start` and `end` are bytes of the file, or both 0 with `file` NONE. `code` 0: something the compiler cannot tell more about.
+@derive(Copy)
+pub struct Item { pub code: u16, pub file: u32, pub start: u32, pub end: u32, pub text: u32, pub id: u32, pub word: u32 }
+
+pub struct Log { pub all: Vec<Item>, pub texts: Vec<str> }
+
+/// Has an error been told since there were `from` of all? Warnings do not count.
+pub fn Log.failed_since(l: Log, from: u64) -> bool {
+    for i in from..l.all.len() { if level(l.all[i].code) == 0 { return true } }
+    false
+}
+
+pub fn Log.new() -> Log { Log { all: [], texts: [] } }
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// Where a code is in the tables of `errors.blood`.
+priv fn index_of(code: u16) -> u64 {
+    let lo: u64 = 0
+    let hi = err.COUNT
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if err.CODES[mid] <= code { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// 0 for an error, else the level of the warning.
+pub fn level(code: u16) -> u8 { if code == 0 { 0 } else { err.LEVELS[index_of(code)] } }
+
+/// Around the namespace of a type in a part of a message.
+pub const SPACE: u8 = 1
+pub const END: u8 = 2
+
+/// Which parts of a message name types with their namespaces, a bit for each: those that Roslyn has two types told apart in.
+priv fn in_full(code: u16) -> u32 {
+    match code {
+        err.NO_IMPLICIT_CONV | err.NO_IMPLICIT_CONV_CAST | err.NO_EXPLICIT_CONV | err.NO_EXPLICIT_BUILTIN_CONV | err.AMBIG_CALL | err.INVALID_QM => 3
+        err.GENERIC_CONSTRAINT_NOT_SATISFIED_REF_TYPE | err.GENERIC_CONSTRAINT_NOT_SATISFIED_NULLABLE_ENUM | err.GENERIC_CONSTRAINT_NOT_SATISFIED_NULLABLE_INTERFACE | err.GENERIC_CONSTRAINT_NOT_SATISFIED_TY_VAR | err.GENERIC_CONSTRAINT_NOT_SATISFIED_VAL_TYPE => 0b1010
+        err.AMBIG_CONTEXT | err.BAD_ARG_TYPE => 0b110
+        err.BAD_INSTANCE_ARG_TYPE => 0b1001
+        err.BAD_PARAM_TYPE => 0b10100
+        err.ATTR_ARG_WITH_TYPE_VARS | err.EXPLICIT_RESERVED_ATTR | err.EXPERIMENTAL | err.EXPERIMENTAL_WITH_MESSAGE => 1
+        err.DEPRECATED_SYMBOL | err.DEPRECATED_SYMBOL_STR | err.ERR_DEPRECATED_SYMBOL_STR | err.DEPRECATED_COLLECTION_INIT_ADD | err.DEPRECATED_COLLECTION_INIT_ADD_STR | err.ERR_DEPRECATED_COLLECTION_INIT_ADD_STR => 1
+        _ => 0
+    }
+}
+
+priv fn put_part(part: str, full: bool, mut out: std.bytes.Bytes) {
+    let skip = false
+    for c in std.bytes.of_str(part) {
+        if c == SPACE { skip = !full }
+        else if c == END { skip = false }
+        else if !skip { out.push_byte(c) }
+    }
+}
+
+/// The part of a message by itself.
+pub fn shown(part: str, full: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    put_part(part, full, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The text for a code with its parts put in.
+pub fn message(code: u16, parts: [str]) -> str {
+    if code == 0 { return parts[0].clone() }
+    let text = std.bytes.of_str(err.TEXTS[index_of(code)])
+    let out = std.bytes.Bytes.new()
+    let full = in_full(code)
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c == '{' && i + 2 < text.len() && text[i + 1] >= '0' && text[i + 1] <= '9' {
+            let n = (text[i + 1] - '0').to_u64()
+            // What follows a colon is a format, which only numbers in few texts have.
+            let end = i + 2
+            while end < text.len() && text[end] != '}' { end += 1 }
+            if n < parts.len() { put_part(parts[n], full >> n.to_u32() & 1 != 0, mut out) }
+            i = end + 1
+            continue
+        }
+        if (c == '{' || c == '}') && i + 1 < text.len() && text[i + 1] == c { i += 1 }
+        out.push_byte(c)
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn Log.add(mut l: Log, code: u16, file: u32, start: u32, end: u32, parts: [str]) {
+    l.texts.push(message(code, parts))
+    l.all.push(Item { code, file, start, end, text: l.texts.len().to_u32() - 1, id: 0, word: 0 })
+}
+
+/// Like `add`, with a code of its own if `word` is not empty.
+pub fn Log.add_as(mut l: Log, word: str, code: u16, file: u32, start: u32, end: u32, parts: [str]) {
+    l.add(code, file, start, end, parts)
+    if word == "" { return }
+    let i = l.all.len() - 1
+    l.texts.push(word.clone())
+    l.all[i].id = number_of(std.bytes.of_str(word))
+    l.all[i].word = l.texts.len().to_u32() - 1
+}
+
+/// The number of a word that turns a warning on or off: that of `CS0168`, 1 for all on null, and one with the top bit for others.
+@overflow(wrap)
+pub fn number_of(w: [u8]) -> u32 {
+    if std.slice.eq(w, "nullable") { return 1 }
+    let r: u32 = 0
+    for c in if w.len > 2 && (w[0] | 0x20) == 'c' && (w[1] | 0x20) == 's' { w[2..w.len] } else { w } {
+        if c < '0' || c > '9' || r > 100000 {
+            let h: u32 = 0x811C9DC5
+            for x in w { h = (h ^ x.to_u32()) * 0x01000193 }
+            return h | 0x80000000
+        }
+        r = r * 10 + (c - '0').to_u32()
+    }
+    if r < 3 { 2 } else { r }
+}
+
+/// What to call it.
+pub fn Log.name_of(l: Log, x: Item) -> str { if x.id == 0 { id_of(x.code) } else { l.texts[x.word.to_u64()].clone() } }
+
+pub fn Log.has_errors(l: Log) -> bool {
+    for x in l.all { if level(x.code) == 0 { return true } }
+    false
+}
+
+/// Takes over what another log has.
+pub fn Log.join(mut l: Log, other: Log) {
+    for x in other.all {
+        l.texts.push(other.texts[x.text.to_u64()].clone())
+        let text = l.texts.len().to_u32() - 1
+        if x.id != 0 { l.texts.push(other.texts[x.word.to_u64()].clone()) }
+        l.all.push(Item { text, word: l.texts.len().to_u32() - 1, ..x })
+    }
+}
+
+/// Puts everything in the order of the files, and says things once.
+pub fn Log.sort(mut l: Log) {
+    let keys: Vec<(u64, u64)> = []
+    for i in 0..l.all.len() { let x = l.all[i]; keys.push((x.file.to_u64() << 32 | x.start.to_u64(), x.code.to_u64() << 32 | i)) }
+    std.slice.sort(mut keys)
+    let all: Vec<Item> = []
+    for k in keys {
+        let x = l.all[k.1 & 0xFFFFFFFF]
+        if all.len() > 0 {
+            let y = all[all.len() - 1]
+            if y.code == x.code && y.file == x.file && y.start == x.start && y.end == x.end && l.texts[y.text.to_u64()] == l.texts[x.text.to_u64()] { continue }
+        }
+        all.push(x)
+    }
+    l.all = move all
+}
+
+/// Drops the warnings that `#pragma warning` turned off where they are.
+pub fn Log.quiet(mut l: Log, units: Vec<code.Unit>) {
+    let any = false
+    for u in units { if u.tokens.pragmas.len() > 0 { any = true } }
+    if !any { return }
+    let all: Vec<Item> = []
+    for x in l.all { if level(x.code) == 0 && !is_experimental(x.code) || x.file.to_u64() >= units.len() || !silenced(units[x.file.to_u64()].tokens.pragmas, x) { all.push(x) } }
+    l.all = move all
+}
+
+/// These are errors unless they are turned off.
+pub fn is_experimental(code: u16) -> bool { code == err.EXPERIMENTAL || code == err.EXPERIMENTAL_WITH_MESSAGE }
+
+/// Is it one of the warnings about null?
+pub fn of_nullable(code: u16) -> bool { code >= 8597 && code <= 8851 && code != 8632 }
+
+priv fn silenced(pragmas: Vec<(u32, u32, bool)>, x: Item) -> bool {
+    let off = false
+    for p in pragmas {
+        if p.0 > x.start { break }
+        if p.1 == 0 || p.1 == (if x.id != 0 { x.id } else { x.code.to_u32() }) || p.1 == 1 && of_nullable(x.code) { off = p.2 }
+    }
+    off
+}
+
+/// `CS0029`
+pub fn id_of(code: u16) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("CS")
+    if code < 1000 { out.push_byte('0') }
+    if code < 100 { out.push_byte('0') }
+    if code < 10 { out.push_byte('0') }
+    out.push_u64(code.to_u64())
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "messages" {
+    assert message(29, ["int", "string"]) == "Cannot implicitly convert type 'int' to 'string'"
+    assert level(29) == 0
+    assert level(168) == 3
+    assert id_of(29) == "CS0029"
+}

@@ -1,0 +1,8 @@
+class K {
+    const int A = int.MaxValue + 1; const byte B = (byte)-1; const int C = unchecked(int.MaxValue + 1); const long L = long.MinValue / -1; const long L2 = unchecked(long.MinValue / -1); const long R = long.MinValue % -1;
+    const uint U = 0u - 1; const ulong U2 = ulong.MaxValue * 2; const decimal M = decimal.MaxValue * 2; const decimal Z = 1m / 0m; const int D = (int)1e20; const int D2 = (int)1.5e-7; const sbyte S = (sbyte)200.5f; const int DM = (int)99999999999.50m;
+    const decimal MD = (decimal)1e30; const int N = -int.MinValue; const long N2 = -long.MinValue; const byte BB = 256; const byte B3 = 255 + 1; const char Ch = (char)70000; const int G = 5 % 0; const uint H = (uint)-1; const uint H2 = unchecked((uint)-1);
+    enum E : byte { A = 255, B, C = 300, F = 1 / 0 } const E EE = E.A + 1; const E E3 = (E)300; const int Sh = 1 << 40; const float F1 = (float)1e300;
+    void M1() { nint a = nint.MaxValue; const nint n = int.MaxValue; var q = n + 1; var q2 = (nint)3000000000; var q3 = (nint)(1e30); var q4 = unchecked((nint)3000000000); var q5 = ~n; var q6 = -(nint)int.MinValue; var c = checked((byte)300); unchecked { var u = (byte)300; var v = int.MaxValue * 3; var w = 3 / 0; checked { var uu = (byte)300; } } System.Func<int> f = () => int.MaxValue * 2; unchecked { System.Func<int> g = () => int.MaxValue * 2; }
+      int x = 3000000000; int y = 5000000000L; long z = 1 << 20 * 1000000; byte bb = 1000; ushort us = -1; uint ui = -5L; char ch = 65; char ch2 = -1; sbyte sb = 'a'; short sh = 1.0; float fl = 1.0; decimal de = 1.0; int i2 = 1m; int xx = x / 0; double dd = 1.0 / 0; decimal d0 = 1 / 0m; }
+}

@@ -1,0 +1,102 @@
+/// Null in the arguments of attributes. The attributes are only bound when the file is written, which is too late to
+/// tell of them, so the few that speak of null are looked at here as well.
+namespace write
+
+/// Looks at the attributes on a type and on what it declares.
+pub fn bound.Body.watch_attributes(mut b: bound.Body, d: code.Program, def: u32) {
+    let from = if d.w.def(def).kind == world.DELEGATE { d.w.def(def).outer } else { def }
+    for p in d.parts_of(def).to_vec() {
+        if b.cares(d, p.file) { b.null_attributes(d, code.Context { file: p.file, scope: p.scope, def: from, method: NONE }, def, p.node, NONE) }
+    }
+}
+
+/// Looks at those of the assembly and the module.
+pub fn bound.Body.watch_assembly(mut b: bound.Body, d: code.Program) {
+    for i in 0..d.units.len().to_u32() {
+        if !b.cares(d, i) { continue }
+        let u = d.units[i.to_u64()]
+        let whole = u.tree.nodes.len().to_u32() - 1
+        if u.find(whole, node.ATTRIBUTE_LIST) == NONE { continue }
+        let scope = NONE
+        for s in 0..d.scopes.len() { if d.scopes[s].file == i && d.scopes[s].node == whole { scope = s.to_u32(); break } }
+        for l in u.kids(whole) { if u.kind(l) == node.ATTRIBUTE_LIST { b.attributes_of(d, code.Context { file: i, scope, def: NONE, method: NONE }, NONE, l, NONE) } }
+    }
+}
+
+priv fn bound.Body.null_attributes(mut b: bound.Body, d: code.Program, c: code.Context, def: u32, id: u32, member: u32) {
+    let u = d.units[c.file.to_u64()]
+    for k in u.kids(id) {
+        match u.kind(k) {
+            node.ATTRIBUTE_LIST => b.attributes_of(d, c, def, k, member)
+            node.PARAMETER_LIST | node.BRACKETED_PARAMETER_LIST | node.PARAMETER | node.TYPE_PARAMETER_LIST | node.TYPE_PARAMETER | node.ACCESSOR_LIST | node.ENUM_MEMBER_DECLARATION => b.null_attributes(d, c, def, k, member)
+            node.GET_ACCESSOR_DECLARATION | node.SET_ACCESSOR_DECLARATION | node.INIT_ACCESSOR_DECLARATION | node.ADD_ACCESSOR_DECLARATION | node.REMOVE_ACCESSOR_DECLARATION => b.null_attributes(d, c, def, k, k)
+            node.METHOD_DECLARATION | node.CONSTRUCTOR_DECLARATION | node.DESTRUCTOR_DECLARATION | node.OPERATOR_DECLARATION | node.CONVERSION_OPERATOR_DECLARATION => b.null_attributes(d, c, def, k, k)
+            node.PROPERTY_DECLARATION | node.INDEXER_DECLARATION | node.EVENT_DECLARATION | node.EVENT_FIELD_DECLARATION | node.FIELD_DECLARATION => b.null_attributes(d, c, def, k, NONE)
+            _ => ()
+        }
+    }
+}
+
+priv fn bound.Body.attributes_of(mut b: bound.Body, d: code.Program, c: code.Context, def: u32, list: u32, member: u32) {
+    let u = d.units[c.file.to_u64()]
+    for a in u.kids(list) {
+        if u.kind(a) != node.ATTRIBUTE || u.kids(a).len() < 2 { continue }
+        let n = u.node(u.kid(a, 1))
+        let speaks = false
+        for t in n.first..n.end { if u.token(t) == kind.NULL_KW || u.token(t) == kind.DEFAULT_KW { speaks = true } }
+        if !speaks { continue }
+        let at = c
+        if member != NONE && def != NONE {
+            for m in d.w.members_of(def) { if world.member_kind(m) == world.METHODS { let x = d.w.method(world.member_index(m)); if x.file == c.file && x.node == member { at.method = world.member_index(m) } } }
+        }
+        let from = b.f.log.all.len()
+        b.watch_one(d, at, a)
+        // What is wrong is told where the attribute is made.
+        if b.stop || b.failed { b.f.log.all.truncate(from); b.stop = false; b.failed = false }
+        b.untold.clear()
+    }
+}
+
+priv fn bound.Body.watch_one(mut b: bound.Body, d: code.Program, c: code.Context, id: u32) {
+    b.reset()
+    b.at = c
+    b.past.wary = true
+    b.me = if c.def == NONE { bound.NO_FUNCTION } else { bound.Function { ty: d.w.def(c.def).this, ..bound.NO_FUNCTION } }
+    let ty = attribute_type(mut b, d, c, id)
+    if ty == 0 || b.f.types.def(ty) == types.NO_DEF { return }
+    let u = d.units[c.file.to_u64()]
+    let base = b.s.args.len()
+    let sets: Vec<u32> = []
+    for k in u.kids(u.kid(id, 1)) {
+        if u.kind(u.kid(k, 0)) == node.NAME_EQUALS { sets.push(k); continue }
+        let a = b.argument(d, k)
+        b.s.args.push(a)
+    }
+    if b.stop { return }
+    let from = b.constructors(d, ty)
+    let p = b.choose(d, from, b.found.len().to_u32(), 0, base)
+    if b.stop || p.method == NONE { return }
+    let e = b.finish_call(d, p, bound.NEW, NONE, base, id)
+    if b.stop || b.failed { return }
+    b.watch_attribute(d, e)
+    for k in sets {
+        let name = u.name(u.kid(u.kid(k, 0), 0))
+        let of = ty
+        let member: u64 = 0
+        let to: u32 = 0
+        while of != 0 && to == 0 {
+            for y in d.w.named(b.f.types.def(of), name) {
+                let i = world.member_index(y)
+                if world.member_kind(y) == world.FIELDS { to = d.w.field(i).ty } else if world.member_kind(y) == world.PROPERTIES { to = d.w.properties[i.to_u64()].ty }
+                if to != 0 { member = y; break }
+            }
+            if to == 0 { of = d.w.base_of(mut b.f.types, of) }
+        }
+        if to == 0 { return }
+        to = b.f.types.subst(to, b.f.types.subst_of(of))
+        let v = b.expr(d, u.kid(k, 1))
+        if !b.stop { v = b.to(d, v, to, u.kid(k, 1)) }
+        if b.stop || b.failed { return }
+        b.watch_attribute_member(d, v, world.member_kind(member) == world.FIELDS, world.member_index(member), of)
+    }
+}

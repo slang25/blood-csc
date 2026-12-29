@@ -33,7 +33,7 @@ pub fn derives(w: world.World, ts: types.Types, def: u32, base: u32) -> bool {
 /// May code in the current type use a member of `owner` with these flags?
 pub fn bound.Body.accessible(b: bound.Body, d: code.Program, flags: u32, owner: u32) -> bool {
     let access = flags & world.ACCESS
-    if access == 6 { return true }
+    if access == 6 || b.s.any_access { return true }
     let image = d.w.def(owner).image
     let ours = image == d.image
     let friend = ours || d.w.friends[image.to_u64()]
@@ -89,7 +89,7 @@ pub fn bound.Body.here(mut b: bound.Body, d: code.Program, ty: u32, def: u32, na
             }
             world.EVENTS => {
                 let x = d.w.events[i.to_u64()]
-                if arity != 0 || x.marks & (world.OVERRIDE | world.EXPLICIT) != 0 || !b.accessible(d, d.w.method(x.adder).flags, x.owner) { continue }
+                if arity != 0 || (x.marks | d.w.method(x.adder).marks & world.OVERRIDE) & (world.OVERRIDE | world.EXPLICIT) != 0 || !b.accessible(d, d.w.method(x.adder).flags, x.owner) { continue }
                 return Hit { kind: world.EVENTS, index: i, owner: ty, from: 0, to: 0 }
             }
             _ => {
@@ -213,6 +213,8 @@ pub fn bound.Body.simple_method(mut b: bound.Body, d: code.Program, ty: u32, nam
 /// The extension methods called `name` that the scopes of the file bring in, nearest scope first;
 /// stage `n` is the n-th scope that has any. False when there are no more scopes. `what` may ask for the
 /// probes of what blocks add instead.
+priv const USINGS: u32 = 0x80000000
+
 pub fn bound.Body.extensions(mut b: bound.Body, d: code.Program, what: u8, name: u32, mut scope: u32, mut space: u32, arity: u32) -> bool {
     let all = if what == extend.METHODS { d.w.extensions } else { d.w.added_order }
     let lo: u64 = 0
@@ -229,7 +231,9 @@ pub fn bound.Body.extensions(mut b: bound.Body, d: code.Program, what: u8, name:
     while scope != world.NONE {
         let s = scope.to_u64()
         let whole = d.scopes[s].space
-        let here = space
+        // What the namespace has comes before what its `using` directives bring.
+        let brought = space != world.NONE && space & USINGS != 0
+        let here = if brought { space & 0x7FFFFFFF } else { space }
         for i in lo..end {
             let m = (all[i] & 0xFFFFFFFF).to_u32()
             if what != extend.METHODS {
@@ -241,13 +245,18 @@ pub fn bound.Body.extensions(mut b: bound.Body, d: code.Program, what: u8, name:
             if arity != 0 && x.arity != arity { continue }
             let o = d.w.defs[x.owner.to_u64()]
             if o.outer != world.NONE { continue }
-            let near = o.space == here
-            if !near && here == whole {
+            let near = !brought && o.space == here
+            if brought {
                 for u in d.scopes[s].spaces { if u == o.space { near = true; break } }
                 if !near { for u in d.scopes[s].statics { if b.f.types.def(u) == x.owner { near = true } } }
             }
             if !near || !b.accessible(d, x.flags, x.owner) || !b.type_accessible(d, x.owner) { continue }
             b.found.push(bound.Method { method: m, owner: o.this })
+        }
+        if !brought && here == whole {
+            space = here | USINGS
+            if b.found.len() > start { return true }
+            continue
         }
         // The next namespace out, until the one of the scope around.
         let parent = d.scopes[s].parent

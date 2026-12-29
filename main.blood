@@ -109,11 +109,18 @@ priv const US: str = "Microsoft.CodeAnalysis.CSharp"
 /// Loads every reference into `w`.
 priv fn load_references(mut w: world.World, paths: Vec<str>, us: str, mut names: intern.Names) -> Vec<import.Loaded> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let files: Vec<Vec<u8>> = []
+    for p in paths { files.push(std.sys.Fs.read(p)?) }
+    let bad: Vec<str> = []
+    let r = references_from(mut w, files, paths, us, mut names, mut bad)
+    for x in bad { std.sys.Stdio.eprintln(x) }
+    r
+}
+
+priv fn references_from(mut w: world.World, files: Vec<Vec<u8>>, paths: Vec<str>, us: str, mut names: intern.Names, mut bad: Vec<str>) -> Vec<import.Loaded> {
     let loaded: Vec<import.Loaded> = []
     let images: Vec<u32> = []
-    for p in paths { files.push(std.sys.Fs.read(p)?) }
     for i in 0..files.len() {
-        let l = import.open(mut w, files[i], mut names) catch { metadata.BadImage { why } => { std.sys.Stdio.eprintln("${paths[i]}: $why"); continue } }
+        let l = import.open(mut w, files[i], mut names) catch { metadata.BadImage { why } => { bad.push("${paths[i]}: $why"); continue } }
         images.push(l.name)
         w.assemblies[w.assemblies.len() - 1].file = file_name(paths[i])
         loaded.push(move l)
@@ -141,7 +148,7 @@ priv fn disassemble(paths: Vec<str>, to: str) -> u8 needs { std.sys.Fs, std.sys.
 }
 
 /// Declares the sources of the assembly called `us`.
-priv fn declared(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us: str, mut f: find.Finder) -> code.Program needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn declared(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us: str, times: bool, mut f: find.Finder) -> code.Program needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let names = intern.Names.new()
     import.intern_known(mut names)
     let w = world.World.new()
@@ -154,21 +161,38 @@ priv fn declared(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us:
         let tree = parse.parse(t)
         units.push(code.Unit { path: p.clone(), text: s.bytes, tokens: move t, tree: move tree })
     }
+    let slips: Vec<(u32, broken.Broken, str)> = []
+    for i in 0..units.len() {
+        let words = std.bytes.Bytes.new()
+        if broken.first(units[i].text, units[i].tokens, units[i].tree, mut words) is .Some(b) { slips.push((i.to_u32(), b, std.bytes.Bytes.into_str_lossy(move words))) }
+    }
+    // A program that cannot be read says nothing of what it declares.
+    if slips.len() > 0 { let none = lex.Tokens.new(1); lex.lex([], 0, [], mut names, mut none); for i in 0..units.len() { units[i].tree = parse.parse(none) } }
     units.push(generated.unit(symbols, mut names, w, units))
     let t0 = std.perf.now_ns()
-    f = find.Finder.new(std.mem.replace(mut w.types, types.Types.new()))
+    f = find.Finder { nullable: f.nullable, ..find.Finder.new(std.mem.replace(mut w.types, types.Types.new())) }
     let d = declare.run(move w, move names, move units, mut f)
+    if slips.len() > 0 { f.log.all.truncate(0) }
+    // One of each file: what comes after it may only follow from it.
+    for x in slips { f.log.add(x.1.code, x.0, x.1.from, x.1.to, if x.1.code == err.IDENTIFIER_EXPECTED_KW { ["", x.2.clone()].to_vec() } else { [x.2.clone()].to_vec() }) }
+    for i in 0..d.units.len() {
+        for w in d.units[i].tokens.flaws.clone() {
+            if w.code != err.WARNING_DIRECTIVE { continue }
+            let words = std.bytes.Bytes.new()
+            words.push_bytes(d.units[i].text[w.a.to_u64()..w.b.to_u64()])
+            f.log.add(w.code, i.to_u32(), w.from, w.to, [std.bytes.Bytes.into_str_lossy(move words)])
+        }
+    }
     let t1 = std.perf.now_ns()
-    for i in 0..f.errors.len() { if i < 40 { std.sys.Stdio.eprintln(f.errors[i]) } }
     let first = d.source
-    std.sys.Stdio.write_out("${(t1 - t0) / 1000} us, ${f.errors.len()} errors: ${d.w.defs.len() - d.first.to_u64()} types, ${d.w.methods.len() - first.method.to_u64()} methods\n")?
+    if times { std.sys.Stdio.write_out("${(t1 - t0) / 1000} us, ${f.log.all.len()} errors: ${d.w.defs.len() - d.first.to_u64()} types, ${d.w.methods.len() - first.method.to_u64()} methods\n")? }
     d
 }
 
 /// Declares the sources and writes them in the format of `symbols`.
 priv fn declarations(references: Vec<str>, list: str, defines: str, to: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let f = find.Finder.new(types.Types.new())
-    let d = declared(references, std.sys.Fs.read_text(list)?.lines(), defines.split(";"), US, mut f)?
+    let d = declared(references, std.sys.Fs.read_text(list)?.lines(), defines.split(";"), US, true, mut f)?
     let b = bound.Body.new(move f)
     compile.prepare(mut d, mut b, defines.split(";"))
     let out = std.bytes.Bytes.with_capacity(1 << 20)
@@ -178,9 +202,7 @@ priv fn declarations(references: Vec<str>, list: str, defines: str, to: str) -> 
 }
 
 /// Compiles every method body; `why` tells why others were given up.
-priv fn compile_all(mut d: code.Program, mut b: bound.Body, defines: Vec<str>, trace: bool, mut why: std.bytes.Bytes) -> write.Bodies needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let t0 = std.perf.now_ns()
-    compile.prepare(mut d, mut b, defines)
+priv fn compile_all(mut d: code.Program, mut b: bound.Body, threads: u64, trace: bool, times: bool, mut why: std.bytes.Bytes) -> write.Bodies needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let t1 = std.perf.now_ns()
     let unknown: u64 = 0
     for i in d.source.field.to_u64()..d.w.fields.len() { if d.w.fields[i].flags & world.LITERAL != 0 && d.w.fields[i].value == 0 { unknown += 1 } }
@@ -188,73 +210,46 @@ priv fn compile_all(mut d: code.Program, mut b: bound.Body, defines: Vec<str>, t
     let kept = write.Bodies.new()
     kept.booked = d.pdb
     let fields = compile.fields_of(d)
+    let plan = compile.Plan.new(d)
+    let tally = compile.Tally.new()
     let pass = optimize.Pass.new()
-    let given_up: u64 = 0
-    let binding: u64 = 0
-    let emitting: u64 = 0
-    for t in d.first..d.w.defs.len().to_u32() {
-        let had = b.f.types.made.methods.len()
-        b.forwarders(d, t)
-        if b.f.types.made.methods.len() == had { continue }
-        for o in b.outputs.clone() {
-            compile.output(mut b, d, o)
-            b.optimize(d, o.body, mut pass)
-            b.emit(d, o.body)
-            kept.keep(mut b, o.method, o.method)
-        }
-    }
-    for i in b.in_order(d) {
-        let m = d.w.method(i)
-        if !compile.has_body(m) || m.file == d.made.file && !generated.wanted(d, i, b.used) { continue }
-        if trace { std.sys.Stdio.eprintln("WHERE ${d.place(m.file, m.node)}") }
-        let s0 = std.perf.now_ns()
-        let body = compile.tree(mut b, d, fields, i)
-        let s1 = std.perf.now_ns()
-        binding += s1 - s0
-        if b.nothing { continue }
-        let index = i
-        let next: u64 = 0
-        while true {
-            // One that is elsewhere only has a row.
-            if body == bound.NONE && !b.stop { kept.bare.push(index); if next == b.outputs.len() { break }; index = b.outputs[next].method; body = b.outputs[next].body; compile.output(mut b, d, b.outputs[next]); next += 1; continue }
-            let e0 = std.perf.now_ns()
-            if !b.stop { b.optimize(d, body, mut pass) }
-            if !b.stop { b.emit(d, body) }
-            if !b.stop { kept.keep(mut b, index, i) }
-            emitting += std.perf.now_ns() - e0
-            if b.stop {
-                given_up += 1
-                why.push_str(b.bail)
-                why.push_byte('\t')
-                let at = if b.bail_node == 0xFFFFFFFF { m.node } else { b.bail_node }
-                why.push_str(d.place(b.at.file, at))
-                why.push_byte('\t')
-                dis.method_name(d.w, b.f.types, d.names, index, 0, 0, mut why)
-                why.push_byte('\n')
-                break
+    let parts: Vec<compile.Part> = []
+    if trace {
+        let p = compile.Part.new(b.f.types)
+        for i in 0..plan.count() {
+            for m in p.begin(d, fields, plan, i, mut pass) {
+                std.sys.Stdio.eprintln("WHERE ${d.place(d.w.method(m).file, d.w.method(m).node)}")
+                p.compile(d, fields, m, mut pass)
             }
-            if next == b.outputs.len() { break }
-            let o = b.outputs[next]
-            next += 1
-            index = o.method
-            body = o.body
-            compile.output(mut b, d, o)
         }
+        p.end()
+        parts.push(move p)
+    } else { parts = compile.at_once(d, fields, plan, b.f.types, std.num.min(threads, plan.count())) }
+    let t2 = std.perf.now_ns()
+    compile.merge(mut b, mut kept, mut tally, plan, parts)
+    // Those of the generated types last: which of them are wanted is only known now.
+    for i in d.source.method..d.w.methods.len().to_u32() {
+        let m = d.w.method(i)
+        if compile.has_body(m) && m.file == d.made.file && generated.wanted(d, i, b.used) { compile.one(mut b, d, fields, i, mut pass, mut kept, mut tally) }
     }
-    std.sys.Stdio.write_out("constants ${(t1 - t0) / 1000} us, $unknown unknown; ${kept.all.len()} bodies, $given_up given up; binding ${binding / 1000} us, emitting ${emitting / 1000} us\n")?
+    let t3 = std.perf.now_ns()
+    why.push_bytes(tally.why.view_of())
+    if times { std.sys.Stdio.write_out("$unknown constants unknown; ${kept.all.len()} bodies, ${tally.given_up} given up; binding ${tally.binding / 1000} us, emitting ${tally.emitting / 1000} us, on ${parts.len()} threads ${(t2 - t1) / 1000} us, merging ${(t3 - t2) / 1000} us\n")? }
     kept
 }
 
 /// Compiles every method body: the instructions go to `to` as text, the reasons why others were
 /// given up to `to`.bail.
-priv fn bodies(references: Vec<str>, list: str, defines: str, to: str, trace: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn bodies(references: Vec<str>, list: str, defines: str, to: str, trace: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let f = find.Finder.new(types.Types.new())
-    let d = declared(references, std.sys.Fs.read_text(list)?.lines(), defines.split(";"), US, mut f)?
     // Tests say with a symbol that no name can be that nothing is known of null.
-    for x in defines.split(";") { if x == "?-" { d.nullable = false } }
+    for x in defines.split(";") { if x == "?-" { f.nullable = false } }
+    let d = declared(references, std.sys.Fs.read_text(list)?.lines(), defines.split(";"), US, true, mut f)?
     let b = bound.Body.new(move f)
     let why = std.bytes.Bytes.with_capacity(1 << 20)
-    let kept = compile_all(mut d, mut b, defines.split(";"), trace, mut why)?
+    compile.prepare(mut d, mut b, defines.split(";"))
+    d.explicit = b.all_explicit(d)
+    let kept = compile_all(mut d, mut b, std.tasks.Tasks.width(), trace, true, mut why)?
     let out = std.bytes.Bytes.with_capacity(1 << 26)
     for i in 0..kept.all.len() { dis.body(b, d, kept, i, mut out) }
     std.sys.Fs.write(to, std.bytes.Bytes.into_vec(move out))?
@@ -264,7 +259,8 @@ priv fn bodies(references: Vec<str>, list: str, defines: str, to: str, trace: bo
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
-    if args[0].starts_with("/") || args[0].starts_with("@") || args[0].starts_with("-") { provide { std.os.Libc } { return compile_to_file(args)? } }
+    if args[0].starts_with("/") || args[0].starts_with("@") || args[0].starts_with("-") { return provide { std.tasks.PoolTasks, std.os.Libc } { compile_to_file(args)? } }
+    if args[0] == "diagnose" { return diagnose(args[1], args[2], args[3], args[4])? }
     if args[0] == "snippets" { return snippets(args[1], args[2])? }
     let paths = std.sys.Fs.read_text(args[1])?.lines()
     if args[0] == "symbols" {
@@ -283,7 +279,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std
         return 0
     }
     if args[0] == "il" { return disassemble(paths, args[2])? }
-    if args[0] == "bodies" { return bodies(paths, args[2], args[3], args[4], args.len() > 5)? }
+    if args[0] == "bodies" { return provide { std.tasks.PoolTasks } { bodies(paths, args[2], args[3], args[4], args.len() > 5)? } }
     if args[0] == "declare" { return declarations(paths, args[2], args[3], args[4])? }
     let symbols = args[2].split(";")
     let sources: Vec<Source> = []

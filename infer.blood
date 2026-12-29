@@ -8,7 +8,7 @@ pub const LOWER: u8 = 1
 pub const UPPER: u8 = 2
 
 @derive(Copy)
-pub struct Bound { pub param: u32, pub how: u8, pub ty: u32 }
+pub struct Bound { pub param: u32, pub how: u8, pub ty: u32, pub natural: bool }
 
 /// What inference of one call has found so far.
 pub struct Work {
@@ -55,7 +55,7 @@ pub fn bound.Body.infer(mut b: bound.Body, d: code.Program, p: call.Pick, base: 
         tys.push(ty)
         if b.f.types.get(ty).has & types.HAS_INFER == 0 { continue }
         let e = b.node(a.node)
-        if e.op == bound.LAMBDA || e.op == bound.GROUP || e.ty == types.ERROR && e.op != bound.OUT_VAR && e.op != bound.DISCARD && e.op != bound.TUPLE { later = true }
+        if e.op == bound.LAMBDA || e.op == bound.GROUP || e.ty == types.ERROR && e.op != bound.OUT_VAR && e.op != bound.DISCARD { later = true }
         b.first_phase(d, mut w, a, ty)
     }
     let left = m.arity - m.outer_arity
@@ -93,6 +93,20 @@ pub fn bound.Body.infer(mut b: bound.Body, d: code.Program, p: call.Pick, base: 
     }
     for t in w.fixed { b.f.types.stack.push(t) }
     b.f.types.make(types.LIST, 0, 0, m.arity, 0)
+}
+
+/// Does the first argument, the receiver, fit its parameter for some type arguments?
+pub fn bound.Body.receiver_says(mut b: bound.Body, d: code.Program, p: call.Pick, base: u64) -> bool {
+    let m = b.method(d, p.method)
+    for i in 0..m.arity { let v = b.f.types.wrap(types.INFER, i); b.f.types.stack.push(v) }
+    let open = b.f.types.make(types.LIST, 0, 0, m.arity, 0)
+    let w = Work { bounds: [], fixed: Vec.filled(m.arity.to_u64(), 0u32) }
+    let a = b.s.args[base]
+    let ty = b.parameter_for(d, call.Pick { args: open, ..p }, 0, a)
+    b.first_phase(d, mut w, a, ty)
+    for i in 0..m.arity { if w.has_bounds(i) { w.fixed[i.to_u64()] = b.fix(d, w, i) } }
+    let t = b.f.types.settled(ty, w.fixed)
+    b.f.types.get(t).has & types.HAS_INFER == 0 && b.fits_one(d, call.Arg { ref_kind: 0, ..a }, true, t)
 }
 
 priv fn Work.has_bounds(w: Work, i: u32) -> bool {
@@ -149,6 +163,11 @@ pub fn bound.Body.first_phase(mut b: bound.Body, d: code.Program, mut w: Work, a
             return
         }
     }
+    if (e.op == bound.LAMBDA || e.op == bound.GROUP) && b.f.types.kind(ty) == types.INFER {
+        let own = b.function_type(d, a.node)
+        if own != types.ERROR { w.bounds.push(Bound { param: b.f.types.get(ty).of, how: LOWER, ty: own, natural: true }) }
+        return
+    }
     if e.op == bound.LAMBDA { return b.lambda_inputs(d, mut w, a.node, ty) }
     if e.op == bound.COLLECTION { return b.collection_inputs(d, mut w, a.node, ty) }
     if e.op == bound.CONDITIONAL && e.ty == types.ERROR {
@@ -165,7 +184,7 @@ pub fn bound.Body.bound_by(mut b: bound.Body, d: code.Program, mut w: Work, from
     if y.has & types.HAS_INFER == 0 { return }
     if y.kind == types.INFER {
         for x in w.bounds { if x.param == y.of && x.how == how && x.ty == from { return } }
-        w.bounds.push(Bound { param: y.of, how, ty: from })
+        w.bounds.push(Bound { param: y.of, how, ty: from, natural: false })
         return
     }
     let x = b.f.types.get(from)
@@ -284,8 +303,11 @@ priv fn bound.Body.arguments_by(mut b: bound.Body, d: code.Program, mut w: Work,
 /// The one type that all bounds of a parameter agree on, or 0.
 priv fn bound.Body.fix(mut b: bound.Body, d: code.Program, w: Work, i: u32) -> u32 {
     let all: Vec<u32> = []
+    // The delegates that functions are by themselves count only when there is nothing else.
+    let typed = false
+    for x in w.bounds { if x.param == i && !x.natural { typed = true } }
     for x in w.bounds {
-        if x.param != i { continue }
+        if x.param != i || typed && x.natural { continue }
         let seen = false
         for k in 0..all.len() { if b.f.types.plain(all[k]) == b.f.types.plain(x.ty) { seen = true; let t = b.f.types.merged(all[k], x.ty); all[k] = t } }
         if !seen { all.push(x.ty) }
@@ -295,7 +317,7 @@ priv fn bound.Body.fix(mut b: bound.Body, d: code.Program, w: Work, i: u32) -> u
     for t in all {
         let ok = true
         for x in w.bounds {
-            if x.param != i || b.f.types.plain(x.ty) == b.f.types.plain(t) { continue }
+            if x.param != i || typed && x.natural || b.f.types.plain(x.ty) == b.f.types.plain(t) { continue }
             ok = match x.how {
                 EXACT => false
                 LOWER => b.implicit(d, x.ty, t) != bound.NO_CONVERSION
@@ -322,6 +344,13 @@ priv fn bound.Body.output(mut b: bound.Body, d: code.Program, mut w: Work, e: u3
         if !b.is_tuple(d, t) || b.f.types.get(t).count != b.count(n.a) { return false }
         let any = false
         for i in 0..b.count(n.a) { if b.output(d, mut w, b.item(n.a, i), b.f.types.arg(t, i)) { any = true } }
+        return any
+    }
+    if n.op == bound.COLLECTION {
+        let k = b.collection_kind(d, b.strip_nullable(d, ty))
+        if k.of == types.ERROR { return false }
+        let any = false
+        for i in 0..b.count(n.a) { if b.op(b.item(n.a, i)) != bound.SPREAD && b.output(d, mut w, b.item(n.a, i), k.of) { any = true } }
         return any
     }
     if n.op != bound.LAMBDA && n.op != bound.GROUP { return false }

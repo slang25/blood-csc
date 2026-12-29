@@ -94,7 +94,7 @@ pub fn binary(o: u8, ty: u32, x: u64, y: u64) -> Result {
         bound.DIV | bound.REM => {
             if y == 0 { return UNKNOWN }
             if u { return some(if o == bound.DIV { x / y } else { x % y }) }
-            if y == 0xFFFFFFFFFFFFFFFF { return if x == 0x8000000000000000 { UNKNOWN } else { some(if o == bound.DIV { wrap(ty, minus(0, x)) } else { 0 }) } }
+            if y == 0xFFFFFFFFFFFFFFFF { return some(if o == bound.DIV { wrap(ty, minus(0, x)) } else { 0 }) }
             some(wrap(ty, (if o == bound.DIV { signed(x) / signed(y) } else { signed(x) % signed(y) }).cast_unsigned()))
         }
         bound.AND | bound.AND_ALSO => some(x & y)
@@ -111,6 +111,40 @@ pub fn binary(o: u8, ty: u32, x: u64, y: u64) -> Result {
         }
         _ => UNKNOWN
     }
+}
+
+/// Is the result of an operator on integers more than the type holds?
+pub fn overflows(o: u8, ty: u32, x: u64, y: u64) -> bool {
+    if !types.is_integral(ty) { return false }
+    if ty == types.LONG {
+        return match o {
+            bound.ADD => ((x ^ plus(x, y)) & (y ^ plus(x, y))) >> 63 != 0
+            bound.SUB => ((x ^ y) & (x ^ minus(x, y))) >> 63 != 0
+            bound.MUL => {
+                let r = times(x, y)
+                x == 0xFFFFFFFFFFFFFFFF && y == 0x8000000000000000 || y == 0xFFFFFFFFFFFFFFFF && x == 0x8000000000000000 || x != 0 && x != 0xFFFFFFFFFFFFFFFF && signed(r) / signed(x) != signed(y)
+            }
+            bound.DIV => x == 0x8000000000000000 && y == 0xFFFFFFFFFFFFFFFF
+            _ => false
+        }
+    }
+    if ty == types.ULONG {
+        return match o {
+            bound.ADD => plus(x, y) < x
+            bound.SUB => x < y
+            bound.MUL => x != 0 && times(x, y) / x != y
+            _ => false
+        }
+    }
+    let r = match o {
+        bound.ADD => plus(x, y)
+        bound.SUB => minus(x, y)
+        bound.MUL => times(x, y)
+        bound.DIV => if y == 0xFFFFFFFFFFFFFFFF && !types.is_unsigned(ty) { minus(0, x) } else { return false }
+        bound.SHL => if ty == types.NINT || ty == types.NUINT { x << (y & 31) } else { return false }
+        _ => return false
+    }
+    wrap(ty, r) != r
 }
 
 pub fn unary(o: u8, ty: u32, x: u64) -> Result {

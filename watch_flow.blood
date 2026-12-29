@@ -1,0 +1,822 @@
+/// The statements of a body, in the order in which they are run.
+namespace watch
+
+// ---- Jumps ----
+
+/// Starts a part of the body that no jump enters.
+@derive(Copy)
+struct Window { from: u64, passed: u64 }
+
+fn Walk.shut(mut w: Walk) -> Window {
+    let r = Window { from: w.window, passed: w.passed_from }
+    w.window = w.jumps.len()
+    w.passed_from = w.passed.len()
+    r
+}
+
+/// Ends it: jumps back arrive now, the others go on outside.
+fn Walk.reopen(mut w: Walk, x: Window) {
+    w.jump_back()
+    w.passed.truncate(w.passed_from)
+    w.window = x.from
+    w.passed_from = x.passed
+}
+
+/// Jumps to labels that were passed arrive.
+priv fn Walk.jump_back(mut w: Walk) {
+    for i in w.passed_from..w.passed.len() {
+        let to = w.passed[i]
+        let k: u64 = 0
+        while k < w.marks.len() && w.marks[k].to != to { k += 1 }
+        let at = w.marks[k].state.clone()
+        if w.arrive(mut at, to) { w.again = true; w.marks[k].state = at }
+    }
+}
+
+/// Takes the jumps to a place into its state; returns whether that changed it.
+fn Walk.arrive(mut w: Walk, mut s: State, to: u64) -> bool {
+    let changed = false
+    let kept = w.window
+    for i in w.window..w.jumps.len() {
+        if w.jumps[i].to == to {
+            let from = w.jumps[i].state.clone()
+            if s.join(mut from, w.slots) { changed = true }
+            continue
+        }
+        if kept != i { w.jumps.swap(kept, i) }
+        kept += 1
+    }
+    w.jumps.truncate(kept)
+    changed
+}
+
+fn Walk.jump(mut w: Walk, to: u64, syntax: u32) {
+    w.merge()
+    w.jumps.push(Jump { to, syntax, node: NONE, split: false, state: w.now.clone(), other: State.new() })
+    w.dies()
+}
+
+fn Walk.mark_at(mut w: Walk, to: u64) -> u64 {
+    let k: u64 = 0
+    while k < w.marks.len() && w.marks[k].to != to { k += 1 }
+    if k == w.marks.len() { w.marks.push(Mark { to, state: w.now.dead() }) }
+    k
+}
+
+/// A label that jumps lead to.
+fn Walk.pass(mut w: Walk, to: u64) {
+    let k = w.mark_at(to)
+    let s = w.marks[k].state.clone()
+    let _ = w.arrive(mut s, to)
+    let _ = w.now.join(mut s, w.slots)
+    w.marks[k].state = w.now.clone()
+    w.passed.push(to)
+}
+
+/// The start of a loop, and its end: what comes back is known there on the next round.
+fn Walk.loop_starts(mut w: Walk, id: u32) {
+    let k = w.mark_at(LOOP | id.to_u64())
+    let s = w.marks[k].state.clone()
+    let _ = w.now.join(mut s, w.slots)
+    w.marks[k].state = w.now.clone()
+}
+
+fn Walk.loop_ends(mut w: Walk, id: u32) {
+    let k = w.mark_at(LOOP | id.to_u64())
+    let s = w.marks[k].state.clone()
+    let here = w.now.clone()
+    if s.join(mut here, w.slots) { w.again = true; w.marks[k].state = s }
+}
+
+/// The body of a loop. Afterwards `now` is where `continue` leads.
+fn Walk.looped(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32, body: u32) {
+    let around = w.around
+    let loops = w.loop_around
+    w.around = id
+    w.loop_around = id
+    w.statement(u, mut b, d, body)
+    w.around = around
+    w.loop_around = loops
+    let s = w.now.clone()
+    let _ = w.arrive(mut s, CONTINUE | id.to_u64())
+    w.now = s
+}
+
+/// After a loop or `switch`: `s` is the state if it just ends.
+fn Walk.after(mut w: Walk, move s: State, id: u32) {
+    let end = s
+    let _ = w.arrive(mut end, BREAK | id.to_u64())
+    w.split = false
+    w.now = end
+}
+
+// ---- Expressions of statements ----
+
+/// The cue for `syntax` in the current function; its node is NONE if there is none.
+fn Walk.cue(w: Walk, b: bound.Body, what: u64, syntax: u32) -> past.Cue {
+    let i = w.cues.get(past.cue_key(what, w.function, syntax))
+    if i == NONE { past.Cue { key: 0, node: NONE, extra: 0 } } else { b.past.cues[i.to_u64()] }
+}
+
+/// The value of the expression at `syntax`.
+fn Walk.whole(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32) -> u32 {
+    let c = w.cue(b, past.WHOLE, syntax)
+    if c.node == NONE { return 0 }
+    let r = w.value(mut b, d, c.node)
+    w.merge()
+    r
+}
+
+fn constant_of(b: bound.Body, id: u32) -> u8 {
+    let n = b.old(id)
+    if n.op == bound.LITERAL && n.ty == types.BOOL { return if b.values[n.value.to_u64()].bits != 0 { 1 } else { 2 } }
+    0
+}
+
+/// A condition: afterwards `yes` and `no` are known.
+fn Walk.test(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32) {
+    let c = w.cue(b, past.WHOLE, syntax)
+    if c.node != NONE { w.condition(mut b, d, c.node) }
+    w.fork()
+}
+
+fn Walk.condition(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) {
+    let _ = w.value(mut b, d, id)
+    match constant_of(b, id) {
+        1 => { w.merge(); w.fork(); w.no = w.no.dead() }
+        2 => { w.merge(); w.fork(); w.yes = w.yes.dead() }
+        _ => { if b.old(id).ty != types.BOOL { w.merge() }; w.fork() }
+    }
+}
+
+fn Walk.on_yes(mut w: Walk) { w.split = false; w.now = std.mem.replace(mut w.yes, State.new()) }
+
+// ---- Statements ----
+
+/// The declared variable at a declarator or designation, or NONE.
+fn Walk.var_at(w: Walk, syntax: u32) -> u32 { w.vars_at.get(w.function.to_u64() << 32 | syntax.to_u64()) }
+
+fn Walk.declaration(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kids = u.kids(id)
+    let at = kids[0]
+    while u.kind(at) == node.SCOPED_TYPE { at = u.kid(at, 0) }
+    let by_ref = u.kind(at) == node.REF_TYPE
+    for i in 1..kids.len() {
+        let c = w.cue(b, past.WHOLE, kids[i])
+        let v = if c.node == NONE { w.var_at(kids[i]) } else { c.extra }
+        if v == NONE { continue }
+        if c.node == NONE {
+            // It is as its type says.
+            let s = w.var_slot(mut b, d, v)
+            w.put(s, w.slots[s.to_u64()].start)
+            w.reset_inside(s)
+            continue
+        }
+        let typed = type_of_local(u, kids[i])
+        let value: u32 = 0
+        let said: u32 = 0
+        if by_ref {
+            said = if typed == NONE { 0 } else { w.variable(mut b, d, v) }
+            value = w.referred(mut b, d, c.node, said)
+            if typed == NONE { said = w.place_said(mut b, d, value) }
+        } else if typed == NONE {
+            value = w.value(mut b, d, c.node)
+            w.merge()
+            if value >> 2 == 0 { value = w.value_of(mut b, d, w.plain(b, b.vars[v.to_u64()].ty) << 2) }
+            said = w.said(mut b, d, value, true)
+        } else {
+            said = w.variable(mut b, d, v)
+            value = w.into(mut b, d, c.node, said, true, NOBODY, true)
+            w.merge()
+        }
+        if typed == NONE { w.declare(mut b, d, v, said) }
+        let s = w.var_slot(mut b, d, v)
+        let from = w.slot_of(mut b, d, c.node)
+        w.track(mut b, d, said, s, value, from, is_default(b, c.node))
+    }
+}
+
+/// `default`, or `null` as something.
+fn is_default(b: bound.Body, id: u32) -> bool {
+    let n = b.old(id)
+    match n.op {
+        bound.CONVERT => (n.mode == bound.TO_DEFAULT || n.mode == bound.NULL_LITERAL) && is_default(b, n.a)
+        bound.DEFAULT | bound.DEFAULT_LITERAL => true
+        _ => false
+    }
+}
+
+fn without(mut v: Vec<u32>, i: u64) {
+    for k in i + 1..v.len() { v[k - 1] = v[k] }
+    v.truncate(v.len() - 1)
+}
+
+fn Walk.block(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, ids: [u32]) {
+    let names = w.names.len()
+    for k in ids { if u.kind(k) == node.LABELED_STATEMENT { w.names.push(Name { name: u.name(k), syntax: k }) } }
+    let left: Vec<u32> = []
+    for k in ids { if u.kind(k) == node.LOCAL_FUNCTION_STATEMENT { left.push(k) } else { w.statement(u, mut b, d, k) } }
+    // Local functions come once it is known what they are called with; those that are not used in the end.
+    while left.len() > 0 {
+        let some = false
+        let i: u64 = 0
+        while i < left.len() {
+            if w.is_used(b, left[i]) { let k = left[i]; without(mut left, i); some = true; w.local_function(u, mut b, d, k) } else { i += 1 }
+        }
+        if !some && left.len() > 0 { let k = left[0]; without(mut left, 0); w.local_function(u, mut b, d, k) }
+    }
+    w.names.truncate(names)
+}
+
+fn Walk.statement(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    match u.kind(id) {
+        node.BLOCK => w.block(u, mut b, d, u.kids(id))
+        node.UNSAFE_STATEMENT | node.CHECKED_STATEMENT | node.UNCHECKED_STATEMENT => w.statement(u, mut b, d, u.kid(id, 0))
+        node.LOCAL_FUNCTION_STATEMENT => w.local_function(u, mut b, d, id)
+        node.THROW_STATEMENT => {
+            if u.kids(id).len() > 0 { let c = w.cue(b, past.WHOLE, u.kid(id, 0)); if c.node != NONE { w.throws(mut b, d, c.node) } }
+            w.dies()
+        }
+        node.LABELED_STATEMENT => {
+            w.pass(TO_LABEL | id.to_u64())
+            w.statement(u, mut b, d, u.kid(id, 0))
+        }
+        node.EXPRESSION_STATEMENT => { let _ = w.whole(mut b, d, u.kid(id, 0)) }
+        node.LOCAL_DECLARATION_STATEMENT => { let v = u.find(id, node.VARIABLE_DECLARATION); if v != NONE { w.declaration(u, mut b, d, v) } }
+        node.IF_STATEMENT => w.if_(u, mut b, d, id)
+        node.WHILE_STATEMENT => {
+            w.loop_starts(id)
+            w.test(mut b, d, u.kid(id, 0))
+            let end = std.mem.replace(mut w.no, State.new())
+            w.on_yes()
+            w.looped(u, mut b, d, id, u.kid(id, 1))
+            w.loop_ends(id)
+            w.after(move end, id)
+        }
+        node.DO_STATEMENT => {
+            w.loop_starts(id)
+            w.looped(u, mut b, d, id, u.kid(id, 0))
+            w.test(mut b, d, u.kid(id, 1))
+            let end = std.mem.replace(mut w.no, State.new())
+            w.on_yes()
+            w.loop_ends(id)
+            w.after(move end, id)
+        }
+        node.FOR_STATEMENT => w.for_(u, mut b, d, id)
+        node.FOR_EACH_STATEMENT | node.FOR_EACH_VARIABLE_STATEMENT => w.foreach(u, mut b, d, id)
+        node.RETURN_STATEMENT => {
+            if u.kids(id).len() > 0 { w.returned(mut b, d, u.kid(id, 0), id) } else { w.no_return(mut b, d, id); w.jump(RETURN, id) }
+        }
+        node.YIELD_RETURN_STATEMENT => {
+            let c = w.cue(b, past.WHOLE, u.kid(id, 0))
+            if c.node != NONE {
+                let to = w.item_said(mut b, d, c.extra)
+                let _ = w.into(mut b, d, c.node, to, false, RESULT, false)
+                w.merge()
+            }
+        }
+        node.YIELD_BREAK_STATEMENT => w.jump(RETURN, id)
+        node.BREAK_STATEMENT => if w.around != NONE { w.jump(BREAK | w.around.to_u64(), id) }
+        node.CONTINUE_STATEMENT => if w.loop_around != NONE { w.jump(CONTINUE | w.loop_around.to_u64(), id) }
+        node.GOTO_STATEMENT => {
+            let name = u.name(u.kid(id, 0))
+            let i = w.names.len()
+            while i > 0 { i -= 1; if w.names[i].name == name { w.jump(TO_LABEL | w.names[i].syntax.to_u64(), id); return } }
+            w.dies()
+        }
+        node.GOTO_CASE_STATEMENT | node.GOTO_DEFAULT_STATEMENT => {
+            let to = w.section_for(u, b, id)
+            if to == NONE { w.dies() } else { w.jump(TO_SECTION | to.to_u64(), id) }
+        }
+        node.TRY_STATEMENT => w.try_(u, mut b, d, id)
+        node.USING_STATEMENT => {
+            let what = u.kid(id, 0)
+            if u.kind(what) == node.VARIABLE_DECLARATION { w.declaration(u, mut b, d, what) } else { let _ = w.whole(mut b, d, what) }
+            w.statement(u, mut b, d, u.kid(id, 1))
+        }
+        node.LOCK_STATEMENT => {
+            let c = w.cue(b, past.WHOLE, u.kid(id, 0))
+            if c.node != NONE { let x = w.value(mut b, d, c.node); w.merge(); let _ = w.derefs(mut b, d, c.node, x, false) }
+            w.statement(u, mut b, d, u.kid(id, 1))
+        }
+        node.FIXED_STATEMENT => { w.declaration(u, mut b, d, u.kid(id, 0)); w.statement(u, mut b, d, u.kid(id, 1)) }
+        node.SWITCH_STATEMENT => w.switch_(u, mut b, d, id)
+        _ => {}
+    }
+    w.merge()
+}
+
+/// `throw`; what comes after is not reached.
+fn Walk.throws(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) {
+    let x = w.value(mut b, d, id)
+    w.merge()
+    if x & 3 != shape.NOT_NULL { w.tell(mut b, d, err.THROW_POSSIBLE_NULL, syntax_of(b, id), []) }
+}
+
+fn Walk.if_(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let at = id
+    let ends: Vec<State> = []
+    while true {
+        let kids = u.kids(at)
+        w.test(mut b, d, kids[0])
+        let no = std.mem.replace(mut w.no, State.new())
+        w.on_yes()
+        w.statement(u, mut b, d, kids[1])
+        ends.push(w.now.clone())
+        w.now = no
+        if kids.len() == 2 { break }
+        let other = u.kid(kids[2], 0)
+        if u.kind(other) != node.IF_STATEMENT { w.statement(u, mut b, d, other); break }
+        at = other
+    }
+    let i = ends.len()
+    while i > 0 { i -= 1; let _ = w.now.join(mut ends[i], w.slots) }
+}
+
+fn Walk.for_(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kids = u.kids(id)
+    let parts = u.node(id).parts
+    let at: u64 = 0
+    if parts & parse.FOR_DECLARES != 0 { w.declaration(u, mut b, d, kids[0]); at = 1 }
+    else { for _ in 0..parts >> parse.FOR_INITIALIZERS_SHIFT { let _ = w.whole(mut b, d, kids[at]); at += 1 } }
+    w.loop_starts(id)
+    let end = w.now.dead()
+    if parts & parse.FOR_CONDITION != 0 {
+        w.test(mut b, d, kids[at])
+        end = std.mem.replace(mut w.no, State.new())
+        w.on_yes()
+        at += 1
+    }
+    let last = kids.len() - 1
+    w.looped(u, mut b, d, id, kids[last])
+    while at < last { let _ = w.whole(mut b, d, kids[at]); at += 1 }
+    w.loop_ends(id)
+    w.after(move end, id)
+}
+
+fn Walk.try_(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kids = u.kids(id)
+    let outer = w.shut()
+    let first = w.now.clone()
+    let inner = w.shut()
+    let had = w.tries
+    let was = std.mem.replace(mut w.ever, State.nothing())
+    w.tries = true
+    w.block(u, mut b, d, u.kids(kids[0]))
+    // What may have been set anywhere in it.
+    let _ = first.join(mut w.ever, w.slots)
+    if had { let _ = was.join(mut w.ever, w.slots) }
+    let end = w.now.clone()
+    let last = first.clone()
+    let finally = NONE
+    for i in 1..kids.len() {
+        if u.kind(kids[i]) == node.FINALLY_CLAUSE { finally = u.kid(kids[i], 0); continue }
+        w.split = false
+        w.now = first.clone()
+        w.ever = State.nothing()
+        w.catch_(u, mut b, d, kids[i])
+        let _ = last.join(mut w.ever, w.slots)
+        if had { let _ = was.join(mut w.ever, w.slots) }
+        let _ = end.join(mut w.now, w.slots)
+    }
+    w.reopen(inner)
+    if finally != NONE {
+        w.split = false
+        w.now = last
+        let from = w.window
+        let f = w.shut()
+        let own = w.window
+        w.ever = State.nothing()
+        w.block(u, mut b, d, u.kids(finally))
+        w.reopen(f)
+        for i in from..own {
+            if u.kind(w.jumps[i].syntax) == node.YIELD_RETURN_STATEMENT { continue }
+            w.jumps[i].state.meet(mut w.now, w.slots)
+            let _ = w.jumps[i].state.join(mut w.ever, w.slots)
+            if w.jumps[i].split { w.jumps[i].other.meet(mut w.now, w.slots); let _ = w.jumps[i].other.join(mut w.ever, w.slots) }
+            if !w.now.live { w.jumps[i].state.live = false }
+        }
+        let ended = w.now.live
+        end.meet(mut w.now, w.slots)
+        if ended { let _ = end.join(mut w.ever.clone(), w.slots) } else { end.live = false }
+        if had { let _ = was.join(mut w.ever, w.slots) }
+    }
+    w.ever = was
+    w.tries = had
+    w.now = end
+    w.reopen(outer)
+}
+
+fn Walk.catch_(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let what = u.find(id, node.CATCH_DECLARATION)
+    if what != NONE { let v = w.var_at(what); if v != NONE { let s = w.var_slot(mut b, d, v); w.put(s, shape.NOT_NULL) } }
+    let when = u.find(id, node.CATCH_FILTER_CLAUSE)
+    if when != NONE { w.test(mut b, d, u.kid(when, 0)); w.on_yes() }
+    w.block(u, mut b, d, u.kids(u.find(id, node.BLOCK)))
+}
+
+/// What the items of what the function gives one by one say.
+fn Walk.item_said(mut w: Walk, mut b: bound.Body, d: code.Program, ty: u32) -> u32 {
+    let r = w.ret >> 2
+    if w.ret != NONE && r != 0 && w.shapes.count(r) == 1 && same(b, w.shapes.ty(w.shapes.arg(r, 0)), ty) { return w.shapes.arg(r, 0) }
+    // An async iterator returns what it gives, as a task would.
+    if w.ret != NONE && r != 0 && w.waits(b) && same(b, w.shapes.ty(w.ret), ty) { return w.ret }
+    w.plain(b, ty) << 2
+}
+
+// ---- `return` ----
+
+/// `return e;` or `=> e`.
+fn Walk.returned(mut w: Walk, mut b: bound.Body, d: code.Program, e: u32, id: u32) {
+    let c = w.cue(b, past.WHOLE, e)
+    if c.node == NONE { w.jump(RETURN, id); return }
+    let u = d.units[w.file.to_u64()]
+    let value: u32 = 0
+    if w.gathers { value = w.value(mut b, d, c.node); w.merge(); w.returns.push(value); w.returns.push(c.node) }
+    else if w.ret == 0 { value = w.value(mut b, d, c.node) }
+    else if u.kind(e) == node.REF_EXPRESSION { value = w.referred(mut b, d, c.node, w.ret) }
+    else if w.shapes.ty(w.ret) == types.BOOL { value = w.value(mut b, d, c.node) }
+    else {
+        value = w.into(mut b, d, c.node, w.ret, false, RESULT, false)
+        let _ = w.forbids(mut b, d, value, inward(w.ret_marks), id)
+    }
+    w.no_return(mut b, d, id)
+    if !w.gathers && w.ret != 0 { w.keeps_word(mut b, d, value, id) }
+    let split = w.split
+    let yes = if split { w.yes.clone() } else { State.new() }
+    let no = if split { w.no.clone() } else { State.new() }
+    w.merge()
+    w.jumps.push(Jump { to: RETURN, syntax: id, node: c.node, split, state: if split { yes } else { w.now.clone() }, other: no })
+    w.dies()
+}
+
+/// Tells if something that says it does not return does.
+fn Walk.no_return(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) {
+    if w.ends & marks.DOES_NOT_RETURN == 0 || !w.speaks() { return }
+    if id != NONE { w.tell(mut b, d, err.SHOULD_NOT_RETURN, id, []) } else { w.tell_token(mut b, d, err.SHOULD_NOT_RETURN, w.last_token(d), []) }
+}
+
+/// The last token of what is gone over.
+fn Walk.last_token(w: Walk, d: code.Program) -> u32 { d.units[w.file.to_u64()].node(w.body).end - 1 }
+
+/// `[return: NotNullIfNotNull("x")]`: tells if the result may be null though `x` is not.
+fn Walk.keeps_word(mut w: Walk, mut b: bound.Body, d: code.Program, value: u32, id: u32) {
+    let method = b.method_of(w.function)
+    if value & 3 == shape.NOT_NULL || w.is_lambda(b) || method == NONE || w.waits(b) || w.marks_of(b, d, marks.RESULT, method) & marks.IF_NOT_NULL == 0 { return }
+    let was = w.split
+    for n in w.mark_names(b, d, marks.RESULT, method, marks.IF_NOT_NULL) {
+        let v = w.parameter_named(b, d, n)
+        if v == NONE { continue }
+        let s = w.var_slot(mut b, d, v)
+        let x = if was { w.yes.get(s) | w.no.get(s) } else { w.get(s) }
+        if x == shape.NOT_NULL { w.tell(mut b, d, err.RETURN_NOT_NULL_IF_NOT_NULL, id, [b.short_name(d, n)]); break }
+    }
+}
+
+fn Walk.is_lambda(w: Walk, b: bound.Body) -> bool { w.function != 0 && b.functions[w.function.to_u64()].is_lambda }
+fn Walk.waits(w: Walk, b: bound.Body) -> bool { b.functions[w.function.to_u64()].waits }
+
+/// The parameter of the current function with this name, or NONE.
+fn Walk.parameter_named(w: Walk, b: bound.Body, d: code.Program, name: u32) -> u32 {
+    let f = b.functions[w.function.to_u64()]
+    let count = if w.function == 0 { b.method(d, b.home).count } else { f.count }
+    for i in f.first..f.first + count { if i.to_u64() < b.vars.len() && b.vars[i.to_u64()].name == name { return i } }
+    NONE
+}
+
+// ---- foreach ----
+
+fn Walk.foreach(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let over = w.cue(b, past.WALKED, id)
+    let start = w.cue(b, past.STARTED, id)
+    let item = w.cue(b, past.ITEM, id)
+    let from: u32 = 0
+    let quiet = false
+    if over.node != NONE {
+        let e = over.node
+        while b.old(e).op == bound.CONVERT && b.old(e).syntax == id { e = b.old(e).a }
+        let x = w.value(mut b, d, e)
+        w.merge()
+        quiet = b.old(e).flags & bound.SUPPRESSED != 0
+        let told = w.derefs(mut b, d, e, x, false)
+        from = x
+        if start.node != NONE {
+            // `GetEnumerator` as a member of what is gone through.
+            let r = w.called_on(mut b, d, start.node, x >> 2)
+            if r & 3 != shape.NOT_NULL && !told && !quiet { w.tell(mut b, d, err.NULL_REFERENCE_RECEIVER, syntax_of(b, e), []) }
+            from = r
+        }
+    } else if start.node != NONE {
+        let r = w.value(mut b, d, start.node)
+        w.merge()
+        if r & 3 != shape.NOT_NULL { w.tell(mut b, d, err.NULL_REFERENCE_RECEIVER, u.kid(id, 1), []) }
+        from = r
+    }
+    let one: u32 = 0
+    if item.node != NONE {
+        let n = b.old(item.extra)
+        if n.op == bound.ELEMENT && from >> 2 != 0 && w.shapes.count(from >> 2) == 1 { one = w.value_of(mut b, d, w.shapes.arg(from >> 2, 0)) }
+        else if n.op == bound.CALL { one = w.called_on(mut b, d, item.extra, from >> 2) }
+        else { one = w.plain(b, n.ty) << 2 }
+    }
+    w.loop_starts(id)
+    let end = w.now.clone()
+    if item.node != NONE {
+        if u.kind(id) == node.FOR_EACH_STATEMENT {
+            let v = w.var_at(id)
+            if v != NONE {
+                let typed = type_of_local(u, id)
+                let state = one & 3
+                if typed == NONE { w.declare(mut b, d, v, w.said(mut b, d, one, true)) }
+                else {
+                    let to = w.variable(mut b, d, v)
+                    let n = b.old(item.node)
+                    let mode = if n.op == bound.CONVERT && item.node != item.extra { n.mode } else { bound.IDENTITY }
+                    let implicit = !is_explicit(mode)
+                    if b.vars[v.to_u64()].ref_kind != 0 {
+                        if !quiet && !w.identical(mut b, d, w.said(mut b, d, one, false), to) { w.differs(mut b, d, u.kid(id, 0), one >> 2, to >> 2, NOBODY) }
+                    } else {
+                        let r = w.convert(mut b, d, Cast { id: if mode == bound.IDENTITY { NONE } else { item.node }, operand: NONE, mode, said: to, legacy: true, who: NOBODY, top: true, rest: true, track: false, explicit: !implicit, quiet, token: u.node(id).main, made: false }, one)
+                        state = r & 3
+                    }
+                }
+                let s = w.var_slot(mut b, d, v)
+                // As Roslyn does: what the last round learned of its members stays.
+                w.put(s, state)
+            }
+        } else {
+            let n = b.old(item.node)
+            if n.op == bound.DECONSTRUCT { let _ = w.deconstructs(mut b, d, item.node, one) }
+        }
+    }
+    w.looped(u, mut b, d, id, u.kid(id, 2))
+    w.loop_ends(id)
+    w.after(move end, id)
+}
+
+// ---- switch ----
+
+/// The section of the `switch` around that a `goto case` or `goto default` leads to.
+fn Walk.section_for(w: Walk, u: code.Unit, b: bound.Body, id: u32) -> u32 {
+    if w.switch == NONE { return NONE }
+    let kids = u.kids(w.switch)
+    let text = if u.kind(id) == node.GOTO_CASE_STATEMENT { u.kid(id, 0) } else { NONE }
+    for i in 1..kids.len() {
+        for l in u.kids(kids[i]) {
+            if text == NONE { if u.kind(l) == node.DEFAULT_SWITCH_LABEL { return kids[i] }; continue }
+            if u.kind(l) == node.CASE_SWITCH_LABEL && same_text(u, text, u.kid(l, 0)) { return kids[i] }
+        }
+    }
+    NONE
+}
+
+/// Are two expressions written alike?
+fn same_text(u: code.Unit, x: u32, y: u32) -> bool {
+    let p = u.node(x)
+    let q = u.node(y)
+    if p.end - p.first != q.end - q.first { return false }
+    for i in 0..p.end - p.first { if !std.slice.eq(u.token_text(p.first + i), u.token_text(q.first + i)) { return false } }
+    true
+}
+
+fn Walk.switch_(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kids = u.kids(id)
+    let c = w.cue(b, past.WHOLE, kids[0])
+    if c.node == NONE { return }
+    let arms: Vec<Arm> = []
+    let sections: Vec<u32> = []
+    let default = NONE
+    for i in 1..kids.len() {
+        for l in u.kids(kids[i]) {
+            let k = u.kind(l)
+            if k == node.DEFAULT_SWITCH_LABEL { default = kids[i]; continue }
+            if k != node.CASE_SWITCH_LABEL && k != node.CASE_PATTERN_SWITCH_LABEL { continue }
+            let p = w.cue(b, past.WHOLE, l)
+            if p.node == NONE { continue }
+            let when = NONE
+            if u.kids(l).len() > 1 && k == node.CASE_PATTERN_SWITCH_LABEL { when = w.cue(b, past.WHOLE, u.kid(l, 1)).node }
+            arms.push(Arm { pat: p.node, when })
+            sections.push(kids[i])
+        }
+    }
+    let states = w.matches(mut b, d, c.node, c.extra, arms, id, false)
+    for i in 0..sections.len() { w.jumps.push(Jump { to: TO_SECTION | sections[i].to_u64(), syntax: id, node: NONE, split: false, state: states[i].clone(), other: State.new() }) }
+    let end = states[sections.len()].clone()
+    if default != NONE { w.jumps.push(Jump { to: TO_SECTION | default.to_u64(), syntax: id, node: NONE, split: false, state: end.clone(), other: State.new() }); end = end.dead() }
+    let around = w.around
+    let switch = w.switch
+    w.around = id
+    w.switch = id
+    let left: Vec<u32> = []
+    for i in 1..kids.len() {
+        w.dies()
+        w.pass(TO_SECTION | kids[i].to_u64())
+        let own: Vec<u32> = []
+        for k in u.kids(kids[i]) {
+            let what = u.kind(k)
+            if what == node.CASE_SWITCH_LABEL || what == node.CASE_PATTERN_SWITCH_LABEL || what == node.DEFAULT_SWITCH_LABEL { continue }
+            if what == node.LOCAL_FUNCTION_STATEMENT { left.push(k) } else { own.push(k) }
+        }
+        w.block(u, mut b, d, own)
+        let _ = end.join(mut w.now, w.slots)
+    }
+    for k in left { w.local_function(u, mut b, d, k) }
+    w.around = around
+    w.switch = switch
+    w.after(move end, id)
+}
+
+// ---- Functions ----
+
+/// What belongs to the function that is gone over.
+struct Around { function: u32, file: u32, ret: u32, ret_marks: u32, ends: u32, body: u32, around: u32, loop_around: u32, switch: u32, gathers: bool, tries: bool, names: Vec<Name>, now: State, ever: State, window: Window, method: u32 }
+
+fn Walk.enters(mut w: Walk, mut b: bound.Body, function: u32) -> Around {
+    w.merge()
+    let r = Around {
+        function: w.function, file: w.file, ret: w.ret, ret_marks: w.ret_marks, ends: w.ends, body: w.body, around: w.around, loop_around: w.loop_around, switch: w.switch, gathers: w.gathers, tries: w.tries,
+        names: std.mem.take(mut w.names), now: w.now.clone(), ever: std.mem.replace(mut w.ever, State.nothing()), window: w.shut(), method: b.at.method,
+    }
+    w.function = function
+    w.around = NONE
+    w.loop_around = NONE
+    w.switch = NONE
+    w.gathers = false
+    w.tries = false
+    w.ends = 0
+    w.ret = 0
+    w.ret_marks = 0
+    let method = b.method_of(function)
+    if method != b.at.method { b.at.method = method; w.shapes.elsewhere() }
+    r
+}
+
+fn Walk.leaves(mut w: Walk, mut b: bound.Body, move x: Around) {
+    w.reopen(x.window)
+    w.function = x.function
+    w.file = x.file
+    w.ret = x.ret
+    w.ret_marks = x.ret_marks
+    w.ends = x.ends
+    w.body = x.body
+    w.around = x.around
+    w.loop_around = x.loop_around
+    w.switch = x.switch
+    w.gathers = x.gathers
+    w.tries = x.tries
+    if x.method != b.at.method { b.at.method = x.method; w.shapes.elsewhere() }
+    w.names = x.names
+    w.split = false
+    w.now = x.now
+    w.ever = x.ever
+}
+
+/// At the end of a function: looks at each way out of it.
+fn Walk.exits(mut w: Walk, mut b: bound.Body, d: code.Program) {
+    w.merge()
+    w.jump_back()
+    w.no_return(mut b, d, NONE)
+    w.leaves_by(mut b, d, NONE)
+    let from = w.window
+    for i in from..w.jumps.len() {
+        if w.jumps[i].to != RETURN { continue }
+        let j = w.jumps[i].syntax
+        w.now = w.jumps[i].state.clone()
+        if w.jumps[i].split { let o = w.jumps[i].other.clone(); let _ = w.now.join(mut o, w.slots) }
+        w.leaves_by(mut b, d, j)
+        w.leaves_with(mut b, d, i)
+    }
+    w.jumps.truncate(from)
+}
+
+/// What the result of a method says, for `return` in it.
+fn Walk.result_of(mut w: Walk, mut b: bound.Body, d: code.Program, method: u32, waits: bool) {
+    let m = b.method(d, method)
+    w.ends = w.marks_of(b, d, marks.METHOD, method)
+    w.ret = 0
+    if m.ret == types.VOID { return }
+    let said = w.shapes.of_method_at(mut b, d, mut w.notes, method, 0, true)
+    if waits {
+        if said >> 2 != 0 && w.shapes.count(said >> 2) == 1 { w.ret = w.shapes.arg(said >> 2, 0) }
+        return
+    }
+    w.ret_marks = w.marks_of(b, d, marks.RESULT, method)
+    w.ret = said
+    w.ret = marked_by(said, w.ret_marks)
+}
+
+/// What a result says with what attributes say of it.
+fn marked_by(said: u32, m: u32) -> u32 { if said >> 2 == 0 { said } else if m & marks.MAYBE_NULL == marks.MAYBE_NULL { said & ~3u32 | shape.MAYBE } else if m & marks.NOT_NULL == marks.NOT_NULL { said & ~3u32 | shape.NEVER } else { said } }
+
+/// The parameters of a function as they come in.
+fn Walk.parameters(mut w: Walk, mut b: bound.Body, d: code.Program, function: u32) {
+    let f = b.functions[function.to_u64()]
+    for v in f.first..f.first + f.count {
+        if v.to_u64() >= b.vars.len() || b.vars[v.to_u64()].ref_kind == world.OUT { continue }
+        let s = w.var_slot(mut b, d, v)
+        let q = b.vars[v.to_u64()].syntax
+        if function != 0 && q != NONE && d.units[w.file.to_u64()].kind(q) == node.PARAMETER { w.default_of(mut b, d, w.slots[s.to_u64()].said, q) }
+        w.put(s, w.slots[s.to_u64()].start)
+        w.reset_inside(s)
+        let said = w.slots[s.to_u64()].said
+        if said >> 2 != 0 && is_open(b, d, w.shapes.ty(said)) { w.inherit_struct(mut b, d, w.shapes.ty(said), s, 0, false, s) }
+    }
+}
+
+/// The default value of a parameter of a lambda or local function, if it is null.
+priv fn Walk.default_of(mut w: Walk, mut b: bound.Body, d: code.Program, said: u32, id: u32) {
+    let u = d.units[w.file.to_u64()]
+    let init = u.find(id, node.EQUALS_VALUE_CLAUSE)
+    if init == NONE { return }
+    let at = u.kid(init, 0)
+    while u.kind(at) == node.PARENTHESIZED_EXPRESSION || u.kind(at) == node.CAST_EXPRESSION { at = u.kid(at, u.kids(at).len() - 1) }
+    match u.kind(at) { node.NULL_LITERAL_EXPRESSION | node.DEFAULT_LITERAL_EXPRESSION | node.DEFAULT_EXPRESSION => w.starts_with(mut b, d, said, u.kid(init, 0), id), _ => () }
+}
+
+fn Walk.local_at(w: Walk, b: bound.Body, syntax: u32) -> u32 {
+    let i = b.functions.len()
+    while i > 1 { i -= 1; if b.functions[i].syntax == syntax && !b.functions[i].is_lambda && w.sees(b, b.functions[i].parent) { return i.to_u32() } }
+    NONE
+}
+
+/// Is `function` the current one, or one around it?
+fn Walk.sees(w: Walk, b: bound.Body, function: u32) -> bool {
+    let f = w.function
+    while f != NONE { if f == function { return true }; f = b.functions[f.to_u64()].parent }
+    false
+}
+
+fn Walk.local_of(mut w: Walk, function: u32) -> u64 {
+    for i in 0..w.locals.len() { if w.locals[i].function == function { return i } }
+    w.locals.push(Local { function, state: w.now.dead(), visited: false, used: false })
+    w.locals.len() - 1
+}
+
+fn Walk.is_used(mut w: Walk, b: bound.Body, syntax: u32) -> bool {
+    let f = w.local_at(b, syntax)
+    f == NONE || w.locals[w.local_of(f)].used
+}
+
+/// A local function is called or named: it can start in the current state.
+fn Walk.uses_local(mut w: Walk, b: bound.Body, method: u32) {
+    if method < world.MADE || method == NONE { return }
+    let f = NONE
+    for i in 1..b.functions.len() { if b.functions[i].method == method && !b.functions[i].is_lambda { f = i.to_u32() } }
+    if f == NONE { return }
+    let i = w.local_of(f)
+    w.locals[i].used = true
+    let here = if w.split { let x = w.yes.clone(); let y = w.no.clone(); let _ = x.join(mut y, w.slots); x } else { w.now.clone() }
+    if w.locals[i].state.join(mut here, w.slots) && w.locals[i].visited { w.again = true }
+}
+
+/// Does the function `f` have the variable, or one in it?
+fn has_variable(b: bound.Body, f: u32, v: u32) -> bool {
+    let at = b.vars[v.to_u64()].function.to_u32()
+    while at != NONE { if at == f { return true }; at = b.functions[at.to_u64()].parent }
+    false
+}
+
+/// The slot that one is in in the end.
+fn Walk.root(w: Walk, slot: u32) -> u32 { let s = slot; while w.slots[s.to_u64()].within != 0 { s = w.slots[s.to_u64()].within }; s }
+
+/// Attributes of a function that name a member which is not there.
+fn Walk.names_no_member(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) {
+    for x in marks.bad_members(d, d.units[w.file.to_u64()], id, b.at.def) { w.tell(mut b, d, err.MEMBER_NOT_NULL_BAD_MEMBER, x.0, [x.1.clone()]) }
+}
+
+fn Walk.local_function(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let f = w.local_at(b, id)
+    if f == NONE { return }
+    let i = w.local_of(f)
+    // Parameters around that were not used yet.
+    if !w.locals[i].used { for v in 0..b.vars.len().to_u32() { if b.vars[v.to_u64()].kind == bound.PARAMETER && !has_variable(b, f, v) { let _ = w.var_slot(mut b, d, v) } } }
+    let start = State.new()
+    start.grow(w.slots, false)
+    if !w.locals[i].used { w.locals[i].state = start.clone() }
+    for s in 1..w.slots.len().to_u32() {
+        let x = w.slots[w.root(s).to_u64()]
+        let caught = x.kind == OF_THIS || x.kind == OF_VAR && !has_variable(b, f, x.of)
+        if !caught { continue }
+        if !w.locals[i].used { if w.slots[s.to_u64()].within == 0 { start.put(s, shape.NOT_NULL); w.locals[i].state.put(s, shape.NOT_NULL) } }
+        else { w.locals[i].state.grow(w.slots, false); start.put(s, w.locals[i].state.get(s)) }
+    }
+    w.locals[i].visited = true
+    let x = w.enters(mut b, f)
+    w.names_no_member(mut b, d, id)
+    w.body = id
+    w.now = start
+    w.result_of(mut b, d, b.functions[f.to_u64()].method, b.functions[f.to_u64()].waits)
+    w.parameters(mut b, d, f)
+    w.doubts_members(mut b, d, b.functions[f.to_u64()].method)
+    let body = u.find(id, node.BLOCK)
+    if body != NONE { w.block(u, mut b, d, u.kids(body)) }
+    else { body = u.find(id, node.ARROW_EXPRESSION_CLAUSE); if body != NONE { w.arrow(mut b, d, u.kid(body, 0)) } }
+    w.exits(mut b, d)
+    w.leaves(mut b, move x)
+}
+
+/// `=> e` as a body.
+fn Walk.arrow(mut w: Walk, mut b: bound.Body, d: code.Program, e: u32) {
+    if w.gathers || w.ret != 0 { w.returned(mut b, d, e, e) }
+    else { let u = d.units[w.file.to_u64()]; if u.kind(e) == node.THROW_EXPRESSION { let c = w.cue(b, past.WHOLE, e); if c.node != NONE { let _ = w.value(mut b, d, c.node) } } else { let _ = w.whole(mut b, d, e) }; w.merge() }
+}

@@ -28,7 +28,9 @@ priv fn bound.Body.variables(mut b: bound.Body, d: code.Program, id: u32) -> u32
         let list = b.list(items)
         return b.add(bound.TUPLE, types.ERROR, list, 0, 0, id)
     }
-    b.expr(d, id)
+    let x = b.expr(d, id)
+    if !b.stop { let _ = b.settable(d, x, settable.SET, id) }
+    x
 }
 
 priv fn bound.Body.designated(mut b: bound.Body, d: code.Program, id: u32, ty: u32) -> u32 {
@@ -79,10 +81,27 @@ pub fn bound.Body.deconstruction(mut b: bound.Body, d: code.Program, left: u32, 
         y = b.to(d, y, ty, b.node(y).syntax)
     }
     if b.stop { return b.bad(id) }
-    if b.ty(y) == types.ERROR { return b.wrong("deconstruction of something without a type", id) }
-    let step = b.taking_apart(d, b.ty(y), x, id)
-    if b.stop { return b.bad(id) }
+    if b.ty(y) == types.ERROR {
+        if !b.tells() { return b.wrong("deconstruction of something without a type", id) }
+        b.note(d, err.DECONSTRUCT_REQUIRES_EXPRESSION, b.node(y).syntax, [])
+        b.untyped_parts(d, x)
+        return b.hush(id)
+    }
+    let step = b.taking_apart(d, b.ty(y), x, id, b.node(y).syntax)
+    if b.stop { if b.tells() && !b.s.unsupported { b.untyped_parts(d, x) }; return b.bad(id) }
     b.add_as(bound.DECONSTRUCT, 0, if used { bound.EXPLICIT } else { 0 }, if used { b.whole_type(d, x) } else { types.VOID }, x, y, step, id)
+}
+
+/// Says for which variables there is still no type.
+@cold
+priv fn bound.Body.untyped_parts(mut b: bound.Body, d: code.Program, vars: u32) {
+    for v in b.items(b.node(vars).a).to_vec() {
+        let n = b.node(v)
+        if n.op == bound.TUPLE { b.untyped_parts(d, v); continue }
+        if n.ty != types.ERROR { continue }
+        if n.op == bound.LOCAL { b.note(d, err.TYPE_INFERENCE_FAILED_FOR_IMPLICITLY_TYPED_DECONSTRUCTION_VARIABLE, n.syntax, [b.short_name(d, b.vars[n.a.to_u64()].name)]) }
+        else if n.op == bound.DISCARD { b.note(d, err.DISCARD_TYPE_INFERENCE_FAILED, n.syntax, []) }
+    }
 }
 
 priv fn bound.Body.whole_type(mut b: bound.Body, d: code.Program, x: u32) -> u32 {
@@ -93,17 +112,23 @@ priv fn bound.Body.whole_type(mut b: bound.Body, d: code.Program, x: u32) -> u32
 }
 
 /// How a value of type `ty` goes to the variables, which get their types from it. Gives the number of a step.
-priv fn bound.Body.taking_apart(mut b: bound.Body, d: code.Program, ty: u32, vars: u32, id: u32) -> u32 {
+priv fn bound.Body.taking_apart(mut b: bound.Body, d: code.Program, ty: u32, vars: u32, id: u32, right: u32) -> u32 {
     let list = b.node(vars).a
     let n = b.count(list)
     let tys: Vec<u32> = []
     let target = NONE
     if b.is_tuple(d, ty) {
         if n > 7 { return b.give_up("long tuple", id) }
-        if b.f.types.get(ty).count != n { return b.wrong("deconstruction into another count", id) }
+        if b.f.types.get(ty).count != n {
+            let has = b.f.types.get(ty).count
+            if b.tells() { for i in 0..std.num.min(n, has) { let v = b.item(list, i); if b.op(v) != bound.TUPLE && b.ty(v) == types.ERROR { b.nodes[v.to_u64()].ty = b.f.types.arg(ty, i); if b.op(v) == bound.LOCAL { b.vars[b.node(v).a.to_u64()].ty = b.f.types.arg(ty, i) } } } }
+            return b.err(d, err.DECONSTRUCT_WRONG_CARDINALITY, id, ["$has", "$n"])
+        }
         for i in 0..n { tys.push(b.f.types.arg(ty, i)) }
     } else {
-        target = b.deconstructor(d, ty, n, id)
+        if ty == types.DYNAMIC { return b.err(d, err.CANNOT_DECONSTRUCT_DYNAMIC, right, []) }
+        if n < 2 { return b.err(d, err.DECONSTRUCT_TOO_FEW_ELEMENTS, id, []) }
+        target = b.deconstructor(d, ty, n, right)
         if b.stop { return NONE }
         tys = b.outs(d, target)
     }
@@ -119,7 +144,7 @@ priv fn bound.Body.taking_apart(mut b: bound.Body, d: code.Program, ty: u32, var
         let from = tys[i.to_u64()]
         if b.op(v) == bound.TUPLE {
             parts.push(NONE)
-            parts.push(b.taking_apart(d, from, v, id))
+            parts.push(b.taking_apart(d, from, v, id, right))
             if b.stop { return NONE }
             continue
         }
@@ -173,16 +198,13 @@ priv fn bound.Body.right_parts(mut b: bound.Body, d: code.Program, right: u32, m
         raw = false
         if b.stop { return all }
         let items: Vec<u32> = []
-        let refs: Vec<u8> = []
         for ty in b.outs(d, s.target) {
             let v = b.temp(ty, 0, syntax)
             e.temps.push(v)
             all.push(b.local(v, syntax))
             items.push(b.local(v, syntax))
-            refs.push(world.OUT)
         }
-        let list = b.arg_list(items, refs)
-        e.apart.push(b.add(bound.CALL, types.VOID, me, s.target, list, syntax))
+        e.apart.push(b.call_deconstruct(d, s.target, me, items, syntax))
         return all
     }
     if raw && b.op(right) == bound.TUPLE { return b.items(b.node(right).a).to_vec() }

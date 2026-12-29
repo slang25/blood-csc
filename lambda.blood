@@ -29,6 +29,7 @@ pub struct Lambda {
     /// It is part of an expression tree.
     tree: bool
     checked: bool
+    loose: bool
     backing: u32
     parent: u32
     /// Its latest `Try`, or NONE.
@@ -80,6 +81,9 @@ pub struct Function {
     pub iterates: bool
     /// Is it `async`?
     pub waits: bool
+    /// How many nodes and lists there were before.
+    pub begins: u32
+    pub lists_begin: u32
 }
 
 // ---- Binding a lambda ----
@@ -126,7 +130,7 @@ pub fn bound.Body.lambda(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     for n in b.s.names { b.seen.push(n) }
     b.lambdas.push(Lambda {
         syntax: id, body, names, names_end: b.seen.len().to_u32(), form, params, count: b.lambda_params.len().to_u32() - params, ret, ret_ref,
-        is_async: mods & code.ASYNC != 0, tree: b.s.tree, checked: b.s.checked, backing: b.s.backing, parent: b.s.function.to_u32(), tries: NONE, made: ORDINARY, extra: 0, hidden: 0, hidden_end: 0,
+        is_async: mods & code.ASYNC != 0, tree: b.s.tree, checked: b.s.checked, loose: b.s.loose, backing: b.s.backing, parent: b.s.function.to_u32(), tries: NONE, made: ORDINARY, extra: 0, hidden: 0, hidden_end: 0,
     })
     b.add(bound.LAMBDA, types.ERROR, b.lambdas.len().to_u32() - 1, 0, 0, id)
 }
@@ -155,9 +159,12 @@ priv fn ref_word(u: code.Unit, from: u32, to: u32) -> u8 {
 }
 
 /// The index of the try with these types, made now if need be.
-priv fn bound.Body.try_lambda(mut b: bound.Body, d: code.Program, l: u32, params: u32, ret: u32, ret_ref: u8, tree: bool) -> u32 {
+priv fn bound.Body.try_lambda(mut b: bound.Body, d: code.Program, l: u32, params: u32, ret: u32, ret_ref: u8, tree: bool) -> u32 { b.bind_lambda(d, l, params, ret, ret_ref, tree, false) }
+
+/// As `try_lambda`; `aloud` says what is wrong with it instead, and gives NONE.
+priv fn bound.Body.bind_lambda(mut b: bound.Body, d: code.Program, l: u32, params: u32, ret: u32, ret_ref: u8, tree: bool, aloud: bool) -> u32 {
     let x = b.lambdas[l.to_u64()]
-    let at = x.tries
+    let at = if aloud { NONE } else { x.tries }
     while at != NONE {
         let t = b.tries[at.to_u64()]
         if t.params == params && t.ret == ret && t.tree == tree { return at }
@@ -166,12 +173,14 @@ priv fn bound.Body.try_lambda(mut b: bound.Body, d: code.Program, l: u32, params
     let s = bind.State.new()
     for i in x.names..x.names_end { s.names.push(b.seen[i.to_u64()]) }
     s.checked = x.checked
+    s.loose = x.loose
+    s.delegate = b.s.delegate
     s.backing = x.backing
-    s.trying = b.s.trying
+    s.trying = b.s.trying + if aloud { 0 } else { 1 }
     s.tree = tree
     let first = b.vars.len().to_u32()
     let index = b.functions.len().to_u32()
-    b.functions.push(Function { method: NONE, syntax: x.syntax, file: b.at.file, block: x.body, body: NONE, first, count: b.f.types.get(params).count, ret, ret_ref, is_lambda: true, is_static: false, parent: x.parent, iterates: false, waits: x.is_async })
+    b.functions.push(Function { method: NONE, syntax: x.syntax, file: b.at.file, block: x.body, body: NONE, first, count: b.f.types.get(params).count, ret, ret_ref, is_lambda: true, is_static: false, parent: x.parent, iterates: false, waits: x.is_async, begins: b.nodes.len().to_u32(), lists_begin: b.lists.len().to_u32() })
     s.function = index.to_u16()
     let outer = std.mem.replace(mut b.s, move s)
     for i in 0..b.f.types.get(params).count {
@@ -186,14 +195,22 @@ priv fn bound.Body.try_lambda(mut b: bound.Body, d: code.Program, l: u32, params
     b.me.is_ctor = false
     b.me.is_cctor = false
     b.me.is_init = false
+    let said = b.f.log.all.len()
     let result = b.result_type(d, ret, x.is_async)
     b.me.ret = result
     b.me.ret_ref = ret_ref
     b.reveal(x, first)
     let body = if x.made == ORDINARY { b.whole(d, x.body, []) } else { b.made_body(d, x, first) }
-    if !b.stop && result != types.VOID && result != GUESS && d.units[b.at.file.to_u64()].kind(x.body) == node.BLOCK && b.may_finish(body) { let _ = b.wrong("lambda does not return a value", x.syntax) }
+    if !b.stop && (!aloud || b.f.log.all.len() == said) && result != types.VOID && result != GUESS && d.units[b.at.file.to_u64()].kind(x.body) == node.BLOCK && b.may_finish(body) {
+        let u = d.units[b.at.file.to_u64()]
+        let k = u.kind(x.syntax)
+        let at = u.node(x.syntax).first
+        if k != node.ANONYMOUS_METHOD_EXPRESSION { at = u.node(x.body).first - 1 } else { while u.token(at) != kind.DELEGATE_KW { at += 1 } }
+        let _ = if b.s.delegate == 0 { b.wrong("lambda does not return a value", x.syntax) } else { b.err_at(d, err.ANONYMOUS_RETURN_EXPECTED, at, x.syntax, [asks.word_for(k), b.type_name(d, b.s.delegate)]) }
+    }
     b.me = me
     let inner = std.mem.replace(mut b.s, move outer)
+    if aloud { b.stop = true; return NONE }
     let made = Try { next: x.tries, params, ret, tree, function: index, inferred: types.VOID, from: b.results.len().to_u32(), to: 0 }
     if b.stop {
         if inner.unsupported || b.need != NONE { b.s.unsupported = true; return NONE }
@@ -222,10 +239,24 @@ priv fn bound.Body.try_lambda(mut b: bound.Body, d: code.Program, l: u32, params
     r
 }
 
+/// Says what is wrong inside the lambda as a `to`, whose parameters it can have.
+@cold
+pub fn bound.Body.bind_aloud(mut b: bound.Body, d: code.Program, e: u32, to: u32) {
+    let l = b.node(e).a
+    let params = b.inputs_for(d, b.lambdas[l.to_u64()], to)
+    if params == NONE { return }
+    b.s.delegate = to
+    let _ = b.bind_lambda(d, l, params, b.returned(d, to), b.method(d, d.invoke_of(b.f.types.def(to))).ret_ref, b.lambdas[l.to_u64()].tree, true)
+}
+
+/// Says what is wrong inside the lambda with these types.
+@cold
+pub fn bound.Body.try_aloud(mut b: bound.Body, d: code.Program, l: u32, params: u32, ret: u32, tree: bool) { let _ = b.bind_lambda(d, l, params, ret, 0, tree, true) }
+
 /// Declares the next parameter of a lambda or local function.
 priv fn bound.Body.parameter(mut b: bound.Body, name: u32, ty: u32, ref_kind: u8, function: u32, syntax: u32) {
     b.vars.push(bound.Var {
-        name, ty, ref_kind, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: function.to_u16(), captured: false, fixed: false, in_section: false,
+        name, ty, ref_kind, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: function.to_u16(), captured: false, held: 0, in_section: false,
         slot: 0, uses: NONE, value: 0, syntax,
     })
     if name != 0 { b.s.names.push(bind.Name { name, kind: bind.VARIABLE, index: b.vars.len().to_u32() - 1 }) }
@@ -274,7 +305,8 @@ pub fn bound.Body.lambda_converts(mut b: bound.Body, d: code.Program, id: u32, t
 pub fn bound.Body.lambda_to(mut b: bound.Body, d: code.Program, e: u32, to: u32, id: u32) -> u32 {
     let f = b.lambda_as(d, e, to)
     if b.stop { return b.bad(id) }
-    if f == NONE { return b.wrong("lambda: ${b.failure}", id) }
+    if f == NONE { return b.lambda_error(d, e, to, id) }
+    b.say_put_off(f)
     // `id` is what asks for the delegate, perhaps a `new`.
     b.add(bound.CLOSURE, to, f, 0, id, b.node(e).syntax)
 }
@@ -304,11 +336,12 @@ pub fn bound.Body.lambda_matches(mut b: bound.Body, d: code.Program, id: u32, to
 /// Types written for the parameters say what the delegate's are.
 pub fn bound.Body.lambda_inputs(mut b: bound.Body, d: code.Program, mut w: infer.Work, e: u32, ty: u32) {
     let x = b.lambdas[b.node(e).a.to_u64()]
-    if x.form != TYPES { return }
     let t = b.delegate_of(d, ty)
     let m = d.invoke_of(b.f.types.def(t))
-    if m == NONE || b.method(d, m).count != x.count { return }
+    if m == NONE { return }
     let s = b.f.types.subst_of(t)
+    if x.ret != 0 { b.bound_by(d, mut w, x.ret, b.f.types.subst(b.method(d, m).ret, s), infer.EXACT) }
+    if x.form != TYPES || b.method(d, m).count != x.count { return }
     for i in 0..x.count {
         let q = b.param(d, b.method(d, m), i)
         b.bound_by(d, mut w, b.lambda_params[(x.params + i).to_u64()].ty, b.f.types.subst(q.ty, s), infer.EXACT)
@@ -333,6 +366,38 @@ pub fn bound.Body.lambda_returns(mut b: bound.Body, d: code.Program, e: u32, par
     b.task_of(d, b.awaited_type(d, r), ret)
 }
 
+/// Can a lambda or method group become a `ty` as the delegate that it is by itself?
+pub fn bound.Body.takes_functions(mut b: bound.Body, d: code.Program, ty: u32, lambda: bool) -> bool {
+    if ty == types.OBJECT || ty == types.DELEGATE || ty == types.MULTICAST { return true }
+    if lambda && b.is_tree_type(d, ty) { return true }
+    let def = b.f.types.def(ty)
+    def != types.NO_DEF && b.def(d, def).kind == world.INTERFACE && b.implicit(d, types.MULTICAST, ty) != bound.NO_CONVERSION
+}
+
+/// `Expression` or `LambdaExpression`
+pub fn bound.Body.is_tree_type(mut b: bound.Body, d: code.Program, ty: u32) -> bool {
+    let def = b.f.types.def(ty)
+    if def == types.NO_DEF || def >= world.MADE || b.def(d, def).kind != world.CLASS { return false }
+    let name = d.names.text(b.def(d, def).name)
+    std.slice.eq(name, "Expression") && ty == b.def_of_name(d, "System.Linq.Expressions.Expression") || std.slice.eq(name, "LambdaExpression") && ty == b.def_of_name(d, "System.Linq.Expressions.LambdaExpression")
+}
+
+/// Is there a delegate that a lambda or method group is by itself? One that would have to be made counts.
+pub fn bound.Body.has_function_type(mut b: bound.Body, d: code.Program, e: u32) -> bool {
+    let n = b.node(e)
+    if n.op == bound.LAMBDA {
+        let x = b.lambdas[n.a.to_u64()]
+        if x.form != TYPES { return false }
+        for i in 0..x.count { if b.lambda_params[(x.params + i).to_u64()].ref_kind != 0 { return true } }
+    } else {
+        let g = b.groups[n.b.to_u64()]
+        if g.to != g.from + 1 { return false }
+        let m = b.method(d, b.found[g.from.to_u64()].method)
+        for i in 0..m.count { if b.param(d, m, i).ref_kind != 0 { return true } }
+    }
+    b.function_type(d, e) != types.ERROR
+}
+
 /// The `Func` or `Action` that a lambda or method group is by itself; ERROR if it has none.
 pub fn bound.Body.function_type(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
     let n = b.node(e)
@@ -341,6 +406,9 @@ pub fn bound.Body.function_type(mut b: bound.Body, d: code.Program, e: u32) -> u
     if n.op == bound.LAMBDA {
         let x = b.lambdas[n.a.to_u64()]
         if x.form != TYPES { return types.ERROR }
+        let u = d.units[b.at.file.to_u64()]
+        let list = u.find(x.syntax, node.PARAMETER_LIST)
+        if list != NONE { for k in u.kids(list) { if u.find(k, node.EQUALS_VALUE_CLAUSE) != NONE || u.token(u.after_attributes(k)) == kind.PARAMS_KW { let _ = b.give_up("delegate made for a lambda", n.syntax); return types.ERROR } } }
         let refs: Vec<u8> = []
         for i in 0..x.count {
             let p = b.lambda_params[(x.params + i).to_u64()]
@@ -358,7 +426,7 @@ pub fn bound.Body.function_type(mut b: bound.Body, d: code.Program, e: u32) -> u
         let s = call.subst_for(b.f.types, f.owner, g.args)
         for i in 0..m.count {
             let p = b.param(d, m, i)
-            if p.ref_kind != 0 { let _ = b.give_up("delegate made for a method", n.syntax); return types.ERROR }
+            if p.ref_kind != 0 || p.marks & (world.OPTIONAL | world.PARAMS) != 0 { let _ = b.give_up("delegate made for a method", n.syntax); return types.ERROR }
             params.push(b.f.types.subst(p.ty, s))
         }
         ret = b.f.types.subst(m.ret, s)
@@ -541,6 +609,7 @@ priv fn bound.Body.local_signature(mut b: bound.Body, d: code.Program, id: u32) 
     let made: Vec<world.Param> = []
     for k in u.kids(u.find(id, node.PARAMETER_LIST)).to_vec() {
         let v = d.units[b.at.file.to_u64()]
+        if v.token(v.node(k).main) == kind.ARGLIST_KW { let _ = b.give_up("__arglist in a local function", k); break }
         let at = v.after_attributes(k)
         let q = world.Param { name: v.name(k), ty: 0, ref_kind: ref_word(v, at, v.node(k).main), marks: 0, value: 0, takes: 0 }
         if v.token(at) == kind.PARAMS_KW { q.marks |= world.PARAMS }
@@ -563,8 +632,9 @@ priv fn bound.Body.local_signature(mut b: bound.Body, d: code.Program, id: u32) 
     b.f.types.made.methods[slot].count = made.len().to_u32()
     for q in made { b.f.types.made.params.push(q) }
     b.functions.push(Function {
-        method, syntax: id, file: b.at.file, block, body: NONE, first: NONE, count: made.len().to_u32(), ret, ret_ref: b.f.types.made.methods[slot].ret_ref, is_lambda: false, is_static: mods & code.STATIC != 0, parent: b.s.function.to_u32(), iterates: false, waits: mods & code.ASYNC != 0,
+        method, syntax: id, file: b.at.file, block, body: NONE, first: NONE, count: made.len().to_u32(), ret, ret_ref: b.f.types.made.methods[slot].ret_ref, is_lambda: false, is_static: mods & code.STATIC != 0, parent: b.s.function.to_u32(), iterates: false, waits: mods & code.ASYNC != 0, begins: 0, lists_begin: 0,
     })
+    b.check_name(name, id)
     b.s.names.push(bind.Name { name, kind: bind.LOCAL_FUNCTION, index: b.functions.len().to_u32() - 1 })
 }
 
@@ -577,6 +647,7 @@ pub fn bound.Body.local_function(mut b: bound.Body, d: code.Program, id: u32) ->
     let s = bind.State.new()
     for n in b.s.names { s.names.push(n) }
     s.checked = b.s.checked
+    s.loose = b.s.loose
     s.backing = b.s.backing
     s.trying = b.s.trying
     s.function = index.to_u16()
@@ -590,6 +661,8 @@ pub fn bound.Body.local_function(mut b: bound.Body, d: code.Program, id: u32) ->
     b.me.ret = b.result_type(d, f.ret, f.waits)
     b.me.ret_ref = f.ret_ref
     b.functions[index.to_u64()].first = b.vars.len().to_u32()
+    b.functions[index.to_u64()].begins = b.nodes.len().to_u32()
+    b.functions[index.to_u64()].lists_begin = b.lists.len().to_u32()
     let m = b.method(d, f.method)
     for i in 0..m.count {
         let q = b.param(d, m, i)

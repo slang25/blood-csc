@@ -78,6 +78,8 @@ pub struct Program {
     pub pdb: bool
     /// For partial methods the half without a body, which gives them their place.
     pub halves: Vec<Half>
+    /// Type parameters of overrides and explicit implementations, each with the one that it repeats.
+    pub repeats: Vec<(u32, u32)>
     /// The parameters of primary constructors that are kept in fields.
     pub captured: Vec<Captured>
     /// The anonymous types, and the names of their members.
@@ -89,6 +91,8 @@ pub struct Program {
     /// While its members are declared: the `extension` block they are in, and whether they get its receiver.
     pub block: u32
     pub receives: bool
+    /// Are there operators, indexers or lengths in `extension` blocks? Nothing finds those yet.
+    pub odd_blocks: bool
     /// Is `#nullable enable` the default?
     pub nullable: bool
     pub blocks: Vec<extend.Block>
@@ -100,6 +104,10 @@ pub struct Program {
     pub markers: Vec<Marker>
     /// `InlineArrayN<T>` of the library, by N.
     pub inline_arrays: Vec<u32>
+    /// By type of the source, what it implements explicitly.
+    pub explicit: Vec<Vec<world.Impl>>
+    /// The `Obsolete` and `Experimental` attributes of the source.
+    pub old_source: Vec<obsolete.Source>
 }
 
 @derive(Copy)
@@ -110,7 +118,19 @@ pub fn Program.new(move w: world.World, move names: intern.Names, move units: Ve
     let image = w.friends.len().to_u32()
     w.friends.push(true)
     let source = Sources { method: w.methods.len().to_u32(), field: w.fields.len().to_u32(), property: w.properties.len().to_u32(), event: w.events.len().to_u32() }
-    Program { w: move w, names: move names, units: move units, scopes: [], parts: [], first, part_from: [], image, based: [], source, lib: [], handles: [], defines: [], debug: false, pdb: false, halves: [], captured: [], shapes: [], shape_names: [], transparent: [], made: generated.Made { file: world.NONE, types: [], first: world.NONE, extra: [] }, inline_arrays: [], nullable: true, blocks: [], doubtful: [], marked: [], markers: [], block: world.NONE, receives: false }
+    Program { w: move w, names: move names, units: move units, scopes: [], old_source: [], parts: [], first, part_from: [], image, based: [], source, lib: [], handles: [], defines: [], debug: false, pdb: false, halves: [], repeats: [], captured: [], shapes: [], shape_names: [], transparent: [], made: generated.Made { file: world.NONE, types: [], first: world.NONE, extra: [] }, inline_arrays: [], explicit: [], nullable: true, blocks: [], doubtful: [], marked: [], markers: [], block: world.NONE, receives: false, odd_blocks: false }
+}
+
+/// Bytes of a file.
+@derive(Copy)
+pub struct Span { pub start: u32, pub end: u32 }
+
+/// Where a node is, without the space around it.
+pub fn Program.span(d: Program, file: u32, id: u32) -> Span {
+    let u = d.units[file.to_u64()]
+    let n = u.node(id)
+    if n.end <= n.first { let at = u.tokens.starts[n.first.to_u64()]; return Span { start: at, end: at } }
+    Span { start: u.tokens.starts[n.first.to_u64()], end: u.tokens.ends[n.end.to_u64() - 1] }
 }
 
 /// `path(line)` of a node, for messages.
@@ -190,6 +210,9 @@ pub fn Unit.after_attributes(u: Unit, id: u32) -> u32 {
     }
     at
 }
+
+/// In `Program.based`: something is wrong with the base type or an interface.
+pub const BROKEN_BASE: u8 = 3
 
 /// The modifiers of a declaration.
 pub fn Unit.modifiers(u: Unit, id: u32) -> u32 {

@@ -200,6 +200,7 @@ priv fn Plan.act(mut p: Plan, mut b: bound.Body, d: code.Program, eval: u32) -> 
         dag.FIELD => {
             let n = b.node(e.member)
             let x = b.field_of(d, input, n.b, n.c, e.syntax)
+            b.use_field(d, n.b, unused.READ)
             b.mark_by_value(d, x)
             b.assign(p.get(mut b, e.out), x, false, e.syntax)
         }
@@ -218,14 +219,10 @@ priv fn Plan.act(mut p: Plan, mut b: bound.Body, d: code.Program, eval: u32) -> 
         dag.DECONSTRUCT => {
             let t = b.targets[e.member.to_u64()]
             b.targets.push(t)
+            let target = b.targets.len().to_u32() - 1
             let items: Vec<u32> = []
-            let refs: Vec<u8> = []
-            for i in 0..e.count {
-                items.push(p.get(mut b, e.out + i))
-                refs.push(world.OUT)
-            }
-            let list = b.arg_list(items, refs)
-            b.add(bound.CALL, types.VOID, input, b.targets.len().to_u32() - 1, list, e.syntax)
+            for i in 0..e.count { items.push(p.get(mut b, e.out + i)) }
+            b.call_deconstruct(d, target, input, items, e.syntax)
         }
         dag.CAST => {
             let from = b.ty(input)
@@ -243,7 +240,7 @@ priv fn Plan.act(mut p: Plan, mut b: bound.Body, d: code.Program, eval: u32) -> 
                 let length = p.get(mut b, e.length)
                 at = b.make_binary(d, lower.Op { mode: bound.SUB, flags: 0, kind: types.INT, target: 0, ty: types.INT, syntax: e.syntax }, length, b.int(-e.x, e.syntax))
             }
-            let x = b.index_by(d, input, at, e.syntax)
+            let x = b.index_by(d, if e.ty != 0 && b.ty(input) != e.ty { b.to(d, input, e.ty, e.syntax) } else { input }, at, e.syntax)
             if b.stop { return x }
             let y = b.property_get(d, x)
             if b.stop { return y }
@@ -323,7 +320,14 @@ pub fn bound.Body.decide_is(mut b: bound.Body, d: code.Program, id: u32) -> u32 
     if b.stop { return id }
     p.g.build(mut b, d, no, n.syntax)
     if b.stop { return id }
+    if !p.g.reaches(yes) { b.facts.push(flow.Fact { syntax: n.syntax, what: flow.NEVER, value: 0 }) }
+    else if !p.g.reaches(no) { b.facts.push(flow.Fact { syntax: n.syntax, what: flow.ALWAYS, value: 0 }) }
     let r = NONE
+    if b.careful {
+        let kind = b.pat_at(n.b).kind
+        if !p.g.reaches(if negated { no } else { yes }) { b.note(d, err.IS_PATTERN_IMPOSSIBLE, n.syntax, [b.type_name(d, b.ty(n.a))]) }
+        else if !p.g.reaches(if negated { yes } else { no }) && (kind == pattern.NOT || kind == pattern.AND || kind == pattern.OR || kind == pattern.RELATIONAL || kind == pattern.TYPE || kind == pattern.LIST) { b.note(d, err.IS_PATTERN_ALWAYS, n.syntax, [b.type_name(d, b.ty(n.a))]) }
+    }
     if p.is_straight(yes, no) { r = p.straight(mut b, d, input, no, n.syntax) }
     else if p.ends_at(p.g.order[0], no) || p.is_straight(no, yes) && p.few_tests() {
         negated = !negated
@@ -947,6 +951,8 @@ pub fn bound.Body.decide_switch(mut b: bound.Body, d: code.Program, value: u32, 
     }
     p.g.build(mut b, d, otherwise, id)
     if b.stop { return }
+    if !p.g.reaches(otherwise) { b.facts.push(flow.Fact { syntax: id, what: flow.FULL, value: 0 }) }
+    if b.careful { b.tell_subsumed(d, p.g, cases) }
     p.points = true
     for i in 0..sections.len() {
         p.sections.push([b.idle(2, id)])
@@ -986,6 +992,26 @@ pub fn bound.Body.decide_switch(mut b: bound.Body, d: code.Program, value: u32, 
     let r = b.block_of(if locals.len() == 0 { NONE } else { b.list(locals) }, all, id)
     out.push(b.point_at(r, b.span_to(d, id, d.units[b.at.file.to_u64()].kid(id, 0))))
     b.dags.push(p.g)
+}
+
+/// Says which cases never match, as others before them do.
+priv fn bound.Body.tell_subsumed(mut b: bound.Body, d: code.Program, g: dag.Dag, cases: Vec<pattern.Case>) {
+    let u = d.units[b.at.file.to_u64()]
+    let most: u32 = 0
+    for i in 0..cases.len() {
+        let c = cases[i]
+        let plain = u.kind(c.syntax) == node.CASE_SWITCH_LABEL
+        let again = false
+        if plain && c.label <= most { for k in 0..i { if cases[k].label == c.label { again = true; break } } }
+        most = std.num.max(most, c.label)
+        let x = b.pat_at(c.pat)
+        if again && x.a != NONE && b.op(x.a) == bound.LITERAL { 
+            let v = b.constant_of(x.a)
+            let shown = b.value_text(v)
+            b.note(d, err.DUPLICATE_CASE_LABEL, c.syntax, [if v.ty == types.NULL { "null" } else if v.ty == types.STRING { "\"$shown\"" } else { shown }])
+         }
+        else if !g.reaches(c.label) { b.note(d, err.SWITCH_CASE_SUBSUMED, u.kid(c.syntax, 0), []) }
+    }
 }
 
 /// Lowers a SWITCH_VALUE.
@@ -1032,6 +1058,18 @@ pub fn bound.Body.decide_value(mut b: bound.Body, d: code.Program, id: u32) -> u
     let otherwise = b.label()
     p.g.build(mut b, d, otherwise, n.syntax)
     if b.stop { return id }
+    if b.careful {
+        for i in 0..arms { if !p.g.reaches(labels[i.to_u64()]) { b.note(d, err.SWITCH_ARM_SUBSUMED, b.pat_at(b.item(n.b, i * pattern.ARM)).syntax, []) } }
+        if p.g.reaches(otherwise) {
+            if p.g.left_out(mut b, d, otherwise, []) is .Some(s) {
+                let code = if s.by_when { err.SWITCH_EXPRESSION_NOT_EXHAUSTIVE_WITH_WHEN } else if s.unnamed { err.SWITCH_EXPRESSION_NOT_EXHAUSTIVE_WITH_UNNAMED_ENUM_VALUE } else { err.SWITCH_EXPRESSION_NOT_EXHAUSTIVE }
+                let u = d.units[b.at.file.to_u64()]
+                let token = u.node(u.kid(n.syntax, 0)).end.to_u64()
+                b.f.log.add(code, b.at.file, u.tokens.starts[token], u.tokens.ends[token], [s.text])
+            }
+            if b.stop { return id }
+        }
+    }
     let misses = false
     for x in p.g.nodes { if x.kind == dag.LEAF && x.label == otherwise { for i in p.g.order { if p.g.nodes[i.to_u64()].kind == dag.LEAF && p.g.nodes[i.to_u64()].label == otherwise { misses = true } } } }
     let first: Vec<u32> = []

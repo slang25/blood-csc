@@ -56,7 +56,7 @@ priv fn Notes.read(mut n: Notes, d: code.Program, file: u32) {
     }
 }
 
-priv fn is_generated(u: code.Unit) -> bool {
+fn is_generated(u: code.Unit) -> bool {
     for end in [".designer.cs", ".generated.cs", ".g.cs", ".g.i.cs"] {
         if u.path.len() >= end.len() && std.bytes.of_str(u.path).len() >= end.len() {
             let tail = std.bytes.of_str(u.path)[u.path.len() - end.len()..u.path.len()]
@@ -452,6 +452,8 @@ pub fn Notes.is_strict(mut n: Notes, d: code.Program, ts: types.Types, of: u32) 
             }
         }
         for i in 0..d.w.methods.len() { let x = d.w.methods[i]; for k in 0..x.arity { n.owners[(x.type_params + k).to_u64()] = OF_METHOD | i.to_u32() } }
+        // What is below comes first there.
+        for x in d.repeats { n.firsts[x.0.to_u64()] = n.firsts[x.1.to_u64()] }
     }
     id = n.firsts[id.to_u64()]
     let k = id.to_u64()
@@ -487,6 +489,81 @@ pub fn Notes.is_strict(mut n: Notes, d: code.Program, ts: types.Types, of: u32) 
     r
 }
 
+/// Does what declares a type parameter say anything of null, so that one without bounds is known to have none?
+pub fn Notes.speaks(mut n: Notes, d: code.Program, ts: types.Types, of: u32) -> bool {
+    let id = of
+    while id >= world.MADE && ts.made.origins[(id - world.MADE).to_u64()] != NONE { id = ts.made.origins[(id - world.MADE).to_u64()] }
+    if id >= world.MADE {
+        for m in ts.made.methods {
+            if m.node == NONE || m.arity == 0 { continue }
+            let first = m.type_params
+            if id < first || id >= first + m.arity { continue }
+            let c = n.bounds_open(d, ts, m.file, m.node, ts.made.type_params[(id - world.MADE).to_u64()], m.owner, NONE)
+            return if c != 0 { c == 2 } else { n.enabled(d, m.file, m.node) }
+        }
+        return true
+    }
+    // This makes the table of owners.
+    let _ = n.is_strict(d, ts, id)
+    let owner = n.owners[n.firsts[id.to_u64()].to_u64()]
+    if owner == NONE { return true }
+    let g = d.w.type_params[n.firsts[id.to_u64()].to_u64()]
+    if owner & OF_METHOD != 0 {
+        let method = owner & ~OF_METHOD
+        let m = d.w.method(method)
+        if m.owner < d.first || m.node == NONE { return true }
+        let c = n.bounds_open(d, ts, m.file, m.node, g, m.owner, method)
+        let at = d.units[m.file.to_u64()].node(m.node).first
+        for k in d.blocks { let x = d.units[k.file.to_u64()].node(k.node); if c == 0 && k.file == m.file && x.first <= at && at < x.end { c = n.bounds_open(d, ts, k.file, k.node, g, m.owner, method) } }
+        return if c != 0 { c == 2 } else { n.enabled(d, m.file, m.node) }
+    }
+    if owner < d.first { return true }
+    let most: u8 = 0
+    for p in d.parts_of(owner).to_vec() { most = std.num.max(most, n.bounds_open(d, ts, p.file, p.node, g, owner, NONE)) }
+    if most != 0 { return most == 2 }
+    for p in d.parts_of(owner).to_vec() {
+        let list = d.units[p.file.to_u64()].find(p.node, node.TYPE_PARAMETER_LIST)
+        if list != NONE && n.enabled(d, p.file, list) { return true }
+    }
+    false
+}
+
+/// Do the clauses of a declaration leave a type parameter that is not strict open to null (2), or do they say nothing of
+/// null (1)? 0 without a clause.
+priv fn Notes.bounds_open(mut n: Notes, d: code.Program, ts: types.Types, file: u32, id: u32, g: world.TypeParam, def: u32, method: u32) -> u8 {
+    let u = d.units[file.to_u64()]
+    for c in u.kids(id) {
+        if u.kind(c) != node.TYPE_PARAMETER_CONSTRAINT_CLAUSE || u.name(u.kid(c, 0)) != g.name { continue }
+        let types = false
+        for k in u.kids(c) {
+            match u.kind(k) {
+                node.CLASS_CONSTRAINT => { types = true; if u.token(u.node(k).end - 1) != kind.QUESTION && !n.enabled(d, file, k) { return 1 } }
+                node.TYPE_CONSTRAINT => {
+                    types = true
+                    if u.kind(u.kid(k, 0)) == node.NULLABLE_TYPE { continue }
+                    let other = n.bound_param(d, ts, u, k, g, def, method)
+                    if other == NONE || n.is_strict(d, ts, other) { if !n.enabled(d, file, k) { return 1 } }
+                    else if !n.speaks(d, ts, other) { return 1 }
+                }
+                node.CONSTRUCTOR_CONSTRAINT => ()
+                _ => if k != u.kid(c, 0) { types = true }
+            }
+        }
+        return if types || n.enabled(d, file, id) { 2 } else { 1 }
+    }
+    0
+}
+
+/// The type parameter that a type constraint names, or NONE.
+priv fn Notes.bound_param(n: Notes, d: code.Program, ts: types.Types, u: code.Unit, k: u32, g: world.TypeParam, def: u32, method: u32) -> u32 {
+    if u.kind(u.kid(k, 0)) != node.IDENTIFIER_NAME { return NONE }
+    for i in 0..g.bound_count {
+        let of = param_row(d, ts, ts.lists[(g.bounds + i).to_u64()], def, method)
+        if of != NONE && d.w.any_type_param(ts, of).name == u.name(u.kid(k, 0)) { return of }
+    }
+    NONE
+}
+
 /// The type parameter that a type is, or NONE.
 priv fn param_row(d: code.Program, ts: types.Types, ty: u32, def: u32, method: u32) -> u32 {
     let t = ts.get(ty)
@@ -506,14 +583,9 @@ priv fn Notes.bounds_say(mut n: Notes, d: code.Program, ts: types.Types, file: u
         for k in u.kids(c) {
             match u.kind(k) {
                 node.CLASS_CONSTRAINT => if u.token(u.node(k).end - 1) != kind.QUESTION && n.enabled(d, file, k) { return true }
-                node.TYPE_CONSTRAINT => if u.kind(u.kid(k, 0)) != node.NULLABLE_TYPE && n.enabled(d, file, k) {
+                node.TYPE_CONSTRAINT => if u.kind(u.kid(k, 0)) != node.NULLABLE_TYPE && (n.enabled(d, file, k) || u.kind(u.kid(k, 0)) == node.IDENTIFIER_NAME && std.slice.eq(u.token_text(u.node(u.kid(k, 0)).main), "notnull")) {
                     // `T : U` says as much as `U` does.
-                    let other = NONE
-                    for i in 0..g.bound_count {
-                        let t = ts.lists[(g.bounds + i).to_u64()]
-                        let of = param_row(d, ts, t, def, method)
-                        if of != NONE && u.kind(u.kid(k, 0)) == node.IDENTIFIER_NAME && d.w.any_type_param(ts, of).name == u.name(u.kid(k, 0)) { other = of }
-                    }
+                    let other = n.bound_param(d, ts, u, k, g, def, method)
                     if other == NONE || n.is_strict(d, ts, other) { return true }
                 }
                 _ => ()
@@ -538,4 +610,88 @@ pub fn Votes.add(mut v: Votes, x: u8) { match x { SILENT => v.zero += 1, NEVER =
 pub fn Votes.most(v: Votes) -> u8 {
     let max = std.num.max(v.zero, v.one)
     if v.two > max { MAYBE } else if max == 0 { NOTHING } else if v.one > v.zero { NEVER } else { SILENT }
+}
+
+// ---- Constraints ----
+
+/// The clause says `notnull`.
+pub const NO_NULLS: u8 = 1
+/// It says `class`, where that is never null.
+pub const REFERENCES: u8 = 2
+
+/// What the constraints of a type parameter say of null: a flag for each word, and the notes of each type.
+pub struct Limits { pub flags: u8, pub types: Vec<u32>, pub notes: Vec<Vec<u8>> }
+
+/// The constraints of the type parameter at the row `of`.
+pub fn Notes.limits(mut n: Notes, d: code.Program, ts: types.Types, of: u32) -> Limits {
+    let r = Limits { flags: 0, types: [], notes: [] }
+    let id = of
+    while id >= world.MADE && ts.made.origins[(id - world.MADE).to_u64()] != NONE { id = ts.made.origins[(id - world.MADE).to_u64()] }
+    if id >= world.MADE {
+        for m in ts.made.methods {
+            if m.node == NONE || m.arity == 0 { continue }
+            let first = m.type_params
+            while first >= world.MADE && ts.made.origins[(first + m.arity - 1 - world.MADE).to_u64()] != NONE { first = ts.made.origins[(first + m.arity - 1 - world.MADE).to_u64()] - (m.arity - 1) }
+            if id < first || id >= first + m.arity { continue }
+            n.clauses(d, ts, At { file: m.file, def: m.owner, method: NONE }, m.node, ts.made.type_params[(id - world.MADE).to_u64()], mut r)
+            return r
+        }
+        return r
+    }
+    // This makes the table of owners.
+    let _ = n.is_strict(d, ts, id)
+    id = n.firsts[id.to_u64()]
+    let g = d.w.type_params[id.to_u64()]
+    let owner = n.owners[id.to_u64()]
+    if owner == NONE { return r }
+    let method = if owner & OF_METHOD != 0 { owner & ~OF_METHOD } else { NONE }
+    let def = if method == NONE { owner } else { d.w.method(method).owner }
+    if def < d.first {
+        let v: Vec<u8> = []
+        library(d, ts, world.ON_TYPE_PARAM, id, def, method, types.OBJECT, mut v)
+        if v[0] == NEVER && g.flags & (world.MUST_BE_STRUCT | world.MUST_BE_UNMANAGED) == 0 { r.flags = if g.flags & world.MUST_BE_CLASS != 0 { REFERENCES } else { NO_NULLS } }
+        for i in 0..g.bound_count {
+            let ty = ts.lists[(g.bounds + i).to_u64()]
+            let own: Vec<u8> = []
+            library(d, ts, world.ON_BOUND, g.bounds + i, def, method, ty, mut own)
+            r.types.push(ty)
+            r.notes.push(move own)
+        }
+        return r
+    }
+    if method == NONE { for p in d.parts_of(def).to_vec() { n.clauses(d, ts, At { file: p.file, def, method }, p.node, g, mut r); if r.flags != 0 || r.types.len() > 0 { return r } }; return r }
+    let m = d.w.method(method)
+    if m.node == NONE { return r }
+    let h = d.half_of(method)
+    if h.node != NONE { m.file = h.file; m.node = h.node }
+    n.clauses(d, ts, At { file: m.file, def, method }, m.node, g, mut r)
+    if r.flags != 0 || r.types.len() > 0 { return r }
+    let u = d.units[m.file.to_u64()]
+    let at = u.node(m.node).first
+    for k in d.blocks { if k.file == m.file && u.node(k.node).first <= at && at < u.node(k.node).end { n.clauses(d, ts, At { file: m.file, def, method }, k.node, g, mut r) } }
+    r
+}
+
+priv fn Notes.clauses(mut n: Notes, d: code.Program, ts: types.Types, at: At, id: u32, g: world.TypeParam, mut r: Limits) {
+    let u = d.units[at.file.to_u64()]
+    for c in u.kids(id) {
+        if u.kind(c) != node.TYPE_PARAMETER_CONSTRAINT_CLAUSE || u.name(u.kid(c, 0)) != g.name { continue }
+        for k in u.kids(c) {
+            if u.kind(k) == node.CLASS_CONSTRAINT { if u.token(u.node(k).end - 1) != kind.QUESTION && n.enabled(d, at.file, k) { r.flags |= REFERENCES }; continue }
+            if u.kind(k) != node.TYPE_CONSTRAINT { continue }
+            let t = u.kid(k, 0)
+            if u.kind(t) == node.IDENTIFIER_NAME {
+                let word = u.token_text(u.node(t).main)
+                if std.slice.eq(word, "unmanaged") { continue }
+                if std.slice.eq(word, "notnull") { r.flags |= NO_NULLS; continue }
+            }
+            if r.types.len() >= g.bound_count.to_u64() { continue }
+            let ty = ts.lists[(g.bounds + r.types.len().to_u32()).to_u64()]
+            let own: Vec<u8> = []
+            n.of(d, ts, at, t, ty, mut own)
+            if own.len() != count(d, ts, ty) { own.clear(); plain(d, ts, at, ty, SILENT, SILENT, mut own) }
+            r.types.push(ty)
+            r.notes.push(move own)
+        }
+    }
 }

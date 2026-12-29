@@ -15,7 +15,22 @@ pub struct Tokens {
     pub marks: Vec<u32>
     /// Has it directives for debuggers that `write.Pdb` does not know: `#line (1, 2) - (3, 4) "file"` or `#pragma checksum`?
     pub odd: bool
+    /// Where `#nullable` says something about annotations: the position, then 1 for `enable`, 0 for `disable` and 2 for `restore`.
+    pub nullable: Vec<(u32, u8)>
+    /// The same about warnings.
+    pub cautions: Vec<(u32, u8)>
+    /// What `#pragma warning` turns off and on again: from which byte on, which number (0 for all, 1 for those on null), and whether it is off.
+    pub pragmas: Vec<(u32, u32, bool)>
+    /// What cannot be read, and what `#error` and `#warning` say.
+    pub flaws: Vec<Flaw>
 }
+
+/// `code` for the bytes `from..to`, with the bytes `a..b` as its text.
+@derive(Copy)
+pub struct Flaw { pub code: u16, pub from: u32, pub to: u32, pub a: u32, pub b: u32 }
+
+@cold
+priv fn Tokens.flaw(mut t: Tokens, code: u16, from: u64, to: u64, a: u64, b: u64) { t.flaws.push(Flaw { code, from: from.to_u32(), to: to.to_u32(), a: a.to_u32(), b: b.to_u32() }) }
 
 pub fn Tokens.clear(mut t: Tokens) {
     t.kinds.clear()
@@ -24,13 +39,17 @@ pub fn Tokens.clear(mut t: Tokens) {
     t.names.clear()
     t.marks.clear()
     t.odd = false
+    t.nullable.clear()
+    t.cautions.clear()
+    t.pragmas.clear()
+    t.flaws.clear()
 }
 
 /// The number of tokens, END_OF_FILE included.
 pub fn Tokens.count(t: Tokens) -> u64 { t.starts.len() }
 
 pub fn Tokens.new(cap: u64) -> Tokens {
-    Tokens { kinds: Vec.with_capacity(cap), starts: Vec.with_capacity(cap), ends: Vec.with_capacity(cap), names: Vec.with_capacity(cap), marks: [], odd: false }
+    Tokens { kinds: Vec.with_capacity(cap), starts: Vec.with_capacity(cap), ends: Vec.with_capacity(cap), names: Vec.with_capacity(cap), nullable: [], cautions: [], pragmas: [], flaws: [], marks: [], odd: false }
 }
 
 @inline
@@ -371,6 +390,8 @@ priv fn number_end(d: [u8], i: u64) -> u64 {
 /// Per-file conditional state. Each open `#if` holds whether its parent is live and whether a
 /// branch has been taken.
 priv struct Pre {
+    /// What is open: 1 for `#if`, 2 for `#region`.
+    open: Vec<u8>
     parent_live: Vec<bool>
     taken: Vec<bool>
     live: bool
@@ -452,10 +473,49 @@ priv fn cond_unary(d: [u8], i: u64, p: Pre) -> Expr {
     Expr { at: e, value: v }
 }
 
+/// Keeps count of what `#if` and `#region` opened, and says what `#error` and `#warning` do.
+priv fn Pre.nest(mut p: Pre, d: [u8], i: u64, n: u64, a: u64, b: u64, mut out: Tokens) {
+    if b == a { return }
+    let len = b - a
+    let c = d[a]
+    if c == 'i' && len == 2 { p.open.push(1) }
+    else if c == 'r' && is_word(d, a, b, "region") { p.open.push(2) }
+    else if c == 'e' && (is_word(d, a, b, "endif") || is_word(d, a, b, "endregion")) {
+        let mine: u8 = if len == 5 { 1 } else { 2 }
+        let end = line_end(d, a, n)
+        let k = p.open.len()
+        if k == 0 { out.flaw(err.UNEXPECTED_DIRECTIVE, i, trimmed(d, a, end), a, b) }
+        else if p.open[k - 1] == mine { p.open.truncate(k - 1) }
+        else {
+            out.flaw(if mine == 2 { err.ENDIF_DIRECTIVE_EXPECTED } else { err.END_REGION_DIRECTIVE_EXPECTED }, i, trimmed(d, a, end), a, b)
+            // `#endif` closes the regions in it.
+            if mine == 1 { while p.open.len() > 0 && p.open[p.open.len() - 1] == 2 { p.open.truncate(p.open.len() - 1) }; if p.open.len() > 0 { p.open.truncate(p.open.len() - 1) } }
+        }
+    } else if c == 'e' && len == 4 && (is_word(d, a, b, "else") || is_word(d, a, b, "elif")) {
+        let k = p.open.len()
+        if k == 0 { out.flaw(err.UNEXPECTED_DIRECTIVE, i, trimmed(d, a, line_end(d, a, n)), a, b) }
+        else if p.open[k - 1] == 2 { out.flaw(err.END_REGION_DIRECTIVE_EXPECTED, i, trimmed(d, a, line_end(d, a, n)), a, b) }
+    } else if p.live && (is_word(d, a, b, "error") || is_word(d, a, b, "warning")) {
+        let from = skip_spaces(d, b)
+        let to = trimmed(d, from, line_end(d, b, n))
+        out.flaw(if c == 'e' { err.ERROR_DIRECTIVE } else { err.WARNING_DIRECTIVE }, from, to, from, to)
+    } else if p.live && !(is_word(d, a, b, "define") || is_word(d, a, b, "undef") || is_word(d, a, b, "line") || is_word(d, a, b, "pragma") || is_word(d, a, b, "nullable") || is_word(d, a, b, "reference") || is_word(d, a, b, "load")) {
+        out.flaw(err.PP_DIRECTIVE_EXPECTED, a, b, a, b)
+    }
+}
+
+/// The end of `d[from..to]` without the spaces at its end.
+priv fn trimmed(d: [u8], from: u64, to: u64) -> u64 {
+    let e = to
+    while e > from && (d[e - 1] == ' ' || d[e - 1] == '\t' || d[e - 1] == '\r') { e -= 1 }
+    e
+}
+
 /// Applies the directive whose `#` is at `i` and returns the end of its line.
-priv fn directive(d: [u8], i: u64, n: u64, mut p: Pre) -> u64 {
+priv fn directive(d: [u8], i: u64, n: u64, mut p: Pre, mut out: Tokens) -> u64 {
     let a = skip_spaces(d, i + 1)
     let b = word_end(d, a)
+    p.nest(d, i, n, a, b, mut out)
     if is_word(d, a, b, "if") {
         let v = p.live && cond_or(d, b, p).value
         p.parent_live.push(p.live)
@@ -484,9 +544,33 @@ priv fn directive(d: [u8], i: u64, n: u64, mut p: Pre) -> u64 {
     } else if p.live && is_word(d, a, b, "line") {
         p.marks.push(i.to_u32())
         if d[skip_spaces(d, b)] == '(' { p.odd = true }
+    } else if p.live && is_word(d, a, b, "nullable") {
+        let s = skip_spaces(d, b)
+        let e = word_end(d, s)
+        let t = skip_spaces(d, e)
+        let how = if is_word(d, s, e, "enable") { 1u8 } else if is_word(d, s, e, "disable") { 0u8 } else { 2u8 }
+        if !is_word(d, t, word_end(d, t), "warnings") { out.nullable.push((i.to_u32(), how)) }
+        if !is_word(d, t, word_end(d, t), "annotations") { out.cautions.push((i.to_u32(), how)) }
     } else if p.live && is_word(d, a, b, "pragma") {
         let s = skip_spaces(d, b)
-        if is_word(d, s, word_end(d, s), "checksum") { p.odd = true }
+        let e = word_end(d, s)
+        let t = skip_spaces(d, e)
+        let end = word_end(d, t)
+        let off = is_word(d, t, end, "disable")
+        if is_word(d, s, e, "checksum") { p.odd = true }
+        if !is_word(d, s, e, "warning") || !off && !is_word(d, t, end, "restore") { return line_end(d, a, n) }
+        let at = skip_spaces(d, end)
+        let any = false
+        while true {
+            let stop = word_end(d, at)
+            if stop == at { break }
+            any = true
+            out.pragmas.push((a.to_u32(), diag.number_of(d[at..stop]), off))
+            at = skip_spaces(d, stop)
+            if d[at] != ',' { break }
+            at = skip_spaces(d, at + 1)
+        }
+        if !any { out.pragmas.push((a.to_u32(), 0, off)) }
     }
     line_end(d, a, n)
 }
@@ -506,11 +590,12 @@ priv fn next_directive(d: [u8], from: u64, n: u64) -> u64 {
 
 /// Lexes `d[..n]`, appending to `out`. `d` must have `PADDING` zero bytes after `n`.
 pub fn lex(d: [u8], n: u64, symbols: Vec<str>, mut names: intern.Names, mut out: Tokens) {
-    let p = Pre { parent_live: [], taken: [], live: true, symbols: symbols.clone(), marks: [], odd: false }
+    let p = Pre { open: [], parent_live: [], taken: [], live: true, symbols: symbols.clone(), marks: [], odd: false }
     let from = if n >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF { 3 } else { 0 }
     scan(d, from, n, true, mut p, mut names, mut out)
     out.marks = std.mem.replace(mut p.marks, [])
     out.odd = p.odd
+    if p.open.len() > 0 { out.flaw(if p.open[p.open.len() - 1] == 1 { err.ENDIF_DIRECTIVE_EXPECTED } else { err.END_REGION_DIRECTIVE_EXPECTED }, n, n, n, n) }
     out.add(kind.END_OF_FILE, n, n, 0)
     for _ in 0..LOOKAHEAD { out.kinds.push(kind.END_OF_FILE) }
 }
@@ -558,16 +643,18 @@ priv fn scan(d: [u8], from: u64, n: u64, line_start: bool, mut p: Pre, mut names
             if c == '/' && d[i + 1] == '/' {
                 i = line_end(d, i, n)
             } else if c == '/' && d[i + 1] == '*' {
+                let start = i
                 i = block_comment_end(d, i, n)
+                if i >= n && !(i >= start + 4 && d[i - 1] == '/' && d[i - 2] == '*') { out.flaw(err.OPEN_ENDED_COMMENT, start, start, start, start) }
                 fresh_line = false
             } else if c == '#' {
                 if fresh_line {
-                    i = directive(d, i, n, mut p)
+                    i = directive(d, i, n, mut p, mut out)
                     while !p.live && i < n {
                         i = next_directive(d, i, n)
-                        if i < n { i = directive(d, i, n, mut p) }
+                        if i < n { i = directive(d, i, n, mut p, mut out) }
                     }
-                } else { i = line_end(d, i, n) }
+                } else { out.flaw(err.BAD_DIRECTIVE_PLACEMENT, i, i + 1, i, i); i = line_end(d, i, n) }
             } else {
                 i = operator(d, i, n, mut p, mut names, mut out)
                 fresh_line = false
@@ -581,6 +668,7 @@ priv fn scan(d: [u8], from: u64, n: u64, line_start: bool, mut p: Pre, mut names
                 fresh_line = false
             }
         } else {
+            out.flaw(err.UNEXPECTED_CHARACTER, i, i, i, i + 1)
             out.add(kind.BAD, i, i + 1, 0)
             i += 1
         }
@@ -731,10 +819,16 @@ priv fn operator(d: [u8], i: u64, n: u64, mut p: Pre, mut names: intern.Names, m
                 let u = k != r.end
                 out.add(if r.multi { if u { kind.UTF8_MULTI_LINE_RAW_STRING_LITERAL } else { kind.MULTI_LINE_RAW_STRING_LITERAL } } else if u { kind.UTF8_SINGLE_LINE_RAW_STRING_LITERAL } else { kind.SINGLE_LINE_RAW_STRING_LITERAL }, i, k, 0)
                 k
-            } else { out.string(d, i, quoted_end(d, i, n, '"')) }
+            } else {
+                let k = quoted_end(d, i, n, '"')
+                if is_open(d, i, k, n, '"') { out.flaw(err.NEWLINE_IN_CONST, i, i, i, i) }
+                escapes(d, i + 1, k, mut out)
+                out.string(d, i, k)
+            }
         }
         '\'' => {
             let k = quoted_end(d, i, n, '\'')
+            character(d, i, k, n, mut out)
             out.add(kind.CHARACTER_LITERAL, i, k, 0)
             k
         }
@@ -754,16 +848,87 @@ priv fn operator(d: [u8], i: u64, n: u64, mut p: Pre, mut names: intern.Names, m
         _ => {
             // `$`, `@` and `\`.
             if c != '\\' && opens_string(d, i) {
-                if c == '@' && e == '"' { return out.string(d, i, verbatim_end(d, i + 2, n)) }
+                if c == '@' && e == '"' { {
+                    let k = verbatim_end(d, i + 2, n)
+                    if k >= n && (run_back(d, i + 2, k) & 1) == 0 { out.flaw(err.UNTERMINATED_STRING_LIT, i, i, i, i) }
+                    return out.string(d, i, k)
+                } }
                 return interpolated(d, i, n, mut p, mut names, mut out)
             }
             let at = if c == '@' { i + 1 } else { i }
             let k = long_word_end(d, at)
-            if k == at { return out.op(kind.BAD, i, 1) }
+            if k == at {
+                if c == '@' {
+                    let q = i
+                    while d[q] == '@' { q += 1 }
+                    if d[q] == '"' { out.flaw(err.UNTERMINATED_STRING_LIT, q, q, q, q) }
+                    else if d[q] == '*' { out.flaw(err.OPEN_ENDED_COMMENT, i, i, i, i) }
+                    else { out.flaw(err.EXPECTED_VERBATIM_LITERAL, i, i, i, i) }
+                } else { out.flaw(err.UNEXPECTED_CHARACTER, i, i, i, i + 1) }
+                return out.op(kind.BAD, i, 1)
+            }
             out.long_word(d, i, at, k, mut names)
             k
         }
     }
+}
+
+/// How many quotes there are right before `to`, back to `from` at most.
+priv fn run_back(d: [u8], from: u64, to: u64) -> u64 {
+    let k = to
+    while k > from && d[k - 1] == '"' { k -= 1 }
+    to - k
+}
+
+/// Does the literal at `i`, read up to `end`, lack its closing quote?
+priv fn is_open(d: [u8], i: u64, end: u64, n: u64, q: u8) -> bool {
+    if end < n && !is_ascii_newline(d[end]) { return false }
+    let k = i + 1
+    while k < end {
+        if d[k] == q { return false }
+        k += if d[k] == '\\' { 2 } else { 1 }
+    }
+    true
+}
+
+/// How long the escape at `k` is, or 0 if there is none like it.
+priv fn escape_length(d: [u8], k: u64) -> u64 {
+    match d[k + 1] {
+        '\'' | '"' | '\\' | '0' | 'a' | 'b' | 'e' | 'f' | 'n' | 'r' | 't' | 'v' => 2
+        'x' => { let e = k + 2; while e < k + 6 && is_hex(d[e]) { e += 1 }; if e == k + 2 { 0 } else { e - k } }
+        'u' => { for j in k + 2..k + 6 { if !is_hex(d[j]) { return 0 } }; 6 }
+        'U' => { for j in k + 2..k + 10 { if !is_hex(d[j]) { return 0 } }; 10 }
+        _ => 0
+    }
+}
+
+priv fn is_hex(c: u8) -> bool { c >= '0' && c <= '9' || (c | 0x20) >= 'a' && (c | 0x20) <= 'f' }
+
+/// Notes the escapes in `d[from..to]` that mean nothing.
+priv fn escapes(d: [u8], from: u64, to: u64, mut out: Tokens) {
+    let k = from
+    while k < to {
+        if d[k] != '\\' { k += 1; continue }
+        let n = escape_length(d, k)
+        if n == 0 { let two = std.num.min(k + 2, to); out.flaw(err.ILLEGAL_ESCAPE, k, two, k, two) }
+        k += std.num.max(n, 2)
+    }
+}
+
+/// Notes what is wrong with the character literal `d[i..end]`.
+priv fn character(d: [u8], i: u64, end: u64, n: u64, mut out: Tokens) {
+    if end == i + 3 && d[i + 2] == '\'' && d[i + 1] != '\\' && d[i + 1] < 128 { return }
+    if is_open(d, i, end, n, '\'') { out.flaw(err.NEWLINE_IN_CONST, i, i, i, i); return }
+    if end == i + 2 { out.flaw(err.EMPTY_CHAR_CONST, i, i, i, i); return }
+    if d[i + 1] == '\\' {
+        let k = escape_length(d, i + 1)
+        if k == 0 { out.flaw(err.ILLEGAL_ESCAPE, i + 1, i + 3, i + 1, i + 3) }
+        else if i + 1 + k + 1 != end { out.flaw(err.TOO_MANY_CHARS_IN_CONST, i, i, i, i) }
+        return
+    }
+    let c = d[i + 1]
+    let width: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 9 }
+    if i + 1 + width + 1 != end { out.flaw(err.TOO_MANY_CHARS_IN_CONST, i, i, i, i) }
 }
 
 priv fn Tokens.string(mut out: Tokens, d: [u8], i: u64, end: u64) -> u64 {

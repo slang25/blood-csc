@@ -6,15 +6,21 @@ pub struct Finder {
     pub types: types.Types
     /// A source type whose bases must be worked out before the last answer is right, or NONE.
     pub need: u32
-    pub errors: Vec<str>
+    /// What is wrong with the program.
+    pub log: diag.Log
+    /// Is `#nullable enable` the default?
+    pub nullable: bool
+    /// Uses of what is obsolete, not told of yet.
+    pub olds: Vec<obsolete.Use>
 }
 
-pub fn Finder.new(move t: types.Types) -> Finder { Finder { types: move t, need: world.NONE, errors: [] } }
+pub fn Finder.new(move t: types.Types) -> Finder { Finder { types: move t, need: world.NONE, log: diag.Log.new(), nullable: true, olds: [] } }
 
 /// Says what is wrong, and where. Real diagnostics come later.
 @cold
 pub fn Finder.error(mut f: Finder, d: code.Program, file: u32, id: u32, what: str) {
-    f.errors.push("${d.place(file, id)}: $what")
+    let s = d.span(file, id)
+    f.log.add(0, file, s.start, s.end, [what.clone()])
 }
 
 /// What a dotted name stands for: a type, or a namespace, or neither.
@@ -31,7 +37,10 @@ pub fn Finder.ty(mut f: Finder, d: code.Program, c: code.Context, id: u32) -> u3
         node.NULLABLE_TYPE => {
             let of = f.ty(d, c, u.kid(id, 0))
             // On a reference type `?` only informs nullable analysis.
-            if f.is_value_type(d, c, of) { f.types.of_one(d.w.known[import.NULLABLE.to_u64()], of) } else { of }
+            if f.is_value_type(d, c, of) { f.types.of_one(d.w.known[import.NULLABLE.to_u64()], of) } else {
+                if of != types.ERROR && !d.says_null(c.file, u.node(id).first) { f.question(d, c, id) }
+                of
+            }
         }
         node.ARRAY_TYPE => {
             let kids = u.kids(id).to_vec()
@@ -94,10 +103,29 @@ pub fn Finder.ty(mut f: Finder, d: code.Program, c: code.Context, id: u32) -> u3
         }
         _ => {
             let g = f.space_or_type(d, c, id, true)
-            if g.ty == 0 && f.need == world.NONE { f.error(d, c.file, id, "unknown type ${d.units[c.file.to_u64()].token_text(d.units[c.file.to_u64()].node(id).main).to_str() ?? ""}") }
+            if g.ty == 0 && f.need == world.NONE { f.unknown(d, c, id) }
+            f.uses_type(d, g.ty, c.file, id)
             g.ty
         }
     }
+}
+
+/// Does `?` on a reference type mean something at that token?
+pub fn code.Program.says_null(d: code.Program, file: u32, token: u32) -> bool {
+    let u = d.units[file.to_u64()]
+    let r = d.nullable
+    if u.tokens.nullable.len() == 0 { return r }
+    let at = u.tokens.starts[token.to_u64()]
+    for x in u.tokens.nullable { if x.0 > at { break }; r = if x.1 == 2 { d.nullable } else { x.1 == 1 } }
+    r
+}
+
+@cold
+priv fn Finder.question(mut f: Finder, d: code.Program, c: code.Context, id: u32) {
+    if c.file == d.made.file { return }
+    let u = d.units[c.file.to_u64()]
+    let t = (u.node(id).end - 1).to_u64()
+    f.log.add(err.MISSING_NON_NULL_TYPES_CONTEXT_FOR_ANNOTATION, c.file, u.tokens.starts[t], u.tokens.ends[t], [])
 }
 
 pub fn predefined(k: u8) -> u32 {
@@ -157,7 +185,7 @@ pub fn Finder.is_value_type(f: Finder, d: code.Program, c: code.Context, ty: u32
     match t.kind {
         types.NAMED => d.w.def(t.of).kind == world.STRUCT || d.w.def(t.of).kind == world.ENUM
         types.VAR => c.def != world.NONE && d.w.type_params[(d.w.def(c.def).type_params + t.of).to_u64()].flags & world.MUST_BE_STRUCT != 0
-        types.MVAR => c.method != world.NONE && d.w.any_type_param(f.types, d.w.any_method(f.types, c.method).type_params + t.of).flags & world.MUST_BE_STRUCT != 0
+        types.MVAR => c.method != world.NONE && d.w.any_type_param(f.types, d.w.any_method(f.types, c.method).type_params + t.of).flags & (world.MUST_BE_STRUCT | world.STRUCT_BY_BASE) != 0
         _ => false
     }
 }
@@ -169,6 +197,7 @@ pub fn Finder.space_or_type(mut f: Finder, d: code.Program, c: code.Context, id:
         node.IDENTIFIER_NAME => {
             let name = u.name(id)
             let g = f.simple(d, c, name, [], usings)
+            f.eclipse(d, c, g.ty, name, id)
             if g.ty == 0 && g.space == world.NONE {
                 let w = word_type(d.units[c.file.to_u64()].token_text(d.units[c.file.to_u64()].node(id).main))
                 if w != 0 { return Found { ty: w, space: world.NONE } }
@@ -178,15 +207,20 @@ pub fn Finder.space_or_type(mut f: Finder, d: code.Program, c: code.Context, id:
         node.GENERIC_NAME => {
             let name = u.name(id)
             let args = f.type_args(d, c, id)
-            f.simple(d, c, name, args, usings)
+            let g = f.simple(d, c, name, args, usings)
+            f.eclipse(d, c, g.ty, name, id)
+            g
         }
         node.QUALIFIED_NAME => {
             let left = u.kid(id, 0)
             let right = u.kid(id, 1)
             let name = u.name(right)
             let g = f.space_or_type(d, c, left, usings)
+            f.uses_type(d, g.ty, c.file, left)
             let args = f.type_args(d, c, right)
-            f.inside(d, c, g, name, args)
+            let r = f.inside(d, c, g, name, args)
+            f.eclipse(d, c, r.ty, name, right)
+            r
         }
         node.ALIAS_QUALIFIED_NAME => {
             let alias = u.kid(id, 0)
@@ -195,10 +229,37 @@ pub fn Finder.space_or_type(mut f: Finder, d: code.Program, c: code.Context, id:
             let g = Found { ty: 0, space: 0 }
             if u.token(u.node(alias).main) != kind.C_GLOBAL { g = f.simple(d, c, u.name(alias), [], usings) }
             let args = f.type_args(d, c, right)
-            f.inside(d, c, g, name, args)
+            let r = f.inside(d, c, g, name, args)
+            f.eclipse(d, c, r.ty, name, right)
+            r
         }
         _ => Found { ty: f.ty(d, c, id), space: world.NONE }
     }
+}
+
+/// Warns if the type that `name` at `id` was found to be hides one of a reference.
+pub fn Finder.eclipse(mut f: Finder, d: code.Program, c: code.Context, ty: u32, name: u32, id: u32) {
+    if ty == 0 || c.file == d.made.file { return }
+    let def = f.types.def(ty)
+    if def == types.NO_DEF || def >= world.MADE { return }
+    let x = d.w.def(def)
+    if x.image != d.image || x.outer != world.NONE || x.name != name || x.marks & world.FILE_LOCAL != 0 { return }
+    let other = d.w.find_def(x.space, name, x.arity)
+    while other != world.NONE {
+        let y = d.w.def(other)
+        if y.image != d.image && (y.flags & world.ACCESS == 1 || d.w.friends[y.image.to_u64()]) { break }
+        other = y.twin
+    }
+    if other == world.NONE { return }
+    let at = d.span(c.file, id)
+    for k in f.log.all { if k.code == err.SAME_FULL_NAME_THIS_AGG_AGG && k.file == c.file && k.start == at.start { return } }
+    let mine = std.bytes.Bytes.new()
+    mine.push_bytes(d.names.text(x.name))
+    for i in 0..x.arity { mine.push_str(if i == 0 { "<" } else { ", " }); mine.push_bytes(d.names.text(d.w.type_params[(x.type_params + i).to_u64()].name)) }
+    if x.arity > 0 { mine.push_byte('>') }
+    let mine = std.bytes.Bytes.into_str_lossy(move mine)
+    let theirs = if x.arity == 0 && d.w.def(other).this != 0 && d.w.def(other).this < types.VALUE_TYPE { f.type_name(d, c, d.w.def(other).this) } else { mine.clone() }
+    f.log.add(err.SAME_FULL_NAME_THIS_AGG_AGG, c.file, at.start, at.end, [d.units[c.file.to_u64()].path.clone(), mine, write.assembly_text(d, d.w.def(other).image), theirs])
 }
 
 /// The type arguments of a GenericName; none for a plain name. `Name<,>` gives zeros.

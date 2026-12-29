@@ -95,7 +95,16 @@ pub fn bound.Body.varies(mut b: bound.Body, d: code.Program, from: u32, to: u32)
     if x.kind != types.NAMED || y.kind != types.NAMED || x.of != y.of || x.count == 0 { return false }
     let def = b.def(d, x.of)
     if def.kind != world.INTERFACE && def.kind != world.DELEGATE { return false }
-    for i in 0..x.count {
+    // Interfaces can be declared so that this never ends.
+    if b.depth > 60 { return false }
+    b.depth += 1
+    let ok = b.varies_by(d, p, q, def)
+    b.depth -= 1
+    ok
+}
+
+priv fn bound.Body.varies_by(mut b: bound.Body, d: code.Program, p: u32, q: u32, def: world.Def) -> bool {
+    for i in 0..b.f.types.get(p).count {
         let a = b.f.types.arg(p, i)
         let c = b.f.types.arg(q, i)
         if a == c { continue }
@@ -366,7 +375,8 @@ priv fn bound.Body.gather_here(mut b: bound.Body, d: code.Program, at: u32, name
 /// Can one of the types become the other by a standard implicit conversion?
 priv fn bound.Body.encompassed(mut b: bound.Body, d: code.Program, inner: u32, outer: u32) -> bool {
     if b.is_interface(d, inner) || b.is_interface(d, outer) { return b.f.types.plain(inner) == b.f.types.plain(outer) || b.implicit(d, inner, outer) != bound.NO_CONVERSION }
-    b.implicit(d, inner, outer) != bound.NO_CONVERSION
+    let k = b.implicit(d, inner, outer)
+    k != bound.NO_CONVERSION && k != bound.SPAN
 }
 
 /// The conversion operator to use from `from`, or from the expression `node` if that is not NONE.
@@ -499,6 +509,19 @@ pub fn fits(ty: u32, bits: u64, to: u32) -> bool {
     }
 }
 
+/// The same for a number without its sign.
+pub fn fits_whole(negative: bool, n: u64, to: u32) -> bool {
+    if !negative || n == 0 { return n <= max_of(to) }
+    !types.is_unsigned(to) && n <= max_of(to) + 1
+}
+
+/// Is the whole part of a real number a value of the integer type `to`?
+pub fn fits_real(x: f64, to: u32) -> bool {
+    let top = max_of(to).to_f64()
+    if to == types.LONG || to == types.ULONG { return x < top && (if to == types.LONG { x >= 0.0 - top } else { x > -1.0 }) }
+    x < top + 1.0 && x > (if types.is_unsigned(to) { -1.0 } else { 0.0 - top - 2.0 })
+}
+
 /// The largest value of an integer type, as constants have it (those of `nint` are 32 bits wide).
 priv fn max_of(ty: u32) -> u64 {
     match ty {
@@ -539,7 +562,7 @@ pub fn bound.Body.standard(mut b: bound.Body, d: code.Program, id: u32, to: u32)
         bound.THROW_VALUE => return plain(bound.THROWING)
         bound.NAMELESS_NEW => return plain(bound.OBJECT_NEW)
         bound.GROUP => return b.group_conversion(d, id, to)
-        bound.LAMBDA => return plain(if b.lambda_converts(d, id, to) { bound.ANONYMOUS } else { bound.NO_CONVERSION })
+        bound.LAMBDA => return plain(if b.lambda_converts(d, id, to) { bound.ANONYMOUS } else if !b.stop && b.takes_functions(d, to, true) && b.has_function_type(d, id) { bound.FUNCTION_TYPE } else { bound.NO_CONVERSION })
         bound.TUPLE => {
             if n.ty != types.ERROR && b.f.types.plain(n.ty) == b.f.types.plain(to) { return plain(bound.IDENTITY) }
             let t = b.strip_nullable(d, to)

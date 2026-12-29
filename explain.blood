@@ -1,0 +1,386 @@
+/// What a `switch` expression leaves out: a pattern for a value that gets to its end, as Roslyn's `PatternExplainer` finds it.
+namespace dag
+
+/// How a test on the way came out.
+@derive(Copy)
+priv struct Learned { probe: u32, sense: bool }
+
+/// `unnamed` if it is a value of an enum without a name; `by_when` if a `when` has to be false.
+pub struct Sample { pub text: str, pub unnamed: bool, pub by_when: bool }
+
+/// The names in messages, with their namespaces.
+priv fn full(name: str) -> str { diag.shown(name, true) }
+
+/// An example of what reaches `otherwise`, if there is any. `ways` has for each node 1 if its `yes` is believed to be
+/// taken and 2 for `no`; if it is empty, null is not looked at.
+pub fn Dag.left_out(mut g: Dag, mut b: bound.Body, d: code.Program, otherwise: u32, ways: Vec<u8>) -> Option<Sample> {
+    let nulls = ways.len() > 0
+    let p: Vec<u32> = []
+    let q: Vec<u32> = []
+    for n in g.nodes {
+        let skip = if n.kind == TEST && !nulls { g.probe(n.probe).kind } else { 0 }
+        p.push(if skip == NOT_NULL { NONE } else if n.kind == TEST { n.no } else { n.yes })
+        q.push(if skip == IS_NULL { NONE } else if n.kind == TEST { n.yes } else { n.no })
+    }
+    let root = g.order[0]
+    let order = sorted(root, p, q)
+    let target = NONE
+    for i in order { if g.nodes[i.to_u64()].kind == LEAF && g.nodes[i.to_u64()].label == otherwise { target = i; break } }
+    if target == NONE { return .None }
+    // How far it is from each node, by which way.
+    let count = order.len()
+    let infinity = 2 * count + 2
+    let far: Vec<u64> = Vec.filled(g.nodes.len(), infinity)
+    let next: Vec<u32> = Vec.filled(g.nodes.len(), NONE)
+    let i = count
+    while i > 0 {
+        i -= 1
+        let at = order[i].to_u64()
+        let n = g.nodes[at]
+        let yes = if n.yes == NONE { infinity } else { far[n.yes.to_u64()] }
+        let no = if n.no == NONE { infinity } else { far[n.no.to_u64()] }
+        if nulls { if ways[at] & 1 == 0 { yes = infinity }; if ways[at] & 2 == 0 { no = infinity } }
+        match n.kind {
+            LEAF => far[at] = if order[i] == target { 1 } else { infinity }
+            ACT => { far[at] = yes; next[at] = n.yes }
+            WHEN => {
+                if yes <= no { far[at] = 1 + yes; next[at] = n.yes }
+                else { far[at] = 1 + (if no < count { count } else { 0 }) + no; next[at] = n.no }
+            }
+            _ => {
+                let probe = g.probe(n.probe).kind
+                let on = if probe == NOT_NULL && !nulls { true } else if probe == IS_NULL && !nulls { false } else { yes <= no }
+                far[at] = 1 + (if on { yes } else { no })
+                next[at] = if on { n.yes } else { n.no }
+            }
+        }
+    }
+    let by_when = far[root.to_u64()] > count
+    let path: Vec<u32> = []
+    let at = root
+    while at != target && at != NONE {
+        let n = g.nodes[at.to_u64()]
+        if n.kind == WHEN { at = n.no } else { path.push(at); at = next[at.to_u64()] }
+    }
+    if at == NONE { return .None }
+    path.push(target)
+    let unnamed = false
+    if g.example(mut b, d, path, 0, false, mut unnamed) is .Some(text) { return .Some(Sample { text, unnamed, by_when }) }
+    // That way was for no value; any other.
+    path.clear()
+    let tries: u32 = 0
+    g.another(mut b, d, root, target, false, nulls, mut path, mut tries)
+}
+
+/// Goes through the ways to `target`, in order.
+priv fn Dag.another(mut g: Dag, mut b: bound.Body, d: code.Program, at: u32, target: u32, by_when: bool, nulls: bool, mut path: Vec<u32>, mut tries: u32) -> Option<Sample> {
+    if at == NONE || tries > 2000 { return .None }
+    let n = g.nodes[at.to_u64()]
+    if at == target {
+        tries += 1
+        path.push(at)
+        let unnamed = false
+        let found = g.example(mut b, d, path, 0, false, mut unnamed)
+        path.truncate(path.len() - 1)
+        if found is .Some(text) { return .Some(Sample { text, unnamed, by_when }) }
+        return .None
+    }
+    match n.kind {
+        LEAF => return .None
+        WHEN => return g.another(mut b, d, n.no, target, true, nulls, mut path, mut tries)
+        _ => ()
+    }
+    let probe = if n.kind == TEST { g.probe(n.probe).kind } else { 0 }
+    path.push(at)
+    if nulls || probe != IS_NULL { if g.another(mut b, d, n.yes, target, by_when, nulls, mut path, mut tries) is .Some(s) { return .Some(s) } }
+    if n.kind == TEST && (nulls || probe != NOT_NULL) { if g.another(mut b, d, n.no, target, by_when, nulls, mut path, mut tries) is .Some(s) { return .Some(s) } }
+    path.truncate(path.len() - 1)
+    .None
+}
+
+priv fn both(x: str, y: str) -> str { if x == "_" { y.clone() } else if y == "_" { x.clone() } else { "$x and $y" } }
+
+/// A pattern for the temp after going along `path`. `exact` if it has to say the type. None if no value goes there.
+priv fn Dag.example(mut g: Dag, mut b: bound.Body, d: code.Program, path: Vec<u32>, temp: u32, exact: bool, mut unnamed: bool) -> Option<str> {
+    let t = g.temp(temp)
+    let learned: Vec<Learned> = []
+    let evals: Vec<u32> = []
+    for i in 0..path.len() - 1 {
+        let n = g.nodes[path[i].to_u64()]
+        if n.kind == ACT {
+            if g.temp(g.eval(n.probe).input).canon == t.canon { evals.push(n.probe) }
+        } else {
+            let probe = g.probe(n.probe)
+            if g.temp(probe.input).canon != t.canon { continue }
+            let to = path[i + 1]
+            let sense = n.yes == to || n.no != to && g.nodes[n.yes.to_u64()].kind == WHEN
+            if probe.kind != IS_TYPE || sense { learned.push(Learned { probe: n.probe, sense }) }
+        }
+    }
+    let named = if exact { full(b.type_name(d, t.ty)) } else { "" }
+    // One test.
+    if evals.len() == 0 && learned.len() == 1 {
+        let probe = g.probe(learned[0].probe)
+        let sense = learned[0].sense
+        match probe.kind {
+            NOT_NULL | IS_NULL => return .Some(if sense == (probe.kind == IS_NULL) { "null" } else if exact { named } else { "not null" })
+            IS_TYPE => return .Some(full(b.type_name(d, probe.ty)))
+            _ => ()
+        }
+    }
+    let not_null = true
+    for x in learned { let k = g.probe(x.probe).kind; if !(k == NOT_NULL && x.sense || k == IS_NULL && !x.sense) { not_null = false } }
+    if evals.len() == 1 && g.eval(evals[0]).kind == CAST {
+        let e = g.eval(evals[0])
+        // A type, and what it has.
+        if learned.len() > 0 && learned.len() <= 2 {
+            let last = g.probe(learned[learned.len() - 1].probe)
+            let first = g.probe(learned[0].probe).kind
+            if last.kind == IS_TYPE && b.f.types.plain(last.ty) == b.f.types.plain(e.ty) && (learned.len() == 1 || first == NOT_NULL || first == IS_NULL) { return g.example(mut b, d, path, e.out, true, mut unnamed) }
+        }
+        if learned.len() == 1 && g.probe(learned[0].probe).kind == NOT_NULL && learned[0].sense && b.is_nullable(d, t.ty) && b.f.types.plain(b.strip_nullable(d, t.ty)) == b.f.types.plain(e.ty) {
+            let s = g.example(mut b, d, path, e.out, false, mut unnamed) ?? return .None
+            return .Some(if s == "_" { "not null" } else { s })
+        }
+    }
+    if b.is_tuple(d, t.ty) && learned.len() == 0 {
+        let count = b.f.types.get(t.ty).count
+        let all: Vec<str> = []
+        for _ in 0..count { all.push("_") }
+        let fits = true
+        for x in evals {
+            let e = g.eval(x)
+            let i = if e.kind == FIELD { element(d, b, e.member) } else { NONE }
+            if i >= count { fits = false; break }
+            let s = g.example(mut b, d, path, e.out, false, mut unnamed) ?? return .None
+            all[i.to_u64()] = both(all[i.to_u64()].clone(), s)
+        }
+        if fits { return .Some("(${listed(all)})") }
+    }
+    if evals.len() == 0 {
+        let simple = true
+        for x in learned { let k = g.probe(x.probe).kind; if !(k == IS_VALUE || k == RELATION || k == NOT_NULL && x.sense || k == IS_NULL && !x.sense) { simple = false } }
+        let whole = if simple { g.everything(b, d, temp) } else { NONE }
+        if whole != NONE {
+            let set = g.remaining(b, whole, learned)
+            if g.set(set).canon == g.set(whole).canon { return .Some("_") }
+            if g.is_empty(set) { return .None }
+            return .Some(g.value_example(mut b, d, set, t.ty, exact, mut unnamed))
+        }
+    }
+    if !not_null || learned.len() == 0 && evals.len() == 0 { return .Some(if exact { named } else { "_" }) }
+    if g.parts_example(mut b, d, path, evals, named, mut unnamed) is .Some(s) { return if s == "" { .None } else { .Some(s) } }
+    if evals.len() > 0 && g.eval(evals[0]).kind == PROPERTY && g.temp(g.eval(evals[0]).out).is_length {
+        let list = true
+        for i in 1..evals.len() { if g.eval(evals[i]).kind != ITEM { list = false } }
+        if list {
+            let length = g.eval(evals[0]).out
+            let whole = g.everything(b, d, length)
+            let set = g.remaining(b, whole, g.learned_of(path, length))
+            if g.is_empty(set) { return .None }
+            let c = b.values[g.sample(mut b, d, set, types.INT).to_u64()].bits
+            let all: Vec<str> = []
+            if c > 1000 { return .Some("_") }
+            for _ in 0..c { all.push("_") }
+            for i in 1..evals.len() {
+                let e = g.eval(evals[i])
+                let at = e.x.to_i64() + (if e.x < 0 { c.cast_signed() } else { 0 })
+                if at < 0 || at >= c.cast_signed() { list = false; break }
+                let s = g.example(mut b, d, path, e.out, false, mut unnamed) ?? return .None
+                all[at.to_u64()] = both(all[at.to_u64()].clone(), s)
+            }
+            if list { return .Some("[${listed(all)}]") }
+        }
+    }
+    .Some(if exact { named } else { "_" })
+}
+
+priv fn Dag.learned_of(g: Dag, path: Vec<u32>, temp: u32) -> Vec<Learned> {
+    let out: Vec<Learned> = []
+    for i in 0..path.len() - 1 {
+        let n = g.nodes[path[i].to_u64()]
+        if n.kind == TEST && g.temp(g.probe(n.probe).input).canon == g.temp(temp).canon { out.push(Learned { probe: n.probe, sense: n.yes == path[i + 1] || n.no != path[i + 1] && g.nodes[n.yes.to_u64()].kind == WHEN }) }
+    }
+    out
+}
+
+/// Which element of a tuple the FIELD node reads, or NONE.
+priv fn element(d: code.Program, b: bound.Body, member: u32) -> u32 {
+    let name = b.field_row(d, b.node(member).b).name
+    for i in 0..7u32 { if name == import.name_of(import.ITEM_1 + i) { return i } }
+    NONE
+}
+
+priv fn listed(all: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..all.len() { if i > 0 { out.push_str(", ") }; out.push_str(all[i]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// `T(a, b) { P: c }`; "" if no value goes there, and None if the evaluations are others.
+priv fn Dag.parts_example(mut g: Dag, mut b: bound.Body, d: code.Program, path: Vec<u32>, evals: Vec<u32>, named: str, mut unnamed: bool) -> Option<str> {
+    for x in evals { let k = g.eval(x).kind; if k != FIELD && k != PROPERTY && k != DECONSTRUCT { return .None } }
+    let first = ""
+    let members: Vec<str> = []
+    let braces = false
+    for x in evals {
+        let e = g.eval(x)
+        if e.kind == DECONSTRUCT {
+            let all: Vec<str> = []
+            for i in 0..e.count { all.push(g.example(mut b, d, path, e.out + i, false, mut unnamed) ?? return .Some("")) }
+            if first != "" && braces { first = "$first { }"; braces = members.len() > 0 }
+            let s = "(${listed(all)})"
+            first = if first == "" { s } else { "$first and $s" }
+            if e.count == 1 { braces = true }
+        } else {
+            let s = g.example(mut b, d, path, e.out, false, mut unnamed) ?? return .Some("")
+            let n = b.node(e.member)
+            let name = if e.kind == FIELD { b.field_row(d, n.b).name } else { d.w.properties[b.targets[n.b.to_u64()].method.to_u64()].name }
+            members.push("${std.text.from_utf8_lossy(d.names.text(name))}: $s")
+        }
+    }
+    if first == "" && named == "" || members.len() > 0 { braces = true }
+    let out = std.bytes.Bytes.new()
+    out.push_str(named)
+    out.push_str(first)
+    if braces {
+        out.push_str(if first != "" { " {" } else { "{" })
+        for i in 0..members.len() { out.push_str(if i > 0 { ",  " } else { " " }); out.push_str(members[i]) }
+        out.push_str(" }")
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn Dag.remaining(mut g: Dag, b: bound.Body, whole: u32, learned: Vec<Learned>) -> u32 {
+    let set = whole
+    for x in learned {
+        let t = g.probe(x.probe)
+        if t.kind != IS_VALUE && t.kind != RELATION { continue }
+        let these = g.related(b, whole, if t.kind == IS_VALUE { bound.EQ } else { t.mode }, t.value)
+        if !x.sense { these = g.complement(these) }
+        set = g.intersect(set, these)
+    }
+    set
+}
+
+/// A value of the set, as it is written.
+priv fn Dag.value_example(mut g: Dag, mut b: bound.Body, d: code.Program, set: u32, ty: u32, exact: bool, mut unnamed: bool) -> str {
+    let under = b.under(d, ty)
+    let s = g.set(set)
+    let is_enum = b.is_enum(d, ty)
+    if is_enum {
+        let fields: Vec<u32> = []
+        for m in d.w.members_of(b.f.types.def(ty)) { if world.member_kind(m) == world.FIELDS { fields.push(world.member_index(m)) } }
+        std.slice.sort_u32(mut fields)
+        for f in fields {
+            let row = d.w.field(f)
+            if row.flags & world.LITERAL == 0 || row.flags & world.ACCESS != 6 || row.value == NONE { continue }
+            let at = place_of(world.Const { ty: under, bits: d.w.consts[row.value.to_u64()].bits })
+            for i in 0..(s.to - s.from) / 2 { if g.bounds[(s.from + i * 2).to_u64()] <= at && at <= g.bounds[(s.from + i * 2 + 1).to_u64()] { return full(b.field_name(d, f, ty)) } }
+        }
+        unnamed = true
+    }
+    let native = under == types.NINT || under == types.NUINT
+    let cast = if is_enum || native || exact && (under == types.BYTE || under == types.SBYTE || under == types.SHORT || under == types.USHORT) { "(${full(b.type_name(d, ty))})" } else { "" }
+    if s.text {
+        if s.within { return quoted(b.string_of(b.values[g.sample(mut b, d, set, ty).to_u64()]).to_vec()) }
+        if !g.has_text(b, s, []) { return "\"\"" }
+        for c in 65u16..123u16 { if !g.has_text(b, s, [c]) { return quoted([c].to_vec()) } }
+        for i in 0..s.to - s.from + 1 {
+            let units: Vec<u16> = []
+            for c in std.bytes.of_str("$i") { units.push(c.to_u16()) }
+            if !g.has_text(b, s, units) { return quoted(units) }
+        }
+        return "_"
+    }
+    // Right after zero comes the smallest there is; other neighbours of a decimal are not worked out.
+    if under == types.DECIMAL && !g.is_marked(set) { return if g.holds_place(s, 0x8000000000000001) { "0.0000000000000000000000000001M" } else { "_" } }
+    let c = b.values[g.sample(mut b, d, set, ty).to_u64()]
+    if b.stop { return "_" }
+    let big = c.bits.cast_signed()
+    if under == types.NINT && big > 0x7FFFFFFF { return "> ${cast}int.MaxValue" }
+    if under == types.NINT && big < -0x80000000 { return "< ${cast}int.MinValue" }
+    if under == types.NUINT && c.bits > 0xFFFFFFFF { return "> ${cast}uint.MaxValue" }
+    let v = b.value_text(world.Const { ty: under, bits: c.bits })
+    let shown = match under {
+        types.BOOL => if c.bits != 0 { "true" } else { "false" }
+        types.CHAR => character(c.bits.to_u16())
+        types.UINT | types.NUINT => "${v}U"
+        types.LONG => "${v}L"
+        types.ULONG => "${v}UL"
+        types.DECIMAL => "${v}M"
+        types.FLOAT | types.DOUBLE => {
+            let word = if under == types.FLOAT { "float" } else { "double" }
+            if v == "NaN" { "$word.NaN" } else if v == "\u{221E}" { "$word.PositiveInfinity" } else if v == "-\u{221E}" { "$word.NegativeInfinity" } else if under == types.FLOAT { "${v}F" } else { "${v}D" }
+        }
+        _ => v
+    }
+    "$cast$shown"
+}
+
+/// Is the decimal nearest to zero in the set one that is written somewhere?
+priv fn Dag.is_marked(g: Dag, set: u32) -> bool {
+    let s = g.set(set)
+    let zero: u64 = 0x8000000000000000
+    let v = g.bounds[s.to.to_u64() - 1]
+    let i = s.from.to_u64()
+    while i < s.to.to_u64() { if g.bounds[i + 1] >= zero { v = std.num.max(g.bounds[i], zero); break }; i += 2 }
+    for m in g.marks { if m.place == v { return true } }
+    false
+}
+
+priv fn Dag.holds_place(g: Dag, s: Set, place: u64) -> bool {
+    for i in 0..(s.to - s.from) / 2 { if g.bounds[(s.from + i * 2).to_u64()] <= place && place <= g.bounds[(s.from + i * 2 + 1).to_u64()] { return true } }
+    false
+}
+
+priv fn Dag.has_text(g: Dag, b: bound.Body, s: Set, units: [u16]) -> bool {
+    for i in s.from..s.to { if std.slice.eq(b.string_of(b.values[(g.bounds[i.to_u64()] & 0xFFFFFFFF)]), units) { return true } }
+    false
+}
+
+/// A character of a literal, as Roslyn shows it.
+priv fn put_unit(c: u16, quote: u8, mut out: std.bytes.Bytes) {
+    let word = match c {
+        0 => "\\0"
+        7 => "\\a"
+        8 => "\\b"
+        9 => "\\t"
+        10 => "\\n"
+        11 => "\\v"
+        12 => "\\f"
+        13 => "\\r"
+        0x5C => "\\\\"
+        _ => ""
+    }
+    if word != "" { out.push_str(word); return }
+    if c == quote.to_u16() { out.push_byte('\\'); out.push_byte(quote); return }
+    if c < 0x20 || c >= 0x7F && c < 0xA0 || c == 0x2028 || c == 0x2029 || c >= 0xD800 && c < 0xE000 || c >= 0xFFFE {
+        out.push_str("\\u")
+        for k in 0..4u32 { let h = (c.to_u32() >> (12 - k * 4)) & 15; out.push_byte((if h < 10 { 48 + h } else { 87 + h }).to_u8()) }
+        return
+    }
+    literal.to_utf8([c], mut out)
+}
+
+priv fn character(c: u16) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    put_unit(c, '\'', mut out)
+    out.push_byte('\'')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn quoted(units: Vec<u16>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..units.len() {
+        let c = units[i]
+        // Two halves of a character stay together.
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < units.len() && units[i + 1] >= 0xDC00 && units[i + 1] < 0xE000 { literal.to_utf8([c, units[i + 1]], mut out); continue }
+        if c >= 0xDC00 && c < 0xE000 && i > 0 && units[i - 1] >= 0xD800 && units[i - 1] < 0xDC00 { continue }
+        put_unit(c, '"', mut out)
+    }
+    out.push_byte('"')
+    std.bytes.Bytes.into_str_lossy(move out)
+}

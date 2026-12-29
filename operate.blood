@@ -90,6 +90,12 @@ pub fn bound.Body.operate(mut b: bound.Body, d: code.Program, o: u8, left: u32, 
     let c = b.select(d, o, x, y)
     if b.stop { return b.bad(id) }
     if !c.found { return b.no_operator(d, o, x, y, id) }
+    if c.kind == bound.ON_NULL && b.careful {
+        // `x == null`, where `x` was made from something that is not.
+        let one = if b.is_null(y) { x } else { y }
+        if b.always_there(d, one) { b.note(d, err.NUB_EXPR_IS_CONST_BOOL, id, [if o == bound.NE { "true" } else { "false" }, b.type_name(d, b.strip_nullable(d, b.ty(one))), b.type_name(d, b.ty(one))]) }
+    }
+    if c.kind == bound.ON_NULL && b.op(x) == bound.LITERAL && b.op(y) == bound.LITERAL { return b.bool(b.is_null_constant(x) == b.is_null_constant(y) == (o == bound.EQ), id) }
     if c.kind == bound.ON_NULL { return b.add_as(bound.BINARY, o, 0, types.BOOL, x, y, c.kind, id) }
     let p = b.to(d, x, c.left, b.node(x).syntax)
     let q = b.to(d, y, c.right, b.node(y).syntax)
@@ -98,14 +104,52 @@ pub fn bound.Body.operate(mut b: bound.Body, d: code.Program, o: u8, left: u32, 
         let r = b.fold_binary(d, o, c, p, q, id)
         if r != NONE { return r }
     }
+    // `1 == null` is constant too.
+    if c.lifted && is_equality(o) && c.method == NONE && !b.s.tree && b.op(x) == bound.LITERAL && b.op(y) == bound.LITERAL && b.is_null_constant(x) != b.is_null_constant(y) {
+        if b.careful && b.home != NONE { b.with_nothing(d, o, c, p, q, id) }
+        return b.bool(o == bound.NE, id)
+    }
+    if c.kind == bound.ON_OBJECT && is_equality(o) && b.is_null_constant(p) && b.is_null_constant(q) { return b.bool(o == bound.EQ, id) }
     b.operation(d, o, c, p, q, id)
+}
+
+/// Is this `T?` surely null?
+priv fn bound.Body.never_there(b: bound.Body, d: code.Program, e: u32) -> bool {
+    let n = b.node(e)
+    if n.op == bound.CONVERT && b.is_nullable(d, b.ty(n.a)) { return b.never_there(d, n.a) }
+    b.is_nullable(d, n.ty) && (n.op == bound.DEFAULT || b.is_null(e))
+}
+
+/// Was this `T?` made from a `T`?
+priv fn bound.Body.always_there(b: bound.Body, d: code.Program, e: u32) -> bool {
+    let n = b.node(e)
+    if n.op != bound.CONVERT || !b.is_nullable(d, n.ty) || n.mode != bound.NULLABLE && n.mode != bound.IDENTITY { return false }
+    if b.is_nullable(d, b.ty(n.a)) { b.always_there(d, n.a) } else { b.op(n.a) != bound.LITERAL || !b.is_null(n.a) }
+}
+
+/// Warns of operators on null whose result is always the same.
+priv fn bound.Body.with_nothing(mut b: bound.Body, d: code.Program, o: u8, c: Choice, x: u32, y: u32, id: u32) {
+    let p = b.never_there(d, x)
+    let q = b.never_there(d, y)
+    if !p && !q { return }
+    let at = if q { y } else { x }
+    while b.op(at) == bound.CONVERT && b.is_nullable(d, b.ty(b.node(at).a)) { at = b.node(at).a }
+    let none = b.type_name(d, b.ty(at))
+    if is_equality(o) {
+        let other = if q { x } else { y }
+        if p && q || !b.always_there(d, other) { return }
+        b.note(d, if c.method != NONE { err.NUB_EXPR_IS_CONST_BOOL2 } else { err.NUB_EXPR_IS_CONST_BOOL }, id, [if o == bound.NE { "true" } else { "false" }, b.type_name(d, b.strip_nullable(d, b.ty(other))), none])
+    } else if is_comparison(o) { b.note(d, err.CMP_ALWAYS_FALSE, id, [none]) }
+    else if b.strip_nullable(d, c.ret) != types.BOOL || o != bound.AND && o != bound.OR { b.note(d, err.ALWAYS_NULL, id, [b.type_name(d, c.ret)]) }
 }
 
 /// The node for an operator whose operands are converted.
 priv fn bound.Body.operation(mut b: bound.Body, d: code.Program, o: u8, c: Choice, x: u32, y: u32, id: u32) -> u32 {
+    if c.lifted && b.careful { b.with_nothing(d, o, c, x, y, id) }
     let flags = b.checks(o, c.kind)
     if c.method != NONE {
         let m = b.method(d, c.method)
+        b.uses_method(d, c.method, c.owner, id)
         b.targets.push(bound.Target { method: c.method, owner: c.owner, args: 0, ret: b.f.types.subst(m.ret, b.f.types.subst_of(c.owner)), ret_ref: 0 })
         let t = b.targets.len().to_u32() - 1
         if !c.lifted { let on = b.called_on(d, b.targets[t.to_u64()], id); return b.add_as(bound.CALL, 0, bound.GENERATED, c.ret, on, t, b.list([x, y]), id) }
@@ -124,17 +168,45 @@ pub fn bound.Body.checks(b: bound.Body, o: u8, kind: u32) -> u16 {
 
 @cold
 pub fn bound.Body.no_operator(mut b: bound.Body, d: code.Program, o: u8, x: u32, y: u32, id: u32) -> u32 {
-    if b.s.trying > 0 { return b.wrong("no operator", id) }
-    let t = std.bytes.Bytes.new()
-    d.w.show_type(b.f.types, d.names, b.ty(x), mut t)
-    t.push_str(" , ")
-    d.w.show_type(b.f.types, d.names, b.ty(y), mut t)
-    b.wrong("no operator $o: ${std.bytes.Bytes.into_str_lossy(move t)}", id)
+    if !b.tells() { return b.wrong("no operator", id) }
+    for e in [x, y] {
+        let n = b.node(e)
+        if n.op == bound.TYPE || n.op == bound.SPACE { return b.not_a_value(d, e) }
+        if n.op == bound.BAD || n.ty != types.ERROR && b.is_broken(n.ty) { return b.hush(id) }
+    }
+    let u = d.units[b.at.file.to_u64()]
+    let same = u.kind(id) == node.EQUALS_EXPRESSION || u.kind(id) == node.NOT_EQUALS_EXPRESSION
+    let empty = b.op(x) == bound.DEFAULT_LITERAL || b.op(y) == bound.DEFAULT_LITERAL
+    if empty && !same { return b.err(d, err.BAD_OP_ON_NULL_OR_DEFAULT_OR_NEW, id, [b.sign_at(d, id), "default"]) }
+    if b.op(x) == bound.DEFAULT_LITERAL && b.op(y) == bound.DEFAULT_LITERAL { return b.err(d, err.AMBIG_BINARY_OPS_ON_DEFAULT, id, [b.sign_at(d, id), "default", "default"]) }
+    for e in [x, y] {
+        if empty && b.op(e) != bound.DEFAULT_LITERAL && b.is_type_param(b.ty(e)) { return b.err(d, err.AMBIG_BINARY_OPS_ON_UNCONSTRAINED_DEFAULT, id, [b.sign_at(d, id), b.type_name(d, b.ty(e))]) }
+    }
+    for e in [x, y] { if b.op(e) == bound.NAMELESS_NEW { return b.err(d, err.BAD_OP_ON_NULL_OR_DEFAULT_OR_NEW, id, [b.sign_at(d, id), b.shown(d, e)]) } }
+    let code = if b.mixes_signs(d, o, x, y) { err.AMBIG_BINARY_OPS } else { err.BAD_BINARY_OPS }
+    b.err(d, code, id, [b.sign_at(d, id), b.shown(d, x), b.shown(d, y)])
+}
+
+/// The operator as it stands in the source.
+priv fn bound.Body.sign_at(b: bound.Body, d: code.Program, id: u32) -> str {
+    let u = d.units[b.at.file.to_u64()]
+    u.token_text(u.node(id).main).to_str() ?? ""
+}
+
+/// `ulong` with something that has a sign: `float` and `double` and `decimal` fit all the same.
+priv fn bound.Body.mixes_signs(b: bound.Body, d: code.Program, o: u8, x: u32, y: u32) -> bool {
+    if is_shift(o) || is_bits(o) { return false }
+    let p = b.strip_nullable(d, b.ty(x))
+    let q = b.strip_nullable(d, b.ty(y))
+    let one = p == types.ULONG || p == types.NUINT
+    let two = q == types.ULONG || q == types.NUINT
+    let signed = if one { q } else { p }
+    (one || two) && (signed == types.SBYTE || signed == types.SHORT || signed == types.INT || signed == types.LONG || signed == types.NINT)
 }
 
 priv fn bound.Body.logical(mut b: bound.Body, d: code.Program, o: u8, x: u32, y: u32, id: u32) -> u32 {
     let ok = b.classify(d, x, types.BOOL).exists() && b.classify(d, y, types.BOOL).exists()
-    if !ok { return b.give_up("&& on other types", id) }
+    if !ok { return if is_simple(b.strip_nullable(d, b.ty(x))) && is_simple(b.strip_nullable(d, b.ty(y))) || b.ty(x) == types.ERROR || b.ty(y) == types.ERROR { b.no_operator(d, o, x, y, id) } else { b.give_up("&& on other types", id) } }
     let p = b.to(d, x, types.BOOL, b.node(x).syntax)
     let q = b.to(d, y, types.BOOL, b.node(y).syntax)
     if b.stop { return b.bad(id) }
@@ -206,7 +278,7 @@ priv fn bound.Body.built_in(mut b: bound.Body, d: code.Program, o: u8, p: u32, q
     }
     if is_shift(o) {
         if !b.takes_number(d, y, q, types.INT) { return NOTHING }
-        for t in [types.INT, types.UINT, types.LONG, types.ULONG, types.NINT, types.NUINT] {
+        for t in [types.NINT, types.NUINT, types.INT, types.UINT, types.LONG, types.ULONG] {
             if (t == types.NINT || t == types.NUINT) && p != t { continue }
             if !b.takes_number(d, x, p, t) { continue }
             let l = lifted_type(mut b, d, t, lifted)
@@ -228,6 +300,14 @@ priv fn bound.Body.built_in(mut b: bound.Body, d: code.Program, o: u8, p: u32, q
     }
     if equality && b.classify(d, x, types.STRING).exists() && b.classify(d, y, types.STRING).exists() {
         return Choice { found: true, kind: bound.ON_STRING, left: types.STRING, right: types.STRING, ret: types.BOOL, ..NOTHING }
+    }
+    if o == bound.ADD && !(null_x && null_y) && p != types.VOID && q != types.VOID {
+        // What becomes a string.
+        let sx = b.classify(d, x, types.STRING).exists()
+        let sy = b.classify(d, y, types.STRING).exists()
+        if sx && sy { return Choice { found: true, kind: bound.ON_STRING, left: types.STRING, right: types.STRING, ret: types.STRING, ..NOTHING } }
+        if sx && b.classify(d, y, types.OBJECT).exists() { return Choice { found: true, kind: bound.ON_STRING_OBJECT, left: types.STRING, right: types.OBJECT, ret: types.STRING, ..NOTHING } }
+        if sy && b.classify(d, x, types.OBJECT).exists() { return Choice { found: true, kind: bound.ON_OBJECT_STRING, left: types.OBJECT, right: types.STRING, ret: types.STRING, ..NOTHING } }
     }
     NOTHING
 }
@@ -445,28 +525,60 @@ priv fn bound.Body.fold_binary(mut b: bound.Body, d: code.Program, o: u8, c: Cho
         }
         bound.ON_ENUM | bound.ON_ENUM_UNDER | bound.ON_UNDER_ENUM => {
             let u = b.under(d, c.left)
-            let r = fold.binary(o, u, v.bits, w.bits)
+            // Small ones are added as `int`.
+            let wide = if u < types.INT { types.INT } else { u }
+            if b.constant_fails(d, o, wide, v.bits, w.bits, id) { return b.failed_constant(c.ret, u, id) }
+            let r = fold.binary(o, wide, v.bits, w.bits)
             if !r.known { return NONE }
             if is_comparison(o) { return b.bool(r.bits != 0, id) }
-            return b.constant(c.ret, u, r.bits, id)
+            if !b.s.loose && !conv.fits(wide, r.bits, u) && b.spoils(d, err.CONST_OUT_OF_RANGE_CHECKED, id, [fail.integer(world.Const { ty: wide, bits: r.bits }), b.type_name(d, c.ret)]) {
+                return b.failed_constant(c.ret, u, id)
+            }
+            return b.constant(c.ret, u, fold.wrap(u, r.bits), id)
         }
         _ => {}
     }
-    if c.kind == types.DECIMAL { return b.fold_decimal(o, v, w, id) }
+    if c.kind == types.DECIMAL { return b.fold_decimal(d, o, v, w, id) }
     if c.kind > types.DOUBLE { return NONE }
+    if c.kind == types.NINT || c.kind == types.NUINT {
+        // Whether the machine has room for more is not known here.
+        if o != bound.DIV && o != bound.REM || w.bits != 0 {
+            if fold.overflows(o, c.kind, v.bits, w.bits) {
+                if !b.s.loose && o != bound.SHL { b.note(d, err.COMPILE_TIME_CHECKED_OVERFLOW, id, [b.type_name(d, c.ret)]) }
+                return NONE
+            }
+        }
+    }
+    if b.constant_fails(d, o, c.kind, v.bits, w.bits, id) { return b.failed_constant(c.ret, c.ret, id) }
     let r = fold.binary(o, c.kind, v.bits, w.bits)
     if !r.known { return NONE }
     if is_comparison(o) { return b.bool(r.bits != 0, id) }
     b.constant(c.ret, c.ret, r.bits, id)
 }
 
-priv fn bound.Body.fold_decimal(mut b: bound.Body, o: u8, v: world.Const, w: world.Const, id: u32) -> u32 {
+/// Says so if there is no result for constant operands: division by zero, or an overflow where that is looked for.
+priv fn bound.Body.constant_fails(mut b: bound.Body, d: code.Program, o: u8, ty: u32, x: u64, y: u64, id: u32) -> bool {
+    let code = if (o == bound.DIV || o == bound.REM) && y == 0 && types.is_integral(ty) { err.INT_DIV_BY_ZERO }
+        else if !b.s.loose && fold.overflows(o, ty, x, y) { err.CHECKED_OVERFLOW }
+        else { return false }
+    b.spoils(d, code, id, [])
+}
+
+/// Stands for a constant that is wrong, as was said.
+pub fn bound.Body.failed_constant(mut b: bound.Body, ty: u32, under: u32, id: u32) -> u32 {
+    let of = if types.is_integral(under) || under == types.BOOL || under == types.FLOAT || under == types.DOUBLE { under } else { types.INT }
+    b.constant(ty, of, 0, id)
+}
+
+priv fn bound.Body.fold_decimal(mut b: bound.Body, d: code.Program, o: u8, v: world.Const, w: world.Const, id: u32) -> u32 {
     let x = b.decimals[v.bits]
     let y = b.decimals[w.bits]
     if is_comparison(o) {
         let k = decimal.compare(x, y)
         return b.bool(match o { bound.EQ => k == 0, bound.NE => k != 0, bound.LT => k < 0, bound.LE => k <= 0, bound.GT => k > 0, _ => k >= 0 }, id)
     }
+    let none = (o == bound.DIV || o == bound.REM) && decimal.compare(y, world.Decimal { lo: 0, hi: 0, scale: 0, negative: false }) == 0
+    if none && b.spoils(d, err.INT_DIV_BY_ZERO, id, []) { return x_as_is(mut b, x, id) }
     let r: Option<world.Decimal> = match o {
         bound.ADD => decimal.add(x, y)
         bound.SUB => decimal.add(x, decimal.negated(y))
@@ -475,10 +587,12 @@ priv fn bound.Body.fold_decimal(mut b: bound.Body, o: u8, v: world.Const, w: wor
         bound.REM => decimal.remainder(x, y)
         _ => .None
     }
-    let .Some(z) = r else { return b.wrong("decimal constant that is too large", id) }
+    let .Some(z) = r else { return if b.spoils(d, err.DEC_CONST_ERROR, id, []) { x_as_is(mut b, x, id) } else { b.wrong("decimal constant that is too large", id) } }
     b.decimals.push(z)
     b.constant(types.DECIMAL, types.DECIMAL, b.decimals.len() - 1, id)
 }
+
+priv fn x_as_is(mut b: bound.Body, x: world.Decimal, id: u32) -> u32 { b.decimals.push(x); b.constant(types.DECIMAL, types.DECIMAL, b.decimals.len() - 1, id) }
 
 // ---- Unary operators ----
 
@@ -507,7 +621,15 @@ pub fn bound.Body.unary(mut b: bound.Body, d: code.Program, o: u8, kid: u32, id:
             if b.takes_number(d, e, p, t) { kind = t; break }
         }
     }
-    if kind == 0 { return b.wrong("no unary operator", id) }
+    if o == bound.NEGATE && p == types.ULONG { kind = 0 }
+    if kind == 0 {
+        if !b.tells() { return b.wrong("no unary operator", id) }
+        if b.op(e) == bound.BAD || ty != types.ERROR && b.is_broken(ty) { return b.hush(id) }
+        if b.op(e) == bound.NAMELESS_NEW || ty == types.NULL { return b.err(d, err.BAD_OP_ON_NULL_OR_DEFAULT_OR_NEW, id, [b.sign_at(d, id), b.shown(d, e)]) }
+        if b.op(e) == bound.DEFAULT_LITERAL { return b.err(d, err.DEFAULT_LITERAL_NO_TARGET_TYPE, b.node(e).syntax, []) }
+        if b.op(e) == bound.COLLECTION { return b.err(d, err.COLLECTION_EXPRESSION_NO_TARGET_TYPE, b.node(e).syntax, []) }
+        return b.err(d, if p == types.ULONG && o == bound.NEGATE { err.AMBIG_UNARY_OP } else { err.BAD_UNARY_OP }, id, [b.sign_at(d, id), b.shown(d, e)])
+    }
     let to = lifted_type(mut b, d, kind, lifted)
     let x = b.to(d, e, to, kid)
     if b.op(x) == bound.LITERAL && !lifted {
@@ -518,8 +640,14 @@ pub fn bound.Body.unary(mut b: bound.Body, d: code.Program, o: u8, kid: u32, id:
             b.decimals.push(v)
             return b.constant(to, to, b.decimals.len() - 1, id)
         }
+        let native = kind == types.NINT || kind == types.NUINT
+        if o == bound.NEGATE && fold.overflows(bound.SUB, kind, 0, b.constant_of(x).bits) && !b.s.loose {
+            if native { b.note(d, err.COMPILE_TIME_CHECKED_OVERFLOW, id, [b.type_name(d, kind)]) }
+            else if b.spoils(d, err.CHECKED_OVERFLOW, id, []) { return b.failed_constant(to, to, id) }
+        }
+        let unknown = native && (o == bound.COMPLEMENT || o == bound.NEGATE && fold.overflows(bound.SUB, kind, 0, b.constant_of(x).bits))
         let r = fold.unary(o, kind, b.constant_of(x).bits)
-        if r.known { return b.constant(to, to, r.bits, id) }
+        if r.known && !unknown { return b.constant(to, to, r.bits, id) }
     }
     let flags = if o == bound.NEGATE && b.s.checked && types.is_integral(kind) { bound.CHECKED } else { 0 }
     b.add_as(if lifted { bound.LIFTED_UNARY } else { bound.UNARY }, o, flags, to, x, 0, kind, id)
@@ -530,6 +658,7 @@ pub fn bound.Body.user_unary(mut b: bound.Body, d: code.Program, o: u8, e: u32, 
     let c = b.user_unary_choice(d, o, e)
     if !c.found { return NONE }
     let x = b.to(d, e, c.left, id)
+    b.uses_method(d, c.method, c.owner, id)
     b.targets.push(bound.Target { method: c.method, owner: c.owner, args: 0, ret: if c.lifted { b.strip_nullable(d, c.ret) } else { c.ret }, ret_ref: 0 })
     let t = b.targets.len().to_u32() - 1
     if !c.lifted { let on = b.called_on(d, b.targets[t.to_u64()], id); return b.add_as(bound.CALL, 0, bound.GENERATED, c.ret, on, t, b.list([x]), id) }
@@ -578,7 +707,7 @@ pub fn bound.Body.assignment(mut b: bound.Body, d: code.Program, id: u32) -> u32
     let right = u.kid(id, 1)
     if u.kind(left) == node.TUPLE_EXPRESSION || u.kind(left) == node.DECLARATION_EXPRESSION { return b.deconstruction(d, left, right, NONE, b.s.plain != id, id) }
     let x = b.expr(d, left)
-    if b.stop { return b.bad(id) }
+    if b.stop || !b.settable(d, x, if u.kind(right) == node.REF_EXPRESSION { settable.REFER } else { settable.SET }, left) { return b.rest_of(d, right, id) }
     if b.op(x) == bound.DISCARD {
         let y = b.value(d, right)
         if b.stop { return b.bad(id) }
@@ -589,7 +718,16 @@ pub fn bound.Body.assignment(mut b: bound.Body, d: code.Program, id: u32) -> u32
     if b.ty(x) == types.DYNAMIC { return b.give_up("dynamic", id) }
     let by_ref = u.kind(right) == node.REF_EXPRESSION
     let y = b.expr_as(d, right, b.ty(x))
+    if by_ref && !b.stop && !b.settable(d, y, b.taken_as(d, x), u.kid(right, 0)) { return b.bad(id) }
+    if !by_ref { b.tell_same(d, x, y, id) }
     b.add_as(bound.ASSIGN, 0, if by_ref { bound.BY_REF } else { 0 }, b.ty(x), x, y, 0, id)
+}
+
+/// Looks at the right side of an assignment whose left side is wrong.
+@cold
+priv fn bound.Body.rest_of(mut b: bound.Body, d: code.Program, right: u32, id: u32) -> u32 {
+    if !b.over() { let _ = b.expr(d, right) }
+    b.hush(id)
 }
 
 /// A stand-in for a value that lowering puts in later.
@@ -604,7 +742,7 @@ pub fn bound.Body.compound(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     b.s.raw_event = if o == bound.ADD || o == bound.SUB { u.kid(id, 0) } else { NONE }
     let x = b.expr(d, u.kid(id, 0))
     b.s.raw_event = NONE
-    if b.stop { return b.bad(id) }
+    if b.stop { return b.rest_of(d, u.kid(id, 1), id) }
     if b.op(x) == bound.EVENT {
         let y = b.expr_as(d, u.kid(id, 1), b.ty(x))
         if b.stop { return b.bad(id) }
@@ -615,6 +753,7 @@ pub fn bound.Body.compound(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
         if b.node(x).a != NONE && b.op(b.node(x).a) == bound.BASE { b.nodes[r.to_u64()].flags |= bound.NOT_VIRTUAL }
         return r
     }
+    if !b.settable(d, x, settable.COMPOUND, u.kid(id, 0)) { return b.rest_of(d, u.kid(id, 1), id) }
     let y = b.value(d, u.kid(id, 1))
     if b.stop { return b.bad(id) }
     let ty = b.ty(x)
@@ -633,6 +772,7 @@ pub fn bound.Body.compound(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     if b.stop { return b.bad(id) }
     let target = NONE
     if c.method != NONE {
+        b.uses_method(d, c.method, c.owner, id)
         b.targets.push(bound.Target { method: c.method, owner: c.owner, args: 0, ret: if c.lifted && !is_comparison(o) { b.strip_nullable(d, c.ret) } else { c.ret }, ret_ref: 0 })
         target = b.targets.len().to_u32() - 1
     }
@@ -665,7 +805,7 @@ priv fn bound.Body.cast_quietly(mut b: bound.Body, d: code.Program, e: u32, to: 
 pub fn bound.Body.increment(mut b: bound.Body, d: code.Program, o: u8, id: u32) -> u32 {
     let u = d.units[b.at.file.to_u64()]
     let x = b.value(d, u.kid(id, 0))
-    if b.stop { return b.bad(id) }
+    if b.stop || !b.settable(d, x, settable.COUNT, u.kid(id, 0)) { return b.bad(id) }
     let ty = b.ty(x)
     if ty == types.DYNAMIC { return b.give_up("dynamic", id) }
     if b.assigns_itself(d, ty) { return b.give_up("operator that changes its operand", id) }
@@ -674,7 +814,9 @@ pub fn bound.Body.increment(mut b: bound.Body, d: code.Program, o: u8, id: u32) 
     let target = NONE
     if !types.is_numeric(p) && !b.is_enum(d, p) && b.f.types.kind(p) != types.POINTER {
         let c = b.user_unary_choice(d, o, x)
+        if !c.found && b.tells() { return b.err(d, err.BAD_UNARY_OP, id, [b.sign_at(d, id), b.shown(d, x)]) }
         if !c.found || b.f.types.plain(c.left) != b.f.types.plain(ty) || b.f.types.plain(c.ret) != b.f.types.plain(ty) || c.lifted { return b.give_up("odd increment", id) }
+        b.uses_method(d, c.method, c.owner, id)
         b.targets.push(bound.Target { method: c.method, owner: c.owner, args: 0, ret: c.ret, ret_ref: 0 })
         target = b.targets.len().to_u32() - 1
         kind = bound.ON_USER

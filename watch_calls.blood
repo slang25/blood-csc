@@ -1,0 +1,1158 @@
+/// Calls: their arguments, the type arguments that follow from these, and what is known afterwards.
+namespace watch
+
+/// An argument. `param` is what it is for; `item`: it is one of several for the last one.
+@derive(Copy)
+struct Handed { id: u32, operand: u32, mode: u8, conversion: u32, param: u32, ref_kind: u8, value: u32, place: u32, start: u32, waits: bool, silent: bool, item: bool }
+
+/// What a call turned out to be: `me` is the shape of the type that the method is in, `args` a list of its type arguments.
+@derive(Copy)
+struct Called { me: u32, args: u32, never: bool }
+
+/// What stands for the type parameters of a method: of the shape `me` it is looked at in, and `args`.
+fn Walk.placed(mut w: Walk, mut b: bound.Body, d: code.Program, form: u32, method: u32, me: u32, args: u32) -> u32 {
+    let m = b.method(d, method)
+    let owner = me
+    if me != 0 && w.shapes.all[me.to_u64()].ty == b.def(d, m.owner).this && !w.shapes.all[me.to_u64()].says { owner = 0 }
+    if owner == 0 && args == 0 { return form }
+    w.shapes.put(mut b, d, mut w.notes, form, shape.Given { owner, args, class: b.def(d, m.owner).type_params, own: m.type_params })
+}
+
+/// What the result (0) or a parameter of a method says there.
+fn Walk.method_said(mut w: Walk, mut b: bound.Body, d: code.Program, method: u32, i: u32, me: u32, args: u32) -> u32 {
+    let form = w.shapes.of_method(mut b, d, mut w.notes, method, i)
+    w.placed(mut b, d, form, method, me, args)
+}
+
+/// The shape of the type that a member is looked at in, for a receiver of the shape `me`.
+fn Walk.seen(mut w: Walk, mut b: bound.Body, d: code.Program, me: u32, owner: u32) -> u32 {
+    let def = b.f.types.def(owner)
+    if def == types.NO_DEF || b.f.types.get(owner).count == 0 { return w.plain(b, owner) }
+    if me == 0 { return w.plain(b, owner) }
+    let r = w.shapes.seen_as(mut b, d, mut w.notes, me, def)
+    if r == 0 { w.plain(b, owner) } else { r }
+}
+
+/// The type at `id` (a TYPE node, or NONE for the one around) that a static member is in.
+/// `syntax` names the member, or calls it.
+fn Walk.static_owner(mut w: Walk, mut b: bound.Body, d: code.Program, id0: u32, owner: u32, syntax: u32) -> u32 {
+    if b.f.types.get(owner).count == 0 { return w.plain(b, owner) }
+    let id = id0
+    if id == NONE && syntax.to_u64() < d.units[w.file.to_u64()].tree.nodes.len() {
+        let u = d.units[w.file.to_u64()]
+        let c = w.cue(b, past.THROUGH, if u.kind(syntax) == node.INVOCATION_EXPRESSION { u.kid(syntax, 0) } else { syntax })
+        if c.node != NONE && b.old(c.node).syntax != NONE && b.old(c.node).syntax.to_u64() < u.tree.nodes.len() {
+            let said = w.written(mut b, d, b.old(c.node).syntax, b.old(c.node).a)
+            return w.seen(mut b, d, said >> 2, owner)
+        }
+    }
+    if id != NONE && b.old(id).op == bound.TYPE && b.old(id).syntax != NONE {
+        let ty = b.old(id).a
+        let u = d.units[w.file.to_u64()]
+        if b.f.types.get(ty).count > 0 && b.old(id).syntax.to_u64() < u.tree.nodes.len() {
+            let said = w.written(mut b, d, b.old(id).syntax, ty)
+            return w.seen(mut b, d, said >> 2, owner)
+        }
+    }
+    if b.at.def != NONE {
+        let me = w.this_shape(mut b, d)
+        let r = w.shapes.seen_as(mut b, d, mut w.notes, me, b.f.types.def(owner))
+        if r != 0 && same(b, w.shapes.all[r.to_u64()].ty, owner) { return r }
+    }
+    w.plain(b, owner)
+}
+
+// ---- A call ----
+
+fn Walk.call(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.old(id)
+    let t = b.closest(d, n)
+    let m = b.method(d, t.method)
+    let v: u32 = 0
+    let instance = n.a != NONE && b.old(n.a).op != bound.TYPE
+    if instance {
+        v = w.value(mut b, d, n.a)
+        w.merge()
+        if is_from_clause(b, d.units[w.file.to_u64()], n, 0) { v = v & ~3u32 }
+        let boxed = v >> 2 != 0 && b.is_nullable(d, w.shapes.ty(v)) && b.def(d, m.owner).kind == world.CLASS
+        let _ = w.derefs(mut b, d, n.a, v, boxed || is_getter_of_value(b, d, t.method))
+    }
+    let me = if instance { w.seen(mut b, d, v >> 2, t.owner) } else if m.flags & world.STATIC != 0 { w.static_owner(mut b, d, n.a, t.owner, n.syntax) } else { w.this_owner(mut b, d, t.owner) }
+    let handed: Vec<Handed> = []
+    let r = w.arguments(mut b, d, id, n, t, me, mut handed)
+    if m.ret == types.BOOL { w.learn_equals(mut b, d, n, t, v, handed) }
+    w.outcome(mut b, d, t.method, r, n.ty)
+}
+
+/// Is it what a clause of a query calls something on? What clauses give counts as not null, all but what `Cast` is called on.
+fn is_from_clause(b: bound.Body, u: code.Unit, n: bound.Node, first: u32) -> bool {
+    if n.syntax.to_u64() >= u.tree.nodes.len() { return false }
+    let k = u.kind(n.syntax)
+    k >= node.FROM_CLAUSE && k <= node.GROUP_CLAUSE && b.old_count(n.c) > first
+}
+
+fn Walk.this_owner(mut w: Walk, mut b: bound.Body, d: code.Program, owner: u32) -> u32 {
+    if b.at.def == NONE { return w.plain(b, owner) }
+    let me = w.this_shape(mut b, d)
+    w.seen(mut b, d, me, owner)
+}
+
+/// What a method gives.
+fn Walk.outcome(mut w: Walk, mut b: bound.Body, d: code.Program, method: u32, c: Called, ty: u32) -> u32 {
+    if b.method(d, method).ret == types.VOID { w.place = NONE; return 0 }
+    let said = w.method_said(mut b, d, method, 0, c.me, c.args)
+    if ty != types.ERROR && same(b, w.shapes.ty(said), ty) { said = w.shapes.dressed(b.f.types, said >> 2, ty) << 2 | said & 3 }
+    let r = w.value_of(mut b, d, said)
+    r = w.given(mut b, d, r, w.marks_of(b, d, marks.RESULT, method))
+    if c.never { r = r & ~3u32 }
+    w.place = said
+    r
+}
+
+fn is_getter_of_value(b: bound.Body, d: code.Program, method: u32) -> bool {
+    if method >= d.source.method { return false }
+    let m = d.w.method(method)
+    if m.owner != d.w.known[import.NULLABLE.to_u64()] || m.marks & world.ACCESSOR == 0 { return false }
+    let p = d.w.property_of(method)
+    p != NONE && is_value_property(b, d, p)
+}
+
+/// The type arguments that were written, as a list; 0 if they follow from the arguments or there are none.
+fn Walk.written_args(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, all: u32) -> u32 {
+    if all == 0 || syntax == NONE { return 0 }
+    let u = d.units[w.file.to_u64()]
+    if syntax.to_u64() >= u.tree.nodes.len() { return 0 }
+    let e = syntax
+    if u.kind(e) == node.INVOCATION_EXPRESSION { e = u.kid(e, 0) }
+    let k = u.kind(e)
+    if k == node.SIMPLE_MEMBER_ACCESS_EXPRESSION { e = u.kid(e, 1) } else if k == node.MEMBER_BINDING_EXPRESSION { e = u.kid(e, 0) }
+    if u.kind(e) != node.GENERIC_NAME { return 0 }
+    let kids = u.kids(u.kid(e, 0))
+    let count = b.f.types.get(all).count
+    let out: Vec<u32> = []
+    for i in 0..count {
+        let ty = b.f.types.arg(all, i)
+        let back = (count - i).to_u64()
+        out.push(if back > kids.len() { w.plain(b, ty) << 2 | shape.NEVER } else { w.written(mut b, d, kids[kids.len() - back], ty) })
+    }
+    w.shapes.list_of(mut b.f.types, out)
+}
+
+/// The elements of an array or collection that was made of several arguments for one parameter, or NONE.
+fn elements_of(b: bound.Body, id: u32) -> u32 {
+    let e = id
+    while b.old(e).op == bound.CONVERT && b.old(e).flags & bound.EXPLICIT == 0 { e = b.old(e).a }
+    let n = b.old(e)
+    if n.op == bound.NEW_ARRAY && n.b != NONE { return b.old(n.b).a }
+    if n.op == bound.MADE_COLLECTION { return n.a }
+    NONE
+}
+
+fn Walk.hand(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, param: u32, ref_kind: u8, m: u32, item: bool, silent: bool, said: u32, mut starts: Vec<State>) -> Handed {
+    let r = Handed { id, operand: id, mode: bound.IDENTITY, conversion: NONE, param, ref_kind, value: 0, place: NONE, start: NONE, waits: false, silent, item }
+    if silent { w.hushed += 1 }
+    if ref_kind == world.OUT { r.place = w.target(mut b, d, id); w.merge() }
+    else if ref_kind == world.REF { r.value = w.value(mut b, d, id); r.place = w.place_said(mut b, d, r.value); w.merge() }
+    else {
+        let p = peel(b, id, false)
+        r.operand = p.operand
+        r.mode = p.mode
+        r.conversion = p.id
+        if w.takes_type(b, d, p.operand) {
+            r.waits = true
+            if b.old(p.operand).op == bound.CLOSURE || b.old(p.operand).op == bound.TREE { r.start = starts.len().to_u32(); starts.push(w.now.clone()) }
+        } else {
+            r.value = if said != 0 { w.aimed(mut b, d, p.operand, said) } else { w.value(mut b, d, p.operand) }
+            if m & (marks.ENDS_WHEN_TRUE | marks.ENDS_WHEN_FALSE) != 0 { let c = constant_of(b, p.operand); if c != 0 { w.fork(); if c == 1 { w.no = w.no.dead() } else { w.yes = w.yes.dead() } } }
+            if w.split && m & marks.ENDS_WHEN_TRUE != 0 { w.split = false; w.now = std.mem.replace(mut w.no, State.new()) }
+            else if w.split && m & marks.ENDS_WHEN_FALSE != 0 { w.on_yes() }
+            w.merge()
+        }
+    }
+    if silent { w.hushed -= 1 }
+    r
+}
+
+/// Goes over the arguments of the call `n` of `t`, whose method is in the shape `me`.
+fn Walk.arguments(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node, t: bound.Target, me: u32, mut handed: Vec<Handed>) -> Called {
+    let m = b.method(d, t.method)
+    let starts: Vec<State> = []
+    let count = b.old_count(n.c)
+    for k in 0..count {
+        let a = b.old_item(n.c, k)
+        let i = b.param_of(n, k)
+        let spread = n.flags & bound.EXPANDED != 0 && i == m.count - 1
+        if spread {
+            let list = elements_of(b, a)
+            if list != NONE {
+                for q in 0..b.old_count(list) { let h = w.hand(mut b, d, b.old_item(list, q), i, 0, 0, true, false, 0, mut starts); handed.push(h) }
+                continue
+            }
+        }
+        // One of an initializer is an argument itself.
+        let first = k < 2 && (if k == 0 { n.a != NONE && b.old(n.a).op == bound.PLACEHOLDER } else { b.old(b.old_item(n.c, 0)).op == bound.PLACEHOLDER })
+        let silent = !first && b.old(a).syntax == n.syntax && b.old(a).op != bound.THIS && b.old(a).op != bound.PLACEHOLDER && b.old(a).op != bound.RECEIVER
+        let said = if t.args == 0 && b.old(peel(b, a, false).operand).op == bound.TUPLE { w.method_said(mut b, d, t.method, i + 1, me, 0) } else { 0 }
+        let h = w.hand(mut b, d, a, i, b.old_ref(n.c, k), w.param_marks(b, d, t.method, i), false, silent, said, mut starts)
+        if k == 0 && n.a == NONE && is_from_clause(b, d.units[w.file.to_u64()], n, 1) { h.value = h.value & ~3u32 }
+        handed.push(h)
+    }
+    let args: u32 = 0
+    let fine: u32 = 0
+    if t.args != 0 {
+        args = w.written_args(mut b, d, n.syntax, t.args)
+        let told = args != 0
+        if !told { args = w.infer(mut b, d, t, me, handed, starts) }
+        fine = w.bounds(mut b, d, n.syntax, t, me, args)
+        if told { fine = args }
+    }
+    let r = Called { me, args, never: false }
+    let gives = w.marks_of(b, d, marks.RESULT, t.method)
+    let keeps: Vec<u32> = []
+    if gives & marks.IF_NOT_NULL != 0 { keeps = w.mark_names(b, d, marks.RESULT, t.method, marks.IF_NOT_NULL) }
+    let never: Vec<u32> = []
+    for k in 0..handed.len() {
+        let h = handed[k]
+        let said = w.param_said(mut b, d, t.method, h, me, args)
+        let pm = if h.item { 0 } else { w.param_marks(b, d, t.method, h.param) }
+        let who = Asker { how: AS_ARGUMENT, method: t.method, i: h.param, me, args }
+        if h.silent { w.hushed += 1 }
+        if h.ref_kind == world.REF {
+            if !w.is_suppressed(b, d, h.id) {
+                if !w.identical_inside(mut b, d, h.place, said) { w.differs(mut b, d, syntax_of(b, h.id), h.place >> 2, said >> 2, who) }
+                else {
+                    w.assigns(mut b, d, h.id, wanted(said, pm), h.value, false, NOBODY, syntax_of(b, h.id), NONE)
+                    let _ = w.forbids(mut b, d, h.value, pm, syntax_of(b, h.id))
+                }
+            }
+        } else if h.ref_kind != world.OUT {
+            let to = wanted(said, pm)
+            let v = h.value
+            if h.waits {
+                if h.start != NONE {
+                    w.start = starts[h.start.to_u64()].clone()
+                    w.has_start = true
+                    if fine != args { w.unmet = w.param_said(mut b, d, t.method, h, me, fine) }
+                }
+                v = w.aimed(mut b, d, h.operand, to)
+                w.has_start = false
+                w.unmet = 0
+                w.merge()
+            }
+            v = w.convert(mut b, d, Cast { id: h.conversion, operand: h.operand, mode: h.mode, said: to, legacy: false, who, top: true, rest: true, track: false, explicit: false, quiet: false, token: NONE, made: false }, v)
+            if w.forbids(mut b, d, v, pm, syntax_of(b, h.operand)) { w.learn(mut b, d, h.operand) }
+            handed[k].value = if h.waits { v } else { h.value }
+        }
+        if h.silent { w.hushed -= 1 }
+        if handed[k].value & 3 == shape.NOT_NULL && h.ref_kind != world.OUT || h.item {
+            never.push(h.param)
+            if keeps.len() > 0 { let name = b.param(d, m, h.param).name; for q in keeps { if q == name { r.never = true } } }
+        }
+    }
+    if t.method >= world.MADE { w.uses_local(b, t.method) }
+    let swaps = is_exchange(d, t.method, m)
+    for h in handed {
+        let pm = if h.item { 0 } else { w.param_marks(b, d, t.method, h.param) }
+        if h.ref_kind != world.REF && h.ref_kind != world.OUT { if pm != 0 { w.learn_after(mut b, d, h.operand, pm) }; continue }
+        if pm & marks.IF_NOT_NULL != 0 && never.len() > 0 {
+            let names = w.names_kept(b, d, t.method, h.param)
+            for q in never { let name = b.param(d, m, q).name; for x in names { if x == name { pm = marks.NOT_NULL } } }
+        }
+        let said = w.param_said(mut b, d, t.method, h, me, args)
+        let v = w.given(mut b, d, w.value_of(mut b, d, said), pm)
+        if swaps && h.param == 0 && handed.len() == 3 {
+            // What was there stays, or the new value comes.
+            let state: u32 = 0
+            for o in handed { if o.param == 1 { state |= o.value & 3 } }
+            let null = false
+            for o in handed { if o.param == 2 && is_null(b, d, o.operand) { null = true } }
+            if !null { state |= h.value & 3 }
+            v = w.fit(mut b, d, said >> 2, state)
+        }
+        w.comes_out(mut b, d, h, said, v, pm, Asker { how: AS_ARGUMENT, method: t.method, i: h.param, me, args })
+    }
+    if w.marks_of(b, d, marks.METHOD, t.method) & marks.DOES_NOT_RETURN != 0 { w.dies() }
+    w.members_after(mut b, d, n.a, t.method)
+    r
+}
+
+/// What a parameter says, or one of its elements.
+priv fn Walk.param_said(mut w: Walk, mut b: bound.Body, d: code.Program, method: u32, h: Handed, me: u32, args: u32) -> u32 {
+    let said = w.method_said(mut b, d, method, h.param + 1, me, args)
+    if !h.item { return said }
+    if w.shapes.count(said >> 2) == 1 { w.shapes.arg(said >> 2, 0) } else { 0 }
+}
+
+/// Is what is inside of two types alike?
+fn Walk.identical_inside(mut w: Walk, mut b: bound.Body, d: code.Program, p: u32, q: u32) -> bool {
+    p >> 2 == 0 || q >> 2 == 0 || p == NONE || w.shapes.identical(mut b, d, mut w.notes, p >> 2, q >> 2)
+}
+
+/// `Interlocked.CompareExchange` of objects.
+priv fn is_exchange(d: code.Program, method: u32, m: world.Method) -> bool {
+    (method < d.source.method || method < world.MADE) && m.count == 3 && std.slice.eq(d.names.text(m.name), "CompareExchange") && std.slice.eq(d.names.text(d.w.def(m.owner).name), "Interlocked")
+}
+
+fn Walk.names_kept(w: Walk, b: bound.Body, d: code.Program, method: u32, i: u32) -> Vec<u32> {
+    let r: Vec<u32> = []
+    let m = b.method(d, method)
+    if method < d.source.method { marks.library_names(d.w, marks.key_of(marks.PARAM, m.params + i), marks.IF_NOT_NULL, mut r); return r }
+    let q = parameter_node(d, m, i, b.param(d, m, i).name)
+    if q != NONE { let _ = marks.written(d, d.units[m.file.to_u64()], q, "", marks.IF_NOT_NULL, mut r) }
+    let h = d.half_of(method)
+    if h.node != NONE {
+        let p = parameter_node(d, world.Method { file: h.file, node: h.node, ..m }, i, d.half_name(method, i, b.param(d, m, i).name))
+        if p != NONE { let _ = marks.written(d, d.units[h.file.to_u64()], p, "", marks.IF_NOT_NULL, mut r) }
+    }
+    r
+}
+
+/// Is a target one where a warning speaks of converting?
+fn is_plain_variable(b: bound.Body, id: u32) -> bool {
+    let n = b.old(id)
+    (n.op == bound.LOCAL || n.op == bound.PARAM) && n.a.to_u64() < b.vars.len() && b.vars[n.a.to_u64()].ref_kind == 0
+}
+
+/// What a `ref` or `out` parameter leaves in its argument.
+/// The type arguments of an extension method that is called on something of the shape `me`.
+fn Walk.extension_args(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Target, me: u32) -> u32 {
+    let limits: Vec<Limit> = []
+    let form = w.shapes.of_method(mut b, d, mut w.notes, t.method, 1)
+    if me != 0 { w.limit(mut b, d, me << 2 | shape.NEVER, form, shape.OUT, mut limits) }
+    w.settle(mut b, d, t, limits, Vec.filled(b.f.types.get(t.args).count.to_u64(), false))
+}
+
+priv fn Walk.is_new_var(w: Walk, b: bound.Body, d: code.Program, id: u32) -> bool {
+    let n = b.old(id)
+    let u = d.units[w.file.to_u64()]
+    n.op == bound.LOCAL && b.vars[n.a.to_u64()].syntax != NONE && u.kind(n.syntax) == node.DECLARATION_EXPRESSION && type_of_local(u, b.vars[n.a.to_u64()].syntax) == NONE
+}
+
+fn Walk.comes_out(mut w: Walk, mut b: bound.Body, d: code.Program, h: Handed, said: u32, value: u32, m: u32, who: Asker) {
+    let n = b.old(h.id)
+    if n.op == bound.DISCARD { return }
+    let quiet = w.is_suppressed(b, d, h.id)
+    let u = d.units[w.file.to_u64()]
+    let worst = value
+    if m & marks.MAYBE_NULL != 0 { worst = w.fit(mut b, d, said >> 2, shape.MAYBE_DEFAULT) } else if m & marks.NOT_NULL == marks.NOT_NULL { worst = value & ~3u32 }
+    let place = h.place
+    let v = value
+    let am: u32 = 0
+    let declares = h.ref_kind == world.OUT && w.is_new_var(b, d, h.id)
+    if declares {
+        place = w.said(mut b, d, worst, true)
+        w.declare(mut b, d, n.a, place)
+    } else {
+        am = w.target_marks(mut b, d, h.id)
+        place = wanted(place, am)
+    }
+    if h.ref_kind == world.OUT { let _ = w.forbids(mut b, d, v, am, syntax_of(b, h.id)); v = w.adjusted(mut b, d, h.id, v) }
+    let s = w.slot_of(mut b, d, h.id)
+    let never = m & marks.NOT_NULL
+    let maybe = m & marks.MAYBE_NULL
+    if !w.split && (never == 0 || never == marks.NOT_NULL) && (maybe == 0 || maybe == marks.MAYBE_NULL) { w.track(mut b, d, place, s, if quiet { v & ~3u32 } else { v }, 0, false) }
+    else {
+        w.fork()
+        let yes = v
+        let no = v
+        if maybe & marks.MAYBE_WHEN_TRUE != 0 && !(maybe & marks.MAYBE_WHEN_FALSE != 0 && never & marks.NEVER_WHEN_TRUE != 0) { yes = w.fit(mut b, d, said >> 2, shape.MAYBE_DEFAULT) } else if never & marks.NEVER_WHEN_TRUE != 0 { yes = v & ~3u32 }
+        if maybe & marks.MAYBE_WHEN_FALSE != 0 && !(maybe & marks.MAYBE_WHEN_TRUE != 0 && never & marks.NEVER_WHEN_FALSE != 0) { no = w.fit(mut b, d, said >> 2, shape.MAYBE_DEFAULT) } else if never & marks.NEVER_WHEN_FALSE != 0 { no = v & ~3u32 }
+        if quiet { yes = yes & ~3u32; no = no & ~3u32 }
+        let other = std.mem.replace(mut w.no, State.new())
+        w.on_yes()
+        w.track(mut b, d, place, s, yes, 0, false)
+        let first = std.mem.replace(mut w.now, move other)
+        w.track(mut b, d, place, s, no, 0, false)
+        let second = w.now.clone()
+        w.forked(move first, move second)
+    }
+    if quiet { return }
+    let was = w.split
+    let kept = State.new()
+    if was { kept = w.now.clone(); w.now = w.yes.clone(); if !w.now.live { w.now = w.no.clone() }; w.split = false }
+    w.assigns(mut b, d, h.id, place, worst, is_plain_variable(b, h.id), NOBODY, syntax_of(b, h.id), NONE)
+    if h.ref_kind == world.OUT && !declares && place >> 2 != 0 && !w.shapes.converts(mut b, d, mut w.notes, said >> 2, place >> 2) {
+        let what = w.parameter_text(mut b, d, who)
+        let of = w.callee_text(mut b, d, who)
+        w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_ARGUMENT_FOR_OUTPUT, syntax_of(b, h.id), [w.shape_text(b, d, place >> 2), w.shape_text(b, d, said >> 2), what, of])
+    }
+    if was { w.split = true; w.now = kept }
+}
+
+/// What a method says of the members of what it is called on.
+fn Walk.members_after(mut w: Walk, mut b: bound.Body, d: code.Program, on: u32, method: u32) { w.members_from(mut b, d, on, 0, method) }
+
+/// The same, but if `own` is not 0 that is the slot of what the method is called on.
+fn Walk.members_from(mut w: Walk, mut b: bound.Body, d: code.Program, on: u32, own: u32, method: u32) {
+    let at = method
+    for _ in 0..16 {
+        let k = w.marks_of(b, d, marks.METHOD, at)
+        let m = b.method(d, at)
+        if k & (marks.MEMBERS | marks.MEMBERS_WHEN_TRUE | marks.MEMBERS_WHEN_FALSE) != 0 {
+            let slot: u32 = 0
+            if m.flags & world.STATIC == 0 || at >= world.MADE && b.at.def != NONE && !b.me.is_static { slot = if at >= world.MADE { w.this_slot(mut b, d) } else if own != 0 { own } else if on == NONE { w.this_slot(mut b, d) } else { w.slot_of(mut b, d, on) }; if slot == 0 { return } }
+            if k & marks.MEMBERS != 0 { w.set_members(mut b, d, slot, m.owner, w.mark_names(b, d, marks.METHOD, at, marks.MEMBERS), 0) }
+            if m.ret == types.BOOL {
+                if k & marks.MEMBERS_WHEN_TRUE != 0 { w.fork(); w.set_members(mut b, d, slot, m.owner, w.mark_names(b, d, marks.METHOD, at, marks.MEMBERS_WHEN_TRUE), 1) }
+                if k & marks.MEMBERS_WHEN_FALSE != 0 { w.fork(); w.set_members(mut b, d, slot, m.owner, w.mark_names(b, d, marks.METHOD, at, marks.MEMBERS_WHEN_FALSE), 2) }
+            }
+        }
+        if m.flags & world.VIRTUAL == 0 { return }
+        at = overridden(b, d, at)
+        if at == NONE { return }
+    }
+}
+
+/// The method of a base class that one overrides, or NONE.
+fn overridden(b: bound.Body, d: code.Program, method: u32) -> u32 {
+    if method >= world.MADE { return NONE }
+    let m = d.w.method(method)
+    if m.flags & world.VIRTUAL == 0 || m.flags & world.NEW_SLOT != 0 || m.owner >= world.MADE { return NONE }
+    let ty = d.w.def(m.owner).base
+    // An accessor is found by what it belongs to.
+    let p = if m.marks & world.ACCESSOR != 0 { d.w.property_of(method) } else { NONE }
+    while ty != 0 {
+        let def = b.f.types.def(ty)
+        if def == types.NO_DEF || def >= world.MADE { return NONE }
+        if p != NONE { for x in d.w.named(def, d.w.properties[p.to_u64()].name) {
+            if world.member_kind(x) != world.PROPERTIES { continue }
+            let y = d.w.properties[world.member_index(x).to_u64()]
+            let o = if d.w.properties[p.to_u64()].getter == method { y.getter } else { y.setter }
+            if o != NONE && d.w.method(o).flags & world.VIRTUAL != 0 && d.w.method(o).count == m.count { return o }
+        } }
+        for x in d.w.named(def, m.name) {
+            if world.member_kind(x) != world.METHODS { continue }
+            let o = d.w.method(world.member_index(x))
+            if o.flags & world.VIRTUAL == 0 || o.count != m.count || o.arity != m.arity { continue }
+            let fits = true
+            for i in 0..m.count { if o.count > 0 && b.f.types.get(b.param(d, o, i).ty).has == 0 && b.f.types.plain(b.param(d, o, i).ty) != b.f.types.plain(b.param(d, m, i).ty) { fits = false } }
+            if fits { return world.member_index(x) }
+        }
+        ty = d.w.def(def).base
+    }
+    NONE
+}
+
+/// The members with these names are not null: always (0), or in one of the two states.
+fn Walk.set_members(mut w: Walk, mut b: bound.Body, d: code.Program, slot: u32, def: u32, names: Vec<u32>, how: u8) {
+    if def >= world.MADE { return }
+    for name in names {
+        for x in d.w.named(def, name) {
+            let k = world.member_kind(x)
+            let i = world.member_index(x)
+            let s: u32 = 0
+            if k == world.FIELDS { s = if d.w.field(i).flags & world.STATIC != 0 { w.member_slot(mut b, d, 0, OF_FIELD, i, 0, true) } else if slot == 0 { 0 } else { w.member_slot(mut b, d, slot, OF_FIELD, i, 0, true) } }
+            else if k == world.PROPERTIES { s = if is_static_property(d, i) { w.member_slot(mut b, d, 0, OF_PROPERTY, i, 0, true) } else if slot == 0 { 0 } else { w.member_slot(mut b, d, slot, OF_PROPERTY, i, 0, true) } }
+            if s == 0 { continue }
+            if how == 0 && !w.split { w.now.set(w.slots, s, shape.NOT_NULL) }
+            if how == 1 || how == 0 && w.split { w.yes.set(w.slots, s, shape.NOT_NULL) }
+            if how == 2 || how == 0 && w.split { w.no.set(w.slots, s, shape.NOT_NULL) }
+        }
+    }
+}
+
+fn is_static_property(d: code.Program, i: u32) -> bool {
+    let p = d.w.properties[i.to_u64()]
+    let a = if p.getter != NONE { p.getter } else { p.setter }
+    a != NONE && d.w.method(a).flags & world.STATIC != 0
+}
+
+// ---- Equals ----
+
+/// Is it a library type of that name?
+priv fn is_called(d: code.Program, def: u32, name: str) -> bool { def < d.first && std.slice.eq(d.names.text(d.w.def(def).name), std.bytes.of_str(name)) }
+
+/// Is it `Equals` of `IEquatable<T>` or `IEqualityComparer<T>`, or what stands for that in the type of `me`?
+priv fn Walk.is_equality(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Target, me: u32, m: world.Method) -> bool {
+    let name = if m.count == 1 { "IEquatable" } else { "IEqualityComparer" }
+    if m.owner < world.MADE && is_called(d, m.owner, name) { return true }
+    if me >> 2 == 0 { return false }
+    let param = b.f.types.plain(b.f.types.subst(b.param(d, m, 0).ty, b.f.types.subst_of(t.owner)))
+    let ty = w.shapes.ty(me)
+    for _ in 0..32 {
+        let def = b.f.types.def(ty)
+        if ty == 0 || def == types.NO_DEF || def >= world.MADE { return false }
+        let x = d.w.def(def)
+        for k in 0..x.interface_count {
+            let at = b.f.types.lists[(x.interfaces + k).to_u64()]
+            let i = b.f.types.def(at)
+            if i == types.NO_DEF || i >= world.MADE || !is_called(d, i, name) { continue }
+            let own = b.f.types.subst(at, b.f.types.subst_of(ty))
+            if b.f.types.plain(b.f.types.arg(own, 0)) != param { continue }
+            if def < d.first { return true }
+            for q in d.w.members_of(i) {
+                if world.member_kind(q) != world.METHODS { continue }
+                let stands = b.implementing(d, def, at, world.member_index(q))
+                let o = t.method
+                for _ in 0..16 { if o == NONE { break }; if o == stands { return true }; o = overridden(b, d, o) }
+            }
+        }
+        ty = d.w.base_of(mut b.f.types, ty)
+    }
+    false
+}
+
+/// `Equals` says which side is not null either.
+priv fn Walk.learn_equals(mut w: Walk, mut b: bound.Body, d: code.Program, n: bound.Node, t: bound.Target, me: u32, handed: Vec<Handed>) {
+    if handed.len() == 0 || handed.len() > 2 || t.method >= world.MADE { return }
+    let m = b.method(d, t.method)
+    let name = d.names.text(m.name)
+    let refers = std.slice.eq(name, "ReferenceEquals")
+    if !refers && !std.slice.eq(name, "Equals") || m.count != handed.len().to_u32() { return }
+    if m.flags & world.STATIC != 0 {
+        if m.owner == b.f.types.def(types.OBJECT) && handed.len() == 2 { w.learn_equal(mut b, d, handed[0].operand, handed[0].value, handed[1].operand, handed[1].value) }
+        return
+    }
+    if refers || !(m.count == 1 && b.param(d, m, 0).ty == types.OBJECT && m.flags & world.VIRTUAL != 0) && !w.is_equality(mut b, d, t, me, m) { return }
+    if handed.len() == 2 { w.learn_equal(mut b, d, handed[0].operand, handed[0].value, handed[1].operand, handed[1].value); return }
+    if n.a != NONE { w.learn_equal(mut b, d, n.a, me, handed[0].operand, handed[0].value) }
+}
+
+priv fn Walk.learn_equal(mut w: Walk, mut b: bound.Body, d: code.Program, x: u32, p: u32, y: u32, q: u32) {
+    if is_null(b, d, x) { w.learn_null(mut b, d, y, true) }
+    else if is_null(b, d, y) { w.learn_null(mut b, d, x, true) }
+    else if p & 3 != 0 && q & 3 == 0 { w.learn_when(mut b, d, x, true) }
+    else if q & 3 != 0 && p & 3 == 0 { w.learn_when(mut b, d, y, true) }
+}
+
+/// Something was compared to null; `when` is what comes out if it is that.
+fn Walk.learn_null(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, when: bool) {
+    w.fork()
+    let s = w.null_slot(mut b, d, id)
+    if when { doubt(mut w.yes, w.slots, s) } else { doubt(mut w.no, w.slots, s) }
+    w.learn_when(mut b, d, id, !when)
+}
+
+// ---- Type arguments ----
+
+/// `Limit.how` of a `null` that goes to a type parameter.
+priv const NULLISH: u8 = 9
+
+/// A bound for a type parameter.
+@derive(Copy)
+priv struct Limit { param: u32, said: u32, how: u8 }
+
+/// The type arguments of a call as they follow from what the arguments say.
+fn Walk.infer(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Target, me: u32, handed: Vec<Handed>, starts: Vec<State>) -> u32 {
+    let count = b.f.types.get(t.args).count
+    let limits: Vec<Limit> = []
+    let null: Vec<bool> = Vec.filled(count.to_u64(), false)
+    let late = false
+    for h in handed {
+        let form = w.shapes.of_method(mut b, d, mut w.notes, t.method, h.param + 1)
+        if h.item { form = if w.shapes.count(form >> 2) == 1 { w.shapes.arg(form >> 2, 0) } else { 0 } }
+        if form >> 2 == 0 || b.f.types.get(w.shapes.ty(form)).has & types.HAS_MVAR == 0 { continue }
+        if h.waits { late = true; continue }
+        if h.ref_kind == world.OUT { if h.place != NONE && !w.is_new_var(b, d, h.id) { w.limit(mut b, d, h.place, form, shape.EXACTLY, mut limits) }; continue }
+        if h.value >> 2 == 0 {
+            // `null` says that it may be that.
+            let k = b.f.types.get(w.shapes.ty(form))
+            if k.kind == types.MVAR && k.of < count && form & 3 != shape.MAYBE && is_null(b, d, h.operand) && !w.is_suppressed(b, d, h.operand) { null[k.of.to_u64()] = true }
+            continue
+        }
+        let said = w.said(mut b, d, h.value, false)
+        w.limit(mut b, d, said, form, if h.ref_kind == world.REF { shape.EXACTLY } else { shape.OUT }, mut limits)
+    }
+    let args = w.settle(mut b, d, t, limits, null)
+    if !late { return args }
+    for h in handed {
+        if !h.waits { continue }
+        let form = w.shapes.of_method(mut b, d, mut w.notes, t.method, h.param + 1)
+        if h.item { form = if w.shapes.count(form >> 2) == 1 { w.shapes.arg(form >> 2, 0) } else { 0 } }
+        if form >> 2 == 0 || b.f.types.get(w.shapes.ty(form)).has & types.HAS_MVAR == 0 { continue }
+        let before = limits.len()
+        w.limit_late(mut b, d, h.operand, form, t, me, args, if h.start == NONE { w.now.clone() } else { starts[h.start.to_u64()].clone() }, mut limits)
+        if limits.len() != before { args = w.settle(mut b, d, t, limits, null) }
+    }
+    args
+}
+
+/// What an argument says that takes its type from the parameter: a lambda by what it returns.
+priv fn Walk.limit_late(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, form0: u32, t: bound.Target, me: u32, args: u32, start: State, mut limits: Vec<Limit>) {
+    let n = b.old(id)
+    let form = form0
+    match n.op {
+        bound.CLOSURE | bound.TREE | bound.NEW_DELEGATE => {
+            if b.delegate_of(d, w.shapes.ty(form)) != w.shapes.ty(form) { form = w.shapes.arg(form >> 2, 0) }
+            let inv = d.invoke_of(b.f.types.def(w.shapes.ty(form)))
+            if inv == NONE || b.method(d, inv).ret == types.VOID { return }
+            let into = w.method_said(mut b, d, inv, 0, form >> 2, 0)
+            if b.f.types.get(w.shapes.ty(into)).has & types.HAS_MVAR == 0 { return }
+            let gives: u32 = 0
+            if n.op == bound.NEW_DELEGATE {
+                let g = b.targets[n.b.to_u64()]
+                if g.args != 0 { return }
+                gives = w.method_said(mut b, d, g.method, 0, w.plain(b, g.owner), 0)
+            } else {
+                let to = w.placed(mut b, d, form, t.method, me, args)
+                gives = w.lambda_gives(mut b, d, id, to, start)
+            }
+            if gives >> 2 != 0 { w.limit(mut b, d, gives, into, shape.OUT, mut limits) }
+        }
+        // A choice that has no type by itself says nothing.
+        bound.MADE_COLLECTION => {
+            if w.shapes.count(form >> 2) != 1 { return }
+            let item = w.shapes.arg(form >> 2, 0)
+            for k in 0..b.old_count(n.a) {
+                let e = b.old_item(n.a, k)
+                if b.old(e).op == bound.SPREAD {
+                    w.hushed += 1
+                    let v = w.value(mut b, d, b.old(e).a)
+                    w.merge()
+                    w.hushed -= 1
+                    let one = w.item_from(mut b, d, v >> 2)
+                    if one >> 2 != 0 { w.limit(mut b, d, one, item, shape.OUT, mut limits) }
+                } else if b.old(e).op != bound.CALL { w.limit_quietly(mut b, d, peel(b, e, false).operand, item, t, me, args, start, mut limits) }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn Walk.limit_quietly(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, form: u32, t: bound.Target, me: u32, args: u32, start: State, mut limits: Vec<Limit>) {
+    if w.takes_type(b, d, id) { w.limit_late(mut b, d, id, form, t, me, args, start, mut limits); return }
+    w.hushed += 1
+    let was = w.now.clone()
+    let v = w.value(mut b, d, id)
+    w.split = false
+    w.now = was
+    w.hushed -= 1
+    if v >> 2 != 0 { w.limit(mut b, d, w.said(mut b, d, v, false), form, shape.OUT, mut limits); return }
+    let k = b.f.types.get(w.shapes.ty(form))
+    if k.kind == types.MVAR && form & 3 != shape.MAYBE && is_null(b, d, id) && !w.is_suppressed(b, d, id) { limits.push(Limit { param: k.of, said: 0, how: NULLISH }) }
+}
+
+/// What the items of something say that is gone through, or 0.
+fn Walk.item_from(mut w: Walk, mut b: bound.Body, d: code.Program, from: u32) -> u32 {
+    if from == 0 { return 0 }
+    let ty = w.shapes.all[from.to_u64()].ty
+    let k = b.f.types.kind(ty)
+    if k == types.SZ_ARRAY || k == types.MD_ARRAY { return w.shapes.arg(from, 0) }
+    let def = b.f.types.def(ty)
+    if w.shapes.count(from) == 1 && (def == d.w.known[import.SPAN.to_u64()] || def == d.w.known[import.READONLY_SPAN.to_u64()]) { return w.shapes.arg(from, 0) }
+    let at = w.shapes.seen_as(mut b, d, mut w.notes, from, d.w.known[import.ENUMERABLE_T.to_u64()])
+    if at == 0 || w.shapes.count(at) != 1 { 0 } else { w.shapes.arg(at, 0) }
+}
+
+/// Draws conclusions from what `said` says having to go to where `form` is.
+priv fn Walk.limit(mut w: Walk, mut b: bound.Body, d: code.Program, said: u32, form: u32, how: u8, mut limits: Vec<Limit>) {
+    if said >> 2 == 0 || form >> 2 == 0 { return }
+    let to = w.shapes.ty(form)
+    let y = b.f.types.get(to)
+    if y.has & types.HAS_MVAR == 0 { return }
+    if y.kind == types.MVAR {
+        // `string?` for a `T?` means that T is `string`.
+        let own = if form & 3 == shape.MAYBE && said & 3 == shape.MAYBE { shape.NEVER } else { said & 3 }
+        limits.push(Limit { param: y.of, said: said & ~3u32 | own, how })
+        return
+    }
+    let from = w.shapes.ty(said)
+    let x = b.f.types.get(from)
+    if b.is_nullable(d, to) {
+        if b.is_nullable(d, from) { w.limit(mut b, d, w.shapes.arg(said >> 2, 0), w.shapes.arg(form >> 2, 0), how, mut limits) }
+        else { w.limit(mut b, d, said, w.shapes.arg(form >> 2, 0), how, mut limits) }
+        return
+    }
+    if y.kind == types.SZ_ARRAY || y.kind == types.MD_ARRAY || y.kind == types.POINTER {
+        if x.kind == y.kind { let a = w.shapes.arg(said >> 2, 0); w.limit(mut b, d, a, w.shapes.arg(form >> 2, 0), if b.is_reference(d, x.of) { how } else { shape.EXACTLY }, mut limits) }
+        else if how == shape.IN && x.kind == types.NAMED && x.count == 1 && y.kind == types.SZ_ARRAY && b.is_array_interface(d, x.of) { w.limit(mut b, d, w.shapes.arg(said >> 2, 0), w.shapes.arg(form >> 2, 0), how, mut limits) }
+        return
+    }
+    if y.kind != types.NAMED { return }
+    let k = d.w.known
+    if y.count == 1 && (y.of == k[import.SPAN.to_u64()] || y.of == k[import.READONLY_SPAN.to_u64()]) {
+        let has = x.kind == types.SZ_ARRAY || x.kind == types.NAMED && x.count == 1 && (x.of == y.of || x.of == k[import.SPAN.to_u64()])
+        if has { w.limit(mut b, d, w.shapes.arg(said >> 2, 0), w.shapes.arg(form >> 2, 0), if y.of == k[import.READONLY_SPAN.to_u64()] { shape.OUT } else { shape.EXACTLY }, mut limits) }
+        return
+    }
+    let up = said >> 2
+    if how != shape.EXACTLY && x.of != y.of || x.kind != types.NAMED { up = w.shapes.seen_as(mut b, d, mut w.notes, up, y.of) }
+    if up == 0 || w.shapes.count(up) != y.count || b.f.types.def(w.shapes.all[up.to_u64()].ty) != y.of { return }
+    let def = b.def(d, y.of)
+    let varies = def.kind == world.INTERFACE || def.kind == world.DELEGATE
+    let tuple = b.is_tuple(d, to)
+    for i in 0..y.count {
+        let a = w.shapes.arg(up, i)
+        let inner = shape.EXACTLY
+        if tuple { inner = how }
+        else if varies && how != shape.EXACTLY && b.is_reference(d, w.shapes.ty(a)) {
+            match b.type_param_row(d, def.type_params + i).flags & 3 { 1 => inner = how, 2 => inner = if how == shape.OUT { shape.IN } else { shape.OUT }, _ => () }
+        }
+        w.limit(mut b, d, a, w.shapes.arg(form >> 2, i), inner, mut limits)
+    }
+}
+
+/// Puts the bounds together.
+priv fn Walk.settle(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Target, limits: Vec<Limit>, null: Vec<bool>) -> u32 {
+    let count = b.f.types.get(t.args).count
+    let out: Vec<u32> = []
+    let outer = b.method(d, t.method).outer_arity
+    for i in 0..count {
+        let ty = b.f.types.arg(t.args, i)
+        // A local function takes those of the method around as they are.
+        if i < outer { out.push(w.plain(b, ty) << 2 | shape.NEVER); continue }
+        let r = NONE
+        // Exact ones first, then what comes in, then what goes out.
+        for how in [shape.EXACTLY, shape.OUT, shape.IN] {
+            for l in limits {
+                if l.param != i || l.how != how || !same(b, w.shapes.ty(l.said), ty) { continue }
+                if r == NONE { r = l.said; continue }
+                r = w.shapes.merge(mut b, d, r >> 2, l.said >> 2, how) << 2 | shape.both(r & 3, l.said & 3, how)
+            }
+        }
+        // One of another type that was given up for this one still says whether it may be null, unless that was exact.
+        let null_too = null[i.to_u64()]
+        let exact = false
+        for l in limits { if l.param == i && l.how == shape.EXACTLY { exact = true } }
+        for l in limits {
+            if l.param != i { continue }
+            if l.how == NULLISH { null_too = true } else if r != NONE && !exact && !same(b, w.shapes.ty(l.said), ty) { r = r & ~3u32 | shape.both(r & 3, l.said & 3, l.how) }
+        }
+        if r == NONE { r = w.plain(b, ty) << 2 } else { r = w.shapes.dressed(b.f.types, r >> 2, ty) << 2 | r & 3 }
+        if null_too && w.traits(mut b, d, ty) & shape.VALUE == 0 { r = r & ~3u32 | shape.MAYBE }
+        if w.traits(mut b, d, ty) & (shape.VALUE | shape.PARAM) == shape.VALUE { r = r & ~3u32 }
+        out.push(r)
+    }
+    w.shapes.list_of(mut b.f.types, out)
+}
+
+// ---- Lambdas ----
+
+/// `null` or `default`, that no cast gives a type.
+priv fn is_bare_null(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let e = peel(b, id, false)
+    if b.old(e.operand).op == bound.LITERAL { return is_null(b, d, e.operand) }
+    b.old(e.operand).op == bound.DEFAULT_LITERAL || e.mode == bound.TO_DEFAULT
+}
+
+/// What a lambda returns if it is of the delegate type that `to` says, starting from `start`.
+fn Walk.lambda_gives(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, to: u32, start: State) -> u32 {
+    let f = b.old(id).a
+    let x = b.functions[f.to_u64()]
+    let form = w.lambda_said(mut b, d, f)
+    if form != 0 { return form }
+    if x.ret == types.VOID || x.ret == types.ERROR { return 0 }
+    let inner = b.result_type(d, x.ret, x.waits)
+    if inner == types.VOID || inner == types.ERROR { return w.plain(b, x.ret) << 2 }
+    if w.traits(mut b, d, inner) & (shape.VALUE | shape.PARAM) == shape.VALUE && b.f.types.get(inner).count == 0 { return w.plain(b, x.ret) << 2 }
+    let had = std.mem.take(mut w.returns)
+    w.hushed += 1
+    w.lambda(mut b, d, id, to, true, start)
+    w.hushed -= 1
+    let all = std.mem.replace(mut w.returns, had)
+    // One that gives nothing but `null` does not say of what type.
+    let typed = all.len() == 0
+    for i in 0..all.len() / 2 { if !is_bare_null(b, d, all[i * 2 + 1]) { typed = true } }
+    if !typed { return 0 }
+    let v = w.best(mut b, d, all, inner)
+    let said = w.said(mut b, d, v, false)
+    if inner == x.ret || !x.waits { return said }
+    // In a task.
+    let t = b.f.types.get(x.ret)
+    if t.kind != types.NAMED || t.count != 1 { return w.plain(b, x.ret) << 2 }
+    w.shapes.named(mut b.f.types, t.of, [said]) << 2
+}
+
+/// What several values say together that become `ty`: pairs of a value and its node.
+fn Walk.best(mut w: Walk, mut b: bound.Body, d: code.Program, all: Vec<u32>, ty: u32) -> u32 {
+    let r = NONE
+    let state: u32 = 0
+    for i in 0..all.len() / 2 {
+        let v = all[i * 2]
+        state |= v & 3
+        if v >> 2 == 0 { continue }
+        let own = w.shapes.ty(v)
+        let s = v >> 2
+        if !same(b, own, ty) {
+            if b.is_nullable(d, own) && same(b, b.f.types.arg(own, 0), ty) { s = w.shapes.arg(s, 0) >> 2 } else if b.is_nullable(d, ty) && same(b, own, b.f.types.arg(ty, 0)) { s = w.shapes.named(mut b.f.types, b.f.types.def(ty), [v & ~3u32]) } else { continue }
+        }
+        r = if r == NONE { s } else { w.shapes.merge(mut b, d, r, s, shape.OUT) }
+    }
+    if r == NONE { r = w.plain(b, ty) }
+    if ty != types.ERROR { r = w.shapes.dressed(b.f.types, r, ty) }
+    w.fit(mut b, d, r, state)
+}
+
+/// What a lambda says that it returns, or 0 if it does not.
+fn Walk.lambda_said(mut w: Walk, mut b: bound.Body, d: code.Program, f: u32) -> u32 {
+    let x = b.functions[f.to_u64()]
+    let u = d.units[w.file.to_u64()]
+    if u.kind(x.syntax) != node.PARENTHESIZED_LAMBDA_EXPRESSION { return 0 }
+    let kids = u.kids(x.syntax)
+    for k in 0..kids.len() - 1 {
+        let what = u.kind(kids[k])
+        if what != node.PARAMETER_LIST && what != node.ATTRIBUTE_LIST { return w.written(mut b, d, lambda.unwrapped(u, kids[k]), x.ret) }
+    }
+    0
+}
+
+/// Are the types of its parameters written?
+fn lambda_types(u: code.Unit, syntax: u32) -> u32 {
+    if u.kind(syntax) != node.PARENTHESIZED_LAMBDA_EXPRESSION && u.kind(syntax) != node.ANONYMOUS_METHOD_EXPRESSION { return NONE }
+    let list = u.find(syntax, node.PARAMETER_LIST)
+    if list == NONE || u.kids(list).len() == 0 { return NONE }
+    let id = declare.type_child(u, u.kid(list, 0))
+    if id == NONE || u.kind(id) == node.EQUALS_VALUE_CLAUSE { NONE } else { list }
+}
+
+/// What attributes on a lambda say of its parameter `i`, or of its result if that is NONE.
+fn lambda_marks(d: code.Program, u: code.Unit, syntax: u32, i: u32) -> u32 {
+    if u.kind(syntax) != node.PARENTHESIZED_LAMBDA_EXPRESSION && u.kind(syntax) != node.SIMPLE_LAMBDA_EXPRESSION { return 0 }
+    let no: Vec<u32> = []
+    if i == NONE { return marks.written(d, u, syntax, "return", 0, mut no) }
+    let list = u.find(syntax, node.PARAMETER_LIST)
+    if list == NONE || i.to_u64() >= u.kids(list).len() { return 0 }
+    marks.written(d, u, u.kid(list, i.to_u64()), "", 0, mut no)
+}
+
+/// The names in `[NotNullIfNotNull("x")]` of the same.
+fn lambda_names(d: code.Program, u: code.Unit, syntax: u32, i: u32) -> Vec<u32> {
+    let r: Vec<u32> = []
+    if lambda_marks(d, u, syntax, i) & marks.IF_NOT_NULL == 0 { return r }
+    let at = if i == NONE { syntax } else { u.kid(u.find(syntax, node.PARAMETER_LIST), i.to_u64()) }
+    let _ = marks.written(d, u, at, if i == NONE { "return" } else { "" }, marks.IF_NOT_NULL, mut r)
+    r
+}
+
+/// Goes over a lambda as the delegate that `to` says; `gathers` its results only.
+fn Walk.lambda(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, to0: u32, gathers: bool, start: State) {
+    let f = b.old(id).a
+    if f.to_u64() >= b.functions.len() { return }
+    let x = b.functions[f.to_u64()]
+    let u = d.units[w.file.to_u64()]
+    let to = to0
+    if to >> 2 != 0 && b.delegate_of(d, w.shapes.ty(to)) != w.shapes.ty(to) { to = w.shapes.arg(to >> 2, 0) }
+    let inv = if to >> 2 == 0 { NONE } else { d.invoke_of(b.f.types.def(w.shapes.ty(to))) }
+    let around = w.enters(mut b, f)
+    w.body = x.syntax
+    w.now = start.clone()
+    let list = lambda_types(u, x.syntax)
+    for i in 0..x.count {
+        let v = x.first + i
+        let ty = b.vars[v.to_u64()].ty
+        let said = w.plain(b, ty) << 2
+        if list != NONE && i.to_u64() < u.kids(list).len() { said = w.written(mut b, d, declare.type_child(u, u.kid(list, i.to_u64())), ty) }
+        else if inv != NONE && i < b.method(d, inv).count {
+            let s = w.method_said(mut b, d, inv, i + 1, to >> 2, 0)
+            if same(b, w.shapes.ty(s), ty) { said = s }
+        }
+        w.declare(mut b, d, v, said)
+    }
+    w.gathers = gathers
+    let own = w.lambda_said(mut b, d, f)
+    if !gathers {
+        let gives = own
+        if gives == 0 && inv != NONE && b.method(d, inv).ret != types.VOID { gives = w.method_said(mut b, d, inv, 0, to >> 2, 0) }
+        if gives >> 2 != 0 && x.waits { gives = if w.shapes.count(gives >> 2) == 1 { w.shapes.arg(gives >> 2, 0) } else { 0 } }
+        w.ret_marks = lambda_marks(d, u, x.syntax, NONE)
+        w.ret = marked_by(gives, w.ret_marks)
+    }
+    w.parameters(mut b, d, f)
+    for i in 0..x.count {
+        let m = lambda_marks(d, u, x.syntax, i)
+        if m & (marks.ALLOW_NULL | marks.DISALLOW_NULL) == 0 || b.vars[(x.first + i).to_u64()].ref_kind == world.OUT { continue }
+        let s = w.var_slot(mut b, d, x.first + i)
+        w.put(s, if m & marks.ALLOW_NULL != 0 { w.fit(mut b, d, w.slots[s.to_u64()].said >> 2, shape.MAYBE_DEFAULT) & 3 } else { shape.NOT_NULL })
+    }
+    if u.kind(x.block) == node.BLOCK { w.block(u, mut b, d, u.kids(x.block)) } else { w.arrow(mut b, d, x.block) }
+    w.exits(mut b, d)
+    w.leaves(mut b, move around)
+}
+
+/// A lambda as a value of the type that `aim` says, or that it has by itself.
+fn Walk.closure(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, aim: u32) -> u32 {
+    let n = b.old(id)
+    let start = if w.has_start { w.has_start = false; w.start.clone() } else { w.now.clone() }
+    let unmet = std.mem.replace(mut w.unmet, 0)
+    let to = aim
+    if aim == NONE { to = w.own_delegate(mut b, d, id, start) }
+    if w.hushed == 0 {
+        w.lambda(mut b, d, id, to, false, start)
+        if aim != NONE || is_told(d.units[w.file.to_u64()], n.c) { w.check_lambda(mut b, d, id, to, unmet) }
+    }
+    to & ~3u32
+}
+
+/// Is its type written at it, in a cast or after `new`?
+fn is_told(u: code.Unit, syntax: u32) -> bool {
+    if syntax.to_u64() >= u.tree.nodes.len() { return false }
+    let k = u.kind(syntax)
+    k == node.OBJECT_CREATION_EXPRESSION || k == node.CAST_EXPRESSION
+}
+
+/// The delegate that a lambda is by itself.
+priv fn Walk.own_delegate(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, start: State) -> u32 {
+    let n = b.old(id)
+    let r = w.plain(b, n.ty) << 2
+    let x = b.functions[n.a.to_u64()]
+    let u = d.units[w.file.to_u64()]
+    let list = lambda_types(u, x.syntax)
+    let count = b.f.types.get(n.ty).count
+    if is_told(u, n.c) { return w.written(mut b, d, u.kid(n.c, 0), n.ty) }
+    if count == 0 || count != x.count && count != x.count + 1 || b.f.types.kind(n.ty) != types.NAMED { return r }
+    let all: Vec<u32> = []
+    for i in 0..x.count { all.push(if list == NONE { w.shapes.arg(r >> 2, i) } else { w.written(mut b, d, declare.type_child(u, u.kid(list, i.to_u64())), b.vars[(x.first + i).to_u64()].ty) }) }
+    if count == x.count + 1 { let g = w.lambda_gives(mut b, d, id, r, start); all.push(if g >> 2 == 0 { w.shapes.arg(r >> 2, x.count) } else { g }) }
+    w.shapes.named(mut b.f.types, b.f.types.def(n.ty), all) << 2
+}
+
+/// Tells if a lambda says something else than the delegate it becomes.
+priv fn Walk.check_lambda(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, to0: u32, unmet: u32) {
+    if !w.speaks() || to0 >> 2 == 0 { return }
+    let x = b.functions[b.old(id).a.to_u64()]
+    let u = d.units[w.file.to_u64()]
+    let to = to0
+    if b.delegate_of(d, w.shapes.ty(to)) != w.shapes.ty(to) { to = w.shapes.arg(to >> 2, 0) }
+    let inv = d.invoke_of(b.f.types.def(w.shapes.ty(to)))
+    if inv == NONE || b.method(d, inv).count != x.count { return }
+    let list = lambda_types(u, x.syntax)
+    let own = w.lambda_said(mut b, d, b.old(id).a)
+    let plain = list == NONE && own == 0 && lambda_marks(d, u, x.syntax, NONE) == 0 && w.marks_of(b, d, marks.RESULT, inv) == 0
+    for i in 0..x.count { if w.param_marks(b, d, inv, i) != 0 || lambda_marks(d, u, x.syntax, i) != 0 { plain = false } }
+    if plain && unmet >> 2 == 0 { return }
+    if b.old(id).c.to_u64() < u.tree.nodes.len() {
+        let e = inside_parentheses(u, b.old(id).c)
+        if u.kind(e) == node.CAST_EXPRESSION { e = inside_parentheses(u, u.kid(e, 1)) }
+        else if u.kind(e) == node.OBJECT_CREATION_EXPRESSION { let a = u.kid(u.kid(e, 1), 0); e = inside_parentheses(u, u.kid(a, u.kids(a).len() - 1)) }
+        if u.kind(e) == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION { return }
+    }
+    let theirs = w.invoked(mut b, d, inv, to)
+    let own_form: Vec<Side> = []
+    if unmet >> 2 != 0 { let form = unmet; if b.delegate_of(d, w.shapes.ty(form)) != w.shapes.ty(form) { form = w.shapes.arg(form >> 2, 0) }; own_form = w.invoked(mut b, d, inv, form) }
+    let mine: Vec<Side> = []
+    let void = b.method(d, inv).ret == types.VOID
+    mine.push(Side { said: if void { 0 } else if own >> 2 != 0 { own } else if own_form.len() > 0 { own_form[0].said } else { theirs[0].said }, marks: lambda_marks(d, u, x.syntax, NONE), how: if x.ret_ref == world.REF { world.REF } else { world.OUT }, name: NONE, names: lambda_names(d, u, x.syntax, NONE) })
+    for i in 0..x.count {
+        let v = b.vars[(x.first + i).to_u64()]
+        let said = if own_form.len() > 0 && list == NONE { own_form[(i + 1).to_u64()].said } else { w.variable(mut b, d, x.first + i) }
+        mine.push(Side { said, marks: lambda_marks(d, u, x.syntax, i), how: v.ref_kind, name: v.name, names: lambda_names(d, u, x.syntax, i) })
+    }
+    let bad = w.unlike(mut b, d, mine, theirs)
+    if bad.len() == 0 { bad = w.unlike(mut b, d, theirs, mine) }
+    if bad.len() == 0 { return }
+    // Up to its arrow, or all of `delegate { }`.
+    let called = "lambda expression"
+    let start = u.tokens.starts[u.node(x.syntax).first.to_u64()]
+    let end = u.tokens.ends[u.node(x.syntax).main.to_u64()]
+    if u.kind(x.syntax) == node.ANONYMOUS_METHOD_EXPRESSION {
+        called = "anonymous method"
+        if !is_told(u, b.old(id).c) || u.kind(b.old(id).c) == node.CAST_EXPRESSION { let s = d.span(w.file, x.syntax); start = s.start; end = s.end }
+    }
+    for k in bad {
+        if k < 2 { w.tell_at(mut b, d, err.NULLABILITY_MISMATCH_IN_RETURN_TYPE_OF_TARGET_DELEGATE, start, end, [called.clone(), w.shape_text(b, d, to >> 2)]); return }
+        if u.kind(x.syntax) == node.ANONYMOUS_METHOD_EXPRESSION && u.find(x.syntax, node.PARAMETER_LIST) == NONE { return }
+        w.tell_at(mut b, d, err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_OF_TARGET_DELEGATE, start, end, [b.short_name(d, mine[k / 2].name), called.clone(), w.shape_text(b, d, to >> 2)])
+    }
+}
+
+/// Can what says `p` be given to what says `q`, with what is inside?
+fn Walk.fits_in(mut w: Walk, mut b: bound.Body, d: code.Program, p: u32, q: u32) -> bool {
+    p >> 2 == 0 || q >> 2 == 0 || w.shapes.fits_outside(mut b, d, mut w.notes, p, q) && w.shapes.converts(mut b, d, mut w.notes, p >> 2, q >> 2)
+}
+
+/// A delegate for a method, or for another delegate.
+fn Walk.delegate(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, aim: u32) -> u32 {
+    let n = b.old(id)
+    let u = d.units[w.file.to_u64()]
+    let to = aim
+    if aim == NONE || is_told(u, n.syntax) { to = if is_told(u, n.syntax) { w.written(mut b, d, u.kid(n.syntax, 0), n.ty) } else { w.plain(b, n.ty) << 2 } }
+    let t = b.closest(d, n)
+    let m = b.method(d, t.method)
+    let me: u32 = 0
+    // What is given: a method, or another delegate.
+    let at = n.syntax
+    let quiet = w.is_suppressed(b, d, id)
+    if at.to_u64() < u.tree.nodes.len() {
+        while u.kind(at) == node.PARENTHESIZED_EXPRESSION { at = u.kid(at, 0) }
+        if u.kind(at) == node.OBJECT_CREATION_EXPRESSION || u.kind(at) == node.IMPLICIT_OBJECT_CREATION_EXPRESSION {
+            let list = u.find(at, node.ARGUMENT_LIST)
+            if list != NONE && u.kids(list).len() == 1 { let a = u.kid(list, 0); at = u.kid(a, u.kids(a).len() - 1); while u.kind(at) == node.PARENTHESIZED_EXPRESSION { at = u.kid(at, 0) } }
+        }
+        let e = at
+        if u.kind(e) == node.CAST_EXPRESSION { e = u.kid(e, 1); while u.kind(e) == node.PARENTHESIZED_EXPRESSION { e = u.kid(e, 0) } }
+        if u.kind(e) == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION { quiet = true; at = u.kid(e, 0) }
+    }
+    let from_delegate = n.a != NONE && b.def(d, m.owner).kind == world.DELEGATE && inside_parentheses(u, b.old(n.a).syntax) == inside_parentheses(u, at)
+    if n.a != NONE && b.old(n.a).op != bound.TYPE {
+        let v = w.value(mut b, d, n.a)
+        w.merge()
+        if from_delegate { w.assigns(mut b, d, n.a, v & ~3u32 | shape.NEVER, v, false, NOBODY, syntax_of(b, n.a), NONE); w.learn(mut b, d, n.a) }
+        else if n.flags & bound.EXTENSION == 0 { let _ = w.derefs(mut b, d, n.a, v, false) }
+        me = v >> 2
+    }
+    if t.method >= world.MADE { w.uses_local(b, t.method) }
+    if to >> 2 == 0 || !w.speaks() || quiet { return to & ~3u32 }
+    let inv = d.invoke_of(b.f.types.def(w.shapes.ty(to)))
+    if inv == NONE { return to & ~3u32 }
+    let extra: u32 = if n.flags & bound.EXTENSION != 0 { 1 } else { 0 }
+    let owner = if m.flags & world.STATIC != 0 { w.static_owner(mut b, d, n.a, t.owner, n.syntax) } else { w.seen(mut b, d, me, t.owner) }
+    let args: u32 = 0
+    if t.args != 0 {
+        let written = at
+        while written.to_u64() < u.tree.nodes.len() {
+            let k = u.kind(written)
+            if k == node.CAST_EXPRESSION { written = u.kid(written, 1) } else if k == node.PARENTHESIZED_EXPRESSION || k == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION { written = u.kid(written, 0) } else { break }
+        }
+        args = w.written_args(mut b, d, written, t.args)
+        if args == 0 {
+            // By the parameters of the delegate.
+            let limits: Vec<Limit> = []
+            if extra == 1 && me != 0 { w.limit(mut b, d, me << 2 | shape.NEVER, w.shapes.of_method(mut b, d, mut w.notes, t.method, 1), shape.OUT, mut limits) }
+            for i in 0..b.method(d, inv).count {
+                if i + extra >= m.count { break }
+                let given = w.method_said(mut b, d, inv, i + 1, to >> 2, 0)
+                let form = w.shapes.of_method(mut b, d, mut w.notes, t.method, i + extra + 1)
+                w.limit(mut b, d, given, form, shape.OUT, mut limits)
+            }
+            args = w.settle(mut b, d, t, limits, Vec.filled(b.f.types.get(t.args).count.to_u64(), false))
+        }
+        let _ = w.bounds(mut b, d, at, t, owner, args)
+    }
+    let mine: Vec<Side> = []
+    for i in 0..m.count + 1 {
+        if i != 0 && i <= extra { continue }
+        let said = w.method_said(mut b, d, t.method, i, owner, args)
+        mine.push(w.side(mut b, d, t.method, i, said))
+    }
+    let theirs = w.invoked(mut b, d, inv, to)
+    for k in w.unlike(mut b, d, mine, theirs) {
+        let of = w.callee_text(mut b, d, Asker { how: AS_ARGUMENT, method: b.targets[n.b.to_u64()].method, i: 0, me: owner, args })
+        if k < 2 { w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_RETURN_TYPE_OF_TARGET_DELEGATE, at, [of, w.shape_text(b, d, to >> 2)]) }
+        else { w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_OF_TARGET_DELEGATE, at, [b.escaped_name(d, mine[k / 2].name), of, w.shape_text(b, d, to >> 2)]) }
+    }
+    to & ~3u32
+}
+
+/// What a call gives if its receiver, or first argument if it is an extension, has the shape `me`; that is not gone over.
+fn Walk.called_on(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, me: u32) -> u32 {
+    let n = b.old(id)
+    if n.op != bound.CALL && n.op != bound.PROPERTY { return w.plain(b, n.ty) << 2 }
+    let t = b.closest(d, n)
+    if n.op == bound.PROPERTY {
+        let said = w.member_said(mut b, d, OF_PROPERTY, t.method, me)
+        return w.given(mut b, d, w.value_of(mut b, d, said), w.member_marks(b, d, OF_PROPERTY, t.method))
+    }
+    let m = b.method(d, t.method)
+    let args: u32 = 0
+    let owner = w.plain(b, t.owner)
+    if m.flags & world.STATIC != 0 {
+        if t.args != 0 && me != 0 {
+            let limits: Vec<Limit> = []
+            w.limit(mut b, d, me << 2 | shape.NEVER, w.shapes.of_method(mut b, d, mut w.notes, t.method, 1), shape.OUT, mut limits)
+            args = w.settle(mut b, d, t, limits, Vec.filled(b.f.types.get(t.args).count.to_u64(), false))
+        }
+    } else { owner = w.seen(mut b, d, me, t.owner) }
+    w.outcome(mut b, d, t.method, Called { me: owner, args, never: false }, n.ty)
+}
+
+// ---- new ----
+
+fn Walk.new_(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, aim: u32) -> u32 {
+    let n = b.old(id)
+    let u = d.units[w.file.to_u64()]
+    let known = n.syntax.to_u64() < u.tree.nodes.len()
+    let k = if known { u.kind(n.syntax) } else { 0u16 }
+    if k == node.ANONYMOUS_OBJECT_CREATION_EXPRESSION { return w.anonymous(mut b, d, id) }
+    let said = if aim != NONE { aim } else if k == node.OBJECT_CREATION_EXPRESSION { w.written(mut b, d, u.kid(n.syntax, 0), n.ty) } else { w.plain(b, n.ty) << 2 }
+    let me = said >> 2
+    let handed: Vec<Handed> = []
+    let default = true
+    if n.b != NONE {
+        let t = b.targets[n.b.to_u64()]
+        if t.method != NONE {
+            default = b.method(d, t.method).count == 0 && b.method(d, t.method).marks & world.SYNTHESIZED != 0
+            let _ = w.arguments(mut b, d, id, bound.Node { a: NONE, ..n }, t, me, mut handed)
+        }
+    }
+    let value = me << 2
+    let open = is_open(b, d, n.ty)
+    if b.is_nullable(d, n.ty) {
+        if handed.len() == 0 { return w.fit(mut b, d, me, shape.MAYBE_NULL) }
+        let s = w.node_slot(mut b, d, id, me << 2)
+        let inner = w.inner_slot(mut b, d, s)
+        if inner != 0 { let from = w.slot_of(mut b, d, handed[0].operand); w.track(mut b, d, w.slots[inner.to_u64()].said, inner, handed[0].value, from, false) }
+        return value
+    }
+    if n.a == NONE && !open { return value }
+    let s = w.node_slot(mut b, d, id, me << 2)
+    w.put(s, shape.NOT_NULL)
+    w.reset_inside(s)
+    if open {
+        if b.is_tuple(d, n.ty) && handed.len() > 0 && handed.len() < 8 {
+            for i in 0..handed.len() {
+                let f = item_of(d, b, n.ty, i.to_u32())
+                let at = if f == NONE { 0 } else { w.member_slot(mut b, d, s, OF_FIELD, f, 0, true) }
+                if at != 0 { let from = w.slot_of(mut b, d, handed[i].operand); w.track(mut b, d, w.slots[at.to_u64()].said, at, handed[i].value, from, false) }
+            }
+        } else { w.inherit_struct(mut b, d, n.ty, s, 0, default && handed.len() == 0, s) }
+    }
+    if n.a != NONE { w.initializer(mut b, d, n.a, s, me) }
+    value
+}
+
+/// `{ A = a, B = { .. }, [c] = d }` or `{ a, b }`, of what is in the slot `s`.
+fn Walk.initializer(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, s: u32, me: u32) {
+    let n = b.old(id)
+    if n.op != bound.INITIALIZER { return }
+    w.stands.push((me << 2).to_u64())
+    w.stand_slots.push(s)
+    for i in 0..b.old_count(n.a) {
+        let e = b.old_item(n.a, i)
+        let x = b.old(e)
+        if x.op == bound.ASSIGN && b.old(x.b).op == bound.INITIALIZER {
+            let v = w.value(mut b, d, x.a)
+            w.merge()
+            if v & 3 != shape.NOT_NULL && v >> 2 != 0 && w.traits(mut b, d, w.shapes.ty(v)) & shape.VALUE == 0 && b.old_count(b.old(x.b).a) > 0 { w.tell(mut b, d, err.NULL_REFERENCE_INITIALIZER, b.old(x.b).syntax, [w.member_text(b, d, x.a)]) }
+            let at = w.slot_of(mut b, d, x.a)
+            w.initializer(mut b, d, x.b, at, v >> 2)
+            continue
+        }
+        let _ = w.value(mut b, d, e)
+        w.merge()
+    }
+    w.stands.truncate(w.stands.len() - 1)
+    w.stand_slots.truncate(w.stand_slots.len() - 1)
+}
+
+/// `C.P`
+fn Walk.member_text(w: Walk, b: bound.Body, d: code.Program, id: u32) -> str {
+    let n = b.old(id)
+    match n.op {
+        bound.FIELD => b.field_name(d, n.b, n.c)
+        bound.PROPERTY => { let t = b.targets[n.b.to_u64()]; if t.method >= world.MADE { "" } else { b.property_name(d, t.method, t.owner) } }
+        _ => ""
+    }
+}
+
+priv fn Walk.anonymous(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.old(id)
+    let all: Vec<u32> = []
+    let slots: Vec<u32> = []
+    for i in 0..b.old_count(n.c) {
+        let e = b.old_item(n.c, i)
+        let v = w.value(mut b, d, e)
+        w.merge()
+        all.push(v)
+        slots.push(w.slot_of(mut b, d, e))
+    }
+    let def = b.f.types.def(n.ty)
+    if def == types.NO_DEF || b.f.types.get(n.ty).count != all.len().to_u32() { return w.plain(b, n.ty) << 2 }
+    let saids: Vec<u32> = []
+    for i in 0..all.len() {
+        let said = if all[i] >> 2 == 0 { w.plain(b, b.f.types.arg(n.ty, i.to_u32())) << 2 } else { w.said(mut b, d, all[i], false) }
+        saids.push(said)
+    }
+    let me = w.shapes.named(mut b.f.types, def, saids)
+    let s = w.node_slot(mut b, d, id, me << 2)
+    w.put(s, shape.NOT_NULL)
+    for m in d.w.members_of(def) {
+        if world.member_kind(m) != world.PROPERTIES { continue }
+        // They need not come in the order they were written.
+        let k = b.f.types.get(d.w.properties[world.member_index(m).to_u64()].ty)
+        let i = k.of.to_u64()
+        if k.kind != types.VAR || i >= all.len() { continue }
+        let at = w.member_slot(mut b, d, s, OF_PROPERTY, world.member_index(m), 0, true)
+        if at != 0 { w.track(mut b, d, w.slots[at.to_u64()].said, at, all[i], slots[i], false) }
+    }
+    me << 2
+}

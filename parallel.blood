@@ -1,0 +1,430 @@
+/// Compiles the bodies of the source on all threads. The unit of work is a type with its own methods, as
+/// what the compiler makes inside a type (its frames, caches and numbers) only depends on that type.
+///
+/// Each worker has tables of its own that go on from the frozen ones, and notes how long they were before
+/// each type. Afterwards one thread takes the pieces over in an order that does not depend on which worker
+/// had which type, so everything gets the same number whatever the number of threads.
+namespace compile
+
+/// How long everything that only grows was.
+@derive(Copy)
+priv struct Marks {
+    defs: u32, methods: u32, params: u32, fields: u32, type_params: u32, consts: u32, decimals: u32, strings: u32, notes: u32, wrappers: u32, forwarders: u32, sealed: u32, holders: u32, properties: u32,
+    impls: u32, machines: u32, names: u32, types: u32, symbols: u32, kept: u32, bare: u32, why: u32,
+}
+
+/// A type, and which of `Plan.methods` are its.
+@derive(Copy)
+priv struct Unit { def: u32, from: u32, to: u32 }
+
+/// What there is to do: large types first, so that none is left for the end.
+pub struct Plan { units: Vec<Unit>, methods: Vec<u32> }
+
+/// What was given up and why, and the time it all took.
+pub struct Tally { pub why: std.bytes.Bytes, pub given_up: u64, pub binding: u64, pub emitting: u64 }
+
+pub fn Tally.new() -> Tally { Tally { why: std.bytes.Bytes.new(), given_up: 0, binding: 0, emitting: 0 } }
+
+/// What one worker did: `marks` has an entry for each of `units`, and one for the end.
+pub struct Part { pub b: bound.Body, kept: write.Bodies, units: Vec<u32>, marks: Vec<Marks>, tally: Tally }
+
+fn count(n: u64) -> u32 { n.to_u32() }
+
+priv fn marks(b: bound.Body, kept: write.Bodies, t: Tally) -> Marks {
+    let m = b.f.types.made
+    Marks {
+        defs: count(m.defs.len()), methods: count(m.methods.len()), params: count(m.params.len()), fields: count(m.fields.len()), type_params: count(m.type_params.len()), consts: count(m.consts.len()),
+        decimals: count(m.decimals.len()), strings: count(m.strings.len()), notes: count(m.notes.len()), wrappers: count(m.wrappers.len()), forwarders: count(m.forwarders.len()), sealed: count(m.sealed.len()),
+        holders: count(m.holders.len()), properties: count(m.properties.len()), impls: count(m.impls.len()), machines: count(m.machines.len()), names: count(m.ends.len() - 1), types: count(b.f.types.all.len()),
+        symbols: count(b.symbols.len()), kept: count(kept.all.len()), bare: count(kept.bare.len()), why: count(t.why.len()),
+    }
+}
+
+// ---- What there is to do ----
+
+pub fn Plan.new(d: code.Program) -> Plan {
+    let types = d.w.defs.len() - d.first.to_u64()
+    let sizes: Vec<u64> = Vec.filled(types, 0u64)
+    let from: Vec<u32> = Vec.filled(types + 1, 0u32)
+    for i in d.source.method..d.w.methods.len().to_u32() {
+        let m = d.w.method(i)
+        if !has_body(m) || m.file == d.made.file { continue }
+        let k = (m.owner - d.first).to_u64()
+        from[k + 1] += 1
+        sizes[k] += 8 + extent(d, m.file, m.node)
+    }
+    // Constructors set them.
+    for i in d.source.field.to_u64()..d.w.fields.len() {
+        let f = d.w.fields[i]
+        if f.flags & world.LITERAL == 0 && f.marks & world.IMPLICIT == 0 { sizes[(f.owner - d.first).to_u64()] += extent(d, f.file, f.node) }
+    }
+    for k in 0..types { from[k + 1] += from[k] }
+    let r = Plan { units: [], methods: Vec.filled(from[types].to_u64(), 0u32) }
+    let next = from.clone()
+    for i in d.source.method..d.w.methods.len().to_u32() {
+        let m = d.w.method(i)
+        if !has_body(m) || m.file == d.made.file { continue }
+        let k = (m.owner - d.first).to_u64()
+        r.methods[next[k].to_u64()] = i
+        next[k] += 1
+    }
+    let keys: Vec<u64> = []
+    let wary = d.nullable
+    for u in d.units { if u.tokens.cautions.len() > 0 { wary = true } }
+    for k in 0..types {
+        let x = d.w.defs[d.first.to_u64() + k]
+        // The others are only looked at for what attributes say of null.
+        if from[k] != from[k + 1] || x.kind == world.CLASS || x.kind == world.STRUCT || wary { keys.push((0xFFFFFFFF - sizes[k]) << 32 | k) }
+    }
+    std.slice.sort_u64(mut keys)
+    for key in keys { let k = key & 0xFFFFFFFF; r.units.push(Unit { def: d.first + k.to_u32(), from: from[k], to: from[k + 1] }) }
+    r
+}
+
+/// How many tokens a node has.
+priv fn extent(d: code.Program, file: u32, id: u32) -> u64 {
+    if id == NONE || file.to_u64() >= d.units.len() || id.to_u64() >= d.units[file.to_u64()].tree.nodes.len() { return 0 }
+    let n = d.units[file.to_u64()].node(id)
+    if n.end > n.first { (n.end - n.first).to_u64() } else { 0 }
+}
+
+// ---- Doing it ----
+
+/// Compiles method `i` and what became methods of their own inside it.
+pub fn one(mut b: bound.Body, d: code.Program, fields: Fields, i: u32, mut pass: optimize.Pass, mut kept: write.Bodies, mut t: Tally) {
+    let m = d.w.method(i)
+    let s0 = std.perf.now_ns()
+    let logged = b.f.log.all.len()
+    let body = tree(mut b, d, fields, i)
+    let e0 = std.perf.now_ns()
+    t.binding += e0 - s0
+    if b.nothing { return }
+    let index = i
+    let next: u64 = 0
+    while true {
+        if !b.stop {
+            // One that is elsewhere only has a row.
+            if body == NONE { kept.bare.push(index) }
+            else {
+                b.optimize(d, body, mut pass)
+                if !b.stop { b.emit(d, body) }
+                if !b.stop { kept.keep(mut b, index, i) }
+            }
+        }
+        if b.stop {
+            t.given_up += 1
+            // What cannot be told better is only told if there is nothing else.
+            let said = b.f.log.all.len()
+            if b.bail.len() > 0 { b.untold.push(bound.Untold { why: b.bail.clone(), file: b.at.file, syntax: if b.bail_node == NONE { m.node } else { b.bail_node } }) }
+            for x in b.untold {
+                let where = d.span(x.file, x.syntax)
+                b.f.log.add(0, x.file, where.start, where.end, [x.why.clone()])
+            }
+            if b.f.log.all.len() == said && said == logged { b.f.log.add(0, b.at.file, 0, 0, ["something is wrong"]) }
+            let last = b.f.log.all[b.f.log.all.len() - 1]
+            t.why.push_str(b.f.log.texts[last.text.to_u64()])
+            t.why.push_byte('\t')
+            let at = if b.untold.len() == 0 { m.node } else { b.untold[b.untold.len() - 1].syntax }
+            t.why.push_str(d.place(b.at.file, at))
+            t.why.push_byte('\t')
+            dis.method_name(d.w, b.f.types, d.names, index, 0, 0, mut t.why)
+            t.why.push_byte('\n')
+            break
+        }
+        if next == b.outputs.len() { break }
+        let o = b.outputs[next]
+        next += 1
+        index = o.method
+        body = o.body
+        output(mut b, d, o)
+    }
+    t.emitting += std.perf.now_ns() - e0
+}
+
+pub fn Part.new(start: types.Types) -> Part { Part { b: bound.Body.new(find.Finder.new(start.duplicate())), kept: write.Bodies.new(), units: [], marks: [], tally: Tally.new() } }
+
+/// Begins with a type: the methods that stand for others come first. Returns its own in the order that Roslyn compiles them.
+pub fn Part.begin(mut p: Part, d: code.Program, fields: Fields, plan: Plan, unit: u64, mut pass: optimize.Pass) -> Vec<u32> {
+    let x = plan.units[unit]
+    p.kept.booked = d.pdb
+    p.units.push(unit.to_u32())
+    p.marks.push(marks(p.b, p.kept, p.tally))
+    p.b.forwarders(d, x.def)
+    if p.b.f.types.made.methods.len() > p.marks[p.marks.len() - 1].methods.to_u64() {
+        for o in p.b.outputs.clone() {
+            output(mut p.b, d, o)
+            p.b.optimize(d, o.body, mut pass)
+            p.b.emit(d, o.body)
+            p.kept.keep(mut p.b, o.method, o.method)
+        }
+    }
+    find_forgiving(mut p.b, d, fields, x.def)
+    p.b.watch_type(d, x.def)
+    let keys: Vec<u64> = []
+    for i in x.from..x.to { let m = plan.methods[i.to_u64()]; keys.push(p.b.ordinal(d, m).to_u64() << 32 | m.to_u64()) }
+    std.slice.sort_u64(mut keys)
+    let all: Vec<u32> = []
+    for k in keys { all.push((k & 0xFFFFFFFF).to_u32()) }
+    all
+}
+
+pub fn Part.compile(mut p: Part, d: code.Program, fields: Fields, i: u32, mut pass: optimize.Pass) { one(mut p.b, d, fields, i, mut pass, mut p.kept, mut p.tally) }
+
+pub fn Part.end(mut p: Part) { p.marks.push(marks(p.b, p.kept, p.tally)) }
+
+/// Takes one type after the other until there is none left.
+priv fn work(d: code.Program, fields: Fields, plan: Plan, start: types.Types, next: std.sync.Atomic<u64>) -> Part {
+    let p = Part.new(start)
+    let pass = optimize.Pass.new()
+    while true {
+        let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
+        if i >= plan.units.len() { break }
+        for m in p.begin(d, fields, plan, i, mut pass) { p.compile(d, fields, m, mut pass) }
+    }
+    p.end()
+    p.b.tell_old(d)
+    p
+}
+
+pub fn Plan.count(plan: Plan) -> u64 { plan.units.len() }
+
+/// Compiles everything on this thread.
+pub fn one_by_one(d: code.Program, start: types.Types) -> Vec<Part> {
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let all: Vec<Part> = []
+    let p = work(d, fields_of(d), Plan.new(d), start, next)
+    all.push(move p)
+    all
+}
+
+/// Compiles everything on `threads` threads.
+pub fn at_once(d: code.Program, fields: Fields, plan: Plan, start: types.Types, threads: u64) -> Vec<Part> needs { std.tasks.Tasks } {
+    let next = std.sync.Atomic.new<u64>(0u64)
+    if threads < 2 {
+        let all: Vec<Part> = []
+        let p = work(d, fields, plan, start, next)
+        all.push(move p)
+        return all
+    }
+    let workers: Vec<u64> = []
+    for i in 0..threads { workers.push(i) }
+    std.tasks.par_map_dynamic(workers, 1) { _ => work(d, fields, plan, start, next) }
+}
+
+// ---- Putting it together ----
+
+/// How the ids of one worker are called here. `from` and `base` are where the current type's begin there and here.
+priv struct Names {
+    from: Marks
+    base: Marks
+    /// Types and lists up to these are the same everywhere; `types` has what the others are called.
+    old_types: u32
+    old_lists: u32
+    types: Vec<u32>
+}
+
+@inline
+priv fn moved_id(id: u32, from: u32, base: u32) -> u32 { if id < world.MADE || id == NONE { id } else { id - from + base } }
+
+@inline
+priv fn Names.ty(n: Names, id: u32) -> u32 { if id < n.old_types { id } else { n.types[(id - n.old_types).to_u64()] } }
+priv fn Names.def(n: Names, id: u32) -> u32 { moved_id(id, n.from.defs, n.base.defs) }
+priv fn Names.method(n: Names, id: u32) -> u32 { moved_id(id, n.from.methods, n.base.methods) }
+priv fn Names.param(n: Names, id: u32) -> u32 { moved_id(id, n.from.params, n.base.params) }
+priv fn Names.field(n: Names, id: u32) -> u32 { moved_id(id, n.from.fields, n.base.fields) }
+priv fn Names.type_param(n: Names, id: u32) -> u32 { moved_id(id, n.from.type_params, n.base.type_params) }
+priv fn Names.name(n: Names, id: u32) -> u32 { moved_id(id, n.from.names, n.base.names) }
+/// These count from 1, and 0 is none.
+priv fn Names.note(n: Names, id: u32) -> u32 { if id == 0 { 0 } else { id - n.from.notes + n.base.notes } }
+priv fn Names.impl(n: Names, x: world.Impl) -> world.Impl { world.Impl { method: n.method(x.method), ty: n.ty(x.ty), target: n.method(x.target) } }
+
+/// A range of a worker's lists that holds types.
+priv fn Names.list(n: Names, mut ts: types.Types, there: types.Types, at: u32, count: u32) -> u32 {
+    if count == 0 || at < n.old_lists { return at }
+    let to = ts.lists.len().to_u32()
+    for i in at..at + count { ts.lists.push(n.ty(there.lists[i.to_u64()])) }
+    to
+}
+
+/// Takes over what the workers did.
+pub fn merge(mut b: bound.Body, mut kept: write.Bodies, mut t: Tally, plan: Plan, parts: Vec<Part>) {
+    let all: Vec<Names> = []
+    let whose: Vec<u64> = Vec.filled(plan.units.len(), 0u64)
+    let old_types = b.f.types.all.len().to_u32()
+    let old_lists = b.f.types.lists.len().to_u32()
+    for k in 0..parts.len() {
+        let p = parts[k]
+        for i in 0..p.units.len() { whose[p.units[i].to_u64()] = k << 32 | i }
+        all.push(Names { from: p.marks[0], base: p.marks[0], old_types, old_lists, types: [] })
+        kept.symbols.push([])
+        t.given_up += p.tally.given_up
+        t.binding += p.tally.binding
+        t.emitting += p.tally.emitting
+        b.used |= p.b.used
+        b.use_too(p.b.uses)
+        b.f.log.join(p.b.f.log)
+        b.embedded |= p.b.embedded
+    }
+    for w in whose {
+        let k = w >> 32
+        take_over(mut b, mut kept, mut t, parts[k], w & 0xFFFFFFFF, k.to_u32() + 1, mut all[k])
+    }
+}
+
+priv fn take_over(mut b: bound.Body, mut kept: write.Bodies, mut t: Tally, p: Part, unit: u64, part: u32, mut n: Names) {
+    let from = p.marks[unit]
+    let to = p.marks[unit + 1]
+    n.from = from
+    n.base = marks(b, kept, t)
+    let there = p.b.f.types.made
+    // Types first, as all else speaks of them; each comes after those inside it.
+    for id in from.types..to.types {
+        let x = p.b.f.types.get(id)
+        for i in 0..x.count { b.f.types.stack.push(n.ty(p.b.f.types.lists[(x.args + i).to_u64()])) }
+        let labels = x.labels
+        if labels >= n.old_lists {
+            labels = b.f.types.lists.len().to_u32()
+            for i in 0..x.count { b.f.types.lists.push(n.name(p.b.f.types.lists[(x.labels + i).to_u64()])) }
+        }
+        let of = if x.kind == types.NAMED { n.def(x.of) } else if x.kind >= types.SZ_ARRAY && x.kind <= types.BYREF { n.ty(x.of) } else { x.of }
+        n.types.push(b.f.types.make(x.kind, x.rank, of, x.count, labels))
+    }
+    for i in from.names.to_u64()..to.names.to_u64() {
+        let _ = b.f.types.made.name(there.text[there.ends[i].to_u64()..there.ends[i + 1].to_u64()])
+    }
+    for i in from.defs..to.defs {
+        let x = there.defs[i.to_u64()]
+        let interfaces = n.list(mut b.f.types, p.b.f.types, x.interfaces, x.interface_count)
+        b.f.types.made.defs.push(world.Def { name: n.name(x.name), outer: n.def(x.outer), base: n.ty(x.base), interfaces, type_params: n.type_param(x.type_params), under: n.field(x.under), this: n.ty(x.this), ..x })
+    }
+    for i in from.methods..to.methods {
+        let x = there.methods[i.to_u64()]
+        b.f.types.made.methods.push(world.Method {
+            name: n.name(x.name), owner: n.def(x.owner), ret: n.ty(x.ret), params: n.param(x.params), type_params: n.type_param(x.type_params), priority: n.note(x.priority.cast_unsigned()).cast_signed(), ..x
+        })
+    }
+    // Where they were put is only compared within a type.
+    while b.f.types.made.placed.len() < n.base.methods.to_u64() { b.f.types.made.placed.push(0) }
+    for i in from.methods.to_u64()..to.methods.to_u64() { b.f.types.made.placed.push(if i < there.placed.len() { there.placed[i] } else { 0 }) }
+    for i in from.params..to.params {
+        let x = there.params[i.to_u64()]
+        // A local function as it was declared has a node there, but nobody asks any more.
+        let value = if x.value >= world.MADE + from.consts && x.value < world.MADE + to.consts { x.value - from.consts + n.base.consts } else { x.value }
+        b.f.types.made.params.push(world.Param { name: n.name(x.name), ty: n.ty(x.ty), value, takes: if x.takes < world.MADE { n.note(x.takes) } else { x.takes }, ..x })
+    }
+    for i in from.fields..to.fields {
+        let x = there.fields[i.to_u64()]
+        b.f.types.made.fields.push(world.Field { name: n.name(x.name), owner: n.def(x.owner), ty: n.ty(x.ty), value: n.note(x.value), ..x })
+    }
+    for i in from.type_params..to.type_params {
+        let x = there.type_params[i.to_u64()]
+        let bounds = n.list(mut b.f.types, p.b.f.types, x.bounds, x.bound_count)
+        b.f.types.made.type_params.push(world.TypeParam { name: n.name(x.name), bounds, ..x })
+        b.f.types.made.origins.push(n.type_param(there.origins[i.to_u64()]))
+    }
+    for i in from.consts..to.consts {
+        let x = there.consts[i.to_u64()]
+        if x.ty == types.STRING { x.bits += (n.base.strings.to_u64() << 32) - (from.strings.to_u64() << 32) } else if x.ty == types.DECIMAL { x.bits = x.bits - from.decimals.to_u64() + n.base.decimals.to_u64() }
+        x.ty = n.ty(x.ty)
+        b.f.types.made.consts.push(x)
+    }
+    for i in from.decimals..to.decimals { b.f.types.made.decimals.push(there.decimals[i.to_u64()]) }
+    for i in from.strings..to.strings { b.f.types.made.strings.push(there.strings[i.to_u64()]) }
+    for i in from.notes..to.notes { b.f.types.made.notes.push(there.notes[i.to_u64()].clone()) }
+    for i in from.wrappers..to.wrappers { b.f.types.made.wrappers.push(n.impl(there.wrappers[i.to_u64()])) }
+    for i in from.forwarders..to.forwarders { b.f.types.made.forwarders.push(n.impl(there.forwarders[i.to_u64()])) }
+    for i in from.sealed..to.sealed { b.f.types.made.sealed.push(n.impl(there.sealed[i.to_u64()])); b.f.types.made.seals.push(there.seals[i.to_u64()]) }
+    for i in from.holders..to.holders { let x = there.holders[i.to_u64()]; b.f.types.made.holders.push(world.Impl { method: n.field(x.method), ty: n.method(x.ty), target: x.target }) }
+    for i in from.impls..to.impls { b.f.types.made.impls.push(n.impl(there.impls[i.to_u64()])) }
+    for i in from.machines..to.machines { let x = there.machines[i.to_u64()]; b.f.types.made.machines.push(world.Machine { method: n.method(x.method), def: n.def(x.def), how: x.how }) }
+    for i in from.properties..to.properties {
+        let x = there.properties[i.to_u64()]
+        b.f.types.made.properties.push(world.Property { name: n.name(x.name), owner: n.def(x.owner), ty: n.ty(x.ty), getter: n.method(x.getter), ..x })
+    }
+
+    for i in from.symbols..to.symbols {
+        let x = p.b.symbols[i.to_u64()]
+        let s = match x.kind {
+            bound.S_FIELD => b.symbol(x.kind, n.field(x.a), n.ty(x.b), x.c)
+            bound.S_METHOD => b.symbol(x.kind, n.method(x.a), n.ty(x.b), n.ty(x.c))
+            bound.S_STRING => {
+                let at = b.text.len()
+                let had = b.symbols.len()
+                b.text.append_copy(p.b.text[x.a.to_u64()..(x.a + x.b).to_u64()].to_vec())
+                let s = b.string_symbol(world.Const { ty: types.STRING, bits: at << 32 | x.b.to_u64() })
+                if b.symbols.len() == had { b.text.truncate(at) }
+                s
+            }
+            bound.S_DATA | bound.S_CACHE => {
+                let at = b.data.len().to_u32()
+                b.data.append_copy(p.b.data[x.a.to_u64()..(x.a + x.b).to_u64()].to_vec())
+                if x.kind == bound.S_DATA { b.data_symbol(at, x.c) } else { b.symbol(x.kind, at, x.b, x.c) }
+            }
+            _ => b.symbol(x.kind, n.ty(x.a), x.b, x.c)
+        }
+        kept.symbols[part.to_u64()].push(s)
+    }
+
+    if from.kept < to.kept {
+        let first = p.kept.all[from.kept.to_u64()]
+        let last = p.kept.all[to.kept.to_u64() - 1]
+        let code = kept.code.len().to_u32()
+        let slots = kept.slots.len().to_u32()
+        let regions = kept.regions.len().to_u32()
+        let constants = kept.constants.len().to_u32()
+        kept.code.append_copy(p.kept.code[first.code.to_u64()..last.code_to.to_u64()].to_vec())
+        for i in first.slots..last.slots_to { let s = p.kept.slots[i.to_u64()]; s.ty = n.ty(s.ty); kept.slots.push(s) }
+        for i in first.regions..last.regions_to { let r = p.kept.regions[i.to_u64()]; if r.kind == il.CATCH { r.ty = kept.symbols[part.to_u64()][r.ty.to_u64()] }; kept.regions.push(r) }
+        for i in first.constants..last.constants_to { kept.constants.push(n.ty(p.kept.constants[i.to_u64()])) }
+        if kept.booked { for i in from.kept..to.kept { take_told(mut b, mut kept.book, p, p.kept.book.all[i.to_u64()], n) } }
+        for i in from.kept..to.kept {
+            let x = p.kept.all[i.to_u64()]
+            kept.all.push(write.Kept {
+                method: n.method(x.method), from: n.method(x.from), code: x.code - first.code + code, code_to: x.code_to - first.code + code, slots: x.slots - first.slots + slots, slots_to: x.slots_to - first.slots + slots,
+                regions: x.regions - first.regions + regions, regions_to: x.regions_to - first.regions + regions,
+                constants: x.constants - first.constants + constants, constants_to: x.constants_to - first.constants + constants, part, ..x
+            })
+        }
+    }
+    for i in from.bare..to.bare { kept.bare.push(n.method(p.kept.bare[i.to_u64()])) }
+    if from.why < to.why { t.why.push_bytes(p.tally.why.view_of()[from.why.to_u64()..to.why.to_u64()]) }
+}
+
+/// Takes over what a debugger is told of a method.
+priv fn take_told(mut b: bound.Body, mut k: debug.Book, p: Part, x: debug.Info, n: Names) {
+    let there = p.kept.book
+    let points = k.points.len().to_u32()
+    let places = k.places.len().to_u32()
+    let shown = k.shown.len().to_u32()
+    let waits = k.waits.len().to_u32()
+    for i in x.points..x.points_to { k.points.push(there.points[i.to_u64()]) }
+    for i in x.places..x.places_to {
+        let s = there.places[i.to_u64()]
+        let names = k.names.len().to_u32()
+        for j in s.names..s.names_to {
+            let v = there.names[j.to_u64()]
+            k.names.push(debug.Name { name: n.name(v.name), ty: n.ty(v.ty), value: if v.kind == debug.CONSTANT { taken(mut b, p, v.value, n) } else { v.value }, ..v })
+        }
+        k.places.push(debug.Place { names, names_to: k.names.len().to_u32(), ..s })
+    }
+    for i in x.shown..x.shown_to { k.shown.push(there.shown[i.to_u64()]) }
+    for i in x.waits..x.waits_to { k.waits.push(there.waits[i.to_u64()]) }
+    k.all.push(debug.Info {
+        told: bound.Told { kickoff: n.method(x.told.kickoff), ..x.told }, points, points_to: k.points.len().to_u32(), places, places_to: k.places.len().to_u32(),
+        shown, shown_to: k.shown.len().to_u32(), waits, waits_to: k.waits.len().to_u32(), ..x
+    })
+}
+
+/// A constant of a worker, with its text or number put here.
+priv fn taken(mut b: bound.Body, p: Part, c: world.Const, n: Names) -> world.Const {
+    if c.ty == types.STRING {
+        let at = b.text.len()
+        b.text.append_copy(p.b.string_of(c).to_vec())
+        return world.Const { ty: c.ty, bits: at << 32 | c.bits & 0xFFFFFFFF }
+    }
+    if c.ty == types.DECIMAL {
+        b.decimals.push(p.b.decimals[c.bits])
+        return world.Const { ty: c.ty, bits: b.decimals.len() - 1 }
+    }
+    world.Const { ty: n.ty(c.ty), bits: c.bits }
+}

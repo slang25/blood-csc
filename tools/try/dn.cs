@@ -1,0 +1,1 @@
+class C { const nint a = 0; const nint b = default(nint); const nint c = (nint)5; const nuint d = default; const nuint e = 7; void M(nint x = 3, nuint y = default(nuint), nint? z = 4) { } nint N() => b + c; }

@@ -24,8 +24,12 @@ pub fn bound.Body.range(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     let range = b.def_type(d, d.lib[lib.RANGE_NEW])
     let x = NONE
     let y = NONE
-    if parts & parse.RANGE_LEFT != 0 { x = b.expr_as(d, kids[0], index) }
-    if parts & parse.RANGE_RIGHT != 0 { y = b.expr_as(d, kids[kids.len() - 1], index) }
+    if parts & parse.RANGE_LEFT != 0 { x = b.value(d, kids[0]) }
+    if parts & parse.RANGE_RIGHT != 0 { y = b.value(d, kids[kids.len() - 1]) }
+    if b.stop { return b.bad(id) }
+    if x != NONE && b.is_nullable(d, b.ty(x)) || y != NONE && b.is_nullable(d, b.ty(y)) { return b.give_up("range of what may be null", id) }
+    if x != NONE { x = b.to(d, x, index, kids[0]) }
+    if y != NONE { y = b.to(d, y, index, kids[kids.len() - 1]) }
     if b.stop { return b.bad(id) }
     b.add(bound.RANGE, range, x, y, 0, id)
 }
@@ -36,6 +40,27 @@ pub fn bound.Body.index_kind(b: bound.Body, d: code.Program, e: u32) -> u8 {
     if ty == types.ERROR { return 0 }
     let of = b.f.types.def(ty)
     if of == types.NO_DEF { 0 } else if of == d.w.known[import.INDEX.to_u64()] { 1 } else if of == d.w.known[import.RANGE.to_u64()] { 2 } else { 0 }
+}
+
+/// Has the type what `^i` and `a..b` are made from?
+pub fn bound.Body.can_index(mut b: bound.Body, d: code.Program, ty: u32, i: u32) -> bool {
+    if b.f.types.kind(ty) == types.SZ_ARRAY { return true }
+    if b.f.types.kind(ty) != types.NAMED && !b.is_type_param(ty) || b.countable(d, ty).method == NONE { return false }
+    let from = b.found.len()
+    let fits = false
+    if b.index_kind(d, i) == 1 { b.indexers(d, ty) }
+    else if ty == types.STRING { return true }
+    else { let _ = b.member(d, ty, import.name_of(import.SLICE), 0, true) }
+    let count: u32 = if b.index_kind(d, i) == 1 { 1 } else { 2 }
+    for k in from..b.found.len() {
+        let m = b.method(d, b.found[k].method)
+        if m.count < count || m.flags & world.STATIC != 0 { continue }
+        let ints = true
+        for q in 0..count { if b.param(d, m, q).ty != types.INT { ints = false } }
+        if ints { fits = true }
+    }
+    b.found.truncate(from)
+    fits
 }
 
 /// `e[i]` where `i` is an `Index` or `Range` that no indexer takes.
@@ -161,7 +186,7 @@ priv fn bound.Body.kept_whole(mut b: bound.Body, d: code.Program, e: u32, mut lo
     let x = b.lower(d, e, true)
     if b.stop { return x }
     let ty = b.ty(x)
-    if b.is_type_param(ty) { return b.give_up("index of a type parameter", b.node(x).syntax) }
+    if b.is_type_param(ty) && !b.is_reference(d, ty) { return b.give_up("index of a type parameter", b.node(x).syntax) }
     let how: u8 = 0
     if !b.is_reference(d, ty) { how = if b.has_home(d, x, 0) { world.REF } else if b.has_home(d, x, 2) { emit.STRICT_IN } else { 0 } }
     let v = b.store(d, x, how, mut stores)

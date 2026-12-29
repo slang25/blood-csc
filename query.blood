@@ -162,7 +162,7 @@ priv fn bound.Body.made_lambda(mut b: bound.Body, d: code.Program, ranges: [Rang
     }
     b.lambdas.push(Lambda {
         syntax: body, body, names, names_end: b.seen.len().to_u32(), form: NAMES, params: first, count: params.len().to_u32(), ret: 0, ret_ref: 0,
-        is_async: false, tree: b.s.tree, checked: b.s.checked, backing: b.s.backing, parent: b.s.function.to_u32(), tries: NONE, made, extra, hidden, hidden_end: b.hidden.len().to_u32(),
+        is_async: false, tree: b.s.tree, checked: b.s.checked, loose: b.s.loose, backing: b.s.backing, parent: b.s.function.to_u32(), tries: NONE, made, extra, hidden, hidden_end: b.hidden.len().to_u32(),
     })
     b.add(bound.LAMBDA, types.ERROR, b.lambdas.len().to_u32() - 1, 0, 0, body)
 }
@@ -220,8 +220,26 @@ priv fn bound.Body.cast_items(mut b: bound.Body, d: code.Program, e: u32, ty: u3
 
 priv fn bound.Body.query_call(mut b: bound.Body, d: code.Program, e: u32, name: u32, args: [u32], id: u32) -> u32 {
     if b.stop { return b.bad(id) }
+    let said = b.f.log.all.len()
     let f = b.member_of(d, e, id, import.name_of(name), 0, 0, true, id)
-    b.call_made(d, f, args, id)
+    let r = b.call_made(d, f, args, id)
+    if b.stop && b.f.log.all.len() == said + 1 && b.f.log.all[said].code == err.NO_SUCH_MEMBER_OR_EXTENSION {
+        // For what LINQ is for, the name of what is missing may be its `using`.
+        let from = b.ty(e)
+        b.f.log.all.truncate(said)
+        let k = b.f.types.kind(from)
+        let known = k == types.SZ_ARRAY || k == types.MD_ARRAY
+        for t in b.interfaces_of(d, from) { if b.f.types.def(t) == d.w.known[import.ENUMERABLE_T.to_u64()] { known = true } }
+        if b.f.types.def(from) == d.w.known[import.ENUMERABLE_T.to_u64()] { known = true }
+        let u = d.units[b.at.file.to_u64()]
+        let clause = NONE
+        for x in u.path(id) { if u.kind(x) == node.QUERY_EXPRESSION { clause = u.find(x, node.FROM_CLAUSE) } }
+        let at = if clause == NONE { id } else { u.kids(clause)[u.kids(clause).len() - 1] }
+        let what = b.type_name(d, from)
+        if !known && clause != NONE && u.kids(clause).len() == 1 && b.implicit(d, from, types.ENUMERABLE) != bound.NO_CONVERSION { return b.err(d, err.QUERY_NO_PROVIDER_CASTABLE, at, [what, b.short_name(d, import.name_of(name)), b.short_name(d, u.name(clause))]) }
+        return b.err(d, if known { err.QUERY_NO_PROVIDER_STANDARD } else { err.QUERY_NO_PROVIDER }, at, [what, b.short_name(d, import.name_of(name))])
+    }
+    r
 }
 
 /// Calls what a member access found, with arguments that are bound already.
