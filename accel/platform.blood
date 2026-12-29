@@ -31,6 +31,8 @@ priv struct Started {
     args: Vec<str>
     /// Nothing for the folder that `test` was asked in.
     folder: str
+    /// The folder for results that the SDK gives the project, if it has one of its own.
+    results: str
     /// What the SDK set, besides what the launch settings and the command line say.
     set: Vec<(str, str)>
 }
@@ -43,6 +45,8 @@ priv struct Rehearsal {
     plan: i64
     /// For each of `Job.suites`.
     started: Vec<Started>
+    /// Why the real command should do it after all, if something came up.
+    leave: str
 }
 
 /// What was asked for, besides a build.
@@ -61,6 +65,8 @@ priv struct Wants {
     set: Vec<(str, str)>
     profiles: bool
     profile_args: bool
+    /// Whether results of several programs are to be made into one.
+    merges: bool
     /// What the test programs are to be given.
     args: Vec<str>
 }
@@ -109,7 +115,7 @@ priv fn count_in(s: str) -> Option<u64> {
 /// Reads the arguments after `test`, of which `asked_test` made something already. In the place of
 /// `Wants` it can say why the real command should do it.
 priv fn wants_in(args: [str], here: str, ten: bool) -> std.Result<Wants, str> {
-    let w = Wants { listing: false, minimum: .None, lanes: 0, output: "normal", plain: false, still: false, results: "", set: [], profiles: true, profile_args: true, args: [] }
+    let w = Wants { listing: false, minimum: .None, lanes: 0, output: "normal", plain: false, still: false, results: "", set: [], profiles: true, profile_args: true, merges: true, args: [] }
     let seen: Vec<str> = []
     let last = false
     let first = true
@@ -130,7 +136,7 @@ priv fn wants_in(args: [str], here: str, ten: bool) -> std.Result<Wants, str> {
             "--no-launch-profile-arguments" => { w.profile_args = false; continue }
             "--nologo" => { last = true; continue }
             "--no-banner" if !ten => { last = true; continue }
-            "--no-artifact-post-processing" if !ten => continue
+            "--no-artifact-post-processing" if !ten => { w.merges = false; continue }
             "--list-tests" => {
                 // a word after it could be its format
                 if w.listing || i < args.len() && !args[i].starts_with("-") { return .Err("of how it asks for a list of tests") }
@@ -219,17 +225,18 @@ priv fn split_args(s: str) -> Vec<str> {
 }
 
 /// What a test program is given after its own arguments and before those of its launch settings.
-/// `PIPE` stands for where we listen.
-priv fn arguments_after(w: Wants) -> Vec<str> {
+/// `PIPE` stands for where we listen, and `RESULTS` for a folder that the SDK chooses, if it is to.
+priv fn arguments_after(w: Wants, chosen: bool) -> Vec<str> {
     let all: Vec<str> = []
     if w.listing { all.push("--list-tests") }
-    if w.results != "" { all.push("--results-directory"); all.push(w.results.clone()) }
+    if w.results != "" { all.push("--results-directory"); all.push(w.results.clone()) } else if chosen { all.push("--results-directory"); all.push(RESULTS.clone()) }
     for a in w.args { all.push(a.clone()) }
     for a in ["--server", "dotnettestcli", "--dotnet-test-pipe", PIPE] { all.push(a.clone()) }
     all
 }
 
 priv const PIPE: str = "\0pipe"
+priv const RESULTS: str = "\0results"
 
 /// Whether a path is one that the SDK would make up for a pipe.
 priv fn is_pipe(s: str) -> bool {
@@ -238,12 +245,15 @@ priv fn is_pipe(s: str) -> bool {
     true
 }
 
-/// What comes in `args` before `end`, if they end with that.
-priv fn before_end(args: [str], end: [str]) -> Option<Vec<str>> {
+/// What comes in `args` before `end`, if they end with that, and the folder in the place of `RESULTS`.
+priv fn before_end(args: [str], end: [str]) -> Option<(Vec<str>, str)> {
     if args.len() < end.len() { return .None }
     let n = args.len() - end.len()
-    for i in 0..end.len() { if end[i] == PIPE { if !is_pipe(args[n + i]) { return .None } } else if args[n + i] != end[i] { return .None } }
-    .Some(args[0..n].to_vec())
+    let results = ""
+    for i in 0..end.len() {
+        if end[i] == PIPE { if !is_pipe(args[n + i]) { return .None } } else if end[i] == RESULTS { if !args[n + i].starts_with("/") { return .None }; results = args[n + i].clone() } else if args[n + i] != end[i] { return .None }
+    }
+    .Some((args[0..n].to_vec(), results))
 }
 
 /// Runs the tests of the projects of `path`, in place of this process. If it comes back, it says why
@@ -263,7 +273,6 @@ priv fn play(given: Vec<str>, argv: Vec<str>, framework: str, path: str, dotnet:
         if one && s.project != path || framework != "" && s.framework != framework { continue }
         if !s.platform { return "${s.project} has tests for VSTest" }
         if s.command == "" || s.command != "dotnet" && !s.command.starts_with("/") || !s.dll.starts_with("/") { return "it is not clear what ${s.project} starts" }
-        if s.artifacts && !ten && wants.results == "" { return "each project has a folder of its own for results" }
         let known = false
         for x in suites {
             if x.project != s.project || x.framework != s.framework { continue }
@@ -273,11 +282,6 @@ priv fn play(given: Vec<str>, argv: Vec<str>, framework: str, path: str, dotnet:
         if !known { suites.push(s.clone()) }
     }
     if suites.len() == 0 { return "there are no tests that we know of" }
-    if !ten && suites.len() > 1 {
-        // then the SDK may have the files of several programs made into one
-        for a in wants.args { if a.starts_with("--report-") || a.starts_with("--coverage") { return "there may be results to merge" } }
-    }
-
     let signature = "$dotnet\n${wants.profiles}\n${wants.profile_args}"
     let settings: Vec<str> = []
     let sets: Vec<Vec<(str, str)>> = []
@@ -285,7 +289,9 @@ priv fn play(given: Vec<str>, argv: Vec<str>, framework: str, path: str, dotnet:
     for v in SET_BY_SDK { signature.push("\n${v}=${std.sys.Env.var(v) ?? ""}") }
     for s in suites {
         let set: Vec<(str, str)> = []
-        let end = arguments_after(wants)
+        let end = arguments_after(wants, s.artifacts && !ten)
+        let texts: Vec<str> = [s.arguments.clone()].to_vec()
+        for a in wants.args { texts.push(a.clone()) }
         signature.push("\n${s.project}\n${s.framework}\n${s.command}\n${s.arguments}")
         if !ten && !look("${s.dll[0..s.dll.len() - ending(s.dll).len()]}.testconfig.json").is_gone() { return "${s.project} has a configuration of its own for the exit code" }
         let ask = AskedRun { project: "", framework: "", options: [], properties: [], quiet: false, builds: false, profile: "", profiles: wants.profiles, profile_args: wants.profile_args, set: [], args: [] }
@@ -298,9 +304,11 @@ priv fn play(given: Vec<str>, argv: Vec<str>, framework: str, path: str, dotnet:
                 // the SDK takes only what is written as a variable here
                 let own = false
                 for x in p.set { if own { set.push((x.0.clone(), x.1.clone())) } else { own = x.0 == "DOTNET_LAUNCH_PROFILE" } }
-                if wants.profile_args { for a in split_args(p.args) { end.push(a.clone()) } }
+                if wants.profile_args { texts.push(p.args.clone()); for a in split_args(p.args) { end.push(a.clone()) } }
             }
         }
+        // then the SDK may have the files of several programs made into one
+        if !ten && wants.merges && suites.len() > 1 { for x in texts { if x.contains("--report-") || x.contains("--coverage") { return "there may be results to merge" } } }
         for x in wants.set { set.push((x.0.clone(), x.1.clone())); signature.push("\n${x.0}=") }
         set.push(("DOTNET_CLI_TEST_COMMAND_WORKING_DIRECTORY", here.clone()))
         sets.push(move set)
@@ -309,6 +317,7 @@ priv fn play(given: Vec<str>, argv: Vec<str>, framework: str, path: str, dotnet:
 
     let id = digest(std.bytes.of_str(signature))
     let job = Job { format: FORMAT, rehearse: true, explain, sdk: w.sdk.clone(), dotnet: dotnet.clone(), here: here.clone(), plan: w.made, place: "${kept.folder}/tests-${id.a}-${id.b}", given: argv.clone(), suites: move suites, started: [], sets: move sets, ends: move ends, settings: move settings, wants: move wants }
+    if kept_rehearsal(job.place) is .Some(r) && r.plan == w.made && r.leave != "" { return r.leave.clone() }
     if kept_rehearsal(job.place) is .Some(r) && r.plan == w.made && r.started.len() == job.suites.len() {
         for s in job.suites { if !can_run(if s.command == "dotnet" { dotnet.clone() } else { s.command.clone() }) { return "${s.command} is not there" } }
         job.started = r.started.clone()
@@ -459,18 +468,21 @@ priv fn keep_rehearsal(job: Job, found: Vec<(Vec<str>, str, str)>) -> str needs 
             let _ = used.insert(k)
             match variables_of(found[k].1, job.sets[i]) {
                 .Err(w) => { why = w }
-                .Ok(set) => { all.push(Started { args: move first, folder: if found[k].2 == job.here { "" } else { found[k].2.clone() }, set: move set }); why = "" }
+                .Ok(set) => { all.push(Started { args: first.0.clone(), results: first.1.clone(), folder: if found[k].2 == job.here { "" } else { found[k].2.clone() }, set: move set }); why = "" }
             }
             break
         }
         if why != "" { return why }
     }
     if used.len() != found.len() { return "there were other tests than we know of" }
+    if keep(job, all, "") { "" } else { "${job.place} cannot be written" }
+}
+
+priv fn keep(job: Job, started: Vec<Started>, leave: str) -> bool needs { std.sys.Fs } {
     let out: Vec<u8> = []
-    let r = Rehearsal { format: FORMAT, plan: job.plan, started: move all }
+    let r = Rehearsal { format: FORMAT, plan: job.plan, started: started.clone(), leave: leave.clone() }
     r.pack(mut out.items)
-    if (try std.sys.Fs.write_atomic(job.place, out)) is .Err(_) { return "${job.place} cannot be written" }
-    ""
+    (try std.sys.Fs.write_atomic(job.place, out)) is .Ok(_)
 }
 
 /// The variables in `env` that this process does not have, nor were asked for in `set`. Or why there
@@ -500,7 +512,7 @@ priv fn variables_of(env: str, set: Vec<(str, str)>) -> std.Result<Vec<(str, str
 test "what the test programs are given" {
     let .Ok(a) = wants_in(["--project", "x", "-c", "Release", "--filter-method", "A.B", "--nologo", "--minimum-expected-tests", "3", "--output", "Detailed", "--results-directory", "r", "--", "--more", "-x"], "/w", false) else { assert false; return }
     assert a.args == ["--filter-method", "A.B", "--more", "-x", "--no-banner"].to_vec() && a.minimum == .Some(3u64) && a.output == "detailed" && a.results == "/w/r"
-    assert arguments_after(a) == ["--results-directory", "/w/r", "--filter-method", "A.B", "--more", "-x", "--no-banner", "--server", "dotnettestcli", "--dotnet-test-pipe", PIPE].to_vec()
+    assert arguments_after(a, true) == ["--results-directory", "/w/r", "--filter-method", "A.B", "--more", "-x", "--no-banner", "--server", "dotnettestcli", "--dotnet-test-pipe", PIPE].to_vec()
     let .Ok(b) = wants_in(["x.csproj", "--no-banner", "--list-tests", "-e", "A=b=c"], "/w", true) else { assert false; return }
     assert b.args == ["--no-banner"].to_vec() && b.listing && b.set[0].1 == "b=c"
     for no in [["--timeout", "1s"], ["--list-tests", "json"], ["--output", "loud"], ["--", "--list-tests"], ["--", "--timeout=3"], ["--", "@x"], ["--", ""], ["--minimum-expected-tests", "0"], ["--", "-?"], ["--results-directory", "../x"]] { assert wants_in(no, "/w", false) is .Err(_) }
@@ -513,6 +525,7 @@ test "text as arguments" {
 
 test "how the SDK starts a test program" {
     let pipe = "/tmp/0123456789abcdef0123456789abcdef"
-    assert before_end(["exec", "x.dll", "-a", pipe.clone()], ["-a", PIPE]) == .Some(["exec", "x.dll"].to_vec())
+    assert before_end(["exec", "x.dll", "-a", pipe.clone()], ["-a", PIPE]) == .Some((["exec", "x.dll"].to_vec(), ""))
+    assert before_end(["y", "-r", "/w"], ["-r", RESULTS]) == .Some((["y"].to_vec(), "/w"))
     assert before_end(["-b", pipe.clone()], ["-a", PIPE]) is .None && before_end([pipe], ["-a", PIPE]) is .None && before_end(["-a", "/tmp/x"], ["-a", PIPE]) is .None
 }

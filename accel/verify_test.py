@@ -46,6 +46,9 @@ hi start pass end | --minimum-expected-tests 2
 hi start pass skip end | --minimum-expected-tests 3
 hi start skip end
 hi start pass file end
+hi start pass files=2 end
+greet=14:trx start pass files=1 end
+greet=14:trx start pass files=2 end | --no-artifact-post-processing
 hi start pass busy end
 hi start pass busy wait=700 fail wait=600 end
 hi start pass busies=3 wait=1300 skip state=9
@@ -150,6 +153,7 @@ def plain(s, root, exact=False):
     s = re.sub(r"\d+(\.\d+)?m?s( \d+ms)?\b|< 1 ms|\d+ ms|\d+(\.\d+)? s\b|\d\d:\d\d:\d\d(\.\d+)?", "TIME", s)
     s = re.sub(r"\d{4}-\d\d-\d\d[T_ ]?[\d_.:+-]*", "DATE", s)
     s = re.sub(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", "NEW", s)
+    s = re.sub(r"merged-[0-9a-f]{32}", "merged-NEW", s)
     if exact: return [l for l in s.split("\n") if not l.startswith("MSBuild server unavailable")]
     # two projects at once
     s = s.replace("pattern.A total", "pattern.\nA total")
@@ -172,6 +176,8 @@ def seen(path):
         # version 11 has it when MSBuild's server was busy and it did without
         if k == "MSBUILDUSESERVER": continue
         if k == "_MSBUILDTLENABLED" and "/11." in path: continue
+        # MSTest's reports have a second process, and tell it who the first is
+        l = re.sub(r"(TESTHOSTCONTROLLER_[A-Z]+)_\d+=.*", r"\1", re.sub(r"(--internal-testhostcontroller-pid)\|\d+", r"\1", l))
         r.append(re.sub(r"--port\|\d+|127\.0\.0\.1:\d+|--parentprocessid\|\d+|/tmp/[0-9a-f]{32}", "NEW", l))
     return r
 
@@ -289,9 +295,11 @@ class Pair:
 
     def all(s):
         if s.runner == "talk": return s.talk()
+        if s.part == 3: return s.more()
         solution = [] if s.runner == "vstest" else ["--solution"]; project = [] if s.runner == "vstest" else ["--project"]
         A = [*project, "a/A.csproj"]; S = [*solution, "All.slnx"]
         warns = 'real' if s.runner == "vstest" and s.terminal else "own"
+        if s.part == 2: return s.rest(solution, project, A, S)
         s.test("first", *A); s.test("nothing", *A, want="own")
         s.put("a/T.cs", s.xunit + "// edit\n"); s.test("edit", *A, want="own")
         s.put("lib/Calc.cs", CALC.replace("a + b", "b + a")); s.test("edit of a library", *A, want="own")
@@ -299,9 +307,12 @@ class Pair:
         s.put("a/T.cs", s.xunit + "#warning oh\n"); s.test("a warning", *A, want=warns); s.test("nothing after a warning", *A, want="own")
         s.put("a/T.cs", s.xunit + "class X { int P() => nothing; }\n"); s.test("an error", *A); s.test("the error again", *A)
         s.put("a/T.cs", s.xunit); s.test("mended", *A, want="own")
-        s.test("solution, first", *S); s.test("solution, nothing", *S, want="own")
+        return s
+
+    def rest(s, solution, project, A, S):
+        s.test("a project, first", *A); s.test("solution, first", *S); s.test("solution, nothing", *S, want="own")
         s.put("b/T.cs", MSTEST + "// edit\n"); s.test("solution, edit", *S, want="own")
-        s.put("new/x.txt", ""); s.put("lib/Calc.cs", CALC); s.test("a new folder beside it", *A, want="own")
+        s.put("new/x.txt", ""); s.put("lib/Calc.cs", CALC.replace("a + b", "b + a")); s.test("a new folder beside it", *A, want="own")
         s.put("b/T.cs", MSTEST + "class X { int P() => nothing; }\n"); s.test("solution, an error in one", *S)
         s.put("b/T.cs", MSTEST); s.test("solution, a test fails", *S, FAIL="1")
         s.test("one framework", *[x.replace("a/A", "b/B") for x in A], "-f", "net10.0"); s.test("one framework again", *[x.replace("a/A", "b/B") for x in A], "-f", "net10.0", want="own")
@@ -313,14 +324,23 @@ class Pair:
             s.test("coverage", *A, "--collect", "XPlat Code Coverage", "--results-directory", "results", want="own")
         else:
             s.test("filter", *A, "--filter-method", "*Many", want="own"); s.test("arguments", *A, "--no-progress", "--", "--filter-method", "*Adds", want="own"); s.test("none", *A, "--filter-method", "none", want="own")
-            s.test("variable", *A, "-e", "FAIL=yes"); s.test("variable again", *A, "-e", "FAIL=yes", want="played"); s.test("another value", *A, "-e", "FAIL=no", want="played")
-            s.put("a/Properties/launchSettings.json", json.dumps({"profiles": {"x": {"commandName": "Project", "commandLineArgs": "--filter-method *Adds", "environmentVariables": {"FROM_PROFILE": "1"}}}})); s.test("launch settings", *A); s.test("launch settings again", *A, want="played"); s.test("no launch settings", *A, "--no-launch-profile"); s.test("no launch settings again", *A, "--no-launch-profile", want="played"); s.test("no arguments of launch settings", *A, "--no-launch-profile-arguments")
+        return s
+
+    def more(s):
+        """What else the test programs of Microsoft.Testing.Platform can be asked for."""
+        A, S = ["--project", "a/A.csproj"], ["--solution", "All.slnx"]
+        s.test("first", *S); s.test("a project, first", *A); s.test("variable", *A, "-e", "FAIL=yes"); s.test("variable again", *A, "-e", "FAIL=yes", want="played"); s.test("another value", *A, "-e", "FAIL=no", want="played")
+        s.put("a/Properties/launchSettings.json", json.dumps({"profiles": {"x": {"commandName": "Project", "commandLineArgs": "--filter-method *Adds", "environmentVariables": {"FROM_PROFILE": "1"}}}})); s.test("launch settings", *A); s.test("launch settings again", *A, want="played"); s.test("no launch settings", *A, "--no-launch-profile"); s.test("no launch settings again", *A, "--no-launch-profile", want="played"); s.test("no arguments of launch settings", *A, "--no-launch-profile-arguments")
+        B = ["--project", "b/B.csproj"]; new = s.version.startswith("11"); s.test("reports", *B, "--report-trx"); s.test("reports again", *B, "--report-trx", want="own" if new else "played")
+        if new: s.test("reports as they are", *B, "--report-trx", "--no-artifact-post-processing"); s.test("reports as they are again", *B, "--report-trx", "--no-artifact-post-processing", want="played")
+        s.test("one after the other", *S, "--max-parallel-test-modules", "1"); s.test("one after the other again", *S, "--max-parallel-test-modules", "1", want="played"); s.test("a folder for results", *S, "--results-directory", "out"); s.test("a folder for results again", *S, "--results-directory", "out", want="played")
+        s.put("Directory.Build.props", "<Project><PropertyGroup><UseArtifactsOutput>true</UseArtifactsOutput></PropertyGroup></Project>"); s.test("artifacts output", *S); s.test("artifacts output again", *S, want="played"); s.test("artifacts output, a report", *A, "--report-xunit-trx"); s.test("artifacts output, a report again", *A, "--report-xunit-trx", want="played")
         return s
 
 
 PARTS = 7
 for x in (signal.SIGINT, signal.SIGQUIT): signal.signal(x, signal.SIG_DFL)
-jobs = [(v, r, t, p) for v in versions for r in ("vstest", "mtp", "talk") for t in (False, True) if not ("--no-terminal" in sys.argv and t or "--no-pipe" in sys.argv and not t) for p in (range(1, PARTS + 1) if r == "talk" else [0]) if only in (None, r, "terminal" if t else "pipe")]
+jobs = [(v, r, t, p) for v in versions for r in ("vstest", "mtp", "talk") for t in (False, True) if not ("--no-terminal" in sys.argv and t or "--no-pipe" in sys.argv and not t) for p in (range(1, PARTS + 1) if r == "talk" else (1, 2, 3) if r == "mtp" else (1, 2)) if only in (None, r, "terminal" if t else "pipe")]
 # another language, or a computer that builds for others, prints other things
 for v in ("CI", "TF_BUILD", "GITHUB_ACTIONS", "DOTNET_CLI_UI_LANGUAGE", "MSBUILDTERMINALLOGGER", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"): os.environ.pop(v, None)
 bad = count = 0; ways = collections.Counter()

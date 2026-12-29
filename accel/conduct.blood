@@ -161,6 +161,10 @@ priv struct Hall {
     runtime: str
     system: str
     result: Option<i32>
+    /// What the test programs can make one file of: kinds, and after them ends of names.
+    merges: Set<str>
+    /// Files of results: the kind or else the end of the name, and the path.
+    files: Vec<(str, str)>
     poll: std.sys.Poller
 }
 
@@ -293,7 +297,7 @@ priv fn conduct(job: Job) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process
     let report = Report { page: page_of(look, job.here), ten, listing: job.wants.listing, names_passed: job.wants.output == "detailed", names_skipped: job.wants.output != "minimal", retry: false, minimum: job.wants.minimum ?? 0, cancelled: false, since: now, assemblies: [], silent: [], artifacts: [], bar: no_bar() }
     let poll = std.sys.Poll.open() ?? { let _ = try std.sys.Signals.close(move ears); return 1 }
     let lanes = if job.wants.lanes > 0 { job.wants.lanes } else { std.os.cpu_count() }
-    let h = Hall { ten, report: move report, groups: groups_of(job.suites), next_group: 0, playing: [], talks: [], runtime: runtime_of(job.dotnet, job.sdk), system: system_name(), result: .None, poll: move poll, job: job.clone() }
+    let h = Hall { ten, report: move report, groups: groups_of(job.suites), next_group: 0, playing: [], talks: [], runtime: runtime_of(job.dotnet, job.sdk), system: system_name(), result: .None, merges: Set.new<str>(), files: [], poll: move poll, job: job.clone() }
     if std.sys.Signals.poll_fd(ears) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut h.poll, fd, std.sys.Token { raw: EAR }, std.sys.Interest.of(.Readable)) }
 
     let screen = std.sys.Stdio.is_tty(1)
@@ -360,6 +364,11 @@ priv fn conduct(job: Job) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process
         if c == 0 && h.report.silent.len() > 0 { c = 1 }
         if c == 0 { if job.wants.minimum is .Some(m) { if total(h.report) < m { c = TOO_FEW } } else if !ten && total(h.report) == 0 { c = ZERO_TESTS } }
         bar_down(mut h, true)
+        let n = unmerged(h)
+        if n > 0 {
+            write_out(2, "dotnet: $n files with results are left as they are. The SDK may make fewer files of them, and will do so from the next time.\n")
+            let _ = keep(job, [], "there are results to merge")
+        }
         report_all(mut h.report, c, std.sys.Clock.now())
         print_page(mut h)
         code = (c % 256).to_u8()
@@ -383,6 +392,18 @@ priv fn bar_down(mut h: Hall, wipe: bool) needs { std.os.Libc, std.sys.Clock } {
     if !h.report.bar.shown { return }
     write_out(1, "${if wipe { wiped(mut h.report.bar) } else { "" }}\u{1B}]9;4;0;\u{1B}\\\u{1B}[?25h")
     h.report.bar.shown = false
+}
+
+/// How many files the SDK may want to merge.
+priv fn unmerged(h: Hall) -> u64 {
+    if h.ten || !h.job.wants.merges || h.job.wants.listing || h.report.cancelled { return 0 }
+    let most: u64 = 0
+    for m in h.merges.items_view() {
+        let paths = Set.new<str>()
+        for f in h.files { if f.0 == m || ending(f.1).lower() == m { let _ = paths.insert(f.1.clone()) } }
+        if paths.len() > most { most = paths.len() }
+    }
+    if most > 1 { most } else { 0 }
 }
 
 /// Starts the first program of the next group, if there is one.
@@ -426,7 +447,7 @@ priv fn start_suite(mut h: Hall, group: u64, suite: u64) -> bool needs { std.sys
 
     let argv: Vec<str> = [s.command.clone()].to_vec()
     for a in how.args { argv.push(a.clone()) }
-    for a in h.job.ends[suite] { argv.push(if a == PIPE { path.clone() } else { a.clone() }) }
+    for a in h.job.ends[suite] { argv.push(if a == PIPE { path.clone() } else if a == RESULTS { how.results.clone() } else { a.clone() }) }
     let words = words_with([how.set.clone(), h.job.sets[suite].clone()])
     let started = spawn(if s.command == "dotnet" { h.job.dotnet.clone() } else { s.command.clone() }, argv, words, how.folder, out.1, err.1)
     std.os.close_quiet(std.os.from_raw(out.1))
@@ -581,6 +602,8 @@ priv fn answer_to(mut h: Hall, t: u64, id: u64, b: [u8]) -> std.Result<Option<Ve
         7 => for f in list_in(b, all, 3) ?? { return .Err(UNREADABLE) } {
             let file = text_in(b, f, 1)
             if !h.ten && is_blank(file) { return .Err(missing("FullPath", "FileArtifactMessage")) }
+            let kind = text_in(b, f, 7)
+            h.files.push((if kind == "" { ending(file).lower() } else { kind }, file.clone()))
             h.report.artifacts.push((text_in(b, f, 5), file))
         }
         8 => {
@@ -690,6 +713,7 @@ priv fn welcome(mut h: Hall, i: u64, p: Map<u8, str>) -> std.Result<str, str> ne
         report_started(mut h.report, h.job.suites[h.playing[i].suite].dll, .Some(me.0.clone()), .Some(me.1.clone()), me.2, instance, attempt, std.sys.Clock.now())
     }
     if h.ten { return .Ok("") }
+    for id in [14u8, 15u8] { for x in (p.get(id) ?? "").split(";") { if x.trim() != "" { let _ = h.merges.insert(x.trim().clone()) } } }
     let mode = if h.job.wants.listing { "discover" } else { "run" }
     if p.contains(10) && (p.get(10) ?? "") != mode { return .Ok(other_mode(p.get(10) ?? "", mode)) }
     if kind == "TestHostOrchestrator" && (p.get(11) ?? "") == "RetryOrchestrator" { h.report.retry = true }
