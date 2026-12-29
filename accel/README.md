@@ -9,7 +9,7 @@ that still holds, the stand-in compiles what is out of date, copies what has cha
 `dotnet build` prints, and is done. MSBuild is not started.
 
 `dotnet run` and `dotnet test` build in the same way. `run` then starts the program itself, and `test`
-hands over to the real `dotnet test --no-build`.
+runs test programs of Microsoft.Testing.Platform itself. VSTest is handed to the real `dotnet test --no-build`.
 
 Whenever something does not hold, or was never understood, the real `dotnet` does the build, and is
 recorded again if that is worth it. All other commands go straight to the real `dotnet`, which takes
@@ -36,6 +36,10 @@ started by the real one. `dotnet run file.cs` is passed on.
 
 `dotnet test` of a project or solution, with VSTest or Microsoft.Testing.Platform. An option that is
 not known, coverlet.msbuild, or a VSTest build with errors goes to the real command altogether.
+
+On 10.0.4xx and 11.0.1xx we run the programs of Microsoft.Testing.Platform ourselves. The first time, the
+real `dotnet test --no-build` does it while we look on, and only if it starts what we expected do we do it
+the next time. Results of several programs that version 11 would merge are left to the real command.
 
 Both follow versions 10.0.1xx, 10.0.3xx, 10.0.4xx and 11.0.1xx of the SDK, in English only.
 
@@ -68,7 +72,11 @@ or a target with inputs of its own. `explain` names the reason.
 | `console.blood` | prints what `dotnet build` prints |
 | `run.blood` | `dotnet run`: options, launch profiles, and starting the program |
 | `test.blood` | `dotnet test`: options, and handing over |
+| `platform.blood` | whether we can run the tests ourselves, and looking on the first time |
+| `conduct.blood` | starts the test programs and speaks the SDK's pipe protocol with them |
+| `report.blood`, `page.blood`, `bar.blood` | what is said about the tests, how it is written, and the progress lines of a terminal |
 | `verify_run.py`, `verify_test.py` | compare `run` and `test` with the real ones, on small projects |
+| `verify_talk.cs` | a test program that says what it is told to, for `verify_test.py` |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
 
 ## Checking it
@@ -81,7 +89,7 @@ builds the same tree with `dotnet` and with the stand-in, and compares every fil
 and the exit code.
 
     accel/verify_run.py ~/some/folder [SDK version ...] [--only name] [-v]
-    accel/verify_test.py ~/some/folder [SDK version ...] [--only vstest|mtp|pipe|terminal] [-v]
+    accel/verify_test.py ~/some/folder [SDK version ...] [--only vstest|mtp|talk|pipe|terminal] [--no-pipe] [--no-terminal] [--signals] [-v]
 
 make small projects and do the same things to them with both: text on a pipe and on a terminal, exit
 codes, and what the program or the tests see. A program that prints times differs from itself in
@@ -103,4 +111,6 @@ codes, and what the program or the tests see. A program that prints times differ
   recording does. All projects are built before the first is tested, so VSTest's lines come in another order.
 - After SIGTERM to the whole process group, `dotnet run` of version 11 usually returns 0. The stand-in
   returns the program's own code, as version 10 does.
+- Where the SDK breaks down over what a test program says, the stand-in prints the error without the stack
+  trace of .NET. Ctrl-C twice on version 11 always returns 3; the real one returns 3 or 137.
 - Linux only so far.

@@ -286,7 +286,8 @@ class Pair:
         for x in ([] if "--signals" in sys.argv else SAYS[s.part - 1::PARTS]):
             x, _, more = x.partition(" | "); more = shlex.split(more)
             if more: s.test("first: " + " ".join(more), *D, *more, SAY="hi start pass end")
-            s.test(f"says {x!r} {' '.join(more)}", *D, *more, want="played", SAY=x)
+            # version 10 does not know this one
+            s.test(f"says {x!r} {' '.join(more)}", *D, *more, want="own" if "Minimal" in more and s.version.startswith("10") else "played", SAY=x)
         x = ("GITHUB_ACTIONS", "TF_BUILD", "CLAUDECODE")[s.part % 3]
         for y in SAYS[:3] + SAYS[17:18]: s.test(f"{x}, says {y!r}", *D, want="played", SAY=y.partition(" | ")[0], **{x: "true"})
         for i, (x, y) in enumerate((a, b) for a in ("int", "int int", "term", "quit", "deaf int", "deaf quit", "deaf term") for b in ("hi start pass ready wait=2500 end", "stubborn hi start pass ready wait=2500 end", "stubborn hi start pass ready wait=2500 fail end code=2")):
