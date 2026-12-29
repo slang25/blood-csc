@@ -1,0 +1,167 @@
+/// What `dotnet build` prints: line by line, or as it does on a terminal.
+namespace accel
+
+pub struct Console {
+    quiet: bool
+    /// The lines about restoring packages.
+    restores: bool
+    /// On a terminal: colours, and the messages of a project below it. Without the lines that move
+    /// while MSBuild works, as there is no time to read them.
+    terminal: bool
+    /// Where the build was asked for: paths below it are shown without it.
+    folder: str
+    started: u64
+    warnings: Vec<str>
+    errors: Vec<str>
+    /// On a terminal, what the compiler said about projects that have not been named yet.
+    pending: Map<str, Vec<str>>
+    /// Held back until something has been done, since until then MSBuild may have to take over.
+    held: str
+    open: bool
+}
+
+priv const RED: str = "\u{1B}[31;1m"
+priv const GREEN: str = "\u{1B}[32;1m"
+priv const YELLOW: str = "\u{1B}[33;1m"
+priv const CYAN: str = "\u{1B}[36;1m"
+priv const BOLD: str = "\u{1B}[1m"
+priv const PLAIN: str = "\u{1B}[m"
+
+pub fn Console.new(quiet: bool, restores: bool, terminal: bool, folder: str, started: u64) -> Console {
+    Console { quiet, restores, terminal, folder: folder.clone(), started, warnings: [], errors: [], pending: Map.new<str, Vec<str>>(), held: "", open: false }
+}
+
+/// Whether `dotnet build` would print for a terminal.
+priv fn prints_for_terminal() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    if !std.sys.Stdio.is_tty(1) { return false }
+    let term = std.sys.Env.var("TERM") ?? ""
+    if term == "" || term == "dumb" { return false }
+    for v in ["CI", "TF_BUILD", "GITHUB_ACTIONS"] { if std.sys.Env.var(v) is .Some(_) { return false } }
+    let asked = (std.sys.Env.var("MSBUILDTERMINALLOGGER") ?? "").lower()
+    asked != "off" && asked != "false"
+}
+
+pub fn Console.line(mut c: Console, text: str) needs { std.sys.Stdio } {
+    c.held.push("$text\n")
+    if c.open { c.flush() }
+}
+
+/// Writes what was held back, and from now on writes at once.
+pub fn Console.flush(mut c: Console) needs { std.sys.Stdio } {
+    c.open = true
+    if c.held != "" { let _ = try std.sys.Stdio.write_out(c.held) }
+    c.held = ""
+}
+
+pub fn Console.begin(mut c: Console, p: Plan) needs { std.sys.Stdio } {
+    if c.restores && !c.quiet {
+        if c.terminal { c.line("Restore complete (${c.seconds()})") } else { c.line("  Determining projects to restore..."); c.line("  All projects are up-to-date for restore.") }
+    }
+    c.warn(p, NONE)
+}
+
+/// What MSBuild warns of when it comes to the project of step `i`. It does not come to those that
+/// wait for a project with errors.
+pub fn Console.warn(mut c: Console, p: Plan, i: u32) needs { std.sys.Stdio } {
+    for k in 0..p.warnings.len() {
+        if p.warned_by[k] != i { continue }
+        let w = p.warnings[k].clone()
+        if c.terminal { c.line("    ${coloured(w)}") } else { c.line(w) }
+        c.warnings.push(move w)
+    }
+}
+
+/// The compiler's messages for the project `x`.
+pub fn Console.compiled(mut c: Console, text: str, x: Step) needs { std.sys.Stdio } {
+    let mine: Vec<str> = []
+    let warnings: u64 = 0
+    let errors: u64 = 0
+    for l in text.lines() {
+        let warns = l.contains(": warning ") || l.starts_with("warning ")
+        if !warns && !l.contains(": error ") && !l.starts_with("error ") { continue }
+        let one = if l.starts_with("warning ") || l.starts_with("error ") { "CSC : $l" } else { l.clone() }
+        let whole = with_project(one, x.project, x.framework)
+        if c.terminal { mine.push(coloured(one)) } else { c.line(whole) }
+        if warns { c.warnings.push(move whole); warnings += 1 } else { c.errors.push(move whole); errors += 1 }
+    }
+    if !c.terminal { return }
+    if errors == 0 { if warnings > 0 { c.pending.insert(label(x), move mine) }; return }
+    let and = if warnings > 0 { " and $warnings warning(s)" } else { "" }
+    c.line("${named(x, "")}${RED}failed with $errors error(s)$and$PLAIN (${c.seconds()})")
+    for m in mine { c.line("    $m") }
+}
+
+/// What a project says when it is done, which is mostly `name -> what it made`.
+pub fn Console.said(mut c: Console, text: str, x: Option<Step>) needs { std.sys.Stdio } {
+    if c.quiet { return }
+    if !c.terminal { c.line("  $text"); return }
+    let .Some((name, to)) = cut(text, " -> ") else { c.line("  $text"); return }
+    let mine: Vec<str> = []
+    let who = "  $name "
+    if x is .Some(s) { mine = c.pending.remove(label(s)) ?? Vec.new<str>(); who = named(s, to) }
+    let how = if mine.len() == 0 { "${GREEN}succeeded$PLAIN" } else { "${YELLOW}succeeded with ${mine.len()} warning(s)$PLAIN" }
+    let shown = if to.starts_with("${c.folder}/") { to[c.folder.len() + 1..].clone() } else { to.clone() }
+    c.line("$who$how (${c.seconds()}) → \u{1B}]8;;file://${std.path.parent(to) ?? "/"}\u{1B}\\$shown\u{1B}]8;;\u{1B}\\")
+    for m in mine { c.line("    $m") }
+}
+
+pub fn Console.end(mut c: Console) needs { std.sys.Stdio } {
+    c.flush()
+    let warnings = c.warnings.len()
+    let errors = c.errors.len()
+    if c.terminal {
+        let left: Vec<str> = []
+        for v in c.pending.values_view() { for m in v { left.push(m.clone()) } }
+        for m in left { c.line("    $m") }
+        let and = if errors > 0 && warnings > 0 { " and $warnings warning(s)" } else { "" }
+        let how = if errors > 0 { "${RED}failed with $errors error(s)$and" } else if warnings > 0 { "${YELLOW}succeeded with $warnings warning(s)" } else { "${GREEN}succeeded" }
+        c.line("\nBuild $how$PLAIN in ${c.seconds()}")
+        return
+    }
+    c.line(if errors == 0 { "\nBuild succeeded." } else { "\nBuild FAILED." })
+    if warnings + errors > 0 { c.line("") }
+    for w in c.warnings.clone() { c.line(w) }
+    for e in c.errors.clone() { c.line(e) }
+    let t = (std.perf.now_ns() - c.started) / 10_000_000
+    c.line("    $warnings Warning(s)\n    $errors Error(s)\n\nTime Elapsed ${two(t / 360000)}:${two(t / 6000 % 60)}:${two(t / 100 % 60)}.${two(t % 100)}")
+}
+
+/// What comes before and after the first `by`.
+priv fn cut(s: str, by: str) -> Option<(str, str)> {
+    let i = std.text.find(s, by) ?? { return .None }
+    .Some((s[0..i].clone(), s[i + by.len()..].clone()))
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn Console.seconds(c: Console) -> str {
+    let t = (std.perf.now_ns() - c.started) / 100_000_000
+    "${t / 10}.${t % 10}s"
+}
+
+/// The project of `x`, and its framework, which for a project with only one is in the path `to`.
+priv fn named(x: Step, to: str) -> str {
+    let framework = x.framework.clone()
+    if framework == "" { for part in to.split("/") { if part.len() > 5 && part.starts_with("net") && part.contains(".") && !part.ends_with(".dll") { framework = part.clone() } } }
+    let file = leaf(x.project)
+    let name = file[0..file.len() - ending(file).len()].clone()
+    if framework == "" { "  $name " } else { "  $name $CYAN$framework$PLAIN " }
+}
+
+/// `folder/file(1,2): error CS1: text`, with the file and the kind made to stand out.
+priv fn coloured(line: str) -> str {
+    for (kind, colour) in [("warning", YELLOW), ("error", RED)] {
+        let .Some((place, rest)) = cut(line, ": $kind ") else { continue }
+        let .Some((code, text)) = cut(rest, ":") else { continue }
+        let file: u64 = 0
+        for i in 0..place.len() { if place.byte(i) == '/' { file = i + 1 } }
+        let end = place.len()
+        for i in file..place.len() { if place.byte(i) == '(' { end = i; break } }
+        return "${place[0..file]}$BOLD${place[file..end]}$PLAIN${place[end..]}: $colour$kind$PLAIN $colour$code$PLAIN:$text"
+    }
+    line.clone()
+}
+
+test "messages on a terminal" {
+    assert coloured("/a/B.cs(1,10): warning CS1030: #warning: 'x'") == "/a/\u{1B}[1mB.cs\u{1B}[m(1,10): \u{1B}[33;1mwarning\u{1B}[m \u{1B}[33;1mCS1030\u{1B}[m: #warning: 'x'"
+}

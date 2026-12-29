@@ -1,0 +1,107 @@
+/// What a build did, as `recorder/Recorder.cs` wrote it down: one fact a line, fields apart by tabs.
+namespace accel
+
+/// A compiler or other tool that ran, for the project instance `project`.
+priv struct Ran { project: u64, task: str, line: str }
+
+/// What the `Copy` task said about one file, in the directory `dir` and the target `target`.
+priv struct Copied { project: u64, target: str, dir: str, text: str }
+
+/// A target left out because its outputs were newer than its inputs, and the file that defines it.
+priv struct Skipped { project: u64, target: str, file: str }
+
+/// The file `path`, given to the task `task`. `copied`: an item that is to end up beside the output.
+priv struct Given { task: str, parameter: str, path: str, copied: bool }
+
+/// A kind of task that ran, and the assembly it is in.
+priv struct Kind { name: str, assembly: str }
+
+/// Text for the console, from the project instance `project`.
+priv struct Said { project: u64, task: str, text: str }
+
+/// One project instance: the file, and the target framework it was asked for, if any.
+priv struct Project { file: str, framework: str }
+
+pub struct Recording {
+    user: str
+    succeeded: bool
+    projects: Map<u64, Project>
+    imports: Vec<str>
+    /// Why each import that did not happen did not.
+    unimported: Vec<str>
+    kinds: Vec<Kind>
+    ran: Vec<Ran>
+    copied: Vec<Copied>
+    skipped: Vec<Skipped>
+    given: Vec<Given>
+    said: Vec<Said>
+    /// Warnings of tasks other than the compiler, which MSBuild repeats in every build.
+    warnings: Vec<str>
+    /// The project that each came from, or `NOWHERE` if it came before the project's references were
+    /// built, and so comes even when one of those has errors.
+    warned: Vec<u64>
+}
+
+/// No project instance.
+priv const NOWHERE: u64 = 0xFFFFFFFFFFFFFFFF
+
+priv fn unescaped(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let escaped = false
+    for c in std.bytes.of_str(s) {
+        if !escaped && c == '\\' { escaped = true; continue }
+        out.push_byte(if !escaped { c } else if c == 't' { '\t' } else if c == 'n' { '\n' } else if c == 'r' { '\r' } else { c })
+        escaped = false
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+priv fn recording(text: str) -> Recording {
+    let r = Recording { user: "", succeeded: false, projects: Map.new<u64, Project>(), imports: [], unimported: [], kinds: [], ran: [], copied: [], skipped: [], given: [], said: [], warnings: [], warned: [] }
+    for line in text.lines() {
+        let f: Vec<str> = []
+        for x in line.split("\t") { f.push(unescaped(x)) }
+        let n = f.len()
+        match f[0] {
+            "given" if n == 5 => r.given.push(Given { task: f[1].clone(), parameter: f[2].clone(), path: f[3].clone(), copied: f[4] == "copied" })
+            "copy" if n == 5 => r.copied.push(Copied { project: number(f[1]), target: f[2].clone(), dir: f[3].clone(), text: f[4].clone() })
+            "import" if n == 2 => r.imports.push(f[1].clone())
+            "noimport" if n == 2 => r.unimported.push(f[1].clone())
+            "project" if n == 4 => r.projects.insert(number(f[1]), Project { file: f[2].clone(), framework: f[3].clone() })
+            "task" if n == 4 => r.kinds.push(Kind { name: f[1].clone(), assembly: f[2].clone() })
+            "command" if n == 4 => r.ran.push(Ran { project: number(f[1]), task: f[2].clone(), line: f[3].clone() })
+            "skipped" if n == 4 => r.skipped.push(Skipped { project: number(f[1]), target: f[2].clone(), file: f[3].clone() })
+            "said" if n == 4 => r.said.push(Said { project: number(f[1]), task: f[2].clone(), text: f[3].clone() })
+            "warning" if n == 6 => if f[2] != "Csc" {
+                let framework = if r.projects.lookup(number(f[1])) is .Some(p) { p.framework.clone() } else { "" }
+                r.warned.push(if f[5] == "early" { NOWHERE } else { number(f[1]) })
+                r.warnings.push(with_project(f[3], f[4], framework))
+            }
+            "user" if n == 2 => r.user = f[1].clone()
+            "finished" if n == 2 => r.succeeded = f[1] == "yes"
+            _ => {}
+        }
+    }
+    r
+}
+
+/// A message with the project it came from after it, as MSBuild prints it. The project is not named
+/// again when the message is about the project file itself.
+priv fn with_project(text: str, project: str, framework: str) -> str {
+    let itself = text.starts_with("$project : ") || text.starts_with("$project(")
+    let which = if framework == "" { "" } else { "TargetFramework=$framework" }
+    let of = if project == "" || itself { which } else if which == "" { project.clone() } else { "$project::$which" }
+    if of == "" { text.clone() } else { "$text [$of]" }
+}
+
+test "facts" {
+    let r = recording("user\tme\nproject\t7\t/a/b.csproj\tnet8.0\ncopy\t7\tT\t/a\tC \\\"x\\ty\\\\z\nwarning\t7\tCsc\tno\t/a/b.csproj\t\nwarning\t7\tX\tyes\t/a/b.csproj\t\nwarning\t9\tX\ttoo\t\tearly\nwarning\t7\tX\t/p : warning\t/p\t\nwarning\t9\tX\t/p(1): warning\t/p\t\nfinished\tyes\n")
+    assert r.succeeded && r.user == "me"
+    assert (r.projects.get(7)?).framework == "net8.0"
+    assert r.copied[0].text == "C \"x\ty\\z"
+    assert r.warned == [7u64, NOWHERE, 7, 9].to_vec()
+    assert r.warnings == ["yes [/a/b.csproj::TargetFramework=net8.0]", "too", "/p : warning [TargetFramework=net8.0]", "/p(1): warning"].to_vec()
+}

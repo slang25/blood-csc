@@ -1,0 +1,266 @@
+/// Stands in for `dotnet`. Everything goes to the real one as it is, except a `build` that we have
+/// seen before and can do ourselves.
+///
+/// `BLOOD_DOTNET=off` passes everything on, and `BLOOD_DOTNET=explain` says what is decided and why.
+namespace accel
+
+/// A `dotnet build` that we understand.
+@derive(Copy)
+priv struct Asked { quiet: bool, restores: bool }
+
+/// Reads the arguments after `build`. Nothing if there is one that we do not know, or that asks for
+/// something other than an ordinary build.
+priv fn asked(args: [str]) -> Option<Asked> {
+    let a = Asked { quiet: false, restores: true }
+    let i: u64 = 0
+    let target = false
+    while i < args.len() {
+        let w = args[i].clone()
+        i += 1
+        if !w.starts_with("-") && !(w.starts_with("/") && w.contains(":")) {
+            // what to build; not a list of a solution's projects, nor a single source file
+            if target || w.ends_with(".slnf") || w.ends_with(".cs") { return .None }
+            target = true
+            continue
+        }
+        let end = w.len()
+        for k in 0..w.len() { if w.byte(k) == ':' || w.byte(k) == '=' { end = k; break } }
+        let name = option_name(w[0..end])
+        let value: str = if end < w.len() { w[end + 1..].clone() } else { "" }
+        match name {
+            "-no-restore" => { a.restores = false; continue }
+            "-nologo" => continue
+            "-c" | "-configuration" | "-f" | "-framework" | "-r" | "-runtime" | "-p" | "-property" | "-o" | "-output" | "-version-suffix" | "-a" | "-arch" | "-os" | "-v" | "-verbosity" => {}
+            _ => return .None
+        }
+        if end == w.len() {
+            if i >= args.len() { return .None }
+            value = args[i].clone()
+            i += 1
+        }
+        if name == "-v" || name == "-verbosity" {
+            match value { "q" | "quiet" => a.quiet = true, "m" | "minimal" => a.quiet = false, _ => return .None }
+        }
+    }
+    .Some(a)
+}
+
+/// `/p`, `-p` and `--P` are one option.
+priv fn option_name(w: str) -> str {
+    let from: u64 = if w.starts_with("--") { 2 } else { 1 }
+    "-${w[from..].lower()}"
+}
+
+/// The real `dotnet` on the path: the first that is not this program, with its SDKs beside it.
+priv fn real_dotnet() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let me = std.sys.Process.self_path() ?? ""
+    for d in (std.sys.Env.var("PATH") ?? "").split(":") {
+        let to = std.sys.Fs.resolve("$d/dotnet") ?? ""
+        if to == "" || to == me || look(to).is_gone() { continue }
+        if !look("${std.path.parent(to) ?? "/"}/host").is_gone() { return to }
+    }
+    ""
+}
+
+/// Runs the real `dotnet` in place of this program.
+priv fn pass_on(dotnet: str, args: Vec<str>) -> u8 needs { std.sys.ProcSys, std.sys.Env, std.sys.Stdio } {
+    let all: Vec<str> = ["dotnet"].to_vec()
+    for a in args { all.push(a.clone()) }
+    match try std.sys.exec_replace(dotnet, all, std.sys.Env.snapshot()) {
+        .Ok(_) => 0
+        .Err(e) => { std.sys.Stdio.eprintln("$dotnet could not be started: ${e.code}"); 127 }
+    }
+}
+
+/// What the tool keeps about one build: a folder of its own.
+priv struct Kept { folder: str }
+
+fn Kept.plan(k: Kept) -> Option<Plan> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read("${k.folder}/plan") ?? { return .None }
+    try {
+        let r = bind.reader(b)?
+        let p: Plan = bind.Pack.unpack(b, mut r)?
+        if p.format == FORMAT { .Some(p) } else { .None }
+    } catch { _ => .None }
+}
+
+fn Kept.state(k: Kept) -> Option<State> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read("${k.folder}/state") ?? { return .None }
+    try {
+        let r = bind.reader(b)?
+        let s: State = bind.Pack.unpack(b, mut r)?
+        .Some(s)
+    } catch { _ => .None }
+}
+
+fn Kept.keep_state(k: Kept, s: State) needs { std.sys.Fs } {
+    let b: Vec<u8> = []
+    s.pack(mut b.items)
+    let _ = try std.sys.Fs.write_atomic("${k.folder}/state", b)
+}
+
+fn Kept.keep(k: Kept, p: Plan, s: State) needs { std.sys.Fs } {
+    // the state first: a plan is never seen with a state that is not its own
+    let _ = try std.sys.Fs.remove("${k.folder}/plan")
+    k.keep_state(s)
+    let b: Vec<u8> = []
+    p.pack(mut b.items)
+    let _ = try std.sys.Fs.write_atomic("${k.folder}/plan", b)
+}
+
+/// Throws away what was kept about builds that have not been asked for in a month.
+priv fn tidy(cache: str) needs { std.sys.Fs, std.sys.Clock } {
+    let old = std.sys.Clock.wall().ns - 30 * 86_400_000_000_000
+    for e in std.sys.Fs.list(cache) ?? Vec.new<std.sys.DirEntry>() {
+        let names = ["plan", "state", "failed", "unsettled", "recording", "build"]
+        let used: i64 = look("$cache/${e.name}").modified
+        for n in names { let s = look("$cache/${e.name}/$n"); if !s.is_gone() && s.modified > used { used = s.modified } }
+        if used > old { continue }
+        for n in names { if n != "build" { let _ = try std.sys.Fs.remove("$cache/${e.name}/$n") } }
+    }
+}
+
+fn Kept.forget(k: Kept) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove("${k.folder}/plan") }
+
+/// The recorder beside this program. Its name has its version in it, because MSBuild's processes
+/// stay, and keep the first assembly of a name that they load.
+priv fn recorder() -> str needs { std.sys.Fs, std.sys.Process } {
+    let here = std.path.parent(std.sys.Process.self_path() ?? "") ?? "/"
+    for e in std.sys.Fs.list(here) ?? Vec.new<std.sys.DirEntry>() { if e.name.starts_with("Recorder") && e.name.ends_with(".dll") { return "$here/${e.name}" } }
+    ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } { run() }
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let args = std.os.args()
+    let dotnet = real_dotnet()
+    if dotnet == "" { std.sys.Stdio.eprintln("dotnet: there is no other dotnet on the PATH to pass this on to"); return 127 }
+    let mode = std.sys.Env.var("BLOOD_DOTNET") ?? ""
+    let explain = mode == "explain"
+    if args.len() == 0 || args[0] != "build" || mode == "off" { return pass_on(dotnet, args) }
+    let .Some(ask) = asked(args.view_of()[1..]) else {
+        if explain { std.sys.Stdio.eprintln("accel: not a build that we know how to follow") }
+        return pass_on(dotnet, args)
+    }
+    let log = recorder()
+    if log == "" { if explain { std.sys.Stdio.eprintln("accel: there is no recorder beside this program") }; return pass_on(dotnet, args) }
+
+    let here = std.sys.Fs.resolve(".") ?? "/"
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let vars: Vec<str> = []
+    for v in std.sys.Env.vars() { vars.push("${v.0}=${v.1}") }
+    let at = Where { folder: here.clone(), dotnet: dotnet.clone(), root: std.path.parent(dotnet) ?? "/", packages: std.sys.Env.var("NUGET_PACKAGES") ?? "$home/.nuget/packages", home: home.clone(), environment: move vars }
+
+    // one folder for each build that is asked for, and for each version of this program
+    let me = look(std.sys.Process.self_path() ?? "")
+    let what = "$dotnet\n$here\n$log\n${me.modified}\n${me.len}\n${std.text.join(args, "\n")}"
+    let id = digest(std.bytes.of_str(what))
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"
+    let kept = Kept { folder: "$cache/blood-dotnet/${id.a}-${id.b}" }
+    if (try std.sys.Fs.make_dir_all(kept.folder)) is .Err(_) { return pass_on(dotnet, args) }
+    // the same build may be running already: wait for it, and have less to do
+    let guard = std.sys.Fs.lock_path("${kept.folder}/build") ?? { return pass_on(dotnet, args) }
+    let code = build(kept, at, ask, args, log, explain, t0)
+    std.sys.Fs.Lock.release(move guard)
+    match code { .Some(c) => c, .None => pass_on(dotnet, args) }
+}
+
+/// Does the build, by replay if we can and otherwise by recording it. Nothing if the real `dotnet`
+/// should just do it.
+priv fn build(kept: Kept, at: Where, ask: Asked, args: Vec<str>, log: str, explain: bool, t0: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let old = kept.plan()
+    let why = "this build is new"
+    if old is .Some(p) && kept.state() is .Some(s) && s.plan == p.made {
+        let state = s.clone()
+        let changed: Vec<bool> = []
+        why = still_holds(p, mut state, at.environment, year(), mut changed)
+        let t1 = std.perf.now_ns()
+        if why == "" {
+            if p.refused != "" { if explain { std.sys.Stdio.eprintln("accel: left to MSBuild, because ${p.refused}") }; return .None }
+            let out = Console.new(ask.quiet, ask.restores, prints_for_terminal(), at.folder, t0)
+            out.begin(p)
+            let ended = try { replay(p, mut state, mut changed, mut out)? } catch { e => Ended.Lost { why: "${e.path}: ${e.kind.message()}" } }
+            match ended {
+                .Lost { why: w } => { why = w.clone() }
+                .Built => {
+                    kept.keep_state(state)
+                    out.end()
+                    if explain { std.sys.Stdio.eprintln("accel: replayed in ${(std.perf.now_ns() - t0) / 1000} us, of which checking ${(t1 - t0) / 1000} us") }
+                    return .Some(0)
+                }
+                .Failed => {
+                    kept.keep_state(state)
+                    out.end()
+                    if explain { std.sys.Stdio.eprintln("accel: replayed until the errors in ${(std.perf.now_ns() - t0) / 1000} us, of which checking ${(t1 - t0) / 1000} us") }
+                    return .Some(1)
+                }
+            }
+        }
+    }
+    if explain { std.sys.Stdio.eprintln("accel: recording, because $why") }
+    tidy(std.path.parent(kept.folder) ?? "")
+    record(kept, old, at, args, log, explain)
+}
+
+/// Has the real `dotnet` do the build, with the recorder in it, and makes a plan of what it did.
+priv fn record(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, log: str, explain: bool) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let facts = "${kept.folder}/recording"
+    let failed = "${kept.folder}/failed"
+    let unsettled = "${kept.folder}/unsettled"
+    let usable = if old is .Some(p) { p.refused == "" } else { false }
+    // without the commands of an earlier plan every project has to be compiled, but not again and
+    // again while there are errors
+    let whole = !usable && look(failed).is_gone()
+    let argv: Vec<std.bytes.Bytes> = []
+    for a in [at.dotnet.clone()] { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    for a in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str("-logger:Recorder,$log;$facts")))
+    let c = std.sys.RawCommand.new(move argv)
+    let env = std.sys.Env.snapshot()
+    let extra: Vec<(str, str)> = [("MSBUILDLOGIMPORTS", "1"), ("MSBUILDLOGTASKINPUTS", "1"), ("BLOOD_DOTNET", "off")].to_vec()
+    if whole { extra.push(("NonExistentFile", "__none__/__none__")) }
+    for x in extra { env = std.sys.EnvMap.set(move env, x.0, x.1) ?? { return .None } }
+    c.env = .Some(move env)
+    let started = std.sys.Clock.wall().ns
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Inherit, stdout: std.sys.Stream.Inherit, stderr: std.sys.Stream.Inherit, own_group: false, reset_sigpipe: true }
+    let exit = std.sys.run_raw_inherit(c, options) ?? { return .None }
+    let code: u8 = match exit { .Code { code } => code, .Signal { number } => 128 + number, .Unknown => 1 }
+    let t0 = std.perf.now_ns()
+    let r = recording(std.text.from_utf8_lossy(std.sys.Fs.read(facts) ?? Vec.new<u8>()))
+    if !explain { let _ = try std.sys.Fs.remove(facts) }
+    if code != 0 || !r.succeeded {
+        // keep a plan that was good, for its commands; its files no longer match, so it is not used as it is
+        if !usable { kept.forget() }
+        let _ = try std.sys.Fs.write_atomic(failed, "")
+        return .Some(code)
+    }
+    let _ = try std.sys.Fs.remove(failed)
+    match plan_of(r, old, at, started, year(), look(unsettled).is_gone()) {
+        .Incomplete { why } => { kept.forget(); let _ = try std.sys.Fs.write_atomic(unsettled, ""); if explain { std.sys.Stdio.eprintln("accel: no plan yet, because $why") } }
+        .Done { plan } => {
+            let s = state_of(plan, at)
+            kept.keep(plan, s)
+            let _ = try std.sys.Fs.remove(unsettled)
+            if explain {
+                let what = if plan.refused != "" { "cannot be replayed, because ${plan.refused}" } else { "${plan.steps.len()} compilations, ${plan.moves.len()} copies, ${plan.files.len()} files and ${plan.folders.len()} folders to watch" }
+                std.sys.Stdio.eprintln("accel: plan made in ${(std.perf.now_ns() - t0) / 1_000_000} ms: $what")
+            }
+        }
+    }
+    .Some(code)
+}
+
+test "builds that we follow" {
+    assert asked(["-c", "Release", "x.csproj", "--no-restore"]) is .Some(_)
+    assert asked(["-p:A=1", "--property:B=2", "-v:q"]) is .Some(_)
+    assert (asked(["-v", "quiet", "--no-restore"]) ?? Asked { quiet: false, restores: true }).quiet
+    assert asked(["-t:Clean"]) is .None
+    assert asked(["-v:diag"]) is .None
+    assert asked(["app.cs"]) is .None
+    assert asked(["-bl"]) is .None
+    assert asked(["/home/me/x.csproj"]) is .Some(_)
+}

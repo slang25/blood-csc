@@ -1,0 +1,144 @@
+/// The compiler's command line, as MSBuild writes it: which files it reads and which it writes.
+namespace accel
+
+pub struct Compile {
+    /// The compiler itself, `csc` or `csc.dll`.
+    csc: str
+    /// What it is given, as its server takes it.
+    args: Vec<str>
+    /// Absolute paths of everything it reads.
+    reads: Vec<str>
+    references: Vec<str>
+    out: str
+    refout: str
+    pdb: str
+    doc: str
+    /// The first option that we do not know, if any: it may read or write something.
+    unknown: str
+}
+
+/// The words of a command line. Quotes group, and stay unless they are around the whole word, which
+/// is what the compiler's own client sends.
+priv fn split_command(line: str) -> Vec<str> {
+    let all: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quoted = false
+    for c in std.bytes.of_str(line) {
+        if c == '"' { quoted = !quoted }
+        if c == ' ' && !quoted {
+            if word.len() > 0 { all.push(unwrapped(std.text.from_utf8_lossy(word.view_of()))) }
+            word.clear()
+        } else { word.push_byte(c) }
+    }
+    if word.len() > 0 { all.push(unwrapped(std.text.from_utf8_lossy(word.view_of()))) }
+    all
+}
+
+priv fn unwrapped(w: str) -> str {
+    let n = w.len()
+    if n > 1 && w.byte(0) == '"' && w.byte(n - 1) == '"' && !w[1..n - 1].contains("\"") { w[1..n - 1].clone() } else { w.clone() }
+}
+
+/// The paths in the value of an option: apart by `;` and, where the compiler has it so, by `,`,
+/// unless in quotes.
+priv fn paths_of(value: str, commas: bool) -> Vec<str> {
+    let all: Vec<str> = []
+    let one = std.bytes.Bytes.new()
+    let quoted = false
+    for c in std.bytes.of_str(value) {
+        if c == '"' { quoted = !quoted; continue }
+        if !quoted && (c == ';' || commas && c == ',') {
+            if one.len() > 0 { all.push(std.text.from_utf8_lossy(one.view_of())) }
+            one.clear()
+        } else { one.push_byte(c) }
+    }
+    if one.len() > 0 { all.push(std.text.from_utf8_lossy(one.view_of())) }
+    all
+}
+
+/// The files of a `/reference`, without the alias in `alias=file`.
+priv fn references_of(value: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for p in paths_of(value, true) {
+        let from: u64 = 0
+        for i in 0..p.len() { if p.byte(i) == '/' { break }; if p.byte(i) == '=' { from = i + 1; break } }
+        all.push(p[from..].clone())
+    }
+    all
+}
+
+/// Options that neither read nor write a file.
+priv fn is_plain(name: str) -> bool {
+    match name {
+        "noconfig" | "nologo" | "unsafe" | "checked" | "nowarn" | "warn" | "w" | "warnaserror" | "fullpaths" | "nostdlib" | "errorreport" | "define" | "d" | "highentropyva" | "nullable" => true
+        "features" | "debug" | "filealign" | "optimize" | "o" | "target" | "t" | "utf8output" | "deterministic" | "langversion" | "embed" | "publicsign" | "delaysign" | "checksumalgorithm" => true
+        "platform" | "subsystemversion" | "main" | "m" | "pathmap" | "moduleassemblyname" | "modulename" | "baseaddress" | "codepage" | "preferreduilang" | "skipanalyzers" | "reportanalyzer" => true
+        "generatedfilesout" | "parallel" | "p" | "refonly" | "runtimemetadataversion" | "interceptorsnamespaces" | "sqmsessionguid" | "win32manifestnone" | "nowin32manifest" => true
+        _ => false
+    }
+}
+
+priv fn absolute(dir: str, path: str) -> str { std.path.normalize(if path.starts_with("/") { path.clone() } else { "$dir/$path" }) }
+
+/// Reads the command `line`, run in `dir`.
+priv fn compile_of(line: str, dir: str) -> Compile {
+    let words = split_command(line)
+    let c = Compile { csc: "", args: [], reads: [], references: [], out: "", refout: "", pdb: "", doc: "", unknown: "" }
+    let embedded = false
+    for w in words {
+        if c.csc == "" {
+            if w.ends_with("/csc.dll") || w.ends_with("/csc") || w.ends_with("/csc.exe") { c.csc = w.clone() }
+            continue
+        }
+        c.args.push(w.clone())
+        let colon = w.find(":") ?? w.len()
+        let head: str = if w.starts_with("/") || w.starts_with("-") { w[1..std.num.max(colon, 1)].clone() } else { "/" }
+        if head.contains("/") || head.contains(".") { c.reads.push(absolute(dir, w.replace("\"", ""))); continue }
+        let name = head.lower()
+        if name.ends_with("+") || name.ends_with("-") { name = name[0..name.len() - 1].clone() }
+        let value: str = if colon < w.len() { w[colon + 1..].clone() } else { "" }
+        match name {
+            "reference" | "r" | "link" | "l" => for path in references_of(value) {
+                c.reads.push(absolute(dir, path))
+                c.references.push(absolute(dir, path))
+            }
+            "analyzer" | "a" => for p in paths_of(value, true) { c.reads.push(absolute(dir, p)) }
+            "additionalfile" | "analyzerconfig" => for p in paths_of(value, false) { c.reads.push(absolute(dir, p)) }
+            "resource" | "res" | "linkresource" | "linkres" => {
+                let parts = paths_of(value, true)
+                if parts.len() > 0 { c.reads.push(absolute(dir, parts[0])) }
+            }
+            "embed" if value != "" => for p in paths_of(value, true) { c.reads.push(absolute(dir, p)) }
+            "keyfile" | "ruleset" | "win32icon" | "win32manifest" | "win32res" | "sourcelink" | "appconfig" | "addmodule" => for p in paths_of(value, false) { c.reads.push(absolute(dir, p)) }
+            "out" => c.out = absolute(dir, value.replace("\"", ""))
+            "refout" => c.refout = absolute(dir, value.replace("\"", ""))
+            "pdb" => c.pdb = absolute(dir, value.replace("\"", ""))
+            "doc" => c.doc = absolute(dir, value.replace("\"", ""))
+            _ => if !is_plain(name) && c.unknown == "" { c.unknown = w.clone() }
+        }
+        if name == "debug" && value.lower() == "embedded" { embedded = true }
+    }
+    if c.out == "" && c.unknown == "" { c.unknown = "no /out" }
+    if c.pdb == "" && !embedded && c.out.len() > 4 { c.pdb = "${c.out[0..c.out.len() - 4]}.pdb" }
+    c
+}
+
+test "aliases of references" {
+    assert references_of("A=/x/a=b.dll,c.dll") == ["/x/a=b.dll", "c.dll"].to_vec()
+}
+
+test "a command line" {
+    let c = compile_of("/d/dotnet exec \"/s/bincore/csc.dll\" /noconfig /unsafe- /reference:/p/a.dll /reference:g=\"/p q/b,c.dll\" /out:obj/x.dll /refout:obj/refint/x.dll /debug:portable /embed:\"a,b.cs\" /embed /resource:r.bin,name A.cs \"/tmp/y z.cs\" /home/w.cs", "/w")
+    assert c.csc == "/s/bincore/csc.dll"
+    assert c.unknown == ""
+    assert c.references == ["/p/a.dll", "/p q/b,c.dll"].to_vec()
+    assert c.reads == ["/p/a.dll", "/p q/b,c.dll", "/w/a,b.cs", "/w/r.bin", "/w/A.cs", "/tmp/y z.cs", "/home/w.cs"].to_vec()
+    assert c.out == "/w/obj/x.dll" && c.pdb == "/w/obj/x.pdb" && c.refout == "/w/obj/refint/x.dll"
+    assert c.args.contains("/tmp/y z.cs") && c.args.contains("/reference:g=\"/p q/b,c.dll\"")
+}
+
+test "an option we do not know" {
+    assert (compile_of("csc /out:x.dll", "/w")).csc == ""
+    assert (compile_of("/csc /out:x.dll /errorlog:y.json", "/w")).unknown == "/errorlog:y.json"
+    assert (compile_of("/csc /out:x.dll @more.rsp", "/w")).reads.len() == 1
+}

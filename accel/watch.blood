@@ -1,0 +1,220 @@
+/// What stands on the disk: files by time and contents, folders by the names in them that matter,
+/// and the commit a repository is at.
+namespace accel
+
+/// Half a BLAKE3 hash of a file's contents, or one of the two below.
+@derive(Copy, Eq, bind.Pack)
+pub struct Digest { a: u64, b: u64 }
+
+/// There is no such file.
+priv const GONE: Digest = Digest { a: 0, b: 0 }
+
+/// The file is there; nobody has read it yet.
+priv const UNREAD: Digest = Digest { a: 0, b: 1 }
+
+@derive(Copy, bind.Pack)
+pub struct Seen { modified: i64, changed: i64, len: u64, digest: Digest }
+
+priv const NOTHING: Seen = Seen { modified: 0, changed: 0, len: 0, digest: GONE }
+
+priv fn digest(bytes: [u8]) -> Digest {
+    let h = std.hash.blake3(bytes)
+    Digest { a: std.bytes.load_u64_le(h, 0), b: std.bytes.load_u64_le(h, 8) | 2 }
+}
+
+/// The file at `path`, or the one it links to, without reading it.
+priv fn look(path: str) -> Seen needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(s) => Seen { modified: s.modified.ns, changed: s.changed.ns, len: s.len, digest: UNREAD }
+        .Err(_) => NOTHING
+    }
+}
+
+priv fn read_digest(path: str) -> Digest needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(b) => digest(b)
+        .Err(_) => GONE
+    }
+}
+
+/// `look` for each of `paths`, some at the same time: nearly all of the work when nothing has changed.
+priv fn look_at_all(paths: [str]) -> Vec<Seen> needs { std.sys.Fs, std.tasks.Tasks } { std.tasks.par_map(paths, { p => look(p) }) }
+
+/// What MSBuild can see of an assembly that we compile: who it is, its version, and what it refers
+/// to. While this stays the same, new code in it changes nothing for other tasks.
+priv fn outline_digest(path: str) -> Digest needs { std.sys.Fs } {
+    let d = std.sys.Fs.read(path) ?? { return GONE }
+    try { outline(d)? } catch { _ => GONE }
+}
+
+priv fn outline(d: [u8]) -> Digest fails { metadata.BadImage } {
+    let im = metadata.Image.open(d)?
+    let all: Vec<str> = []
+    if im.count(metadata.ASSEMBLY) > 0 {
+        let t = metadata.ASSEMBLY
+        let key = im.blobs + im.get(d, t, 1, 6).to_u64()
+        let n = metadata.number(d, mut key).to_u64()
+        all.push("= ${text_at(d, im, im.get(d, t, 1, 7))} ${text_at(d, im, im.get(d, t, 1, 8))} ${im.get(d, t, 1, 5)} ${std.hash.wyhash(d[key..key + n], 0)} ${version_at(d, im, t, 1, 1)}")
+    }
+    let t = metadata.ASSEMBLY_REF
+    for i in 0..im.count(t) {
+        let r = i + 1
+        all.push("> ${text_at(d, im, im.get(d, t, r, 6))} ${version_at(d, im, t, r, 0)}")
+    }
+    all.sort()
+    let b = std.bytes.Bytes.new()
+    for x in all { b.push_str(x); b.push_byte(10) }
+    // the version that Windows shows, which is also written to .deps.json; it is at the end of the resources
+    let mark: Vec<u8> = []
+    for c in std.bytes.of_str("VS_VERSION_INFO") { mark.push(c); mark.push(0) }
+    let at = std.bytes.find(d, 0, d.len(), mark)
+    if at < d.len() {
+        let len = metadata.u16_at(d, at - 6)
+        b.push_bytes(d[at - 6..at - 6 + len])
+    }
+    digest(b.view_of())
+}
+
+priv fn version_at(d: [u8], im: metadata.Image, t: u32, r: u32, c: u64) -> str { "${im.get(d, t, r, c)}.${im.get(d, t, r, c + 1)}.${im.get(d, t, r, c + 2)}.${im.get(d, t, r, c + 3)}" }
+
+priv fn text_at(d: [u8], im: metadata.Image, at: u32) -> str {
+    let p = im.strings + at.to_u64()
+    std.text.from_utf8_lossy(d[p..p + metadata.cstr_len(d, p)])
+}
+
+pub fn Seen.same_stamp(a: Seen, b: Seen) -> bool { a.modified == b.modified && a.changed == b.changed && a.len == b.len }
+
+pub fn Seen.is_gone(s: Seen) -> bool { s.digest == GONE }
+
+/// Which names in a folder can change what is built. Decided when a plan is made, from the SDK's
+/// own patterns, which are in `takes`, and those that `Scan` found.
+@derive(bind.Pack)
+pub struct Filter {
+    endings: Vec<str>
+    names: Vec<str>
+    every: bool
+    /// The Razor or web SDK is in use.
+    web: bool
+    /// Folders with a project in them: their `bin` and `obj` are left out.
+    homes: Vec<str>
+}
+
+/// Files that MSBuild, NuGet or the compiler look for by name, in a project's folder and above it.
+priv const LOOKED_FOR: [str; 15] = [
+    "Directory.Build.props", "Directory.Build.targets", "Directory.Build.rsp", "Directory.Packages.props", "Directory.Solution.props", "Directory.Solution.targets",
+    "MSBuild.rsp", "global.json", "nuget.config", "NuGet.config", "NuGet.Config", ".editorconfig", ".globalconfig", ".gitignore", ".git",
+]
+
+pub fn Filter.takes(f: Filter, folder: str, name: str) -> bool {
+    if f.every { return true }
+    for n in LOOKED_FOR { if n == name { return true } }
+    let e = ending(name)
+    match e {
+        ".cs" | ".resx" | ".restext" | ".sln" | ".slnx" | ".slnf" | ".csproj" | ".fsproj" | ".vbproj" | ".proj" | ".rsp" | ".user" | ".ruleset" | ".snk" => return true
+        ".json" | ".config" | ".cshtml" | ".razor" | ".css" | ".js" | ".mjs" => if f.web { return true }
+        _ => {}
+    }
+    if f.web && (folder.contains("/wwwroot/") || folder.ends_with("/wwwroot")) { return true }
+    if f.endings.contains(e) { return true }
+    let small = name.lower()
+    if small == "app.config" || small == "packages.lock.json" || small == "testconfig.json" { return true }
+    f.names.contains(small)
+}
+
+/// A digest of the names in `folder` that matter. Adds the folders in it to look in as well.
+priv fn listing(folder: str, f: Filter, mut below: Vec<str>) -> Digest needs { std.sys.Fs } {
+    let names = std.bytes.Bytes.new()
+    for e in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() {
+        let is_folder = e.kind == std.sys.FileKind.Dir
+        if e.kind == std.sys.FileKind.Symlink {
+            // a link to a folder counts as one, unless it leads back up
+            let to = std.sys.Fs.resolve("$folder/${e.name}") ?? ""
+            let s = try std.sys.Fs.stat(to)
+            is_folder = s is .Ok(t) && t.kind == std.sys.FileKind.Dir && !"$folder/".starts_with("$to/")
+        }
+        if !is_folder { if f.takes(folder, e.name) { names.push_str(e.name); names.push_byte(0) }; continue }
+        if e.name == ".git" { names.push_str(".git"); names.push_byte(0) }
+        if e.name.starts_with(".") || e.name == "node_modules" { continue }
+        if (e.name == "bin" || e.name == "obj") && f.homes.contains(folder) { continue }
+        below.push("$folder/${e.name}")
+    }
+    digest(names.view_of())
+}
+
+/// A folder and every one below it that matters.
+priv fn folders_below(folder: str, f: Filter, mut all: Vec<str>, mut digests: Vec<Digest>) needs { std.sys.Fs } {
+    if all.contains(folder) { return }
+    let below: Vec<str> = []
+    let d = listing(folder, f, mut below)
+    all.push(folder.clone())
+    digests.push(d)
+    for b in below { folders_below(b, f, mut all, mut digests) }
+}
+
+/// The repository that `folder` is in: the folder for this checkout, and the one that all
+/// checkouts share. Empty if there is none.
+priv fn repository(folder: str) -> (str, str) needs { std.sys.Fs } {
+    let at = folder.clone()
+    while at != "" {
+        let git = if at == "/" { "/.git" } else { "$at/.git" }
+        let there = look(git)
+        if !there.is_gone() {
+            let text = (std.sys.Fs.read_text(git) ?? "").trim()
+            if !text.starts_with("gitdir: ") { return (git.clone(), git) }
+            let mine = absolute(at, text[8..].clone())
+            let common = (std.sys.Fs.read_text("$mine/commondir") ?? "").trim()
+            return if common == "" { (mine.clone(), mine) } else { (mine.clone(), absolute(mine, common)) }
+        }
+        if at == "/" { break }
+        at = std.path.parent(at) ?? ""
+    }
+    ("", "")
+}
+
+/// The commit that is checked out, or nothing if it cannot be told.
+priv fn commit(mine: str, common: str) -> str needs { std.sys.Fs } {
+    let head = (std.sys.Fs.read_text("$mine/HEAD") ?? "").trim()
+    if !head.starts_with("ref: ") { return head }
+    let name = head[5..].clone()
+    for at in [mine.clone(), common.clone()] {
+        let id = (std.sys.Fs.read_text("$at/$name") ?? "").trim()
+        if id != "" { return id }
+    }
+    for line in (std.sys.Fs.read_text("$common/packed-refs") ?? "").lines() { if line.ends_with(" $name") { return line[0..line.len() - name.len() - 1].clone() } }
+    ""
+}
+
+test "folders" {
+    provide { std.sys.MemFs } {
+        for p in ["/r/a/a.csproj", "/r/a/x.cs", "/r/a/note.md", "/r/a/sub/y.cs", "/r/a/obj/z.cs", "/r/a/.vs/q.cs", "/r/a/sub/obj/w.cs"] {
+            std.sys.Fs.make_dir_all(std.path.parent(p)?)?
+            std.sys.Fs.write(p, std.bytes.of_str("1"))?
+        }
+        let f = Filter { endings: [], names: [], every: false, web: false, homes: ["/r/a"].to_vec() }
+        let all: Vec<str> = []
+        let digests: Vec<Digest> = []
+        folders_below("/r/a", f, mut all, mut digests)
+        assert all == ["/r/a", "/r/a/sub", "/r/a/sub/obj"].to_vec()
+        let none: Vec<str> = []
+        std.sys.Fs.write("/r/a/other.md", std.bytes.of_str("1"))?
+        assert listing("/r/a", f, mut none) == digests[0]
+        std.sys.Fs.write("/r/a/new.cs", std.bytes.of_str("1"))?
+        assert listing("/r/a", f, mut none) != digests[0]
+    }
+}
+
+test "commits" {
+    provide { std.sys.MemFs } {
+        for d in ["/r/.git/worktrees/w", "/r/a", "/w/a"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.Fs.write("/r/.git/HEAD", std.bytes.of_str("ref: refs/heads/main\n"))?
+        std.sys.Fs.write("/r/.git/packed-refs", std.bytes.of_str("# pack-refs\nabc refs/heads/main\ndef refs/heads/x\n"))?
+        std.sys.Fs.write("/w/.git", std.bytes.of_str("gitdir: /r/.git/worktrees/w\n"))?
+        std.sys.Fs.write("/r/.git/worktrees/w/HEAD", std.bytes.of_str("ref: refs/heads/x\n"))?
+        std.sys.Fs.write("/r/.git/worktrees/w/commondir", std.bytes.of_str("../..\n"))?
+        let (m, c) = repository("/r/a")
+        assert commit(m, c) == "abc"
+        let (n, d) = repository("/w/a")
+        assert n == "/r/.git/worktrees/w" && d == "/r/.git"
+        assert commit(n, d) == "def"
+    }
+}

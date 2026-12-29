@@ -1,0 +1,244 @@
+/// What the project files themselves say that a recording cannot show: patterns that new files may
+/// match, files asked after with `Exists`, the environment, and anything that changes by itself.
+namespace accel
+
+pub struct Scan {
+    /// Endings of names, such as `.axaml`, that some pattern takes in, in lower case.
+    endings: Set<str>
+    /// Whole names asked after, in lower case.
+    names: Set<str>
+    /// Some pattern takes in files whatever they are called.
+    every: bool
+    /// Some pattern looks outside the project's own folder.
+    wide: bool
+    /// Files that are read, or whose being there is asked after.
+    asked: Set<str>
+    /// Hashes of the names in every `$(..)`: an environment variable of that name matters.
+    variables: Set<u64>
+    /// The year is asked for, as in many a copyright line.
+    yearly: bool
+    /// Why the projects cannot be replayed at all, if so.
+    unsure: str
+}
+
+pub fn Scan.new() -> Scan {
+    Scan { endings: Set.new<str>(), names: Set.new<str>(), every: false, wide: false, asked: Set.new<str>(), variables: Set.new<u64>(), yearly: false, unsure: "" }
+}
+
+/// Where a project file is, and the projects that use it.
+pub struct Place { file: str, projects: Vec<str> }
+
+@overflow(wrap)
+priv fn name_hash(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for c in b { h = (h ^ (if c >= 'A' && c <= 'Z' { c + 32 } else { c }).to_u64()) * 0x100000001b3 }
+    h
+}
+
+priv fn is_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' }
+
+/// Notes the name in every `$(NAME` and every `GetEnvironmentVariable(NAME`.
+priv fn note_variables(text: [u8], mut to: Set<u64>) {
+    let i: u64 = 0
+    while i + 2 < text.len() {
+        if text[i] == '$' && text[i + 1] == '(' {
+            let end = i + 2
+            while end < text.len() && is_word(text[end]) { end += 1 }
+            if end > i + 2 { to.insert(name_hash(text[i + 2..end])) }
+            i = end
+        } else { i += 1 }
+    }
+    let call = "EnvironmentVariable("
+    let at = std.bytes.find(text, 0, text.len(), call)
+    while at < text.len() {
+        let from = at + call.len()
+        while from < text.len() && !is_word(text[from]) && text[from] != ')' { from += 1 }
+        let end = from
+        while end < text.len() && is_word(text[end]) { end += 1 }
+        to.insert(name_hash(text[from..end]))
+        at = std.bytes.find(text, end, text.len(), call)
+    }
+}
+
+/// Where `needle` next stands in `text` from `at` on, or the length of `text`.
+priv fn next(text: str, needle: str, at: u64) -> u64 { text.find_from(needle, at) ?? text.len() }
+
+/// The values of the attribute `name`, wherever it stands.
+priv fn attributes(text: str, name: str) -> Vec<str> {
+    let all: Vec<str> = []
+    let i = next(text, name, 0)
+    while i < text.len() {
+        let at = i + name.len()
+        let q = at
+        while q < text.len() && (text.byte(q) == ' ' || text.byte(q) == '=') { q += 1 }
+        let whole = i == 0 || !is_word(text.byte(i - 1))
+        if whole && q > at && q < text.len() && (text.byte(q) == '"' || text.byte(q) == '\'') {
+            let end = next(text, if text.byte(q) == '"' { "\"" } else { "'" }, q + 1)
+            all.push(text[q + 1..end].clone())
+            at = end
+        }
+        i = next(text, name, at)
+    }
+    all
+}
+
+/// `text` as an absolute path, with the few properties filled in whose values are plain from where
+/// it stands; nothing if it uses others.
+priv fn expanded(text: str, file: str, project: str) -> Option<str> {
+    let here = std.path.parent(file) ?? "/"
+    let home = std.path.parent(project) ?? "/"
+    let t = text.replace("\\", "/")
+    t = t.replace("$$(MSBuildThisFileDirectory)", "$here/").replace("$$(MSBuildProjectDirectory)", "$home/").replace("$$(ProjectDir)", "$home/")
+    t = t.replace("$$(MSBuildProjectFullPath)", project).replace("$$(MSBuildProjectFile)", leaf(project)).replace("$$(MSBuildThisFileFullPath)", file)
+    if t == "" || t.contains("$$(") || t.contains("@(") || t.contains("%(") || t.contains("[") || t.contains("*") { return .None }
+    .Some(absolute(home, t))
+}
+
+/// The part of a path after the last slash.
+priv fn leaf(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    path[i..].clone()
+}
+
+/// From the last point of a name on, in lower case.
+priv fn ending(name: str) -> str {
+    let i = name.len()
+    while i > 0 && name.byte(i - 1) != '.' && name.byte(i - 1) != '/' { i -= 1 }
+    if i > 0 && name.byte(i - 1) == '.' { name[i - 1..].lower() } else { "" }
+}
+
+/// The text up to the bracket that closes the one just before `at`.
+priv fn argument(text: str, at: u64) -> str {
+    let depth: u64 = 1
+    let i = at
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '(' { depth += 1 }
+        if c == ')' { depth -= 1; if depth == 0 { break } }
+        i += 1
+    }
+    text[std.num.min(at, i)..i].trim().replace("&apos;", "'").replace("'", "").replace("\"", "").replace("`", "")
+}
+
+/// Whether a target in `text` is only run when files of its own have changed. A target that only
+/// looks at the project files is none: those are watched.
+priv fn has_inputs(text: str) -> bool {
+    let i = next(text, "<Target", 0)
+    while i < text.len() {
+        let end = i + 7
+        let quote: u8 = 0
+        while end < text.len() && (quote != 0 || text.byte(end) != '>') {
+            let c = text.byte(end)
+            if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == '\'' { quote = c }
+            end += 1
+        }
+        for value in attributes(text[i..end], "Inputs") {
+            for one in value.split(";") {
+                let v = one.trim().lower()
+                if v != "" && v != "$(msbuildallprojects)" && v != "$(msbuildprojectfullpath)" && v != "$(msbuildprojectfile)" && v != "$(msbuildthisfilefullpath)" { return true }
+            }
+        }
+        i = next(text, "<Target", end)
+    }
+    false
+}
+
+/// Whether what follows `[System.DateTime]::` only asks which year it is.
+priv fn asks_year(rest: str) -> bool {
+    for now in ["Now.", "UtcNow.", "Today."] {
+        for part in ["Year)", "Year.ToString()", "ToString(yyyy)", "ToString('yyyy')", "ToString(\"yyyy\")", "ToString(&quot;yyyy&quot;)", "ToString(`yyyy`)"] {
+            if rest.starts_with("$now$part") { return true }
+        }
+    }
+    false
+}
+
+/// Takes in one project file. `ours`: it is the user's own rather than a package's.
+pub fn Scan.take(mut s: Scan, text: str, at: Place, ours: bool) {
+    for kind in ["Include", "Project"] {
+        for value in attributes(text, kind) {
+            if value.contains("*") { for one in value.replace("\\", "/").split(";") { s.pattern(one.trim(), ours) } }
+        }
+    }
+    if !ours { return }
+    let i = next(text, "[System.DateTime]::", 0)
+    while i < text.len() {
+        if !asks_year(text[i + 19..]) { s.unsure = "${at.file} uses System.DateTime, which changes by itself"; return }
+        s.yearly = true
+        i = next(text, "[System.DateTime]::", i + 19)
+    }
+    for clock in ["DateTimeOffset]::", "Guid]::New", "Random", "Stopwatch]::", "Environment]::TickCount"] {
+        if text.contains("[System.$clock") { s.unsure = "${at.file} uses System.${clock.replace("]::", "")}, which changes by itself"; return }
+    }
+    for call in ["Exists(", "exists("] {
+        let i = next(text, call, 0)
+        while i < text.len() {
+            let what = argument(text, i + call.len())
+            for p in at.projects {
+                match expanded(what, at.file, p) {
+                    .Some(path) => { s.asked.insert(path.clone()) }
+                    .None => { let l = leaf(what.replace("\\", "/")); if l != "" && !l.contains("(") && !l.contains(")") { s.names.insert(l.lower()) } }
+                }
+            }
+            i = next(text, call, i + call.len())
+        }
+    }
+    for call in ["File]::Read", "File]::Open", "Directory]::Get", "Directory]::Enumerate"] {
+        let i = next(text, call, 0)
+        while i < text.len() {
+            let what = argument(text, std.num.min(next(text, "(", i) + 1, text.len()))
+            for p in at.projects {
+                let path: Option<str> = if call.starts_with("File") { expanded(what, at.file, p) } else { .None }
+                match path {
+                    .Some(path) => { s.asked.insert(path.clone()) }
+                    .None => { s.unsure = "${at.file} reads $what, and we cannot tell which files that is"; return }
+                }
+            }
+            i = next(text, call, i + call.len())
+        }
+    }
+}
+
+/// Takes in one pattern of files.
+pub fn Scan.pattern(mut s: Scan, p: str, ours: bool) {
+    if !p.contains("*") || p.starts_with("@(") || p.starts_with("%(") { return }
+    if !ours && p.starts_with("$$(MSBuildThisFileDirectory)") { return }
+    let e = ending(p.replace("$$(DefaultLanguageSourceExtension)", ".cs"))
+    if e == "" || e.contains("*") || e.contains("?") || e.contains("(") { s.every = s.every || ours } else { s.endings.insert(move e) }
+    let inside = p.starts_with("$$(MSBuildProjectDirectory)") || p.starts_with("$$(ProjectDir)")
+    if ours && (p.contains("..") || p.starts_with("/") || p.starts_with("$$(") && !inside) { s.wide = true }
+}
+
+test "values of attributes" {
+    assert attributes("<A Include=\"x;y\" XInclude=\"no\" Include = 'z' Include>", "Include") == ["x;y", "z"].to_vec()
+}
+
+test "what a project file asks for" {
+    let s = Scan.new()
+    let props = r#"<P><Import Project="$(MSBuildThisFileDirectory)local.props" Condition="Exists('$(MSBuildThisFileDirectory)local.props')" />
+      <C Include="Views\**\*.axaml;x.cs" /><D Condition="exists('$(Foo)\bar.json')" V="$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/version.txt').Trim())" /></P>"#
+    s.take(props, Place { file: "/r/Directory.Build.props", projects: ["/r/a/a.csproj"].to_vec() }, true)
+    assert s.unsure == ""
+    assert s.asked.contains("/r/local.props")
+    assert s.asked.contains("/r/a/version.txt")
+    assert s.names.contains("bar.json")
+    assert s.endings.contains(".axaml") && !s.every && !s.wide
+    s.take("<C Include=\"../shared/**/*\" />", Place { file: "/r/a/a.csproj", projects: ["/r/a/a.csproj"].to_vec() }, true)
+    assert s.every && s.wide
+    s.take(r#"2015-$([System.DateTime]::Now.ToString(yyyy))"#, Place { file: "/r/a/a.csproj", projects: [] }, true)
+    assert s.unsure == "" && s.yearly
+    s.take(r#"$([System.DateTime]::UtcNow)"#, Place { file: "/r/a/a.csproj", projects: [] }, true)
+    assert s.unsure != ""
+}
+
+test "targets with inputs" {
+    assert has_inputs(r#"<Target Name="A" Condition="'$(X)' > 1" Inputs="@(Y)" Outputs="z">"#)
+    assert !has_inputs(r#"<Target Name="A" Inputs="$(MSBuildAllProjects)" Outputs="z"><RemoveDuplicates Inputs="@(Y)">"#)
+}
+
+test "names of variables" {
+    let v = Set.new<u64>()
+    note_variables(r#"a $(Foo) $([System.Environment]::GetEnvironmentVariable('BAR'))"#, mut v)
+    assert v.contains(name_hash("foo")) && v.contains(name_hash("bar")) && !v.contains(name_hash("a"))
+}

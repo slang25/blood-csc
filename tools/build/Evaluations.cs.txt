@@ -1,0 +1,15 @@
+using System.Collections; using System.Text.Json; using Microsoft.Build.Framework; using Microsoft.Build.Logging.StructuredLogger;
+// binlog -> every evaluation: project, global properties, imports in order, properties, items with metadata
+var all = new List<object>(); var imports = new Dictionary<int,List<string>>();
+static IEnumerable<(string K,object? V)> KV(IEnumerable? s) { foreach (var o in s ?? Array.Empty<object>()) { if (o is DictionaryEntry d) yield return ((string)d.Key, d.Value); else { var y = o!.GetType(); yield return ((string)y.GetProperty("Key")!.GetValue(o)!, y.GetProperty("Value")!.GetValue(o)); } } }
+var src = new BinLogReader();
+src.AnyEventRaised += (_, e) => {
+  if (e is ProjectImportedEventArgs i && i.ImportedProjectFile != null) { var k = i.BuildEventContext!.EvaluationId; if (!imports.TryGetValue(k, out var l)) imports[k] = l = []; l.Add(i.ProjectFile + "|" + i.ImportedProjectFile); }
+  if (e is ProjectEvaluationFinishedEventArgs f) {
+    var p = new SortedDictionary<string,string>(); foreach (var d in KV(f.Properties)) p[d.K] = d.V as string ?? "";
+    var g = new SortedDictionary<string,string>(); foreach (var d in KV(f.GlobalProperties)) g[d.K] = d.V as string ?? "";
+    var it = new List<object>(); foreach (var d in KV(f.Items)) { var t = (ITaskItem)d.V!; var m = new SortedDictionary<string,string>(); foreach (var x in KV(t.CloneCustomMetadata())) m[x.K] = x.V as string ?? ""; it.Add(new { type = d.K, id = t.ItemSpec, m }); }
+    all.Add(new { project = f.ProjectFile, globals = g, imports = imports.GetValueOrDefault(f.BuildEventContext!.EvaluationId), props = p, items = it });
+  }
+};
+src.Replay(args[0]); File.WriteAllText(args[1], JsonSerializer.Serialize(all)); Console.WriteLine(all.Count);

@@ -1,0 +1,650 @@
+/// The plan: what one `dotnet build` does, and everything that has to stay as it was for that to
+/// remain true. Made once from a recording, then used until something in it changes.
+namespace accel
+
+/// Changes whenever what a plan holds or means does.
+priv const FORMAT: u64 = 8
+
+/// Not a step, not a file.
+priv const NONE: u32 = 0xFFFFFFFF
+
+// What a file is to a plan. A file that is several things is the last of them.
+/// Has to be there. What is in it does not matter.
+priv const THERE: u8 = 0
+/// A step reads it: new contents mean doing that step again.
+priv const INPUT: u8 = 1
+/// MSBuild or one of its tasks reads it: new contents mean recording again.
+priv const STILL: u8 = 2
+/// A step or a copy writes it.
+priv const OURS: u8 = 3
+/// Must not be there.
+priv const ABSENT: u8 = 4
+/// A folder whose names must stay the same, whatever they are.
+priv const NAMES: u8 = 5
+
+/// One run of the compiler.
+@derive(bind.Pack)
+pub struct Step {
+    /// The project file, and the target framework where it has several.
+    project: str
+    framework: str
+    /// Its compiler, and what that is given.
+    csc: str
+    args: Vec<str>
+    reads: Vec<u32>
+    /// The assembly first.
+    writes: Vec<u32>
+}
+
+/// A file that is to be the same as another. `step`: the one whose output it is, or `NONE`.
+@derive(bind.Pack, Copy)
+pub struct Move { from: u32, to: u32, step: u32 }
+
+@derive(bind.Pack)
+pub struct Plan {
+    format: u64
+    /// When it was made, which also says which state goes with it.
+    made: i64
+    /// Why this build cannot be replayed; then only the project files are watched.
+    refused: str
+    files: Vec<str>
+    roles: Vec<u8>
+    steps: Vec<Step>
+    /// In the order in which they are to be done.
+    moves: Vec<Move>
+    folders: Vec<str>
+    filter: Filter
+    /// Hashes of names of environment variables that the project files mention, in order.
+    variables: Vec<u64>
+    /// Those that were set, as `NAME=digest`, in order.
+    environment: Vec<str>
+    /// The checkout, the repository, and the commit it was at, if that is written into the output.
+    checkout: str
+    shared: str
+    commit: str
+    /// What is said at the end of each project, and which step it waits for.
+    said: Vec<str>
+    said_after: Vec<u32>
+    /// What MSBuild warns of in every build, and the step of the project that it is about.
+    warnings: Vec<str>
+    warned_by: Vec<u32>
+    user: str
+    /// The year in which it was made, if that is written into the output, or 0.
+    year: i32
+}
+
+/// What was on the disk when the plan was last carried out.
+@derive(bind.Pack)
+pub struct State {
+    /// `made` of the plan.
+    plan: i64
+    seen: Vec<Seen>
+    folder_stamps: Vec<i64>
+    folder_digests: Vec<Digest>
+    /// What each step last read.
+    done: Vec<Digest>
+    /// What MSBuild can see of each step's assembly.
+    outlines: Vec<Digest>
+}
+
+/// Where and how a build runs.
+pub struct Where {
+    folder: str
+    /// The real `dotnet`, and the folder it is in.
+    dotnet: str
+    root: str
+    packages: str
+    home: str
+    /// Every variable, as `NAME=value`.
+    environment: Vec<str>
+}
+
+/// Whether a file belongs to the SDK or to a package, which nobody edits.
+pub fn Where.is_foreign(w: Where, path: str) -> bool { path.starts_with("${w.root}/") || path.starts_with("${w.packages}/") }
+
+/// Whether the environment variable `name` can change a build that mentions `variables`.
+priv fn matters(name: str, variables: [u64]) -> bool {
+    match name {
+        "PATH" | "PWD" | "OLDPWD" | "SHLVL" | "TERM" | "_" => return false
+        "HOME" | "LANG" | "LC_ALL" | "TMPDIR" | "USER" | "TZ" => return true
+        _ => {}
+    }
+    let small = name.lower()
+    for p in ["dotnet_", "msbuild", "nuget_", "complus_", "roslyn", "corehost"] { if small.starts_with(p) { return true } }
+    let h = name_hash(std.bytes.of_str(name))
+    let lo: u64 = 0
+    let hi = variables.len()
+    while lo < hi { let m = (lo + hi) / 2; if variables[m] < h { lo = m + 1 } else { hi = m } }
+    lo < variables.len() && variables[lo] == h
+}
+
+/// The variables that matter, in order. Their values can be secret, and the plan is a file: only a
+/// digest of each is kept.
+priv fn relevant(environment: Vec<str>, variables: [u64]) -> Vec<str> {
+    let all: Vec<str> = []
+    for e in environment {
+        let name = e[0..e.find("=") ?? e.len()].clone()
+        if matters(name, variables) { let d = digest(std.bytes.of_str(e)); all.push("$name=${d.a}-${d.b}") }
+    }
+    all.sort()
+    all
+}
+
+priv struct Making { plan: Plan, index: Map<str, u32> }
+
+/// The number of the file at `path`, which is at least a `role`.
+pub fn Making.file(mut m: Making, path: str, role: u8) -> u32 {
+    if m.index.lookup(path) is .Some(i) {
+        if m.plan.roles[i.to_u64()] < role { m.plan.roles[i.to_u64()] = role }
+        return i
+    }
+    let i = m.plan.files.len().to_u32()
+    m.plan.files.push(path.clone())
+    m.plan.roles.push(role)
+    m.index.insert(path.clone(), i)
+    i
+}
+
+pub fn Making.role(m: Making, path: str) -> u8 { if m.index.lookup(path) is .Some(i) { m.plan.roles[i.to_u64()] } else { 255 } }
+
+pub fn Making.refuse(mut m: Making, why: str) {
+    // several, as each may be a reason to change something, but not all of a long list
+    if m.plan.refused == "" { m.plan.refused = why.clone() }
+    else if !m.plan.refused.contains(why) && m.plan.refused.len() < 1000 { m.plan.refused.push("; $why") }
+}
+
+/// The two paths in what `Copy` says of a file; nothing if it says something we do not know.
+priv fn copied_paths(text: str) -> Option<(str, str)> {
+    if !text.starts_with("Copying file from \"") && !text.starts_with("Did not copy from file \"") { return .None }
+    let parts = text.split("\"")
+    if parts.len() < 5 { return .None }
+    .Some((parts[1].clone(), parts[3].clone()))
+}
+
+priv fn is_project(path: str) -> bool { ending(path).ends_with("proj") }
+
+/// What making a plan comes to.
+priv enum Made {
+    Done { plan: Plan }
+    /// Some projects were not compiled, so we do not have all the commands: record once more, with
+    /// everything compiled.
+    Incomplete { why: str }
+}
+
+/// Makes a plan of the recording `r`. `old` is the plan before it, if any: MSBuild does not compile
+/// a project that has not changed, so its command is taken from there. `started`: when the build did.
+priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool) -> Made needs { std.sys.Fs } {
+    let filter = Filter { endings: [], names: [], every: false, web: false, homes: [] }
+    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0 }
+    let m = Making { plan: move plan, index: Map.new<str, u32>() }
+
+    // the project files, which matter even if the rest cannot be replayed
+    let projects: Vec<str> = []
+    for p in r.projects.values_view() { if !projects.contains(p.file) && !look(p.file).is_gone() { projects.push(p.file.clone()) } }
+    for p in projects { let _ = m.file(p, STILL) }
+    for i in r.imports { let _ = m.file(i, STILL) }
+    m.plan.environment = at.environment.clone()
+    let scan = Scan.new()
+    for p in m.plan.files.clone() {
+        let text = std.sys.Fs.read(p) ?? Vec.new<u8>()
+        note_variables(text, mut scan.variables)
+        if p.starts_with("${at.root}/") || p.contains(".nuget.g.") { continue }
+        let ours = !at.is_foreign(p)
+        let s = std.text.from_utf8_lossy(text)
+        let users: Vec<str> = if is_project(p) { [p.clone()].to_vec() } else { projects.clone() }
+        scan.take(s, Place { file: p.clone(), projects: move users }, ours)
+        if ours && has_inputs(s) { m.refuse("$p has a target with inputs of its own") }
+    }
+    m.plan.variables = scan.variables.items_view().to_vec()
+    m.plan.variables.sort()
+    m.plan.environment = relevant(at.environment, m.plan.variables)
+    if scan.unsure != "" { m.refuse(scan.unsure) }
+    if scan.yearly { m.plan.year = year; if year == 0 { m.refuse("the year is about to change") } }
+
+    // what ran
+    let versions = false
+    let execs = false
+    let seen = false
+    for k in r.kinds {
+        if k.assembly.starts_with("${at.packages}/minver/") { continue }
+        if k.name == "Exec" || k.name.ends_with(".Exec") { execs = true; continue }
+        if studied(k.name) == Studied.No { m.refuse("the task ${k.name} is not one we know (${k.assembly})") }
+    }
+    for s in r.skipped { if s.target != "CoreCompile" && !may_be_skipped(s.target) { m.refuse("the target ${s.target} has inputs of its own, and is not one we know") } }
+
+    // the compiler
+    let step_of = Map.new<u64, u32>()
+    for c in r.ran {
+        // its files are given to it like those of any other task
+        if c.task == "GenerateResource" { continue }
+        if c.task == "Exec" {
+            seen = true
+            // MinVer makes a version from the commit and the tags before it
+            if c.line.contains("${at.packages}/minver/") && c.line.contains("/MinVer.dll") { versions = true } else { m.refuse("it runs ${c.line[0..if c.line.len() < 100 { c.line.len() } else { 100 }]}") }
+            continue
+        }
+        if c.task != "Csc" { m.refuse("${c.task} runs a program"); continue }
+        let p = r.projects.get(c.project) ?? Project { file: "", framework: "" }
+        let x = compile_of(c.line, std.path.parent(p.file) ?? "/")
+        if x.unknown != "" { m.refuse("${p.file} compiles with ${x.unknown}"); continue }
+        step_of.insert(c.project, m.plan.steps.len().to_u32())
+        let writes: Vec<str> = [x.out.clone()].to_vec()
+        for w in [x.pdb.clone(), x.doc.clone(), x.refout.clone()] { if w != "" { writes.push(w.clone()) } }
+        m.step(Step { project: p.file.clone(), framework: p.framework.clone(), csc: x.csc.clone(), args: x.args.clone(), reads: [], writes: [] }, x.reads, writes)
+    }
+    for s in r.skipped {
+        if s.target != "CoreCompile" { continue }
+        let p = r.projects.get(s.project) ?? Project { file: "", framework: "" }
+        let found = false
+        if old is .Some(o) {
+            for x in o.steps {
+                if x.project != p.file || x.framework != p.framework { continue }
+                if found { return .Incomplete { why: "${p.file} is compiled in two ways" } }
+                found = true
+                let reads: Vec<str> = []
+                for i in x.reads { reads.push(o.files[i.to_u64()].clone()) }
+                let writes: Vec<str> = []
+                for i in x.writes { writes.push(o.files[i.to_u64()].clone()) }
+                step_of.insert(s.project, m.plan.steps.len().to_u32())
+                m.step(Step { project: x.project.clone(), framework: x.framework.clone(), csc: x.csc.clone(), args: x.args.clone(), reads: [], writes: [] }, reads, writes)
+            }
+        }
+        if !found { return .Incomplete { why: "${p.file} was not compiled" } }
+    }
+    m.steps_are_whole(at)
+
+    // the copies
+    let derived = Set.new<u32>()
+    for s in m.plan.steps { for w in s.writes { derived.insert(w) } }
+    let owner = Map.new<u32, u32>()
+    for i in 0..m.plan.steps.len() { for w in m.plan.steps[i].writes { owner.insert(w, i.to_u32()) } }
+    m.copies(r, mut derived, mut owner)
+
+    // what other tasks were given
+    let copied_later = Set.new<str>()
+    let embedded = Set.new<str>()
+    let web = false
+    for g in r.given {
+        let what = studied(g.task)
+        if g.task == "DefineStaticWebAssets" { web = true }
+        if g.copied { copied_later.insert(g.path.clone()) }
+        if g.task == "AssignCulture" { embedded.insert(g.path.clone()) }
+        if g.task == "CreateCSharpManifestResourceName" {
+            // `X.resx` may be named after the first class in `X.cs`
+            let code = "${g.path[0..g.path.len() - ending(g.path).len()]}.cs"
+            if !look(code).is_gone() { let _ = m.file(code, STILL) }
+        }
+        if g.task == "FindAppConfigFile" && leaf(g.path).lower() == "app.config" { let _ = m.file(g.path, STILL) }
+        if what != Studied.Contents && what != Studied.Assemblies { continue }
+        if g.path.ends_with(".cache") || g.parameter.contains("Cache") || g.parameter == "StateFile" { continue }
+        if m.index.lookup(g.path) is .Some(i) && derived.contains(i) {
+            if what == Studied.Contents { m.refuse("${g.task} reads ${g.path}, which is compiled") }
+            continue
+        }
+        let _ = m.file(g.path, STILL)
+    }
+    let moved = Set.new<str>()
+    for v in m.plan.moves { moved.insert(m.plan.files[v.from.to_u64()].clone()) }
+    for p in copied_later.items_view() { if !moved.contains(p) { let _ = m.file(p, STILL) } }
+    for p in embedded.items_view() { if m.role(p) != INPUT { let _ = m.file(p, STILL) } }
+
+    // files that could turn up
+    for p in projects { if is_project(p) { let d = std.path.parent(p) ?? "/"; if !m.plan.filter.homes.contains(d) { m.plan.filter.homes.push(move d) } } }
+    m.plan.filter.endings = scan.endings.items_view().to_vec()
+    m.plan.filter.names = scan.names.items_view().to_vec()
+    m.plan.filter.every = scan.every
+    m.plan.filter.web = web
+    m.surroundings(scan, at, r)
+    let digests: Vec<Digest> = []
+    for h in m.plan.filter.homes.clone() { folders_below(h, m.plan.filter, mut m.plan.folders, mut digests) }
+    let (mine, common) = repository(at.folder)
+    if scan.wide { folders_below(if common == "" { at.folder.clone() } else { std.path.parent(common) ?? at.folder.clone() }, m.plan.filter, mut m.plan.folders, mut digests) }
+    if !m.plan.folders.contains(at.folder) { m.plan.folders.push(at.folder.clone()) }
+
+    // the commit
+    let id = commit(mine, common)
+    if execs && !seen { m.refuse("it runs a program that we cannot see") }
+    if versions {
+        if id == "" { m.refuse("there is no commit for MinVer to look at") }
+        let refs = "$common/packed-refs"
+        let _ = m.file(refs, if look(refs).is_gone() { ABSENT } else { STILL })
+        m.tags("$common/refs/tags")
+    }
+    if id != "" && (versions || m.writes_commit(id)) {
+        m.plan.checkout = move mine
+        m.plan.shared = common.clone()
+        m.plan.commit = id.clone()
+        let _ = m.file("$common/config", STILL)
+    }
+
+    // what MSBuild made that we do not
+    for s in m.plan.steps.clone() {
+        let made = "${std.path.parent(m.plan.files[s.writes[0].to_u64()]) ?? "/"}/${leaf(s.project)}.FileListAbsolute.txt"
+        for f in (std.sys.Fs.read_text(made) ?? "").lines() {
+            // written by MSBuild when it compiles other files than before
+            if f.ends_with(".CoreCompileInputs.cache") { let _ = m.file(f, STILL) }
+            if f.ends_with(".cache") || f.ends_with(".Up2Date") || f.ends_with(".txt") || look(f).is_gone() { continue }
+            let _ = m.file(f, THERE)
+        }
+    }
+
+    // what is warned of
+    for w in r.warned {
+        let by = NONE
+        if r.projects.lookup(w) is .Some(x) { for i in 0..m.plan.steps.len() { if m.plan.steps[i].project == x.file && m.plan.steps[i].framework == x.framework { by = i.to_u32() } } }
+        m.plan.warned_by.push(by)
+    }
+
+    // what is said
+    for s in r.said {
+        if s.task != "Message" { continue }
+        m.plan.said.push(s.text.clone())
+        m.plan.said_after.push(step_of.lookup(s.project) ?? NONE)
+    }
+
+    for i in 0..m.plan.files.len() {
+        let role = m.plan.roles[i]
+        let f = m.plan.files[i].clone()
+        if role != INPUT && role != STILL || f.contains("/obj/") || f.contains("/bin/") || f.contains("/artifacts/") { continue }
+        let s = look(f)
+        if s.modified < started && s.changed < started { continue }
+        // someone saved a file while it was built; if it keeps happening, the build does it itself
+        if patient { return .Incomplete { why: "$f changed during the build" } }
+        m.refuse("$f changes during the build")
+    }
+    if m.plan.refused != "" { m.plan.keep_only_projects(projects.len() + r.imports.len()) }
+    let Making { plan: whole, .. } = move m
+    .Done { plan: move whole }
+}
+
+/// Of a plan that cannot be replayed, keeps what could change that: the first `n` files at most,
+/// which are the project files.
+pub fn Plan.keep_only_projects(mut p: Plan, n: u64) {
+    let keep = std.num.min(n, p.files.len())
+    p.files.truncate(keep)
+    p.roles.truncate(keep)
+    for i in 0..keep { p.roles[i] = STILL }
+    p.steps.clear()
+    p.moves.clear()
+    p.folders.clear()
+    p.commit = ""
+    p.said.clear()
+    p.said_after.clear()
+}
+
+pub fn Making.step(mut m: Making, move s: Step, reads: Vec<str>, writes: Vec<str>) {
+    for p in reads { s.reads.push(m.file(p, INPUT)) }
+    for p in writes { s.writes.push(m.file(p, OURS)) }
+    m.plan.steps.push(move s)
+}
+
+/// Every file of every step has to be there, or we read the command line wrongly. A debug file that
+/// is not there was not asked for.
+pub fn Making.steps_are_whole(mut m: Making, at: Where) needs { std.sys.Fs } {
+    let written = Map.new<u32, u32>()
+    for i in 0..m.plan.steps.len() {
+        let s = m.plan.steps[i].clone()
+        for x in s.reads { let f = m.plan.files[x.to_u64()].clone(); if look(f).is_gone() { m.refuse("${s.project} compiles $f, which is not there") } }
+        let there: Vec<u32> = []
+        for x in s.writes {
+            let f = m.plan.files[x.to_u64()].clone()
+            if look(f).is_gone() {
+                if f.ends_with(".pdb") { m.plan.roles[x.to_u64()] = THERE; m.forget(x); continue }
+                m.refuse("${s.project} should have made $f")
+            }
+            if written.contains(x) { m.refuse("$f is compiled twice") }
+            written.insert(x, i.to_u32())
+            there.push(x)
+        }
+        m.plan.steps[i].writes = move there
+        // an assembly found through another may bring it along, which only MSBuild can work out
+        for a in s.args {
+            if !a.starts_with("/reference:") { continue }
+            for p in references_of(a[11..].clone()) {
+                let full = absolute(std.path.parent(s.project) ?? "/", p)
+                if at.is_foreign(full) || full.contains("/packs/") || m.role(full) == OURS || full.contains("/obj/") || full.contains("/bin/") || full.contains("/artifacts/") { continue }
+                m.refuse("${s.project} refers to $full by its path")
+            }
+        }
+    }
+}
+
+/// Drops a file that turned out not to exist.
+pub fn Making.forget(mut m: Making, x: u32) {
+    let _ = m.index.remove(m.plan.files[x.to_u64()])
+    m.plan.files[x.to_u64()] = "/"
+}
+
+/// The copies, those of compiled files after the step that makes them.
+pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut owner: Map<u32, u32>) needs { std.sys.Fs } {
+    let all: Vec<(str, str)> = []
+    for s in m.plan.steps {
+        for w in s.writes {
+            let f = m.plan.files[w.to_u64()].clone()
+            if f.contains("/refint/") { all.push((f.clone(), f.replace("/refint/", "/ref/"))) }
+        }
+    }
+    for c in r.copied {
+        if c.text.starts_with("Creating directory") { continue }
+        let .Some((f, t)) = copied_paths(c.text) else { m.refuse("Copy said something new: ${c.text}"); continue }
+        let from = absolute(c.dir, f)
+        let to = absolute(c.dir, t)
+        if from == to { continue }
+        if c.target == "_CopyOutOfDateSourceItemsToOutputDirectory" {
+            // only those that were out of date are named, so a change has to go through MSBuild
+            if m.role(from) == OURS { m.refuse("$from is copied only if newer"); continue }
+            let _ = m.file(from, STILL)
+            let _ = m.file(to, THERE)
+        } else { all.push((from.clone(), to.clone())) }
+    }
+    // a copy of a copy comes after it
+    let source = Map.new<str, str>()
+    let waiting: Vec<(str, str)> = []
+    for x in all {
+        if source.lookup(x.1) is .Some(before) {
+            if before != x.0 && read_digest(before) != read_digest(x.0) { m.refuse("${x.1} is copied from both $before and ${x.0}") }
+            continue
+        }
+        source.insert(x.1.clone(), x.0.clone())
+        waiting.push((x.0.clone(), x.1.clone()))
+    }
+    while waiting.len() > 0 {
+        let later: Vec<(str, str)> = []
+        let before = waiting.len()
+        for x in waiting {
+            // the source is itself to be copied first
+            let ready = true
+            for y in waiting { if y.1 == x.0 { ready = false; break } }
+            if !ready { later.push((x.0.clone(), x.1.clone())); continue }
+            let from = m.file(x.0, INPUT)
+            let to = m.file(x.1, OURS)
+            let step = owner.lookup(from) ?? NONE
+            if step != NONE { derived.insert(to); owner.insert(to, step) }
+            if look(x.1).is_gone() { m.refuse("${x.1} should have been copied") }
+            m.plan.moves.push(Move { from, to, step })
+        }
+        if later.len() == before { m.refuse("copies go round in a circle"); return }
+        waiting = move later
+    }
+}
+
+/// Files that must not turn up around the projects, and those that must stay.
+pub fn Making.surroundings(mut m: Making, scan: Scan, at: Where, r: Recording) needs { std.sys.Fs } {
+    let above = Set.new<str>()
+    let from = m.plan.filter.homes.clone()
+    from.push(at.folder.clone())
+    for s in m.plan.steps { for x in s.reads { let f = m.plan.files[x.to_u64()].clone(); if f.ends_with(".cs") && !at.is_foreign(f) { from.push(std.path.parent(f) ?? "/") } } }
+    for f in from {
+        let d = f.clone()
+        while !above.contains(d) {
+            above.insert(d.clone())
+            if d == "/" { break }
+            d = std.path.parent(d) ?? "/"
+        }
+    }
+    for d in above.items_view() { for n in LOOKED_FOR { m.either(if d == "/" { "/$n" } else { "$d/$n" }) } }
+    for p in scan.asked.items_view() { m.either(p) }
+    for t in r.unimported {
+        // the condition as it came out, which names the file
+        let i = next(t, "was evaluated as", 0)
+        while i < t.len() {
+            i = next(t, "xists('", i + 1)
+            if i >= t.len() { break }
+            let p = t[i + 7..next(t, "'", i + 7)].clone().replace("\\", "/")
+            if p.starts_with("/") && !p.contains("$$(") { let q = std.path.normalize(p); if look(q).is_gone() { let _ = m.file(q, ABSENT) } }
+        }
+    }
+    for d in ["sdk", "sdk-manifests"] { let _ = m.file("${at.root}/$d", NAMES) }
+}
+
+/// A file is to stay as it is, there or not.
+pub fn Making.either(mut m: Making, path: str) needs { std.sys.Fs } {
+    if m.index.contains(path) { return }
+    let kind = try std.sys.Fs.stat(path)
+    match kind {
+        .Ok(s) => if s.kind == std.sys.FileKind.Dir { let _ = m.file(path, THERE) } else { let _ = m.file(path, STILL) }
+        .Err(_) => { let _ = m.file(path, ABSENT) }
+    }
+}
+
+/// Whether the build wrote the commit `id` into a file that is compiled.
+pub fn Making.writes_commit(m: Making, id: str) -> bool needs { std.sys.Fs } {
+    for s in m.plan.steps {
+        for x in s.reads {
+            let f = m.plan.files[x.to_u64()].clone()
+            if !f.ends_with(".AssemblyInfo.cs") && !f.ends_with(".sourcelink.json") { continue }
+            if (std.sys.Fs.read_text(f) ?? "").contains(id) { return true }
+        }
+    }
+    false
+}
+
+/// Watches every tag in `folder`: which there are, and where each points.
+pub fn Making.tags(mut m: Making, folder: str) needs { std.sys.Fs } {
+    if look(folder).is_gone() { let _ = m.file(folder, ABSENT); return }
+    let _ = m.file(folder, NAMES)
+    for e in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() {
+        if e.kind is .Dir { m.tags("$folder/${e.name}") } else { let _ = m.file("$folder/${e.name}", STILL) }
+    }
+}
+
+/// What is on the disk now, just after the build that `p` was made from.
+priv fn state_of(p: Plan, at: Where) -> State needs { std.sys.Fs } {
+    let s = State { plan: p.made, seen: [], folder_stamps: [], folder_digests: [], done: [], outlines: [] }
+    let read = Set.new<u32>()
+    for x in p.steps {
+        for w in x.writes { read.insert(w) }
+        for r in x.reads { if p.roles[r.to_u64()] == OURS { read.insert(r) } }
+    }
+    for i in 0..p.files.len() {
+        let role = p.roles[i]
+        let f = p.files[i].clone()
+        let v = look(f)
+        if role == NAMES { v.digest = names_digest(f) }
+        if v.digest == UNREAD && ((role == INPUT || role == STILL) && !at.is_foreign(f) || read.contains(i.to_u32())) { v.digest = read_digest(f) }
+        s.seen.push(v)
+    }
+    for d in p.folders {
+        let none: Vec<str> = []
+        s.folder_stamps.push(look(d).modified)
+        s.folder_digests.push(listing(d, p.filter, mut none))
+    }
+    for x in p.steps { s.done.push(inputs_digest(x, s.seen)); s.outlines.push(outline_digest(p.files[x.writes[0].to_u64()])) }
+    s
+}
+
+/// Every name in a folder.
+priv fn names_digest(folder: str) -> Digest needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    for e in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() { b.push_str(e.name); b.push_byte(0) }
+    digest(b.view_of())
+}
+
+/// Everything a step reads, as one digest. The step itself is part of the plan and does not change.
+priv fn inputs_digest(x: Step, seen: [Seen]) -> Digest {
+    let b = std.bytes.Bytes.with_capacity(x.reads.len() * 16)
+    for i in x.reads {
+        let v = seen[i.to_u64()]
+        // not read yet: it is as it was when last looked at, which its time says
+        if v.digest == UNREAD { b.push_u64_le(v.modified.to_u64()); b.push_u64_le(v.len) } else { b.push_u64_le(v.digest.a); b.push_u64_le(v.digest.b) }
+    }
+    digest(b.view_of())
+}
+
+/// Which year it is, or 0 if that depends on where on Earth one is.
+priv fn year() -> i32 needs { std.sys.Clock } {
+    let hours = std.sys.Clock.wall().ns / 3_600_000_000_000
+    let early = std.time.civil_from_days((hours - 14) / 24).year
+    if std.time.civil_from_days((hours + 14) / 24).year == early { early } else { 0 }
+}
+
+/// Why the plan no longer holds, or nothing if it does. Brings `s` up to date with the disk, and
+/// notes the files that have changed in `changed`.
+priv fn still_holds(p: Plan, mut s: State, environment: Vec<str>, year: i32, mut changed: Vec<bool>) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    if p.year != 0 && p.year != year { return "the year has changed" }
+    if p.environment != relevant(environment, p.variables) { return "the environment is different" }
+    if p.commit != "" && commit(p.checkout, p.shared) != p.commit { return "another commit is checked out" }
+    let looks = look_at_all(p.files)
+    for i in 0..p.files.len() {
+        let was = s.seen[i]
+        let now = looks[i]
+        let role = p.roles[i]
+        changed.push(false)
+        if role == ABSENT { if !now.is_gone() { return "${p.files[i]} is new" }; continue }
+        if now.is_gone() {
+            if role != OURS { return "${p.files[i]} is gone" }
+            changed[i] = !was.is_gone()
+            s.seen[i] = NOTHING
+            continue
+        }
+        if was.same_stamp(now) { continue }
+        // written anew by another build, with the time of what it was copied from: MSBuild goes by that too
+        if role == OURS && was.modified == now.modified && was.len == now.len { now.digest = was.digest; s.seen[i] = now; continue }
+        if role == THERE { s.seen[i] = now; continue }
+        now.digest = if role == NAMES { names_digest(p.files[i]) } else { read_digest(p.files[i]) }
+        if now.digest != was.digest {
+            if role == STILL || role == NAMES { return "${p.files[i]} has changed" }
+            changed[i] = true
+        }
+        s.seen[i] = now
+    }
+    for i in 0..p.folders.len() {
+        let stamp = look(p.folders[i]).modified
+        if stamp == s.folder_stamps[i] { continue }
+        let below: Vec<str> = []
+        if listing(p.folders[i], p.filter, mut below) != s.folder_digests[i] { return "files were added or removed in ${p.folders[i]}" }
+        let settled = true
+        for b in below {
+            if p.folders.contains(b) { continue }
+            settled = false
+            if matters_below(b, p.filter) { return "$b is new" }
+        }
+        // a new folder is looked into each time, until there is something in it
+        if settled { s.folder_stamps[i] = stamp }
+    }
+    ""
+}
+
+/// Whether anything in a new folder matters.
+priv fn matters_below(folder: str, f: Filter) -> bool needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    let digests: Vec<Digest> = []
+    folders_below(folder, f, mut all, mut digests)
+    let empty = digest([])
+    for d in digests { if d != empty { return true } }
+    false
+}
+
+test "copies say what they did" {
+    let p = copied_paths("Did not copy from file \"/a b/x.dll\" to file \"bin/x.dll\" because the \"SkipUnchangedFiles\" parameter was set") ?? ("", "")
+    assert p.0 == "/a b/x.dll" && p.1 == "bin/x.dll"
+    assert copied_paths("Creating hard link to copy \"a\" to \"b\".") is .None
+}
+
+test "which variables matter" {
+    let v: Vec<u64> = [name_hash("foo"), name_hash("bar")].to_vec()
+    v.sort()
+    let r = relevant(["FOO=1", "PATH=x", "OTHER=2", "DOTNET_ROOT=/d", "Bar="].to_vec(), v)
+    assert r.len() == 3 && r[0].starts_with("Bar=") && r[1].starts_with("DOTNET_ROOT=") && r[2].starts_with("FOO=")
+    assert r != relevant(["FOO=2", "DOTNET_ROOT=/d", "Bar="].to_vec(), v)
+}
