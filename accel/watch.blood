@@ -124,9 +124,17 @@ pub fn Filter.takes(f: Filter, folder: str, name: str) -> bool {
 }
 
 /// A digest of the names in `folder` that matter. Adds the folders in it to look in as well.
-priv fn listing(folder: str, f: Filter, mut below: Vec<str>) -> Digest needs { std.sys.Fs } {
+priv fn listing(folder: str, f: Filter, mut below: Vec<str>) -> Digest needs { std.sys.Fs } { listing_with(folder, f, [], mut below) }
+
+/// The same, as if the files `more` were there as well.
+priv fn listing_with(folder: str, f: Filter, more: Vec<str>, mut below: Vec<str>) -> Digest needs { std.sys.Fs } {
     let names = std.bytes.Bytes.new()
-    for e in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() {
+    let there = std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>()
+    if more.len() > 0 {
+        for m in more { there.push(std.sys.DirEntry { name: m.clone(), kind: std.sys.FileKind.File }) }
+        there.sort_by { (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering => a.name.cmp(b.name) }
+    }
+    for e in there {
         let is_folder = e.kind == std.sys.FileKind.Dir
         if e.kind == std.sys.FileKind.Symlink {
             // a link to a folder counts as one, unless it leads back up
