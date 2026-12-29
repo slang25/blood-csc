@@ -1,0 +1,338 @@
+/// Moves an assembly whose own code or attributes know where it was compiled, as with `[CallerFilePath]` and
+/// with types that are local to a file, whose names hold a hash of the file's path.
+///
+/// Paths have other lengths, so everything after one moves. The assembly keeps its texts in heaps: this writes
+/// the heaps again as Roslyn's writer does, and changes what points into them: columns of tables, and the
+/// strings that code loads. Each heap is written once with nothing changed first, and has to come out as it is.
+namespace accel
+
+/// What else changes in the names of an assembly.
+pub struct Renames {
+    /// Whole names, such as a namespace.
+    names: Map<Vec<u8>, Vec<u8>>
+    /// Where its sources are: a file-local type is named after a hash of that.
+    paths: Vec<str>
+}
+
+pub fn Renames.none() -> Renames { Renames { names: Map.new<Vec<u8>, Vec<u8>>(), paths: [] } }
+
+/// Hashes of paths, as they stand in names, before and after.
+priv fn hashes_of(paths: Vec<str>, way: Way) -> Map<Vec<u8>, Vec<u8>> fails { Stuck } {
+    let all = Map.new<Vec<u8>, Vec<u8>>()
+    for p in paths { all.insert(std.bytes.of_str(hex(std.crypto.sha256(std.bytes.of_str(p))).upper()), std.bytes.of_str(hex(std.crypto.sha256(std.bytes.of_str(way.text(p)?))).upper())) }
+    all
+}
+
+/// `d` with other hashes in the names of file-local types. They are as long.
+priv fn rehashed(d: [u8], hashes: Map<Vec<u8>, Vec<u8>>) -> Vec<u8> fails { Stuck } {
+    let out = d.to_vec()
+    let i = std.bytes.find(d, 0, d.len(), b">F")
+    while i < d.len() {
+        let k = i + 2
+        while k < d.len() && k < i + 66 && is_digit_of_hash(d[k]) { k += 1 }
+        if k == i + 66 {
+            let new = hashes.lookup(d[i + 2..k].to_vec()) ?? { fail Stuck { why: "it has types that are local to a file we do not know" } }
+            put_all(mut out, i + 2, new)?
+        }
+        i = std.bytes.find(d, i + 1, d.len(), b">F")
+    }
+    out
+}
+
+/// Whether `h` is one of those after the move.
+priv fn hashes_are_new(hashes: Map<Vec<u8>, Vec<u8>>, h: [u8]) -> bool {
+    for v in hashes.values_view() { if std.slice.eq(v.view_of(), h) { return true } }
+    false
+}
+
+/// A heap that was written again, and where in it everything went.
+priv struct Rewritten { data: Vec<u8>, to: Map<u32, u32>, len: u64 = 0 }
+
+/// Whether places in it take four bytes.
+fn Rewritten.is_big(r: Rewritten) -> bool { r.len > 0xFFFF }
+
+priv fn pad(mut d: Vec<u8>) { while d.len() % 4 != 0 { d.push(0) } }
+
+/// The strings that code loads: UTF-16, and a byte that says whether some of it needs care.
+priv fn code_strings(h: [u8], way: Way) -> Rewritten fails { Stuck } {
+    let r = Rewritten { data: [0u8].to_vec(), to: Map.new<u32, u32>() }
+    let from = wide(way.from)
+    let local = wide(">F")
+    let i = std.bytes.find(h, 0, h.len(), local)
+    while i < h.len() {
+        let k: u64 = 0
+        while k < 64 && i + 4 + 2 * k + 1 < h.len() && is_digit_of_hash(h[i + 4 + 2 * k]) && h[i + 5 + 2 * k] == 0 { k += 1 }
+        if k == 64 { fail Stuck { why: "its code has the name of a type that is local to a file" } }
+        i = std.bytes.find(h, i + 1, h.len(), local)
+    }
+    i = 1
+    while i < h.len() {
+        let at = i.to_u32()
+        let n = packed(h, mut i)?
+        if n == 0 { continue }
+        let old = part(h, i, n)?
+        i += n
+        r.to.insert(at, r.data.len().to_u32())
+        if std.bytes.find(old, 0, old.len(), from) == old.len() { push_packed(mut r.data, n); append(mut r.data, old); continue }
+        let new = way.wide_bytes(old[0..n - 1])?
+        let care: u8 = 0
+        for k in 0..new.len() / 2 {
+            let c = new[2 * k]
+            if new[2 * k + 1] != 0 || c >= 1 && c <= 8 || c >= 0x0E && c <= 0x1F || c == 0x27 || c == 0x2D || c >= 0x7F { care = 1 }
+        }
+        push_packed(mut r.data, new.len() + 1)
+        append(mut r.data, new)
+        r.data.push(care)
+    }
+    r.len = r.data.len()
+    pad(mut r.data)
+    r
+}
+
+/// The value of an attribute with a path in it. A string there has its length in front of it.
+priv fn moved_value(old: [u8], way: Way) -> Vec<u8> fails { Stuck } {
+    let from = std.bytes.of_str(way.from)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while true {
+        let i = way.next(old, at, from, 1)?
+        if i == old.len() { break }
+        // one byte before it or two; it has to be plain which
+        let len: u64 = 0
+        let front: u64 = 0
+        if i >= at + 1 && old[i - 1] < 0x80 && is_text(old, i, old[i - 1].to_u64(), from.len()) { len = old[i - 1].to_u64(); front = 1 }
+        if i >= at + 2 && old[i - 2] & 0xC0 == 0x80 {
+            let n = (old[i - 2] & 0x3F).to_u64() << 8 | old[i - 1].to_u64()
+            if n >= 0x80 && is_text(old, i, n, from.len()) { if front != 0 { fail Stuck { why: "an attribute that can be read in two ways" } }; len = n; front = 2 }
+        }
+        if front == 0 { fail Stuck { why: "an attribute with the path somewhere in it" } }
+        append(mut out, old[at..i - front])
+        let new = way.bytes(old[i..i + len])?
+        push_packed(mut out, new.len())
+        append(mut out, new)
+        at = i + len
+    }
+    append(mut out, old[at..])
+    out
+}
+
+/// Whether `len` bytes from `at` on can be a string that is at least `least` long.
+priv fn is_text(d: [u8], at: u64, len: u64, least: u64) -> bool {
+    if len < least || len > d.len() - at { return false }
+    for c in d[at..at + len] { if c < 0x20 { return false } }
+    true
+}
+
+/// Signatures, constants and attributes.
+priv fn values(h: [u8], way: Way, hashes: Map<Vec<u8>, Vec<u8>>) -> Rewritten fails { Stuck } {
+    let r = Rewritten { data: [0u8].to_vec(), to: Map.new<u32, u32>() }
+    r.to.insert(0, 0)
+    let from = std.bytes.of_str(way.from)
+    let from_wide = wide(way.from)
+    let i: u64 = 1
+    while i < h.len() {
+        let at = i.to_u32()
+        let n = packed(h, mut i)?
+        if n == 0 { continue }
+        let new = rehashed(part(h, i, n)?, hashes)?
+        i += n
+        if std.bytes.find(new, 0, n, from) < n { new = moved_value(new, way)? }
+        if std.bytes.find(new, 0, new.len(), from_wide) < new.len() { new = way.wide_bytes(new)? }
+        r.to.insert(at, r.data.len().to_u32())
+        push_packed(mut r.data, new.len())
+        append(mut r.data, new)
+    }
+    r.len = r.data.len()
+    pad(mut r.data)
+    r
+}
+
+/// The names: sorted by their last letter, then the one before it, and so on, so that a name that is the end of
+/// another needs no room of its own. `at`: where the tables say that one starts.
+priv fn names(h: [u8], at: Set<u32>, renames: Renames, hashes: Map<Vec<u8>, Vec<u8>>) -> Rewritten fails { Stuck } {
+    let r = Rewritten { data: [0u8].to_vec(), to: Map.new<u32, u32>() }
+    r.to.insert(0, 0)
+    let all: Vec<(Vec<u8>, Vec<u8>)> = []
+    let seen = Set.new<Vec<u8>>()
+    let which: Vec<(u32, Vec<u8>)> = []
+    for a in at.items_view() {
+        if a == 0 { continue }
+        let end = std.bytes.find_byte(h, a.to_u64(), h.len(), 0)
+        let name = part(h, a.to_u64(), less(end, a.to_u64())?)?.to_vec()
+        let new = renames.names.lookup(name) ?? rehashed(name, hashes)?
+        which.push((a, new.clone()))
+        if seen.contains(new) { continue }
+        seen.insert(new.clone())
+        let letters = wide(std.text.from_utf8_lossy(new))
+        all.push((move letters, move new))
+    }
+    all.sort_by { (x: (Vec<u8>, Vec<u8>), y: (Vec<u8>, Vec<u8>)) -> Ordering =>
+        let i = x.0.len()
+        let j = y.0.len()
+        while i > 0 && j > 0 {
+            i -= 2
+            j -= 2
+            let a = std.bytes.load_u16_le(x.0, i)
+            let b = std.bytes.load_u16_le(y.0, j)
+            if a != b { return a.cmp(b) }
+        }
+        y.0.len().cmp(x.0.len())
+    }
+    let place = Map.new<Vec<u8>, u32>()
+    let before: Vec<u8> = []
+    for x in all {
+        let n = x.1.len()
+        let shared = before.len() >= n && std.slice.eq(before.view_of()[before.len() - n..], x.1)
+        if shared { place.insert(x.1.clone(), (r.data.len() - n - 1).to_u32()) } else {
+            place.insert(x.1.clone(), r.data.len().to_u32())
+            append(mut r.data, x.1)
+            r.data.push(0)
+        }
+        before = x.1.clone()
+    }
+    for w in which { r.to.insert(w.0, place.lookup(w.1) ?? { fail Stuck { why: "a name that got lost" } }) }
+    r.len = r.data.len()
+    pad(mut r.data)
+    r
+}
+
+/// An assembly up to the end of its metadata, written again, and by how much that is longer than before, or
+/// shorter if `less` says so. `fields`: where the addresses of the fields' data are.
+pub struct Front { data: Vec<u8>, more: u64, less: u64, fields: u64 }
+
+/// `d` up to `end`, with the paths in its texts moved. `l`: how it is laid out.
+priv fn moved_front(d: [u8], end: u64, l: Layout, way: Way, renames: Renames) -> Front fails { Stuck } {
+    let whole = part(d, 0, end)?
+    // most know nothing
+    let touched = way.is_in(whole) || has_file_local(whole)
+    for n in renames.names.keys_view() { if std.bytes.find(whole, 0, end, n) < end { touched = true } }
+    let im = try { metadata.Image.open(d)? } catch { metadata.BadImage { why } => fail Stuck { why: why.clone() } }
+    if !touched { return Front { data: whole.to_vec(), more: 0, less: 0, fields: im.at[metadata.FIELD_RVA.to_u64()] } }
+
+    let all = streams(d, l.metadata)?
+    let named = Set.new<u32>()
+    for t in 0..45u64 {
+        for c in 0..9u64 {
+            if metadata.SCHEMA[t * 9 + c] != metadata.STR { continue }
+            for r in 0..im.rows[t].to_u64() { named.insert(column(d, im, t, r, c)?.to_u32()) }
+        }
+    }
+    let same = Way { from: way.from.clone(), to: way.from.clone() }
+    let hashes = hashes_of(renames.paths, way)?
+    let unchanged = hashes_of(renames.paths, same)?
+    let (s, b, u) = (stream(all, "#Strings")?, stream(all, "#Blob")?, stream(all, "#US")?)
+    let (old_s, old_b, old_u) = (part(d, s.at, s.len)?, part(d, b.at, b.len)?, part(d, u.at, u.len)?)
+    let tables = stream(all, "#~")?
+    let sizes = d[tables.at + 6]
+    let (was_s, was_b) = (names(old_s, named, Renames.none(), unchanged)?, values(old_b, same, unchanged)?)
+    if was_s.data != old_s || was_b.data != old_b || (code_strings(old_u, same)?).data != old_u || was_s.is_big() != (sizes & 1 != 0) || was_b.is_big() != (sizes & 4 != 0) { fail Stuck { why: "its texts are kept in another way" } }
+    let new_s = names(old_s, named, renames, hashes)?
+    let new_b = values(old_b, way, hashes)?
+    let new_u = code_strings(old_u, way)?
+
+    // the tables: places in the heaps can take four bytes where they took two
+    let first = im.at[0]
+    let rows = (part(d, tables.at, less(first, tables.at)?)?).to_vec()
+    rows[6] = sizes & 0xFA | if new_s.is_big() { 1 } else { 0 } | if new_b.is_big() { 4 } else { 0 }
+    let fields: u64 = 0
+    for t in 0..45u64 {
+        if t == metadata.FIELD_RVA.to_u64() { fields = tables.at + rows.len() }
+        for r in 0..im.rows[t].to_u64() {
+            for c in 0..9u64 {
+                let kind = metadata.SCHEMA[t * 9 + c]
+                if kind == 0 { break }
+                let v = column(d, im, t, r, c)?.to_u32()
+                let big = im.width[t * 9 + c] == 4
+                if kind == metadata.STR || kind == metadata.BLOB {
+                    v = (if kind == metadata.STR { new_s.to.lookup(v) } else { new_b.to.lookup(v) }) ?? { fail Stuck { why: "a table that points into the middle of something" } }
+                    big = if kind == metadata.STR { new_s.is_big() } else { new_b.is_big() }
+                }
+                if big { rows.push_u32_le(v) } else { rows.push_u16_le(v.to_u16()) }
+            }
+        }
+    }
+    if new_s.is_big() == was_s.is_big() && new_b.is_big() == was_b.is_big() && less(tables.len, rows.len())? > 7 { fail Stuck { why: "tables that we do not know" } }
+    // Roslyn puts a zero after them
+    rows.push(0)
+    pad(mut rows)
+
+    let out = whole.to_vec()
+    // the code
+    let bodies = Set.new<u64>()
+    for r in 0..im.rows[6].to_u64() {
+        let address = column(d, im, 6, r, 0)?
+        if address == 0 || bodies.contains(address) { continue }
+        bodies.insert(address)
+        let at = l.at(address)?
+        let first = part(d, at, 1)?[0]
+        let from = if first & 3 == 2 { at + 1 } else { at + (n16(d, at)? >> 12) * 4 }
+        let len = if first & 3 == 2 { (first >> 2).to_u64() } else { n32(d, at + 4)? }
+        point_strings(mut out, from, less(from + len, 0)?, new_u.to)?
+    }
+
+    // the heaps, and where they start
+    let front = (part(out, 0, tables.at)?).to_vec()
+    let body: Vec<u8> = []
+    for x in all {
+        let data = match x.name { "#~" => rows.clone(), "#Strings" => new_s.data.clone(), "#Blob" => new_b.data.clone(), "#US" => new_u.data.clone(), _ => (part(out, x.at, x.len)?).to_vec() }
+        put32(mut front, x.header, tables.at - l.metadata + body.len())?
+        put32(mut front, x.header + 4, data.len())?
+        append(mut body, data)
+    }
+    if all[0].name != "#~" { fail Stuck { why: "its texts are kept in another order" } }
+    let last = all[all.len() - 1]
+    let old_end = last.at + last.len
+    append(mut front, body)
+    let new_end = front.len()
+    append(mut front, part(d, old_end, less(end, old_end)?)?)
+    let r = Front { data: move front, more: if new_end > old_end { new_end - old_end } else { 0 }, less: if new_end < old_end { old_end - new_end } else { 0 }, fields }
+    // what the header says of it, and of what comes after it
+    let cor = l.at(n32(d, l.directories + 112)?)?
+    put32(mut r.data, cor + 12, r.shifted(n32(d, cor + 12)?))?
+    for k in [24u64, 32] { let v = n32(d, cor + k)?; if v != 0 { put32(mut r.data, cor + k, r.shifted(v))? } }
+
+    if way.from != way.to && way.is_in(r.data) { fail Stuck { why: "it knows its path in a way that we do not" } }
+    let i = std.bytes.find(r.data, 0, r.data.len(), b">F")
+    while i < r.data.len() {
+        if i + 66 <= r.data.len() {
+            let h = r.data.view_of()[i + 2..i + 66].to_vec()
+            if hashes.lookup(h) is .Some(new) { if new != h && !hashes_are_new(hashes, h) { fail Stuck { why: "it knows a hash of its path in a way that we do not" } } }
+        }
+        i = std.bytes.find(r.data, i + 1, r.data.len(), b">F")
+    }
+    for n in renames.names.keys_view() { if std.bytes.find(r.data, 0, r.data.len(), n) < r.data.len() { fail Stuck { why: "it has a name in a way that we do not know" } } }
+    r
+}
+
+/// Where something that came after the metadata is now; nothing stays nothing.
+pub fn Front.shifted(f: Front, at: u64) -> u64 { if at < f.less { 0 } else if at == 0 { 0 } else { at + f.more - f.less } }
+
+priv fn column(d: [u8], im: metadata.Image, t: u64, r: u64, c: u64) -> u64 fails { Stuck } {
+    let at = im.at[t] + r * im.size[t] + im.offset[t * 9 + c].to_u64()
+    if im.width[t * 9 + c] == 4 { n32(d, at)? } else { n16(d, at)? }
+}
+
+/// Changes which strings the code between `from` and `to` loads.
+priv fn point_strings(mut d: Vec<u8>, from: u64, to: u64, now: Map<u32, u32>) fails { Stuck } {
+    let i = from
+    while i < to {
+        let code = part(d, i, 1)?[0].to_u64()
+        i += 1
+        if code == 0xFE { code = 0x100 + part(d, i, 1)?[0].to_u64(); i += 1 }
+        if code >= op.OPERANDS.len() { fail Stuck { why: "code that we cannot read" } }
+        if code == 0x72 {
+            let token = n32(d, i)?
+            if token >> 24 != 0x70 { fail Stuck { why: "code that we cannot read" } }
+            put32(mut d, i, 0x7000_0000 | (now.lookup((token & 0xFF_FFFF).to_u32()) ?? { fail Stuck { why: "code that loads a string that is not there" } }).to_u64())?
+        }
+        i += match op.OPERANDS[code] { 0 => 0, 1 | 6 => 1, 2 => 2, 4 | 5 | 7 => 4, 8 => 8, 9 => 4 + 4 * n32(d, i)?, _ => fail Stuck { why: "code that we cannot read" } }
+    }
+    if i != to { fail Stuck { why: "code that we cannot read" } }
+}
+
+/// What an assembly with the debug file `debug` may say of its sources.
+pub fn renames_of(debug: [u8]) -> Renames fails { Stuck } {
+    let r = Renames.none()
+    if debug.len() > 0 { r.paths = documents(debug)? }
+    r
+}

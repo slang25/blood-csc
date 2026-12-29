@@ -1,0 +1,210 @@
+/// Where statements stand in a source that has the path in it: a longer path moves what comes after it on the
+/// same line, and a debug file knows the column of each statement.
+namespace accel
+
+/// What the debug file has beside statements that counts characters in a method, of the locals, the lambdas and
+/// the states in it.
+priv const SLOTS: [u8; 16] = [0xA8, 0x52, 0x5F, 0x75, 0xC5, 0x91, 0xBE, 0x45, 0xB4, 0xB8, 0x20, 0x95, 0x71, 0xE5, 0x52, 0xBD]
+priv const LAMBDAS: [u8; 16] = [0x4C, 0x00, 0x43, 0xA6, 0x40, 0x02, 0x6F, 0x49, 0xA7, 0x83, 0x30, 0xD6, 0x4F, 0x49, 0x79, 0xDE]
+priv const STATES: [u8; 16] = [0x68, 0xCD, 0x78, 0x8B, 0xDE, 0x2E, 0x0B, 0x42, 0x98, 0x0B, 0xE1, 0x58, 0x84, 0xB8, 0xAA, 0xA3]
+
+/// One place in a source where the path is: its line, and the columns where it starts and ends, from 1. From 0
+/// if all of the line is another.
+priv struct Mention { line: u64, from: u64, to: u64 }
+
+/// Where the path is in the source `text`.
+priv fn mentions(text: [u8], way: Way) -> Vec<Mention> fails { Stuck } {
+    let all: Vec<Mention> = []
+    let needle = std.bytes.of_str(way.from)
+    let next = way.next(text, 0, needle, 1)?
+    let line: u64 = 1
+    let column: u64 = 1
+    let i: u64 = if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { 3 } else { 0 }
+    while next < text.len() {
+        if i == next {
+            all.push(Mention { line, from: column, to: column + needle.len() })
+            i += needle.len()
+            column += needle.len()
+            next = way.next(text, i, needle, 1)?
+            continue
+        }
+        let c = text[i]
+        // U+0085, U+2028 and U+2029 end a line too
+        let ends = c == '\n' || c == '\r' && (i + 1 == text.len() || text[i + 1] != '\n') || is_mark(text, i) || c == 0xC2 && i + 1 < text.len() && text[i + 1] == 0x85
+        if ends { line += 1; column = 1; i += if c == 0xE2 { 3 } else if c == 0xC2 { 2 } else { 1 }; continue }
+        i += if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        column += if c < 0xF0 { 1 } else { 2 }
+    }
+    all
+}
+
+/// The column `at` of `line` once the path has the length `len`.
+priv fn moved_column(all: Vec<Mention>, line: u64, at: u64, len: u64) -> u64 fails { Stuck } {
+    let to = at
+    for m in all {
+        if m.line != line || at <= m.from { continue }
+        if at < m.to { fail Stuck { why: "a statement on a line that is written anew" } }
+        to = less(to + len, m.to - m.from)?
+    }
+    to
+}
+
+/// A number with a sign, whose lowest bit is the sign.
+priv fn signed(d: [u8], mut at: u64) -> i64 fails { Stuck } {
+    let from = at
+    let v = packed(d, mut at)?
+    let x = (v >> 1).to_i64()
+    if v & 1 == 0 { return x }
+    x - match at - from { 1 => 0x40, 2 => 0x2000, _ => 0x10000000 }
+}
+
+priv fn push_signed(mut d: Vec<u8>, x: i64) {
+    let sign: u64 = if x < 0 { 1 } else { 0 }
+    if x >= -0x40 && x < 0x40 { push_packed(mut d, ((x & 0x3F) << 1).to_u64() | sign) }
+    else if x >= -0x2000 && x < 0x2000 {
+        let v = ((x & 0x1FFF) << 1).to_u64() | sign
+        d.push((v >> 8 | 0x80).to_u8())
+        d.push((v & 0xFF).to_u8())
+    } else {
+        let v = ((x & 0xFFFFFFF) << 1).to_u64() | sign
+        d.push((v >> 24 | 0xC0).to_u8())
+        d.push((v >> 16 & 0xFF).to_u8())
+        d.push((v >> 8 & 0xFF).to_u8())
+        d.push((v & 0xFF).to_u8())
+    }
+}
+
+/// The statements of one method, `d`, moved. `document`: the source they are in, or 0 if they say so
+/// themselves. `edited`: for each source with the path in it, where. `touched` is set if one of those lines is
+/// between the first and the last of the method.
+priv fn moved_points(d: [u8], document: u32, edited: Map<u32, Vec<Mention>>, len: u64, mut touched: bool) -> Vec<u8> fails { Stuck } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    push_packed(mut out, packed(d, mut i)?)
+    let of = document
+    if of == 0 { of = (packed(d, mut i)?).to_u32(); push_packed(mut out, of.to_u64()) }
+    let none: Vec<Mention> = []
+    let all = edited.lookup(of) ?? none.clone()
+    let is_first = true
+    // where the last one started, before and after
+    let (line, column, new_column) = (0i64, 0i64, 0i64)
+    let has_one = false
+    let (top, bottom) = (0xFFFFFFFFu64, 0u64)
+    while i < d.len() {
+        let offset = packed(d, mut i)?
+        push_packed(mut out, offset)
+        if offset == 0 && !is_first {
+            for m in all { if m.line >= top && m.line <= bottom { touched = true } }
+            top = 0xFFFFFFFF
+            bottom = 0
+            of = (packed(d, mut i)?).to_u32()
+            push_packed(mut out, of.to_u64())
+            all = edited.lookup(of) ?? none.clone()
+            continue
+        }
+        is_first = false
+        let lines = packed(d, mut i)?
+        push_packed(mut out, lines)
+        let columns = if lines == 0 { (packed(d, mut i)?).to_i64() } else { signed(d, mut i)? }
+        // one that is hidden
+        if lines == 0 && columns == 0 { push_packed(mut out, 0); continue }
+        let (from_line, from_column) = if has_one { (line + signed(d, mut i)?, column + signed(d, mut i)?) } else { ((packed(d, mut i)?).to_i64(), (packed(d, mut i)?).to_i64()) }
+        if from_line < 0 || from_column < 0 || from_column + columns < 0 { fail Stuck { why: "statements written in another way" } }
+        let last = from_line.to_u64() + lines
+        top = std.num.min(top, from_line.to_u64())
+        bottom = std.num.max(bottom, last)
+        let start = (moved_column(all, from_line.to_u64(), from_column.to_u64(), len)?).to_i64()
+        let end = (moved_column(all, last, (from_column + columns).to_u64(), len)?).to_i64()
+        if lines == 0 { push_packed(mut out, (end - start).to_u64()) } else { push_signed(mut out, end - start) }
+        if has_one { push_signed(mut out, from_line - line); push_signed(mut out, start - new_column) }
+        else { push_packed(mut out, from_line.to_u64()); push_packed(mut out, start.to_u64()) }
+        has_one = true
+        line = from_line
+        column = from_column
+        new_column = start
+    }
+    for m in all { if m.line >= top && m.line <= bottom { touched = true } }
+    out
+}
+
+/// The statements that stand in another column now, by the place of their blob.
+priv fn points_of(x: Debug, d: [u8], blobs: [u8], way: Way, edits: Edits) -> Map<u32, Vec<u8>> fails { Stuck } {
+    let moved = Map.new<u32, Vec<u8>>()
+    let edited = Map.new<u32, Vec<Mention>>()
+    let same_length = way.from.len() == way.to.len()
+    if edits.texts.len() == 0 || same_length { return moved }
+    let documents = x.t.rows[0x30]
+    for r in 0..documents {
+        let hash = (blob_at(blobs, x.cells[r * 4 + 2].to_u64())?).to_vec()
+        let (.Some(old), .Some(new)) = (edits.before.lookup(hash), edits.texts.lookup(hash)) else { continue }
+        let all = mentions(old, way)?
+        let expected = way.bytes(old)?
+        if expected != new {
+            // lines in which something else changed too: no statement may be there
+            let (a, b) = (std.text.from_utf8_lossy(expected).split("\n"), std.text.from_utf8_lossy(new).split("\n"))
+            for k in 0..std.num.max(a.len(), b.len()) { if a.len() != b.len() || a[k] != b[k] { all.push(Mention { line: k + 1, from: 0, to: 0xFFFFFFFF }) } }
+        }
+        edited.insert((r + 1).to_u32(), move all)
+    }
+    let kept = Set.new<u32>()
+    let touched = Set.new<u64>()
+    for r in 0..x.t.rows[0x31] {
+        let document = x.cells[documents * 4 + r * 2]
+        let at = x.cells[documents * 4 + r * 2 + 1]
+        if at == 0 { continue }
+        let old = blob_at(blobs, at.to_u64())?
+        let is_touched = false
+        let new = moved_points(old, document, edited, way.to.len(), mut is_touched)?
+        if is_touched { touched.insert(r + 1) }
+        let was: Option<Vec<u8>> = moved.lookup(at)
+        if new == old {
+            if was is .Some(_) { fail Stuck { why: "two methods that no longer have the same statements" } }
+            kept.insert(at)
+        } else {
+            if kept.contains(at) { fail Stuck { why: "two methods that no longer have the same statements" } }
+            if was is .Some(w) { if w != new { fail Stuck { why: "two methods that no longer have the same statements" } } }
+            moved.insert(at, new)
+        }
+    }
+    if touched.len() == 0 { return moved }
+    // what else counts characters in those methods
+    let guids = (stream(x.t.streams, "#GUID")?).at
+    let c = x.cells.len() - x.t.rows[0x37] * 3
+    while c < x.cells.len() {
+        let parent = x.cells[c].to_u64()
+        // a method: the five lowest bits are 0
+        if parent & 31 == 0 && touched.contains(parent >> 5) {
+            let g = part(d, guids + less(x.cells[c + 1].to_u64(), 1)? * 16, 16)?
+            for k in [SLOTS, LAMBDAS, STATES] { if std.slice.eq(g, k) { fail Stuck { why: "a method with the path in it, and locals or lambdas" } } }
+        }
+        c += 3
+    }
+    moved
+}
+
+test "statements after a path on the same line" {
+    let way = Way { from: "/a/b", to: "/a/longer" }
+    let text = "\nx\nCall(\"/a/b/c\", 1); Next();\n"
+    let all = mentions(std.bytes.of_str(text), way)?
+    assert all.len() == 1 && all[0].line == 3 && all[0].from == 7 && all[0].to == 11
+    let edited = Map.new<u32, Vec<Mention>>()
+    edited.insert(2, move all)
+    // local variables 0; at 0, line 3, columns 1 to 18; at 9, columns 19 to 26, and one that is hidden
+    let d: Vec<u8> = [0, 0, 0, 17, 3, 1, 9, 0, 7, 0, 36, 4, 0, 0]
+    let touched = false
+    assert moved_points(d, 2, edited, way.to.len(), mut touched)? == [0u8, 0, 0, 22, 3, 1, 9, 0, 7, 0, 46, 4, 0, 0].to_vec()
+    assert touched
+    touched = false
+    assert moved_points(d, 1, edited, way.to.len(), mut touched)? == d
+    assert !touched
+}
+
+test "numbers with a sign" {
+    for x in [0i64, 1, -1, 63, -64, 64, -65, 8191, -8192, 8192, -8193, 100000, -100000] {
+        let d: Vec<u8> = []
+        push_signed(mut d, x)
+        let i: u64 = 0
+        assert signed(d, mut i)? == x
+        assert i == d.len()
+    }
+}
