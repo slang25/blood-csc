@@ -1,0 +1,761 @@
+/// Test programs of Microsoft.Testing.Platform while they run: we start them, answer what they tell
+/// us over a socket, and report it as `dotnet test` does.
+namespace accel
+
+/// A field of a message: its number and where its value is.
+priv struct Field { id: u16, at: u64, end: u64 }
+
+priv fn number_at(b: [u8], at: u64) -> Option<u64> { if at + 4 > b.len() { .None } else { .Some(std.bytes.load_u32_le(b, at).to_u64()) } }
+
+/// The fields that start at `at`, which moves past them.
+priv fn fields(b: [u8], mut at: u64) -> Option<Vec<Field>> {
+    if at + 2 > b.len() { return .None }
+    let n = b[at].to_u64() + b[at + 1].to_u64() * 256
+    at += 2
+    let all: Vec<Field> = []
+    for _ in 0..n {
+        if at + 6 > b.len() { return .None }
+        let size = number_at(b, at + 2) ?? { return .None }
+        if at + 6 + size > b.len() { return .None }
+        all.push(Field { id: b[at].to_u16() + b[at + 1].to_u16() * 256, at: at + 6, end: at + 6 + size })
+        at += 6 + size
+    }
+    .Some(all)
+}
+
+/// The text in the field `id`, or nothing.
+priv fn text_in(b: [u8], all: Vec<Field>, id: u16) -> str {
+    for f in all { if f.id == id { return std.text.from_utf8_lossy(b[f.at..f.end]) } }
+    ""
+}
+
+/// The fields of each thing in the list that is in the field `id`.
+priv fn list_in(b: [u8], all: Vec<Field>, id: u16) -> Option<Vec<Vec<Field>>> {
+    let list: Vec<Vec<Field>> = []
+    for f in all {
+        if f.id != id { continue }
+        let n = number_at(b, f.at) ?? { return .None }
+        let at = f.at + 4
+        for _ in 0..n { list.push(fields(b, mut at) ?? { return .None }) }
+    }
+    .Some(list)
+}
+
+/// What a program says of itself when it introduces itself, by number.
+priv fn properties_in(b: [u8]) -> Option<Map<u8, str>> {
+    if b.len() < 2 { return .None }
+    let all = Map.new<u8, str>()
+    let at: u64 = 2
+    for _ in 0..b[0].to_u64() + b[1].to_u64() * 256 {
+        let size = number_at(b, at + 1) ?? { return .None }
+        if at + 5 + size > b.len() { return .None }
+        all.insert(b[at], std.text.from_utf8_lossy(b[at + 5..at + 5 + size]))
+        at += 5 + size
+    }
+    .Some(all)
+}
+
+/// A message as it is sent.
+priv fn message(id: u32, body: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(body.len().to_u32() + 4)
+    b.push_u32_le(id)
+    for x in body { b.push(x) }
+    b
+}
+
+/// How we introduce ourselves.
+priv fn greeting(all: [(u8, str)]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push(all.len().to_u8())
+    b.push(0)
+    for p in all {
+        b.push(p.0)
+        b.push_u32_le(p.1.len().to_u32())
+        for x in std.bytes.of_str(p.1) { b.push(x) }
+    }
+    message(9, b)
+}
+
+/// Lines from a program, split as .NET does.
+priv struct Lines {
+    fd: i32
+    open: bool
+    /// What came of a line that has not ended.
+    rest: Vec<u8>
+    begun: bool
+    lines: Vec<str>
+    /// Whether lines are printed as they come.
+    live: bool
+}
+
+priv fn lines_from(fd: i32) -> Lines { Lines { fd, open: true, rest: [], begun: false, lines: [], live: false } }
+
+/// Takes in bytes, or the end if there are none. The new lines are at the end of `lines`.
+priv fn take(mut l: Lines, b: [u8]) {
+    let n = l.rest.len()
+    for x in b { l.rest.push(x) }
+    let all = l.rest.clone()
+    l.rest = []
+    let from: u64 = 0
+    if !l.begun && (all.len() >= 3 || b.len() == 0) {
+        if all.len() >= 3 && all[0] == 0xEF && all[1] == 0xBB && all[2] == 0xBF { from = 3 }
+        l.begun = true
+    }
+    let i = if n > from { n - 1 } else { from }
+    while i < all.len() {
+        // after a carriage return it takes one more byte to know where the next line starts
+        if all[i] == '\r' && i + 1 == all.len() && b.len() > 0 { break }
+        if all[i] == '\n' || all[i] == '\r' {
+            l.lines.push(std.text.from_utf8_lossy(all.view_of()[from..i]))
+            if all[i] == '\r' && i + 1 < all.len() && all[i + 1] == '\n' { i += 1 }
+            from = i + 1
+        }
+        i += 1
+    }
+    if b.len() == 0 { if from < all.len() { l.lines.push(std.text.from_utf8_lossy(all.view_of()[from..])) } } else { for x in all.view_of()[from..] { l.rest.push(x) } }
+}
+
+/// A test program that we started.
+priv struct Playing {
+    suite: u64
+    group: u64
+    pid: i32
+    pidfd: i32
+    listener: i32
+    /// Where it can ask to be told when to stop. Only for version 11.
+    control: i32
+    path: str
+    control_path: str
+    out: Lines
+    err: Lines
+    /// Framework, architecture and name, as it introduced itself.
+    who: Option<(str, str, str)>
+    /// Whether the process that runs the tests introduced itself.
+    hosted: bool
+    incomplete: bool
+    rejected: bool
+    /// The last part but one of the version that we agreed on, or less than zero if there was no talk of it.
+    agreed: i64
+    /// How often each session started and ended.
+    sessions: Map<str, (u64, u64)>
+    ended: Option<i32>
+    /// Until when to wait for its output, once it ended.
+    until: u64
+    over: bool
+}
+
+/// A connection with a process of a test program.
+priv struct Talk { fd: i32, playing: u64, control: bool, greeted: bool, open: bool, data: Vec<u8> }
+
+priv struct Hall {
+    job: Job
+    ten: bool
+    report: Report
+    /// Suites that run one after the other.
+    groups: Vec<Vec<u64>>
+    next_group: u64
+    playing: Vec<Playing>
+    talks: Vec<Talk>
+    /// What to call ourselves.
+    runtime: str
+    system: str
+    result: Option<i32>
+    poll: std.sys.Poller
+}
+
+/// What a token stands for: the kind, and which.
+priv const EAR: u64 = 0
+priv const OUT: u64 = 1
+priv const ERR: u64 = 2
+priv const END: u64 = 3
+priv const DOOR: u64 = 4
+priv const SIDE_DOOR: u64 = 5
+priv const TALK: u64 = 6
+
+priv fn watch_fd(mut h: Hall, fd: i32, kind: u64, which: u64) needs { std.sys.Poll } { let _ = try std.sys.Poll.register(mut h.poll, fd, std.sys.Token { raw: which * 8 + kind }, std.sys.Interest.of(.Readable)) }
+
+priv fn close_fd(mut h: Hall, fd: i32) needs { std.sys.Poll, std.os.Libc } {
+    if fd < 0 { return }
+    let _ = try std.sys.Poll.deregister(mut h.poll, fd)
+    std.os.close_quiet(std.os.from_raw(fd))
+}
+
+/// Writes all, whatever becomes of it.
+priv fn write_out(fd: i32, s: str) needs { std.os.Libc, std.sys.Clock } { write_bytes(fd, std.bytes.of_str(s)) }
+
+priv fn print_page(mut h: Hall) needs { std.os.Libc, std.sys.Clock } {
+    if h.report.page.out == "" { return }
+    write_out(1, h.report.page.out)
+    h.report.page.out = ""
+}
+
+/// Whether a variable is set to something.
+priv fn has(v: str) -> bool needs { std.sys.Env } { (std.sys.Env.var(v) ?? "") != "" }
+
+priv fn is_yes(v: str) -> bool needs { std.sys.Env } { is_in((std.sys.Env.var(v) ?? "").trim().lower(), ["true", "1", "yes", "on"]) }
+
+/// Whether the SDK would think that a language model reads what it prints.
+priv fn has_model(ten: bool) -> bool needs { std.sys.Env } {
+    for v in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CURSOR_EDITOR", "CURSOR_AI", "GITHUB_COPILOT_CLI_MODE", "GH_COPILOT_WORKING_DIRECTORY", "COPILOT_CLI", "COPILOT_MODEL", "COPILOT_ALLOW_ALL", "COPILOT_GITHUB_TOKEN", "COPILOT_AGENT", "CODEX_CLI", "CODEX_SANDBOX", "AMP_HOME", "QWEN_CODE", "OPENCODE_AI", "ZED_ENVIRONMENT", "ZED_TERM", "GOOSE_TERMINAL", "CLINE_TASK_ID", "ROO_CODE_TASK_ID", "WINDSURF_SESSION"] { if has(v) { return true } }
+    if is_in((std.sys.Env.var("AI_AGENT") ?? "").lower(), ["github_copilot_app_agent", "github_copilot_vscode_agent"]) { return true }
+    let app = (std.sys.Env.var("OR_APP_NAME") ?? "").lower()
+    if app == "aider" || app == "openhands" || !ten && app == "plandex" { return true }
+    for v in ["GEMINI_CLI", "DROID_CLI", "KIMI_CLI", "AGENT_CLI"] { if if ten { is_yes(v) } else { has(v) } { return true } }
+    if ten { return false }
+    for v in ["CLAUDE_CODE_IS_COWORK", "CLAUDE_CODE", "CURSOR_TRACE_ID", "CURSOR_AGENT", "CODEX_CI", "CODEX_THREAD_ID", "GOOSE_PROVIDER", "REPL_ID", "AUGMENT_AGENT", "ANTIGRAVITY_AGENT"] { if has(v) { return true } }
+    false
+}
+
+/// The short name of a framework that calls itself `s`.
+priv fn short_framework(s: str) -> str {
+    if s.starts_with(".NET Core ") { let v = s[10..].clone().split("."); return "netcoreapp${v[0]}.${if v.len() > 1 { v[1].clone() } else { "0" }}" }
+    if s.starts_with(".NET Framework ") {
+        let v = s[15..].clone().split(".")
+        let all = std.text.join(v, "")
+        for known in ["462", "471", "472", "481"] { if all.starts_with(known) { return "net$known" } }
+        return "net${v[0]}${if v.len() > 1 { v[1].clone() } else { "0" }}"
+    }
+    if s.starts_with(".NET ") { let v = s[5..].clone().split("."); return "net${v[0]}.${if v.len() > 1 { v[1].clone() } else { "0" }}" }
+    s.clone()
+}
+
+/// The version of .NET that the SDK runs on, as .NET would put it.
+priv fn runtime_of(dotnet: str, sdk: str) -> str needs { std.sys.Fs } {
+    let root = std.path.parent(dotnet) ?? "/"
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("$root/sdk/$sdk/dotnet.runtimeconfig.json") ?? Vec.new<u8>())
+    let at = text.find("\"version\": \"") ?? { return ".NET" }
+    let rest = text[at + 12..].clone()
+    let own = rest[0..rest.find("\"") ?? rest.len()].clone()
+    let parts = own.split(".")
+    if parts.len() != 3 { return ".NET $own" }
+    let best = std.num.parse_u64(parts[2]) ?? { return ".NET $own" }
+    let line = "${parts[0]}.${parts[1]}."
+    for e in std.sys.Fs.list("$root/shared/Microsoft.NETCore.App") ?? Vec.new<std.sys.DirEntry>() {
+        if !e.name.starts_with(line) { continue }
+        let n = std.num.parse_u64(e.name[line.len()..].clone()) ?? { continue }
+        if n > best { best = n }
+    }
+    ".NET $line$best"
+}
+
+priv fn system_name() -> str needs { std.sys.Fs } {
+    for l in std.text.from_utf8_lossy(std.sys.Fs.read("/etc/os-release") ?? Vec.new<u8>()).split("\n") {
+        if l.starts_with("PRETTY_NAME=") { return l[12..].clone().replace("\"", "") }
+    }
+    "Linux"
+}
+
+/// A name for a socket that nobody else has.
+priv fn new_pipe() -> str needs { std.sys.Random } {
+    let s = "/tmp/"
+    s.push(std.enc.hex_str(std.sys.Random.bytes(16) ?? Vec.new<u8>()))
+    s
+}
+
+/// The suites in the order in which to run them: those in one group one after the other.
+priv fn groups_of(suites: Vec<Suite>) -> Vec<Vec<u64>> {
+    let all: Vec<Vec<u64>> = []
+    let done = Set.new<u64>()
+    for i in 0..suites.len() {
+        if done.contains(i) { continue }
+        let one: Vec<u64> = []
+        if suites[i].serial && suites[i].frameworks != "" {
+            for f in suites[i].frameworks.split(";") { for k in 0..suites.len() { if suites[k].project == suites[i].project && suites[k].framework == f.trim() && done.insert(k) { one.push(k) } } }
+        }
+        if done.insert(i) { one.push(i) }
+        all.push(move one)
+    }
+    all
+}
+
+/// The two results of test programs in one.
+priv fn result_with(so_far: Option<i32>, code: i32) -> i32 {
+    let .Some(c) = so_far else { return code }
+    if c == code || code == 0 { c } else if c == 0 { code } else { 1 }
+}
+
+/// Runs the tests and reports on them.
+priv fn conduct(job: Job) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, Calls } {
+    let ears = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Quit, std.sys.Signal.Term].to_vec()) ?? { return 1 }
+    let ten = job.sdk.starts_with("10.")
+    let plain = job.wants.plain || has_model(ten)
+    let ci = (std.sys.Env.var("TF_BUILD") ?? "").lower() == "true" || (std.sys.Env.var("GITHUB_ACTIONS") ?? "").lower() == "true"
+    let look = if !plain && ci { Look.Simple } else { Look.Plain }
+    let now = std.sys.Clock.now()
+    for s in job.settings { let line = "Using launch settings from $s...\n"; write_out(if ten { 1 } else { 2 }, line) }
+    let report = Report { page: page_of(look, job.here), ten, listing: job.wants.listing, names_passed: job.wants.output == "detailed", names_skipped: job.wants.output != "minimal", retry: false, minimum: job.wants.minimum ?? 0, cancelled: false, since: now, count: 0, assemblies: [], silent: [], artifacts: [], bar: no_bar() }
+    let poll = std.sys.Poll.open() ?? { let _ = try std.sys.Signals.close(move ears); return 1 }
+    let lanes = if job.wants.lanes > 0 { job.wants.lanes } else { std.os.cpu_count() }
+    let h = Hall { ten, report: move report, groups: groups_of(job.suites), next_group: 0, playing: [], talks: [], runtime: runtime_of(job.dotnet, job.sdk), system: system_name(), result: .None, poll: move poll, job: job.clone() }
+    if std.sys.Signals.poll_fd(ears) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut h.poll, fd, std.sys.Token { raw: EAR }, std.sys.Interest.of(.Readable)) }
+
+    for _ in 0..lanes { start_group(mut h) }
+    let events: Vec<std.sys.PollEvent> = []
+    let died: Option<u8> = .None
+    while died is .None {
+        let (going, wait): (bool, Option<u64>) = (false, .None)
+        let at = std.sys.Clock.now()
+        for p in h.playing {
+            if p.over { continue }
+            going = true
+            if p.ended is .Some(_) { let left = if p.until > at { p.until - at } else { 0 }; wait = .Some(if wait is .Some(w) && w < left { w } else { left }) }
+        }
+        if !going { break }
+        let _ = try std.sys.Poll.wait(mut h.poll, mut events, wait)
+        // what they print goes before what they tell, and that before their end
+        for kind in [OUT, ERR, DOOR, SIDE_DOOR, TALK, END, EAR] {
+            for e in events {
+                if e.token.raw % 8 != kind || died is .Some(_) { continue }
+                let i = e.token.raw / 8
+                match kind {
+                    OUT | ERR => read_lines(mut h, i, kind == ERR)
+                    DOOR | SIDE_DOOR => open_door(mut h, i, kind == SIDE_DOOR)
+                    TALK => if hear(mut h, i) is .Some(why) { died = .Some(crash(mut h, why)) }
+                    END => {
+                        if h.playing[i].ended is .Some(_) { continue }
+                        // nothing that it said can be missing now
+                        open_door(mut h, i, false)
+                        for t in 0..h.talks.len() { if h.talks[t].playing == i && !h.talks[t].control && died is .None { if hear(mut h, t) is .Some(why) { died = .Some(crash(mut h, why)) } } }
+                        if died is .Some(_) { continue }
+                        close_fd(mut h, h.playing[i].pidfd)
+                        h.playing[i].pidfd = -1
+                        h.playing[i].ended = .Some(match end_of(h.playing[i].pid) { .Code { code } => code.to_i32(), .Signal { number } => 128 + number.to_i32(), .Unknown => 1 })
+                        h.playing[i].until = std.sys.Clock.now() + 5_000_000_000
+                    }
+                    _ => died = heed(mut h, ears)
+                }
+            }
+        }
+        if died is .Some(_) { break }
+        let t = std.sys.Clock.now()
+        for i in 0..h.playing.len() { if !h.playing[i].over && h.playing[i].ended is .Some(_) && (!h.playing[i].out.open && !h.playing[i].err.open || h.playing[i].until <= t) { finish(mut h, i) } }
+        print_page(mut h)
+    }
+    let code: u8 = 0
+    if died is .Some(d) { code = d } else {
+        let c = h.result ?? ZERO_TESTS
+        if c == 0 && h.report.silent.len() > 0 { c = 1 }
+        if c == 0 { if job.wants.minimum is .Some(m) { if total(h.report) < m { c = TOO_FEW } } else if !ten && total(h.report) == 0 { c = ZERO_TESTS } }
+        report_all(mut h.report, c, std.sys.Clock.now())
+        print_page(mut h)
+        code = (c % 256).to_u8()
+    }
+    let _ = try std.sys.Poll.close(mut h.poll)
+    let _ = try std.sys.Signals.close(move ears)
+    code
+}
+
+/// Starts the first program of the next group, if there is one.
+priv fn start_group(mut h: Hall) needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, Calls } {
+    while !h.report.cancelled && h.next_group < h.groups.len() {
+        let g = h.next_group
+        h.next_group += 1
+        if start_after(mut h, g, .None) { return }
+    }
+}
+
+/// Starts the program that comes after the suite `last` in a group. Says no if there is none.
+priv fn start_after(mut h: Hall, group: u64, last: Option<u64>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, Calls } {
+    let past = last is .None
+    for s in h.groups[group].clone() {
+        if past { if h.report.cancelled { return false }; if start_suite(mut h, group, s) { return true }; continue }
+        if last == .Some(s) { past = true }
+    }
+    false
+}
+
+/// A pipe, of which we read one end.
+priv fn new_lines() -> Option<(i32, i32)> needs { std.sys.ProcSys, std.os.Libc } {
+    let ends = std.sys.PipePair { read: 0, write: 0 }
+    let _ = std.sys.ProcSys.pipe2(mut ends, 0o2000000) ?? { return .None }
+    let _ = try std.os.fcntl_nonblocking(ends.read, true)
+    .Some((ends.read, ends.write))
+}
+
+priv fn start_suite(mut h: Hall, group: u64, suite: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, Calls } {
+    let s = h.job.suites[suite].clone()
+    let how = h.job.started[suite].clone()
+    let (path, control_path) = (new_pipe(), if h.ten { "" } else { new_pipe() })
+    let listener = std.sys.Unix.listen(path, 64) ?? { failed_to_run(mut h, s, "System.IO.IOException: $path cannot be listened to"); return false }
+    let door = std.os.into_raw(move listener)
+    let _ = try std.os.fcntl_nonblocking(door, true)
+    let side: i32 = -1
+    if control_path != "" { match try std.sys.Unix.listen(control_path, 64) { .Ok(l) => { side = std.os.into_raw(move l); let _ = try std.os.fcntl_nonblocking(side, true) }, .Err(_) => {} } }
+    let .Some(out) = new_lines() else { failed_to_run(mut h, s, "System.IO.IOException: Too many open files"); return false }
+    let .Some(err) = new_lines() else { failed_to_run(mut h, s, "System.IO.IOException: Too many open files"); return false }
+
+    let argv: Vec<str> = [s.command.clone()].to_vec()
+    for a in how.args { argv.push(a.clone()) }
+    for a in h.job.ends[suite] { argv.push(if a == PIPE { path.clone() } else { a.clone() }) }
+    let words = words_with([how.set.clone(), h.job.sets[suite].clone()])
+    let started = spawn(if s.command == "dotnet" { h.job.dotnet.clone() } else { s.command.clone() }, argv, words, how.folder, out.1, err.1)
+    std.os.close_quiet(std.os.from_raw(out.1))
+    std.os.close_quiet(std.os.from_raw(err.1))
+    let pid = match started {
+        .Ok(p) => p
+        .Err(e) => {
+            for fd in [door, side, out.0, err.0] { close_fd(mut h, fd) }
+            for p in [path, control_path] { if p != "" { let _ = try std.sys.Fs.remove(p) } }
+            failed_to_run(mut h, s, "System.ComponentModel.Win32Exception ($e): An error occurred trying to start process '${s.command}'")
+            return false
+        }
+    }
+    let i = h.playing.len()
+    let pidfd = Calls.pidfd_open(PIDFD_OPEN, pid, 0).to_i32()
+    h.playing.push(Playing { suite, group, pid, pidfd, listener: door, control: side, path, control_path, out: lines_from(out.0), err: lines_from(err.0), who: .None, hosted: false, incomplete: false, rejected: false, agreed: -1, sessions: Map.new<str, (u64, u64)>(), ended: .None, until: 0, over: false })
+    watch_fd(mut h, out.0, OUT, i)
+    watch_fd(mut h, err.0, ERR, i)
+    watch_fd(mut h, door, DOOR, i)
+    if side >= 0 { watch_fd(mut h, side, SIDE_DOOR, i) }
+    watch_fd(mut h, pidfd, END, i)
+    true
+}
+
+/// Says what the SDK says when something about a program went wrong besides its tests.
+priv fn failed_to_run(mut h: Hall, s: Suite, why: str) needs { std.os.Libc, std.sys.Clock } {
+    print_page(mut h)
+    write_out(2, "The following exception occurred when running the test module with RunCommand '${s.command}' and RunArguments '${s.arguments}':\n\n$why\n")
+    h.result = .Some(result_with(h.result, 1))
+}
+
+priv fn read_lines(mut h: Hall, i: u64, second: bool) needs { std.sys.Poll, std.os.Libc } {
+    if h.playing[i].over { return }
+    let l = if second { h.playing[i].err.clone() } else { h.playing[i].out.clone() }
+    if !l.open { return }
+    let had = l.lines.len()
+    let b = [0u8; 65536]
+    match try std.os.Libc.read(l.fd, mut b) {
+        .Err(e) => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { return } else { l.open = false }
+        .Ok(n) => { take(mut l, b[0..n.to_u64()]); if n == 0 { l.open = false } }
+    }
+    if !l.open { close_fd(mut h, l.fd) }
+    if !l.live && h.playing[i].agreed >= 1 { l.live = true; had = 0 }
+    if l.live { for x in l.lines.view_of()[had..] { raw(mut h.report.page, x); raw(mut h.report.page, "\n") }; l.lines = [] }
+    if second { h.playing[i].err = move l } else { h.playing[i].out = move l }
+}
+
+/// Lets in who connects.
+priv fn open_door(mut h: Hall, i: u64, control: bool) needs { std.sys.Poll, std.os.Libc } {
+    let raw_fd = if control { h.playing[i].control } else { h.playing[i].listener }
+    if raw_fd < 0 { return }
+    while true {
+        let door = std.os.from_raw(raw_fd)
+        let got = try std.os.accept_nonblocking(door)
+        let _ = std.os.into_raw(move door)
+        match got {
+            .Err(_) => return
+            .Ok(c) => {
+                let fd = std.os.into_raw(move c)
+                h.talks.push(Talk { fd, playing: i, control, greeted: false, open: true, data: [] })
+                watch_fd(mut h, fd, TALK, h.talks.len() - 1)
+            }
+        }
+    }
+}
+
+/// Takes in what is said over a connection, and answers. If the SDK would break down over it, says how.
+priv fn hear(mut h: Hall, t: u64) -> Option<str> needs { std.sys.Poll, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    let b = [0u8; 65536]
+    while h.talks[t].open {
+        match try std.os.Libc.read(h.talks[t].fd, mut b) {
+            .Err(e) => if e.code == std.os.EAGAIN { break } else if e.code == std.os.EINTR { continue } else { h.talks[t].open = false }
+            .Ok(n) => { if n == 0 { h.talks[t].open = false }; for x in b[0..n.to_u64()] { h.talks[t].data.push(x) } }
+        }
+        while true {
+            let size = number_at(h.talks[t].data, 0) ?? { break }
+            if h.talks[t].data.len() < size + 4 { break }
+            if size < 4 { return .Some("a message is too short") }
+            let all = h.talks[t].data.clone()
+            h.talks[t].data = []
+            for x in all.view_of()[size + 4..] { h.talks[t].data.push(x) }
+            let id = number_at(all, 4) ?? 0
+            // whoever asks when to stop is not answered: we never tell a program to
+            if h.talks[t].control { continue }
+            let answer = message(0, [])
+            match answer_to(mut h, t, id, all.view_of()[8..size + 4]) { .Ok(a) => if a is .Some(x) { answer = x.clone() }, .Err(why) => return .Some(why) }
+            write_bytes(h.talks[t].fd, answer)
+        }
+    }
+    if !h.talks[t].open { close_fd(mut h, h.talks[t].fd); h.talks[t].fd = -1 }
+    .None
+}
+
+priv fn write_bytes(fd: i32, b: [u8]) needs { std.os.Libc, std.sys.Clock } {
+    let at: u64 = 0
+    while at < b.len() {
+        match try std.os.Libc.write(fd, b[at..]) { .Ok(n) => at += n.to_u64(), .Err(e) => if e.code == std.os.EAGAIN { std.sys.Clock.sleep(std.time.millis(1)) } else if e.code != std.os.EINTR { return } }
+    }
+}
+
+priv const UNREADABLE: str = "a message cannot be read"
+
+/// Acts on a message. The answer, if it is not the usual one.
+priv fn answer_to(mut h: Hall, t: u64, id: u64, b: [u8]) -> std.Result<Option<Vec<u8>>, str> needs { std.sys.Clock, std.sys.Process } {
+    let i = h.talks[t].playing
+    if id == 9 { return .Ok(.Some(greeted(mut h, t, i, b)?)) }
+    if id == 3 { return .Err("System.InvalidOperationException: An unexpected help-related message was received when `--help` wasn't used.") }
+    if id < 5 || id > 12 || h.ten && id > 9 { return .Ok(.None) }
+    let at: u64 = 0
+    let all = fields(b, mut at) ?? { return .Err(UNREADABLE) }
+    if id == 11 || id == 12 {
+        let text = text_in(b, all, if id == 11 { 3 } else { 4 })
+        if text == "" { return .Ok(.None) }
+        let level: u8 = 0
+        if id == 12 { for f in all { if f.id == 3 && f.end > f.at { level = b[f.at] } } }
+        if level == 1 || level == 2 { ink(mut h.report.page, if level == 1 { INK_YELLOW } else { INK_RED }); put_line(mut h.report.page, text); no_ink(mut h.report.page) } else { raw(mut h.report.page, text); if !text.ends_with("\n") { raw(mut h.report.page, "\n") } }
+        return .Ok(.None)
+    }
+    let name = match id { 5 => "DiscoveredTestMessages", 6 => "TestResultMessages", 7 => "FileArtifactMessages", 8 => "TestSessionEvent", _ => "TestInProgressMessages" }
+    let .Some(who) = h.playing[i].who.clone() else { return .Err("System.InvalidOperationException: A message of type '$name' was received before we got any handshakes, which is unexpected.") }
+    if !h.ten && !h.playing[i].hosted && id < 8 { return .Err("System.InvalidOperationException: Received a message of type '$name' from Microsoft.Testing.Platform before the TestHost handshake completed.") }
+    let execution = text_in(b, all, if id == 8 { 3 } else { 1 })
+    if !h.ten && is_blank(execution) { return .Err(missing("ExecutionId", name)) }
+    if execution != who.2 { return .Err("System.InvalidOperationException: Received 'ExecutionId' of value '$execution' for message '$name' while the 'ExecutionId' received of the handshake message was '${who.2}'.") }
+    let now = std.sys.Clock.now()
+    match id {
+        5 => {
+            let a = assembly_at(h.report, execution) ?? { return .Err("System.Collections.Generic.KeyNotFoundException: The given key '$execution' was not present in the dictionary.") }
+            for f in list_in(b, all, 3) ?? { return .Err(UNREADABLE) } {
+                let (uid, name) = (text_in(b, f, 1), text_in(b, f, 2))
+                if !h.ten && (is_blank(name) || is_blank(uid)) { return .Err(missing(if is_blank(name) { "DisplayName" } else { "Uid" }, "DiscoveredTestMessage")) }
+                let line: u64 = 0
+                for x in f { if x.id == 4 && x.end >= x.at + 4 { line = number_at(b, x.at) ?? 0 } }
+                h.report.assemblies[a].found.push(Found { name, file: if h.ten { "" } else { text_in(b, f, 3) }, line })
+            }
+        }
+        6 => {
+            let instance = text_in(b, all, 2)
+            if !h.ten && is_blank(instance) { return .Err(missing("InstanceId", name)) }
+            let a = assembly_at(h.report, execution) ?? { return .Err("System.Collections.Generic.KeyNotFoundException: The given key '$execution' was not present in the dictionary.") }
+            for which in [3u16, 4u16] {
+                for f in list_in(b, all, which) ?? { return .Err(UNREADABLE) } {
+                    let told = told_in(b, f, which == 4, h.ten) ?? { return .Err(UNREADABLE) }
+                    if !h.ten && (is_blank(told.uid) || is_blank(told.name)) { return .Err(missing(if is_blank(told.uid) { "Uid" } else { "DisplayName" }, if which == 3 { "SuccessfulTestResultMessage" } else { "FailedTestResultMessage" })) }
+                    if told.state < PASSED || told.state > CANCELLED { return .Err("System.ArgumentOutOfRangeException: Invalid test state value ${told.state} (Parameter 'testState')") }
+                    report_ended(mut h.report, a, instance, told)
+                }
+            }
+        }
+        7 => for f in list_in(b, all, 3) ?? { return .Err(UNREADABLE) } {
+            let file = text_in(b, f, 1)
+            if !h.ten && is_blank(file) { return .Err(missing("FullPath", "FileArtifactMessage")) }
+            h.report.artifacts.push((text_in(b, f, 5), file))
+        }
+        8 => {
+            let kind: Option<u8> = .None
+            for f in all { if f.id == 1 && f.end > f.at { kind = .Some(b[f.at]) } }
+            let session = text_in(b, all, 2)
+            if !h.ten && kind is .None { return .Err(missing("SessionType", name)) }
+            if !h.ten && is_blank(session) { return .Err(missing("SessionUid", name)) }
+            let (starts, ends) = h.playing[i].sessions.get(session) ?? (0u64, 0u64)
+            if kind == .Some(0u8) { starts += 1 } else if kind == .Some(1u8) { ends += 1 } else if !h.ten { return .Err("System.InvalidOperationException: Received an unknown session event type '${kind ?? 0}' from Microsoft.Testing.Platform.") }
+            if ends > starts { return .Err("System.InvalidOperationException: A test session end event was received without a corresponding test session start.") }
+            h.playing[i].sessions.insert(session, (starts, ends))
+        }
+        _ => {
+            let a = assembly_at(h.report, execution) ?? { return .Ok(.None) }
+            for f in list_in(b, all, 3) ?? { return .Err(UNREADABLE) } { report_busy(mut h.report, a, text_in(b, all, 2), text_in(b, f, 1), text_in(b, f, 2), now) }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn other_mode(theirs: str, ours: str) -> str { "The test host reported execution mode '$theirs', but 'dotnet test' expected '$ours'. This typically happens when an option such as '--help', '-?' or '--list-tests' was injected into the test host through a non-CLI channel (e.g. the 'TestingPlatformCommandLineArguments' or 'RunArguments' MSBuild properties, or 'launchSettings.json' commandLineArgs). Pass these options directly to 'dotnet test' instead." }
+
+priv fn missing(what: str, name: str) -> str { "System.InvalidOperationException: ${unfilled(what, name)}" }
+
+priv fn unfilled(what: str, name: str) -> str { "The required property '$what' was missing or empty in the message of type '$name'." }
+
+/// A test that ended, from its fields.
+priv fn told_in(b: [u8], f: Vec<Field>, failed: bool, ten: bool) -> Option<Told> {
+    let (state, took): (u8, Option<u64>) = (255, .None)
+    for x in f {
+        if x.id == 3 && x.end > x.at { state = b[x.at] }
+        if x.id == 4 && x.end >= x.at + 8 { took = .Some((number_at(b, x.at) ?? 0) * 100 + (number_at(b, x.at + 4) ?? 0) * 4_294_967_296 * 100) }
+    }
+    let faults: Vec<Fault> = []
+    if failed {
+        for e in list_in(b, f, 6)? {
+            let stack: Option<str> = .None
+            for x in e { if x.id == 3 { stack = .Some(std.text.from_utf8_lossy(b[x.at..x.end])) } }
+            faults.push(Fault { message: text_in(b, e, 1), kind: text_in(b, e, 2), stack })
+        }
+    }
+    let (out, err): (u16, u16) = if failed { (7, 8) } else { (6, 7) }
+    .Some(Told { uid: text_in(b, f, 1), name: text_in(b, f, 2), state, took, reason: text_in(b, f, 5), faults, out: text_in(b, f, out), err: text_in(b, f, err), expected: if failed && !ten { text_in(b, f, 10) } else { "" }, actual: if failed && !ten { text_in(b, f, 11) } else { "" } })
+}
+
+/// The highest version that a program and we both know: its second part.
+priv fn common_version(theirs: str, ten: bool) -> Option<i64> {
+    let best: Option<i64> = .None
+    for v in theirs.split(";") {
+        if ten { if v == "1.0.0" { return .Some(0) }; continue }
+        for n in 0i64..4 { if v.trim() == "1.$n.0" && (best is .None || (best ?? 0) < n) { best = .Some(n) } }
+    }
+    best
+}
+
+/// A process introduces itself. The answer.
+priv fn greeted(mut h: Hall, t: u64, i: u64, b: [u8]) -> std.Result<Vec<u8>, str> needs { std.sys.Clock, std.sys.Process } {
+    let p = properties_in(b) ?? { return .Err(UNREADABLE) }
+    if h.talks[t].greeted { return .Err("System.InvalidOperationException: Received more than one handshake message from Microsoft.Testing.Platform on the same pipe connection.") }
+    h.talks[t].greeted = true
+    let versions = p.get(4) ?? ""
+    let version = common_version(versions, h.ten)
+    if h.ten { for id in [1u8, 2, 5, 7] { if version is .Some(_) && !p.contains(id) || version is .None && !p.contains(4) { return .Err("System.Collections.Generic.KeyNotFoundException: The given key '${if version is .None { 4u8 } else { id }}' was not present in the dictionary.") } } }
+    let ours = if h.ten { "1.0.0" } else { "1.0.0;1.1.0;1.2.0;1.3.0" }
+    let why = if version is .Some(_) { welcome(mut h, i, p)? } else if !h.ten && is_blank(versions) { "The handshake message from Microsoft.Testing.Platform did not provide the supported protocol versions. The SDK supports '$ours'." } else { "Supported protocol versions sent by Microsoft.Testing.Platform are '$versions'. The SDK supports '$ours', which is incompatible." }
+    if why != "" {
+        h.playing[i].rejected = true
+        report_silent(mut h.report, Silent { dll: h.job.suites[h.playing[i].suite].dll.clone(), framework: "", code: 1, out: why.clone(), err: "" })
+    }
+    let agreed: i64 = if why == "" { version ?? 0 } else { 0 }
+    if agreed > h.playing[i].agreed { h.playing[i].agreed = agreed }
+    // what it printed before is shown now
+    if h.playing[i].agreed >= 1 {
+        for second in [false, true] {
+            let l = if second { h.playing[i].err.clone() } else { h.playing[i].out.clone() }
+            if l.live { continue }
+            for x in l.lines { raw(mut h.report.page, x); raw(mut h.report.page, "\n") }
+            l.lines = []
+            l.live = true
+            if second { h.playing[i].err = move l } else { h.playing[i].out = move l }
+        }
+    }
+    let answer: Vec<(u8, str)> = [(0u8, "${std.sys.Process.pid()}"), (1u8, if std.os.host_cpu() is .Aarch64 { "Arm64" } else { "X64" }), (2u8, h.runtime.clone()), (3u8, h.system.clone()), (4u8, if why == "" { "1.$agreed.0" } else { "" })].to_vec()
+    if why == "" && !h.ten && h.playing[i].control_path != "" { answer.push((12u8, h.playing[i].control_path.clone())) }
+    .Ok(greeting(answer))
+}
+
+/// Takes note of who introduced itself, or says why it cannot be.
+priv fn welcome(mut h: Hall, i: u64, p: Map<u8, str>) -> std.Result<str, str> needs { std.sys.Clock } {
+    if !h.ten { for x in [(7u8, "ExecutionId"), (1u8, "Architecture"), (2u8, "Framework"), (5u8, "HostType")] { if is_blank(p.get(x.0) ?? "") { return .Ok(unfilled(x.1, "HandshakeMessage")) } } }
+    let kind = p.get(5) ?? ""
+    let host = kind == "TestHost"
+    let instance = p.get(8) ?? ""
+    let me: (str, str, str) = (short_framework(p.get(2) ?? ""), (p.get(1) ?? "").lower(), p.get(7) ?? "")
+    if !h.ten && host && is_blank(instance) { return .Ok(unfilled("InstanceId", "HandshakeMessage")) }
+    if h.playing[i].who is .Some(w) {
+        if w.0 != me.0 || w.1 != me.1 || w.2 != me.2 {
+            let why = "A new handshake '(${me.0}, ${me.1}, ${me.2})' was received for the test application that doesn't match the previous handshake '(${w.0}, ${w.1}, ${w.2})'."
+            return if h.ten { .Err("System.InvalidOperationException: $why") } else { .Ok(why) }
+        }
+    } else { h.playing[i].who = .Some((me.0.clone(), me.1.clone(), me.2.clone())) }
+    if host {
+        if h.ten && !p.contains(8) { return .Err("System.Collections.Generic.KeyNotFoundException: The given key '8' was not present in the dictionary.") }
+        h.playing[i].hosted = true
+        let attempt = if h.ten { 0 } else { std.num.parse_u64((p.get(13) ?? "").trim()) ?? 0 }
+        report_started(mut h.report, h.job.suites[h.playing[i].suite].dll, .Some(me.0.clone()), .Some(me.1.clone()), me.2, instance, attempt, std.sys.Clock.now())
+    }
+    if h.ten { return .Ok("") }
+    let mode = if h.job.wants.listing { "discover" } else { "run" }
+    if p.contains(10) && (p.get(10) ?? "") != mode { return .Ok(other_mode(p.get(10) ?? "", mode)) }
+    if kind == "TestHostOrchestrator" && (p.get(11) ?? "") == "RetryOrchestrator" { h.report.retry = true }
+    if !host { h.playing[i].incomplete = true }
+    .Ok("")
+}
+
+/// A test program ended and all of its output is in.
+priv fn finish(mut h: Hall, i: u64) needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, Calls } {
+    h.playing[i].over = true
+    let code = h.playing[i].ended ?? 0
+    let s = h.job.suites[h.playing[i].suite].clone()
+    for second in [false, true] {
+        let l = if second { h.playing[i].err.clone() } else { h.playing[i].out.clone() }
+        if l.open { close_fd(mut h, l.fd) }
+    }
+    let (out, err) = (std.text.join(h.playing[i].out.lines, "\n"), std.text.join(h.playing[i].err.lines, "\n"))
+    if h.playing[i].hosted {
+        let who = h.playing[i].who.clone() ?? ("", "", "")
+        if assembly_at(h.report, who.2) is .Some(a) { report_finished(mut h.report, a, code, out, err, std.sys.Clock.now()) }
+    } else { report_silent(mut h.report, Silent { dll: s.dll.clone(), framework: s.framework.clone(), code, out, err }) }
+    close_fd(mut h, h.playing[i].listener)
+    close_fd(mut h, h.playing[i].control)
+    for t in 0..h.talks.len() { if h.talks[t].playing == i && h.talks[t].open { close_fd(mut h, h.talks[t].fd); h.talks[t].open = false } }
+    remove_pipes(h.playing[i])
+    let uneven = false
+    for x in h.playing[i].sessions.values() { if x.0 != x.1 { uneven = true } }
+    if code == 0 && uneven { failed_to_run(mut h, s, "System.InvalidOperationException: A test session start event was received without a corresponding test session end.") } else { h.result = .Some(result_with(h.result, if code == ZERO_TESTS && !h.ten { 0 } else { code })) }
+    if !start_after(mut h, h.playing[i].group, .Some(h.playing[i].suite)) { start_group(mut h) }
+}
+
+priv fn remove_pipes(p: Playing) needs { std.sys.Fs } { for f in [p.path.clone(), p.control_path.clone()] { if f != "" { let _ = try std.sys.Fs.remove(f) } } }
+
+/// The SDK would break down now, and so do we, though we do not have its stack to show.
+priv fn crash(mut h: Hall, why: str) -> u8 needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.os.Libc, std.sys.Clock } {
+    print_page(mut h)
+    write_out(2, "Process terminated.\n$why\n")
+    for p in h.playing { if !p.over { remove_pipes(p) } }
+    die_by(6)
+}
+
+/// Acts on signals. If they are to end us, says with what.
+priv fn heed(mut h: Hall, ears: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Fs, std.sys.Signals, std.sys.ProcSys, std.sys.Process, std.os.Libc, std.sys.Clock } {
+    while true {
+        let s = (std.sys.Signals.try_recv(ears) ?? .None) ?? { return .None }
+        if s == std.sys.Signal.Term { for p in h.playing { if !p.over { remove_pipes(p) } }; return .Some(143) }
+        if h.report.cancelled {
+            for p in h.playing { if !p.over { kill_tree(p.pid); remove_pipes(p) } }
+            return .Some(3)
+        }
+        h.report.cancelled = true
+        put_line(mut h.report.page, "")
+        put_line(mut h.report.page, "Canceling the test session...")
+        if !h.ten { put_line(mut h.report.page, "Press Ctrl+C again to force exit.") }
+        put_line(mut h.report.page, "")
+        if h.ten {
+            print_page(mut h)
+            for p in h.playing { if !p.over { remove_pipes(p) } }
+            return .Some(die_by(if s == std.sys.Signal.Quit { 3 } else { 2 }))
+        }
+    }
+    .None
+}
+
+/// Kills a process and those that it started.
+priv fn kill_tree(pid: i32) needs { std.sys.Fs, std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.kill(pid, 19)
+    let children = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/$pid/task/$pid/children") ?? Vec.new<u8>())
+    for t in std.sys.Fs.list("/proc/$pid/task") ?? Vec.new<std.sys.DirEntry>() { if t.name != "$pid" { children.push(" "); children.push(std.text.from_utf8_lossy(std.sys.Fs.read("/proc/$pid/task/${t.name}/children") ?? Vec.new<u8>())) } }
+    let _ = std.sys.ProcSys.kill(pid, 9)
+    for c in children.split(" ") { let n = std.num.parse_u64(c.trim()) ?? { continue }; if n > 1 { kill_tree(n.to_i32()) } }
+}
+
+test "lines as .NET reads them" {
+    let l = lines_from(0)
+    take(mut l, std.bytes.of_str("a\r"))
+    assert l.lines.len() == 0
+    take(mut l, std.bytes.of_str("\nb\n\nc\rd"))
+    assert l.lines == ["a", "b", "", "c"].to_vec()
+    take(mut l, [])
+    assert l.lines == ["a", "b", "", "c", "d"].to_vec()
+    let m = lines_from(0)
+    take(mut m, [0xEF])
+    take(mut m, [0xBB, 0xBF, 'x', '\n'])
+    take(mut m, [])
+    assert m.lines == ["x"].to_vec()
+}
+
+test "messages of a test program" {
+    let b: Vec<u8> = [2u8, 0, 1, 0, 1, 0, 0, 0, 'e', 3, 0].to_vec()
+    let list: Vec<u8> = [1u8, 0, 0, 0, 1, 0, 2, 0, 2, 0, 0, 0, 'h', 'i'].to_vec()
+    b.push_u32_le(list.len().to_u32())
+    for x in list { b.push(x) }
+    let at: u64 = 0
+    let all = fields(b, mut at) ?? { assert false; return }
+    assert at == b.len() && text_in(b, all, 1) == "e" && text_in(b, all, 7) == ""
+    let l = list_in(b, all, 3) ?? { assert false; return }
+    assert l.len() == 1 && text_in(b, l[0], 2) == "hi"
+    let short: u64 = 0
+    assert fields(b.view_of()[0..b.len() - 1], mut short) is .None
+    let g = greeting([(4u8, "1.0.0")])
+    let p = properties_in(g.view_of()[8..]) ?? { assert false; return }
+    assert (p.get(4) ?? "") == "1.0.0" && number_at(g, 0) == .Some(g.len() - 4)
+}
+
+test "versions, frameworks and results" {
+    assert common_version("1.0.0;1.2.0;9.0.0", false) == .Some(2) && common_version("1.0.0;1.2.0", true) == .Some(0) && common_version("2.0.0", false) is .None
+    assert short_framework(".NET 11.0.1") == "net11.0" && short_framework(".NET Core 3.1.32") == "netcoreapp3.1" && short_framework(".NET Framework 4.7.2") == "net472" && short_framework("Mono") == "Mono"
+    assert result_with(.None, 8) == 8 && result_with(.Some(0), 2) == 2 && result_with(.Some(2), 0) == 2 && result_with(.Some(2), 8) == 1
+}

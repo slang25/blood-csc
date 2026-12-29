@@ -157,6 +157,8 @@ priv struct Profile {
     messages: bool
     /// In the order in which they are set.
     set: Vec<(str, str)>
+    /// Arguments for the program, as one text.
+    args: str
 }
 
 /// What there is to say of launch profiles.
@@ -210,7 +212,7 @@ priv fn profile_in(bytes: [u8], name: str) -> Option<Profile> fails { std.json.B
     let .Some((title, it)) = found else { return .None }
     if title == "" || it.kind()? != std.json.Kind.Object { return .None }
     if it.str_or("commandName", "")? != "Project" { return .None }
-    let p = Profile { file: "", contents: digest(bytes), messages: it.bool_or("dotnetRunMessages", false)?, set: [] }
+    let p = Profile { file: "", contents: digest(bytes), messages: it.bool_or("dotnetRunMessages", false)?, set: [], args: it.opt_str("commandLineArgs")? ?? "" }
     let url = it.opt_str("applicationUrl")? ?? ""
     if url != "" { p.set.push(("ASPNETCORE_URLS", url)) }
     p.set.push(("DOTNET_LAUNCH_PROFILE", title))
@@ -223,7 +225,7 @@ priv fn profile_in(bytes: [u8], name: str) -> Option<Profile> fails { std.json.B
             p.set.push((key, f.value.as_str()?))
         }
     }
-    p.set.push(("", it.opt_str("commandLineArgs")? ?? ""))
+    p.set.push(("", p.args.clone()))
     // `%NAME%` and `$(Name)` are filled in by the SDK
     for s in p.set { if s.1.contains("%") || s.1.contains("$$(") { return .None } }
     p.set.truncate(p.set.len() - 1)
@@ -664,7 +666,7 @@ test "runs that we follow" {
 test "launch profiles" {
     let text = r#"{ "profiles": { "IIS": { "commandName": "IISExpress" }, "web": { "commandName": "Project", "dotnetRunMessages": true, "applicationUrl": "http://x:1;https://x:2",
         "environmentVariables": { "ASPNETCORE_ENVIRONMENT": "Development" } }, "tool": { "commandName": "Executable" }, "fill": { "commandName": "Project", "commandLineArgs": "%HOME%" } } }"#
-    let p = profile_in(std.bytes.of_str(text), "")? ?? Profile { file: "", contents: GONE, messages: false, set: [] }
+    let p = profile_in(std.bytes.of_str(text), "")? ?? Profile { file: "", contents: GONE, messages: false, set: [], args: "" }
     assert p.messages && p.set.len() == 3
     assert p.set[0].0 == "ASPNETCORE_URLS" && p.set[0].1 == "http://x:1;https://x:2" && p.set[1].1 == "web" && p.set[2].1 == "Development"
     assert profile_in(std.bytes.of_str(text), "WEB")? is .Some(_)

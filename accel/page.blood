@@ -1,0 +1,192 @@
+/// Where `dotnet test` prints with Microsoft.Testing.Platform: text with colours, in one of the four
+/// ways that the SDK has.
+namespace accel
+
+@derive(Copy, Eq)
+priv enum Look {
+    /// No colours: to a file or another program.
+    Plain
+    /// Colours as `System.Console` writes them.
+    Named
+    /// Colours again on every line, for the logs of build servers.
+    Simple
+    /// A terminal: links, and lines at the end that show what is going on.
+    Full
+}
+
+/// Colours by the number that they have in the codes of a terminal.
+priv const INK_RED: u64 = 31
+priv const INK_GREEN: u64 = 32
+priv const INK_YELLOW: u64 = 33
+priv const INK_MAGENTA: u64 = 35
+priv const INK_GRAY: u64 = 37
+priv const INK_DIM: u64 = 90
+
+/// Text that is yet to be written.
+priv struct Page {
+    look: Look
+    out: str
+    /// The code of the colour in use, and whether it has to be given again. Only for `Look.Simple`.
+    ink: str
+    again: bool
+    /// Paths below it are shown without it on a terminal.
+    here: str
+}
+
+priv fn page_of(look: Look, here: str) -> Page { Page { look, out: "", ink: "", again: false, here: here.clone() } }
+
+/// Adds text as it is.
+priv fn raw(mut p: Page, s: str) { p.out.push(s) }
+
+priv fn put(mut p: Page, s: str) {
+    if p.look != Look.Simple { p.out.push(s); return }
+    if p.again { p.out.push(p.ink); p.again = false }
+    p.out.push(if p.ink == "" { s.clone() } else { s.replace("\n", "\n${p.ink}") })
+}
+
+/// Text and the end of its line.
+priv fn put_line(mut p: Page, s: str) {
+    if p.look != Look.Simple { p.out.push(s); p.out.push("\n"); return }
+    if p.again { p.out.push(p.ink) }
+    p.out.push(if p.ink == "" { s.clone() } else { s.replace("\n", "\n${p.ink}") })
+    p.out.push("\n")
+    p.again = true
+}
+
+priv fn ink(mut p: Page, colour: u64) {
+    match p.look {
+        .Plain => {}
+        // the console has names for sixteen colours, and these two are one off
+        .Named => p.out.push(if colour == INK_DIM { "\u{1B}[37m" } else if colour == INK_GRAY { "\u{1B}[97m" } else { "\u{1B}[${colour}m" })
+        .Simple => { p.ink = "\u{1B}[${colour}m"; p.out.push(p.ink); p.again = false }
+        .Full => p.out.push("\u{1B}[${colour}m")
+    }
+}
+
+priv fn no_ink(mut p: Page) {
+    match p.look {
+        .Plain => {}
+        .Named => p.out.push("\u{1B}[39;49m")
+        .Simple => { p.ink = ""; p.again = false; p.out.push("\u{1B}[m") }
+        .Full => p.out.push("\u{1B}[m")
+    }
+}
+
+/// Files that a click may open; for others it is their folder.
+priv const OPENED: [str; 13] = [".cs", ".vb", ".fs", ".log", ".txt", ".coverage", ".ctrf", ".html", ".junit", ".nunit", ".trx", ".xml", ".xunit"]
+
+/// A path, with a line in it unless `line` is less than zero.
+priv fn put_link(mut p: Page, path: str, line: i64) {
+    let at = if line >= 0 { ":$line" } else { "" }
+    if p.look != Look.Full {
+        put(mut p, path)
+        if at != "" { put(mut p, at) }
+        return
+    }
+    if is_blank(path) { return }
+    let shown = path.clone()
+    if path.len() > p.here.len() + 1 && path.starts_with("${p.here}/") { shown = path[p.here.len() + 1..].clone() }
+    if path.starts_with("/_/") { p.out.push("$shown$at"); return }
+    let to = if is_in(ending(path), OPENED) { path.clone() } else { std.path.parent(path) ?? path.clone() }
+    let scheme = if to.starts_with("/") { "file://" } else { "" }
+    p.out.push("\u{1B}[90m\u{1B}]8;;$scheme$to\u{1B}\\$shown$at\u{1B}]8;;\u{1B}\\\u{1B}[m")
+}
+
+/// Whether there is nothing in it but space.
+priv fn is_blank(s: str) -> bool {
+    for c in s.chars() {
+        if !(c == 32 || c >= 9 && c <= 13 || c == 0x85 || c == 0xA0 || c == 0x1680 || c >= 0x2000 && c <= 0x200A || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000) { return false }
+    }
+    true
+}
+
+/// A number with zeros before it.
+priv fn padded(n: u64, width: u64) -> str {
+    let s = "$n"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+/// Time as the SDK writes it, from nanoseconds: `1m 02s 345ms`. `fine`: with the milliseconds.
+priv fn span_text(ns: u64, fine: bool) -> str {
+    let ms = ns / 1_000_000
+    let all = [(ms / 86_400_000, "d"), (ms / 3_600_000 % 24, "h"), (ms / 60_000 % 60, "m"), (ms / 1000 % 60, "s")]
+    let s = ""
+    for a in all {
+        if s != "" { s.push(" ${padded(a.0, 2)}${a.1}") } else if a.0 > 0 || !fine && a.1 == "s" { s.push("${a.0}${a.1}") }
+    }
+    if fine { s.push(if s == "" { "${ms % 1000}ms" } else { " ${padded(ms % 1000, 3)}ms" }) }
+    s
+}
+
+/// The same in brackets, and dim.
+priv fn put_span(mut p: Page, ns: u64) { ink(mut p, INK_DIM); raw(mut p, "("); put(mut p, span_text(ns, true)); raw(mut p, ")"); no_ink(mut p) }
+
+/// The lines of a text, which end as on Windows or as elsewhere.
+priv fn lines_in(s: str) -> Vec<str> { s.replace("\r\n", "\n").split("\n") }
+
+/// Each line of a text with `indent` before it, or nothing if there is nothing in it.
+priv fn put_indented(mut p: Page, s: str, indent: str) {
+    if is_blank(s) { return }
+    if !s.contains("\n") { put(mut p, indent); put_line(mut p, s); return }
+    for l in lines_in(s) { put(mut p, indent); put(mut p, l); raw(mut p, "\n") }
+}
+
+/// One line of a stack trace.
+priv fn put_frame(mut p: Page, line: str) {
+    put(mut p, "    ")
+    if !line.starts_with("   at ") || line.len() == 6 { put_line(mut p, line); return }
+    let rest: str = line[6..].clone()
+    put(mut p, "at")
+    raw(mut p, " ")
+    let place = place_in(rest)
+    if place is .Some(at) {
+        put(mut p, rest[0..at.0])
+        raw(mut p, " ")
+        put(mut p, "in")
+        raw(mut p, " ")
+        let n = std.num.parse_u64(rest[at.1 + 6..].clone()) ?? 0
+        put_link(mut p, rest[at.0 + 4..at.1], n.to_i64())
+        ink(mut p, INK_DIM)
+    } else { put(mut p, rest) }
+    raw(mut p, "\n")
+}
+
+/// Where `code in file:line 12` has its ` in ` and its `:line `.
+priv fn place_in(s: str) -> Option<(u64, u64)> {
+    let i = s.len()
+    while i > 0 && s.byte(i - 1) >= '0' && s.byte(i - 1) <= '9' { i -= 1 }
+    if i == s.len() || i < 6 || s[i - 6..i] != ":line " { return .None }
+    let end = i - 6
+    // the last ` in ` with something on both sides
+    let k = end
+    while k > 5 {
+        k -= 1
+        if k - 4 >= 1 && s.byte(k - 4) == ' ' && s.byte(k - 3) == 'i' && s.byte(k - 2) == 'n' && s.byte(k - 1) == ' ' { return .Some((k - 4, end)) }
+    }
+    .None
+}
+
+test "time as the SDK writes it" {
+    assert span_text(0, true) == "0ms" && span_text(12_900_000, true) == "12ms" && span_text(2_005_000_000, true) == "2s 005ms"
+    assert span_text(62_045_000_000, true) == "1m 02s 045ms" && span_text(3_600_000_000_000, true) == "1h 00m 00s 000ms"
+    assert span_text(900_000_000, false) == "0s" && span_text(61_000_000_000, false) == "1m 01s"
+}
+
+test "stack traces" {
+    let p = page_of(.Plain, "/w")
+    put_frame(mut p, "   at A.B(String in) in /w/a in b.cs:line 12")
+    put_frame(mut p, "   at A.C()")
+    put_frame(mut p, "--- End of stack trace ---")
+    assert p.out == "    at A.B(String in) in /w/a in b.cs:12\n    at A.C()\n    --- End of stack trace ---\n"
+    assert place_in("A() in x:line ") is .None && place_in("A()") is .None
+}
+
+test "colours in the logs of build servers" {
+    let p = page_of(.Simple, "/w")
+    ink(mut p, INK_RED)
+    put_line(mut p, "a\nb")
+    put(mut p, "c")
+    no_ink(mut p)
+    assert p.out == "\u{1B}[31ma\n\u{1B}[31mb\n\u{1B}[31mc\u{1B}[m"
+}

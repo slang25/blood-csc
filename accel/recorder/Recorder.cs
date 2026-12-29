@@ -115,6 +115,17 @@ public sealed class Recorder : ILogger
     {
         var program = Value(e.Properties, "RunCommand");
         if (program != "") SayOnce("program", e.ProjectFile ?? "", Value(e.GlobalProperties, "TargetFramework"), program);
+
+        // what `dotnet test` would start; not for a project with several frameworks as a whole, nor
+        // before its packages are there
+        bool Is(string name) => Value(e.Properties, name).Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
+        bool Not(string name) => Value(e.Properties, name).Trim().Equals("false", StringComparison.OrdinalIgnoreCase);
+        if (!Is("IsTestProject") && !Is("IsTestingPlatformApplication") || Value(e.GlobalProperties, "MSBuildIsRestoring") != "") return;
+        string framework = Value(e.Properties, "TargetFramework"), frameworks = Value(e.Properties, "TargetFrameworks");
+        if (framework == "" && frameworks != "") return;
+        var serial = Not("TestTfmsInParallel") || !Is("TestTfmsInParallel") && Not("BuildInParallel");
+        SayOnce("suite", e.ProjectFile ?? "", framework, (Is("IsTestingPlatformApplication") ? "platform " : "") + (serial ? "serial " : "") + (Is("UseArtifactsOutput") ? "artifacts " : ""),
+            Value(e.Properties, "TargetPath"), program, Value(e.Properties, "RunArguments"), frameworks);
     }
 
     /// <summary>
