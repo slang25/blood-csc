@@ -95,6 +95,20 @@ pub fn bound.Body.infer(mut b: bound.Body, d: code.Program, p: call.Pick, base: 
     b.f.types.make(types.LIST, 0, 0, m.arity, 0)
 }
 
+/// Does the first argument, the receiver, fit its parameter for some type arguments?
+pub fn bound.Body.receiver_says(mut b: bound.Body, d: code.Program, p: call.Pick, base: u64) -> bool {
+    let m = b.method(d, p.method)
+    for i in 0..m.arity { let v = b.f.types.wrap(types.INFER, i); b.f.types.stack.push(v) }
+    let open = b.f.types.make(types.LIST, 0, 0, m.arity, 0)
+    let w = Work { bounds: [], fixed: Vec.filled(m.arity.to_u64(), 0u32) }
+    let a = b.s.args[base]
+    let ty = b.parameter_for(d, call.Pick { args: open, ..p }, 0, a)
+    b.first_phase(d, mut w, a, ty)
+    for i in 0..m.arity { if w.has_bounds(i) { w.fixed[i.to_u64()] = b.fix(d, w, i) } }
+    let t = b.f.types.settled(ty, w.fixed)
+    b.f.types.get(t).has & types.HAS_INFER == 0 && b.fits_one(d, call.Arg { ref_kind: 0, ..a }, true, t)
+}
+
 priv fn Work.has_bounds(w: Work, i: u32) -> bool {
     for x in w.bounds { if x.param == i { return true } }
     false

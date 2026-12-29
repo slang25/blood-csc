@@ -203,7 +203,7 @@ pub fn bound.Body.value(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
 pub fn bound.Body.settle(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
     let n = b.node(e)
     match n.op {
-        bound.TYPE | bound.SPACE => b.wrong("a type is no value", n.syntax)
+        bound.TYPE | bound.SPACE => b.not_a_value(d, e)
         bound.INTERPOLATED | bound.CONDITIONAL | bound.SWITCH_VALUE | bound.TUPLE => e
         bound.BAD => e
         bound.GROUP | bound.LAMBDA => e
@@ -221,20 +221,8 @@ pub fn bound.Body.expr_as(mut b: bound.Body, d: code.Program, id: u32, to: u32) 
 pub fn bound.Body.to(mut b: bound.Body, d: code.Program, e: u32, to: u32, syntax: u32) -> u32 {
     if b.stop { return e }
     let c = b.classify(d, e, to)
-    if !c.exists() { return b.no_conversion(d, e, to, syntax) }
+    if !c.exists() { return if b.stop { e } else { b.no_conversion(d, e, to, syntax) } }
     b.convert(d, e, c, to, false, syntax)
-}
-
-@cold
-priv fn bound.Body.no_conversion(mut b: bound.Body, d: code.Program, e: u32, to: u32, syntax: u32) -> u32 {
-    if b.stop { return e }
-    let n = b.node(e)
-    if b.s.trying > 0 { return b.wrong("no conversion", syntax) }
-    let t = std.bytes.Bytes.new()
-    d.w.show_type(b.f.types, d.names, n.ty, mut t)
-    t.push_str(" -> ")
-    d.w.show_type(b.f.types, d.names, to, mut t)
-    b.wrong("no conversion op ${n.op}: ${std.bytes.Bytes.into_str_lossy(move t)}", syntax)
 }
 
 pub fn bound.Body.type_at(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
@@ -249,7 +237,8 @@ priv fn bound.Body.type_node(mut b: bound.Body, d: code.Program, id: u32) -> u32
     let g = b.f.space_or_type(d, b.at, id, true)
     if g.ty != 0 { return b.add(bound.TYPE, types.ERROR, g.ty, 0, 0, id) }
     if g.space != NONE { return b.add(bound.SPACE, types.ERROR, g.space, 0, 0, id) }
-    b.wrong("unknown name", id)
+    if b.f.need == world.NONE { b.f.unknown(d, b.at, id) }
+    b.hush(id)
 }
 
 pub fn bound.Body.this(mut b: bound.Body, id: u32) -> u32 {
@@ -343,7 +332,7 @@ pub fn bound.Body.simple_name(mut b: bound.Body, d: code.Program, id: u32, invok
         if std.slice.eq(word, "nuint") { return b.add(bound.TYPE, types.ERROR, types.NUINT, 0, 0, id) }
         if std.slice.eq(word, "_") { return b.add(bound.DISCARD, types.ERROR, 0, 0, 0, id) }
     }
-    b.wrong("unknown name ${d.names.text(name).to_str() ?? ""}", id)
+    b.no_name(d, name, arity, invoked, id)
 }
 
 /// Members that `using static` brings in: the methods of all types of one scope stand together. NONE if there are none.
@@ -455,7 +444,7 @@ priv fn bound.Body.hit(mut b: bound.Body, d: code.Program, h: look.Hit, me: u32,
             if f.flags & world.LITERAL != 0 || f.value != 0 || f.marks & world.CONST_DECIMAL != 0 { return b.constant_field(d, h.index, h.owner, id) }
             if f.flags & world.STATIC != 0 { return b.field_of(d, NONE, h.index, h.owner, id) }
             // Fine if the name turns out to mean its type; lowering complains otherwise.
-            if me == NONE && !b.is_plain_name(d, id) { return b.wrong("instance field without a receiver", id) }
+            if me == NONE && id != b.s.left { return b.no_object(d, b.field_name(d, h.index, h.owner), id) }
             b.field_of(d, me, h.index, h.owner, id)
         }
         world.PROPERTIES => {
@@ -465,7 +454,7 @@ priv fn bound.Body.hit(mut b: bound.Body, d: code.Program, h: look.Hit, me: u32,
             b.targets.push(bound.Target { method: h.index, owner: h.owner, args: 0, ret: t, ret_ref: p.ref_kind })
             let n = b.targets.len().to_u32() - 1
             let fixed = d.is_static_property(h.index)
-            if !fixed && me == NONE && !b.is_plain_name(d, id) { return b.wrong("instance property without a receiver", id) }
+            if !fixed && me == NONE && id != b.s.left { return b.no_object(d, b.property_name(d, h.index, h.owner), id) }
             let on = me
             if fixed { on = b.on_param(d, b.method(d, if p.getter != NONE { p.getter } else { p.setter }), ty, id) }
             b.add(bound.PROPERTY, t, on, n, NONE, id)
@@ -535,6 +524,8 @@ pub fn bound.Body.member_access(mut b: bound.Body, d: code.Program, id: u32, inv
     let right = kids[kids.len() - 1]
     if u.kind(id) == node.MEMBER_BINDING_EXPRESSION { left = b.receiver(id) }
     else {
+        // It may turn out to mean its type.
+        if u.kind(kids[0]) == node.IDENTIFIER_NAME { b.s.left = kids[0] }
         left = b.expr(d, kids[0])
         if u.kind(id) == node.POINTER_MEMBER_ACCESS_EXPRESSION {
             let of = b.f.types.get(b.ty(left)).of
@@ -566,7 +557,7 @@ pub fn bound.Body.member_of(mut b: bound.Body, d: code.Program, left: u32, left_
         let g = b.f.inside(d, b.at, find.Found { ty: 0, space: n.a }, name, if args == 0 { [] } else { b.f.types.listed(args) })
         if g.ty != 0 { return b.add(bound.TYPE, types.ERROR, g.ty, 0, 0, id) }
         if g.space != NONE { return b.add(bound.SPACE, types.ERROR, g.space, 0, 0, id) }
-        return b.wrong("unknown name in namespace", id)
+        return if b.tells() { b.err(d, err.DOTTED_TYPE_NAME_NOT_FOUND_IN_NS, d.units[b.at.file.to_u64()].last_name(id), [b.short_name(d, name), b.space_name(d, n.a)]) } else { b.wrong("unknown name in namespace", id) }
     }
     if n.op == bound.TYPE {
         let h = b.member(d, n.a, name, arity, invoked)
@@ -579,10 +570,10 @@ pub fn bound.Body.member_of(mut b: bound.Body, d: code.Program, left: u32, left_
             b.groups.push(bound.Group { name, from: 0, to: 0, ty: n.a, args, arity, color: 0, statically: true })
             return b.add(bound.GROUP, types.ERROR, NONE, b.groups.len().to_u32() - 1, 0, id)
         }
-        if h.kind == look.NOTHING { return b.wrong("no static member ${d.names.text(name).to_str() ?? ""}", id) }
+        if h.kind == look.NOTHING { return b.no_member_named(d, NONE, n.a, name, arity, invoked, id) }
         return b.hit(d, h, NONE, name, args, arity, 0, n.a, id)
     }
-    if n.op == bound.GROUP || n.op == bound.LAMBDA || n.ty == types.ERROR { return b.wrong("member of something without a type", id) }
+    if n.op == bound.GROUP || n.op == bound.LAMBDA || n.ty == types.ERROR || n.ty == types.NULL || n.ty == types.VOID { return if n.op == bound.BAD { b.hush(id) } else { b.err(d, err.BAD_UNARY_OP, id, [".", b.shown(d, left)]) } }
     if n.ty == types.DYNAMIC { return b.give_up("dynamic", id) }
     // `Color Color`: the name of the receiver may as well mean its type.
     let color: u32 = 0
@@ -605,13 +596,27 @@ pub fn bound.Body.member_of(mut b: bound.Body, d: code.Program, left: u32, left_
             if b.stop { return b.bad(id) }
             if e != NONE { return e }
         }
+        if b.is_broken(n.ty) { return b.hush(id) }
         // Perhaps an extension method.
+        if !invoked && b.tells() && !b.has_extension(d, name, arity) { return b.no_member_named(d, left, n.ty, name, arity, false, id) }
         b.groups.push(bound.Group { name, from: 0, to: 0, ty: n.ty, args, arity, color, statically: false })
         return b.add(bound.GROUP, types.ERROR, left, b.groups.len().to_u32() - 1, 0, id)
     }
     if color != 0 && (h.kind == world.TYPES || h.kind != world.METHODS && b.is_static_hit(d, h)) { return b.hit(d, h, NONE, name, args, arity, 0, color, id) }
+    if h.kind != world.METHODS && (n.op == bound.FIELD || n.op == bound.PROPERTY) && n.a == NONE && b.lacks_object(d, left) { return b.bad(id) }
     if h.kind == world.METHODS || !b.is_static_hit(d, h) { return b.hit(d, h, left, name, args, arity, color, n.ty, id) }
-    b.wrong("static member through a value", id)
+    if b.tells() { b.err(d, err.OBJECT_PROHIBITED, id, [b.hit_name(d, h)]) } else { b.wrong("static member through a value", id) }
+}
+
+/// A field or property that was named without the object it needs: says so.
+pub fn bound.Body.lacks_object(mut b: bound.Body, d: code.Program, e: u32) -> bool {
+    let n = b.node(e)
+    if n.op == bound.FIELD && n.a == NONE && b.field_row(d, n.b).flags & world.STATIC == 0 { let _ = b.no_object(d, b.field_name(d, n.b, n.c), n.syntax); return true }
+    if n.op == bound.PROPERTY && n.a == NONE {
+        let t = b.targets[n.b.to_u64()]
+        if !d.is_static_property(t.method) && d.w.properties[t.method.to_u64()].marks & world.EXTENSION == 0 { let _ = b.no_object(d, b.property_name(d, t.method, t.owner), n.syntax); return true }
+    }
+    false
 }
 
 /// `t.Item3` or `t.name`; NONE if the tuple has no such element.
@@ -737,8 +742,8 @@ pub fn bound.Body.cast(mut b: bound.Body, d: code.Program, e: u32, to: u32, synt
     let c = b.classify_cast(d, e, to)
     if !c.exists() {
         let n = b.node(e)
-        if n.op == bound.TUPLE { return b.convert_tuple(d, e, to, true, syntax) }
-        return b.no_conversion(d, e, to, syntax)
+        if n.op == bound.TUPLE && !b.tells() { return b.convert_tuple(d, e, to, true, syntax) }
+        return b.no_cast(d, e, to, syntax)
     }
     b.convert(d, e, c, to, true, syntax)
 }

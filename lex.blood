@@ -11,6 +11,8 @@ pub struct Tokens {
     pub ends: Vec<u32>
     /// Interned id for identifiers and keywords, else 0.
     pub names: Vec<u32>
+    /// Where `#nullable` says something about annotations: the position, then 1 for `enable`, 0 for `disable` and 2 for `restore`.
+    pub nullable: Vec<(u32, u8)>
 }
 
 pub fn Tokens.clear(mut t: Tokens) {
@@ -18,13 +20,14 @@ pub fn Tokens.clear(mut t: Tokens) {
     t.starts.clear()
     t.ends.clear()
     t.names.clear()
+    t.nullable.clear()
 }
 
 /// The number of tokens, END_OF_FILE included.
 pub fn Tokens.count(t: Tokens) -> u64 { t.starts.len() }
 
 pub fn Tokens.new(cap: u64) -> Tokens {
-    Tokens { kinds: Vec.with_capacity(cap), starts: Vec.with_capacity(cap), ends: Vec.with_capacity(cap), names: Vec.with_capacity(cap) }
+    Tokens { kinds: Vec.with_capacity(cap), starts: Vec.with_capacity(cap), ends: Vec.with_capacity(cap), names: Vec.with_capacity(cap), nullable: [] }
 }
 
 @inline
@@ -445,7 +448,7 @@ priv fn cond_unary(d: [u8], i: u64, p: Pre) -> Expr {
 }
 
 /// Applies the directive whose `#` is at `i` and returns the end of its line.
-priv fn directive(d: [u8], i: u64, n: u64, mut p: Pre) -> u64 {
+priv fn directive(d: [u8], i: u64, n: u64, mut p: Pre, mut out: Tokens) -> u64 {
     let a = skip_spaces(d, i + 1)
     let b = word_end(d, a)
     if is_word(d, a, b, "if") {
@@ -473,6 +476,11 @@ priv fn directive(d: [u8], i: u64, n: u64, mut p: Pre) -> u64 {
         } else {
             p.symbols.retain { x => !std.slice.eq(w, x) }
         }
+    } else if p.live && is_word(d, a, b, "nullable") {
+        let s = skip_spaces(d, b)
+        let e = word_end(d, s)
+        let t = skip_spaces(d, e)
+        if !is_word(d, t, word_end(d, t), "warnings") { out.nullable.push((i.to_u32(), if is_word(d, s, e, "enable") { 1u8 } else if is_word(d, s, e, "disable") { 0u8 } else { 2u8 })) }
     }
     line_end(d, a, n)
 }
@@ -546,10 +554,10 @@ priv fn scan(d: [u8], from: u64, n: u64, line_start: bool, mut p: Pre, mut names
                 fresh_line = false
             } else if c == '#' {
                 if fresh_line {
-                    i = directive(d, i, n, mut p)
+                    i = directive(d, i, n, mut p, mut out)
                     while !p.live && i < n {
                         i = next_directive(d, i, n)
-                        if i < n { i = directive(d, i, n, mut p) }
+                        if i < n { i = directive(d, i, n, mut p, mut out) }
                     }
                 } else { i = line_end(d, i, n) }
             } else {

@@ -45,7 +45,7 @@ pub fn bound.Body.argument(mut b: bound.Body, d: code.Program, id: u32) -> Arg {
     let name: u32 = if kids.len() == 2 { u.name(u.kid(kids[0], 0)) } else { 0 }
     let how: u8 = match u.token(u.node(id).main) { kind.REF_KW => world.REF, kind.OUT_KW => world.OUT, kind.IN_KW => world.IN, _ => 0 }
     if u.kind(e) == node.DECLARATION_EXPRESSION { return Arg { node: b.declared_out(d, e), ref_kind: how, name, syntax: e } }
-    Arg { node: b.expr(d, e), ref_kind: how, name, syntax: e }
+    Arg { node: b.value(d, e), ref_kind: how, name, syntax: e }
 }
 
 /// `out var x`, `out T x` or `out var _`.
@@ -131,7 +131,7 @@ priv fn bound.Body.may_take(b: bound.Body, d: code.Program, m: world.Method, bas
 priv fn bound.Body.is_handled(b: bound.Body, d: code.Program, a: Arg, ty: u32) -> bool { b.parts_of(a.node) != NONE && b.is_handler(d, ty) }
 
 /// Is the last parameter a `params` one?
-priv fn has_params(b: bound.Body, d: code.Program, method: u32) -> bool {
+pub fn has_params(b: bound.Body, d: code.Program, method: u32) -> bool {
     let m = b.method(d, method)
     m.count > 0 && b.param(d, m, m.count - 1).marks & world.PARAMS != 0
 }
@@ -147,28 +147,26 @@ priv fn bound.Body.takes(mut b: bound.Body, d: code.Program, p: Pick, base: u64)
         let q = b.param(d, m, k)
         let ty = b.f.types.subst(q.ty, s)
         if p.expanded && k == m.count - 1 { ty = b.params_element(d, ty) }
-        let e = b.node(a.node)
-        if e.op == bound.OUT_VAR || e.op == bound.DISCARD {
-            if e.ty != types.ERROR && b.f.types.plain(e.ty) != b.f.types.plain(ty) { return false }
-            continue
-        }
-        if a.ref_kind != 0 {
-            if e.ty == types.ERROR || b.f.types.plain(e.ty) != b.f.types.plain(ty) { return false }
-            continue
-        }
-        if i == 0 && b.s.extended {
-            // `this` of an extension method: identity, reference, boxing or span conversions only.
-            let c = b.standard(d, a.node, ty)
-            if c.kind != bound.IDENTITY && c.kind != bound.REFERENCE && c.kind != bound.BOXING && c.kind != bound.SPAN && c.kind != bound.TUPLE_LITERAL && c.kind != bound.NULL_LITERAL { return false }
-            continue
-        }
-        if !b.classify(d, a.node, ty).exists() { return false }
+        if !b.fits_one(d, a, i == 0, ty) { return false }
     }
     true
 }
 
+/// Does an argument convert to the type of its parameter?
+pub fn bound.Body.fits_one(mut b: bound.Body, d: code.Program, a: Arg, first: bool, ty: u32) -> bool {
+    let e = b.node(a.node)
+    if e.op == bound.OUT_VAR || e.op == bound.DISCARD { return e.ty == types.ERROR || b.f.types.plain(e.ty) == b.f.types.plain(ty) }
+    if a.ref_kind != 0 { return e.ty != types.ERROR && b.f.types.plain(e.ty) == b.f.types.plain(ty) }
+    if first && b.s.extended {
+        // `this` of an extension method: identity, reference, boxing or span conversions only.
+        let c = b.standard(d, a.node, ty)
+        return c.kind == bound.IDENTITY || c.kind == bound.REFERENCE || c.kind == bound.BOXING || c.kind == bound.SPAN || c.kind == bound.TUPLE_LITERAL || c.kind == bound.NULL_LITERAL
+    }
+    b.classify(d, a.node, ty).exists()
+}
+
 /// Do the type arguments meet the constraints of the method?
-priv fn bound.Body.satisfies(mut b: bound.Body, d: code.Program, p: Pick) -> bool {
+pub fn bound.Body.satisfies(mut b: bound.Body, d: code.Program, p: Pick) -> bool {
     if p.args == 0 { return true }
     let m = b.method(d, p.method)
     let s = subst_for(b.f.types, p.owner, p.args)
@@ -252,7 +250,7 @@ pub fn bound.Body.choose(mut b: bound.Body, d: code.Program, from: u32, to: u32,
         if best { return kept[i] }
     }
     b.s.ambiguous = true
-    if b.s.trying == 0 { b.s.rivals = [kept[0].method, kept[1].method] }
+    if b.s.trying == 0 { b.s.rivals = [bound.Method { method: kept[0].method, owner: kept[0].owner }, bound.Method { method: kept[1].method, owner: kept[1].owner }] }
     NO_PICK
 }
 
@@ -654,19 +652,48 @@ pub fn bound.Body.invocation(mut b: bound.Body, d: code.Program, id: u32) -> u32
         node.SIMPLE_MEMBER_ACCESS_EXPRESSION | node.POINTER_MEMBER_ACCESS_EXPRESSION | node.MEMBER_BINDING_EXPRESSION => b.member_access(d, what, true)
         _ => b.expr(d, what)
     }
-    if b.stop { return b.bad(id) }
+    if b.stop { return b.only_arguments(d, list, id) }
     if b.op(f) == bound.GROUP { return b.call_group(d, f, list, id) }
+    if b.op(f) == bound.TYPE || b.op(f) == bound.SPACE { let _ = b.not_callable(d, f, what); return b.only_arguments(d, list, id) }
     let ty = b.ty(f)
     if b.f.types.kind(ty) == types.FN_POINTER { return b.call_through(d, f, list, id) }
     let m = d.invoke_of(b.f.types.def(ty))
-    if m == NONE { return if ty == types.DYNAMIC { b.give_up("dynamic", id) } else { b.wrong("not callable", id) } }
+    if m == NONE { return if ty == types.DYNAMIC { b.give_up("dynamic", id) } else { let _ = b.not_callable(d, f, what); b.only_arguments(d, list, id) } }
     let base = b.arguments(d, list)
     if b.stop { b.s.args.truncate(base); return b.bad(id) }
     let p = b.pick_one(d, bound.Method { method: m, owner: ty }, base)
-    if p.method == NONE { b.s.args.truncate(base); return b.wrong("arguments of a delegate", id) }
+    if p.method == NONE {
+        b.found.push(bound.Method { method: m, owner: ty })
+        let to = b.found.len().to_u32()
+        let r = b.no_call(d, fail.Failed { from: to - 1, to, args: 0, what: fail.DELEGATE, name: 0, ty, at: u.last_name(what), whole: what, limit: 0, extended: false }, base)
+        b.s.args.truncate(base)
+        return r
+    }
     let r = b.finish_call(d, p, bound.CALL, f, base, id)
     if b.s.tree { b.nodes[r.to_u64()].mode = bound.AS_DELEGATE }
     r
+}
+
+/// The arguments of a call that is wrong already are looked at too.
+@cold
+priv fn bound.Body.only_arguments(mut b: bound.Body, d: code.Program, list: u32, id: u32) -> u32 {
+    if b.tells() { let base = b.arguments(d, list); b.s.args.truncate(base) }
+    b.hush(id)
+}
+
+/// Says that `f` is nothing that takes arguments.
+@cold
+priv fn bound.Body.not_callable(mut b: bound.Body, d: code.Program, f: u32, what: u32) -> u32 {
+    let n = b.node(f)
+    if !b.tells() { return b.wrong("not callable", what) }
+    match n.op {
+        bound.TYPE | bound.SPACE => {
+            let u = d.units[b.at.file.to_u64()]
+            if n.op == bound.TYPE && b.is_broken(n.a) { return b.hush(what) }
+            b.err(d, err.NON_INVOCABLE_MEMBER_CALLED, u.last_name(what), [if n.op == bound.TYPE { b.type_name(d, n.a) } else { b.space_name(d, n.a) }])
+        }
+        _ => if n.op == bound.BAD || n.ty != types.ERROR && b.is_broken(n.ty) { b.hush(what) } else { b.err(d, err.METHOD_NAME_EXPECTED, what, []) }
+    }
 }
 
 /// A call of a function pointer.
@@ -771,7 +798,11 @@ pub fn bound.Body.call_with(mut b: bound.Body, d: code.Program, f: u32, base: u6
     let receiver = n.a
     b.limit(d, g, receiver)
     let p = b.choose(d, g.from, g.to, g.args, base)
-    if p.method == NONE && !b.stop && receiver != NONE && b.op(receiver) != bound.BASE && !g.statically {
+    // The methods to say something about if nothing fits.
+    let from = g.from
+    let to = g.to
+    let extended = false
+    if p.method == NONE && !b.stop && !b.s.ambiguous && receiver != NONE && b.op(receiver) != bound.BASE && !g.statically {
         // As an extension method, with the receiver as first argument.
         let more: Vec<Arg> = []
         for i in base..b.s.args.len() { more.push(b.s.args[i]) }
@@ -783,13 +814,18 @@ pub fn bound.Body.call_with(mut b: bound.Body, d: code.Program, f: u32, base: u6
         let scope = b.at.scope
         let space = d.scopes[scope.to_u64()].space
         while p.method == NONE {
-            let from = b.found.len().to_u32()
+            let start = b.found.len().to_u32()
             if !b.extensions(d, extend.METHODS, g.name, mut scope, mut space, g.arity) { break }
-            b.by_ref_receiver(d, from, base)
-            p = b.choose(d, from, b.found.len().to_u32(), g.args, base)
-            if b.stop { break }
+            b.by_ref_receiver(d, start, base)
+            p = b.choose(d, start, b.found.len().to_u32(), g.args, base)
+            if from == to { from = start; to = b.found.len().to_u32(); extended = true }
+            if b.stop || b.s.ambiguous { break }
         }
         b.s.extended = was
+        if p.method == NONE && !extended {
+            for i in base + 1..b.s.args.len() { b.s.args[i - 1] = b.s.args[i] }
+            b.s.args.truncate(b.s.args.len() - 1)
+        }
         if p.method != NONE {
             let q = b.param(d, b.method(d, p.method), 0)
             if q.ref_kind != 0 { b.s.args[base].ref_kind = if q.ref_kind == world.REF { world.REF } else { 0 } }
@@ -803,14 +839,20 @@ pub fn bound.Body.call_with(mut b: bound.Body, d: code.Program, f: u32, base: u6
         if r != NONE { return r }
     }
     if b.stop { return b.bad(id) }
-    if p.method == NONE { return b.no_overload(d, g, base, id) }
+    if p.method == NONE {
+        let whole = fail.callee(d.units[b.at.file.to_u64()], id)
+        if from == to && !b.s.ambiguous { return b.no_member(d, f) }
+        let limit: u8 = if receiver == NONE { 1 } else if extended || g.color != 0 || b.op(receiver) == bound.THIS && d.units[b.at.file.to_u64()].kind(b.node(receiver).syntax) != node.THIS_EXPRESSION { 0 } else { 2 }
+        let u = d.units[b.at.file.to_u64()]
+        return b.no_call(d, fail.Failed { from, to, args: g.args, what: if b.s.adding { fail.ADDING } else { fail.METHOD }, name: g.name, ty: g.ty, at: u.last_name(whole), whole, limit, extended }, base)
+    }
     if b.omitted(d, p.method) { return b.add(bound.NOTHING, types.VOID, 0, 0, 0, id) }
     let m = b.method(d, p.method)
     if m.flags & world.STATIC != 0 { receiver = b.on_param(d, m, g.ty, id) }
     else if receiver == NONE {
-        if b.me.is_static { return b.wrong("instance method without a receiver", id) }
+        if b.me.is_static || p.method < world.MADE && !look.derives(d.w, b.f.types, b.at.def, m.owner) { return b.no_object(d, b.method_name(d, p.method, p.owner, p.args), fail.callee(d.units[b.at.file.to_u64()], id)) }
         receiver = b.this(id)
-    }
+    } else if b.lacks_object(d, receiver) { return b.bad(id) }
     let r = b.finish_call(d, p, bound.CALL, receiver, base, id)
     if m.flags & world.STATIC == 0 && b.op(receiver) == bound.BASE { b.nodes[r.to_u64()].flags |= bound.NOT_VIRTUAL }
     if p.method == d.lib[lib.GET_TYPE] && !b.s.tree && b.is_struct(d, b.ty(receiver)) {
@@ -826,23 +868,6 @@ priv fn bound.Body.by_ref_receiver(mut b: bound.Body, d: code.Program, from: u32
     let any = false
     for i in from.to_u64()..b.found.len() { if b.param(d, b.method(d, b.found[i].method), 0).ref_kind == world.REF { any = true } }
     b.s.args[base].ref_kind = if any { world.REF } else { 0 }
-}
-
-@cold
-priv fn bound.Body.no_overload(mut b: bound.Body, d: code.Program, g: bound.Group, base: u64, id: u32) -> u32 {
-    if b.s.trying > 0 { return b.wrong("no overload", id) }
-    let t = std.bytes.Bytes.new()
-    t.push_str(if b.s.ambiguous { "ambiguous " } else { "no overload " })
-    t.push_bytes(d.names.text(g.name))
-    t.push_byte('(')
-    for i in base..b.s.args.len() {
-        if i > base { t.push_byte(',') }
-        let n = b.node(b.s.args[i].node)
-        if n.ty == types.ERROR { t.push_str("op${n.op}") } else { d.w.show_type(b.f.types, d.names, n.ty, mut t) }
-    }
-    t.push_byte(')')
-    if b.s.ambiguous { for m in b.s.rivals { t.push_str(" / $m "); dis.method_name(d.w, b.f.types, d.names, m, 0, 0, mut t) } }
-    b.wrong(std.bytes.Bytes.into_str_lossy(move t), id)
 }
 
 // ---- Creating objects ----
@@ -865,6 +890,28 @@ pub fn bound.Body.nameless(mut b: bound.Body, d: code.Program, e: u32, to: u32, 
     let ty = b.strip_nullable(d, to)
     let r = b.create(d, ty, u.find(s, node.ARGUMENT_LIST), b.initializer_of(u, s), s)
     if ty == to || b.stop { r } else { b.add_as(bound.CONVERT, bound.NULLABLE, 0, to, r, 0, 0, id) }
+}
+
+/// No constructor of `ty` takes the arguments; those that it has start at `from` in `found`.
+@cold
+pub fn bound.Body.no_constructor(mut b: bound.Body, d: code.Program, ty: u32, from: u32, at: u32, base: u64) -> u32 {
+    if !b.tells() { return b.wrong("no constructor", at) }
+    if b.is_broken(ty) { return b.hush(at) }
+    let def = b.def(d, b.f.types.def(ty))
+    let to = b.found.len().to_u32()
+    if def.kind == world.INTERFACE { return b.err(d, err.NO_NEW_ABSTRACT, at, [b.type_name(d, ty)]) }
+    if def.kind == world.CLASS && def.flags & (world.TYPE_ABSTRACT | world.TYPE_SEALED) == world.TYPE_ABSTRACT | world.TYPE_SEALED { return b.err(d, err.INSTANTIATING_STATIC_CLASS, at, [b.type_name(d, ty)]) }
+    if from == to {
+        b.s.any_access = true
+        let _ = b.constructors(d, ty)
+        b.s.any_access = false
+        if b.found.len().to_u32() > to {
+            let m = b.found[to.to_u64()]
+            b.found.truncate(to.to_u64())
+            return b.err(d, err.BAD_ACCESS, at, [b.method_name(d, m.method, m.owner, 0)])
+        }
+    }
+    b.no_call(d, fail.Failed { from, to, args: 0, what: fail.CONSTRUCTOR, name: def.name, ty, at, whole: at, limit: 0, extended: false }, base)
 }
 
 /// The constructors of `ty` that this code may call, at the end of `found`.
@@ -910,7 +957,9 @@ pub fn bound.Body.create(mut b: bound.Body, d: code.Program, ty: u32, list: u32,
     let p = b.choose(d, from, b.found.len().to_u32(), 0, base)
     if b.stop { b.s.args.truncate(base); return b.bad(id) }
     if p.method == NONE {
-        let r = b.no_overload(d, bound.Group { name: b.def(d, b.f.types.def(ty)).name, from: 0, to: 0, ty, args: 0, arity: 0, color: 0, statically: false }, base, id)
+        let u = d.units[b.at.file.to_u64()]
+        let at = if u.kind(id) == node.OBJECT_CREATION_EXPRESSION { u.kid(id, 0) } else { id }
+        let r = b.no_constructor(d, ty, from, at, base)
         b.s.args.truncate(base)
         return r
     }
@@ -951,13 +1000,16 @@ priv fn bound.Body.initializer(mut b: bound.Body, d: code.Program, ty: u32, id: 
         if u.kind(id) == node.COLLECTION_INITIALIZER_EXPRESSION {
             let me = b.add(bound.PLACEHOLDER, ty, 0, 0, 0, k)
             let f = b.member_of(d, me, k, import.name_of(import.ADD), 0, 0, true, k)
-            if b.stop || b.op(f) != bound.GROUP { return b.wrong("no Add", k) }
+            if b.stop { return b.bad(id) }
+            if b.op(f) != bound.GROUP { return b.wrong("no Add", k) }
             let base = b.s.args.len()
             if u.kind(k) == node.COMPLEX_ELEMENT_INITIALIZER_EXPRESSION {
                 for e in u.kids(k) { let x = b.expr(d, e); b.s.args.push(Arg { node: x, ref_kind: 0, name: 0, syntax: e }) }
             } else { let x = b.expr(d, k); b.s.args.push(Arg { node: x, ref_kind: 0, name: 0, syntax: k }) }
             if b.stop { b.s.args.truncate(base); return b.bad(id) }
+            b.s.adding = true
             let c = b.call_with(d, f, base, k)
+            b.s.adding = false
             b.s.args.truncate(base)
             if b.op(c) != bound.NOTHING { parts.push(c) }
             continue
@@ -1137,12 +1189,12 @@ priv fn bound.Body.index_with(mut b: bound.Body, d: code.Program, e: u32, base: 
     if to > from { p = b.choose_indexer(d, from, to, base) }
     if b.stop { b.s.args.truncate(base); return b.bad(id) }
     if p.method == NONE {
-        if b.s.args.len() == base + 1 && b.index_kind(d, b.s.args[base].node) != 0 {
+        if b.s.args.len() == base + 1 && b.index_kind(d, b.s.args[base].node) != 0 && (!b.tells() || b.can_index(d, ty, b.s.args[base].node)) {
             let i = b.s.args[base].node
             b.s.args.truncate(base)
             return b.index_implicitly(d, e, i, id)
         }
-        let r = b.no_overload(d, bound.Group { name: import.name_of(import.ITEM), from, to, ty, args: 0, arity: 0, color: 0, statically: false }, base, id)
+        let r = b.no_indexer(d, e, from, to, base, id)
         b.s.args.truncate(base)
         return r
     }
@@ -1151,6 +1203,27 @@ priv fn bound.Body.index_with(mut b: bound.Body, d: code.Program, e: u32, base: 
     let property = d.w.properties[index.to_u64()]
     let r = b.finish_accessor(d, p, property, e, base, id)
     r
+}
+
+@cold
+priv fn bound.Body.no_indexer(mut b: bound.Body, d: code.Program, e: u32, from: u32, to: u32, base: u64, id: u32) -> u32 {
+    if !b.tells() { return b.wrong("no indexer", id) }
+    let ty = b.ty(e)
+    if b.op(e) == bound.TYPE || b.op(e) == bound.SPACE { return b.not_a_value(d, e) }
+    if b.is_broken(ty) && b.op(e) != bound.GROUP && b.op(e) != bound.LAMBDA { return b.hush(id) }
+    if from == to {
+        if ty == types.ERROR { return b.err(d, err.BAD_INDEX_LHS, id, [b.shown(d, e)]) }
+        b.s.any_access = true
+        b.indexers(d, ty)
+        b.s.any_access = false
+        if b.found.len().to_u32() > to {
+            let m = b.found[to.to_u64()]
+            b.found.truncate(to.to_u64())
+            return b.err(d, err.BAD_ACCESS, id, [b.property_name(d, d.w.property_of(m.method), m.owner)])
+        }
+        return b.err(d, err.BAD_INDEX_LHS, id, [b.type_name(d, ty)])
+    }
+    b.no_call(d, fail.Failed { from, to, args: 0, what: fail.INDEXER, name: import.name_of(import.ITEM), ty, at: id, whole: id, limit: 0, extended: false }, base)
 }
 
 priv fn bound.Body.finish_accessor(mut b: bound.Body, d: code.Program, p: Pick, property: world.Property, e: u32, base: u64, id: u32) -> u32 {
@@ -1297,7 +1370,7 @@ pub fn bound.Body.group_conversion(mut b: bound.Body, d: code.Program, id: u32, 
 pub fn bound.Body.group_to(mut b: bound.Body, d: code.Program, e: u32, to: u32, id: u32) -> u32 {
     let pointer = b.f.types.kind(to) == types.FN_POINTER
     let p = if pointer { b.pointer_pick(d, e, to) } else { b.group_pick(d, e, to) }
-    if p.method == NONE { return b.wrong("no method for the delegate", id) }
+    if p.method == NONE { return b.group_error(d, e, to) }
     let m = b.method(d, p.method)
     let ret = b.f.types.subst(m.ret, subst_for(b.f.types, p.owner, p.args))
     b.targets.push(bound.Target { method: p.method, owner: p.owner, args: p.args, ret, ret_ref: m.ret_ref })

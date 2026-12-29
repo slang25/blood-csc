@@ -8,9 +8,11 @@ pub struct Finder {
     pub need: u32
     /// What is wrong with the program.
     pub log: diag.Log
+    /// Is `#nullable enable` the default?
+    pub nullable: bool
 }
 
-pub fn Finder.new(move t: types.Types) -> Finder { Finder { types: move t, need: world.NONE, log: diag.Log.new() } }
+pub fn Finder.new(move t: types.Types) -> Finder { Finder { types: move t, need: world.NONE, log: diag.Log.new(), nullable: true } }
 
 /// Says what is wrong, and where. Real diagnostics come later.
 @cold
@@ -33,7 +35,10 @@ pub fn Finder.ty(mut f: Finder, d: code.Program, c: code.Context, id: u32) -> u3
         node.NULLABLE_TYPE => {
             let of = f.ty(d, c, u.kid(id, 0))
             // On a reference type `?` only informs nullable analysis.
-            if f.is_value_type(d, c, of) { f.types.of_one(d.w.known[import.NULLABLE.to_u64()], of) } else { of }
+            if f.is_value_type(d, c, of) { f.types.of_one(d.w.known[import.NULLABLE.to_u64()], of) } else {
+                if of != types.ERROR && !d.says_null(c.file, u.node(id).first) { f.question(d, c, id) }
+                of
+            }
         }
         node.ARRAY_TYPE => {
             let kids = u.kids(id).to_vec()
@@ -96,10 +101,28 @@ pub fn Finder.ty(mut f: Finder, d: code.Program, c: code.Context, id: u32) -> u3
         }
         _ => {
             let g = f.space_or_type(d, c, id, true)
-            if g.ty == 0 && f.need == world.NONE { f.error(d, c.file, id, "unknown type ${d.units[c.file.to_u64()].token_text(d.units[c.file.to_u64()].node(id).main).to_str() ?? ""}") }
+            if g.ty == 0 && f.need == world.NONE { f.unknown(d, c, id) }
             g.ty
         }
     }
+}
+
+/// Does `?` on a reference type mean something at that token?
+pub fn code.Program.says_null(d: code.Program, file: u32, token: u32) -> bool {
+    let u = d.units[file.to_u64()]
+    let r = d.nullable
+    if u.tokens.nullable.len() == 0 { return r }
+    let at = u.tokens.starts[token.to_u64()]
+    for x in u.tokens.nullable { if x.0 > at { break }; r = if x.1 == 2 { d.nullable } else { x.1 == 1 } }
+    r
+}
+
+@cold
+priv fn Finder.question(mut f: Finder, d: code.Program, c: code.Context, id: u32) {
+    if c.file == d.made.file { return }
+    let u = d.units[c.file.to_u64()]
+    let t = (u.node(id).end - 1).to_u64()
+    f.log.add(err.MISSING_NON_NULL_TYPES_CONTEXT_FOR_ANNOTATION, c.file, u.tokens.starts[t], u.tokens.ends[t], [])
 }
 
 pub fn predefined(k: u8) -> u32 {

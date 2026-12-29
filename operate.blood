@@ -124,17 +124,36 @@ pub fn bound.Body.checks(b: bound.Body, o: u8, kind: u32) -> u16 {
 
 @cold
 pub fn bound.Body.no_operator(mut b: bound.Body, d: code.Program, o: u8, x: u32, y: u32, id: u32) -> u32 {
-    if b.s.trying > 0 { return b.wrong("no operator", id) }
-    let t = std.bytes.Bytes.new()
-    d.w.show_type(b.f.types, d.names, b.ty(x), mut t)
-    t.push_str(" , ")
-    d.w.show_type(b.f.types, d.names, b.ty(y), mut t)
-    b.wrong("no operator $o: ${std.bytes.Bytes.into_str_lossy(move t)}", id)
+    if !b.tells() { return b.wrong("no operator", id) }
+    for e in [x, y] {
+        let n = b.node(e)
+        if n.op == bound.TYPE || n.op == bound.SPACE { return b.not_a_value(d, e) }
+        if n.op == bound.BAD || n.ty != types.ERROR && b.is_broken(n.ty) { return b.hush(id) }
+    }
+    let code = if b.mixes_signs(d, o, x, y) { err.AMBIG_BINARY_OPS } else { err.BAD_BINARY_OPS }
+    b.err(d, code, id, [b.sign_at(d, id), b.shown(d, x), b.shown(d, y)])
+}
+
+/// The operator as it stands in the source.
+priv fn bound.Body.sign_at(b: bound.Body, d: code.Program, id: u32) -> str {
+    let u = d.units[b.at.file.to_u64()]
+    u.token_text(u.node(id).main).to_str() ?? ""
+}
+
+/// `ulong` with something that has a sign: `float` and `double` and `decimal` fit all the same.
+priv fn bound.Body.mixes_signs(b: bound.Body, d: code.Program, o: u8, x: u32, y: u32) -> bool {
+    if is_shift(o) || is_bits(o) { return false }
+    let p = b.strip_nullable(d, b.ty(x))
+    let q = b.strip_nullable(d, b.ty(y))
+    let one = p == types.ULONG || p == types.NUINT
+    let two = q == types.ULONG || q == types.NUINT
+    let signed = if one { q } else { p }
+    (one || two) && (signed == types.SBYTE || signed == types.SHORT || signed == types.INT || signed == types.LONG || signed == types.NINT)
 }
 
 priv fn bound.Body.logical(mut b: bound.Body, d: code.Program, o: u8, x: u32, y: u32, id: u32) -> u32 {
     let ok = b.classify(d, x, types.BOOL).exists() && b.classify(d, y, types.BOOL).exists()
-    if !ok { return b.give_up("&& on other types", id) }
+    if !ok { return if is_simple(b.strip_nullable(d, b.ty(x))) && is_simple(b.strip_nullable(d, b.ty(y))) || b.ty(x) == types.ERROR || b.ty(y) == types.ERROR { b.no_operator(d, o, x, y, id) } else { b.give_up("&& on other types", id) } }
     let p = b.to(d, x, types.BOOL, b.node(x).syntax)
     let q = b.to(d, y, types.BOOL, b.node(y).syntax)
     if b.stop { return b.bad(id) }
@@ -507,7 +526,12 @@ pub fn bound.Body.unary(mut b: bound.Body, d: code.Program, o: u8, kid: u32, id:
             if b.takes_number(d, e, p, t) { kind = t; break }
         }
     }
-    if kind == 0 { return b.wrong("no unary operator", id) }
+    if o == bound.NEGATE && p == types.ULONG { kind = 0 }
+    if kind == 0 {
+        if !b.tells() { return b.wrong("no unary operator", id) }
+        if b.op(e) == bound.BAD || ty != types.ERROR && b.is_broken(ty) { return b.hush(id) }
+        return b.err(d, if p == types.ULONG && o == bound.NEGATE { err.AMBIG_UNARY_OP } else { err.BAD_UNARY_OP }, id, [b.sign_at(d, id), b.shown(d, e)])
+    }
     let to = lifted_type(mut b, d, kind, lifted)
     let x = b.to(d, e, to, kid)
     if b.op(x) == bound.LITERAL && !lifted {
