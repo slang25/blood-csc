@@ -330,6 +330,8 @@ fn Walk.marks_of(mut w: Walk, b: bound.Body, d: code.Program, kind: u64, index: 
             if x.node != NONE && x.marks & world.SYNTHESIZED == 0 {
                 let u = d.units[x.file.to_u64()]
                 r = marks.written(d, u, x.node, if kind == marks.METHOD { "" } else { "return" }, 0, mut no)
+                let h = d.half_of(index)
+                if h.node != NONE { r |= marks.written(d, d.units[h.file.to_u64()], h.node, if kind == marks.METHOD { "" } else { "return" }, 0, mut no) }
                 if x.marks & world.ACCESSOR != 0 && index < world.MADE && kind == marks.RESULT { let p = d.w.property_of(index); if p != NONE { r |= w.marks_of(b, d, marks.PROPERTY, p) & (marks.MAYBE_NULL | marks.NOT_NULL) } }
             }
             if x.marks & world.ACCESSOR != 0 && index < world.MADE && kind == marks.METHOD { let p = d.w.property_of(index); if p != NONE { r |= w.marks_of(b, d, marks.PROPERTY, p) & (marks.MEMBERS | marks.MEMBERS_WHEN_TRUE | marks.MEMBERS_WHEN_FALSE) } }
@@ -384,7 +386,14 @@ fn Walk.param_marks(mut w: Walk, b: bound.Body, d: code.Program, method: u32, i:
             r = 0
             let no: Vec<u32> = []
             let q = parameter_node(d, m, i, b.param(d, m, i).name)
-            if q != NONE { r = marks.written(d, d.units[m.file.to_u64()], q, "", 0, mut no) }
+            if q != NONE {
+                r = marks.written(d, d.units[m.file.to_u64()], q, "", 0, mut no)
+                let h = d.half_of(method)
+                if h.node != NONE {
+                    let p = parameter_node(d, world.Method { file: h.file, node: h.node, ..m }, i, d.half_name(method, i, b.param(d, m, i).name))
+                    if p != NONE { r |= marks.written(d, d.units[h.file.to_u64()], p, "", 0, mut no) }
+                }
+            }
             else if m.marks & world.ACCESSOR != 0 && i == m.count - 1 && method < world.MADE {
                 let p = d.w.property_of(method)
                 if p != NONE && d.w.properties[p.to_u64()].setter == method { r = w.marks_of(b, d, marks.PROPERTY, p) & (marks.ALLOW_NULL | marks.DISALLOW_NULL) }
@@ -410,6 +419,8 @@ fn Walk.mark_names(w: Walk, b: bound.Body, d: code.Program, kind: u64, method: u
     if x.node == NONE || x.marks & world.SYNTHESIZED != 0 { return r }
     let u = d.units[x.file.to_u64()]
     let _ = marks.written(d, u, x.node, if kind == marks.METHOD { "" } else { "return" }, bits, mut r)
+    let h = d.half_of(method)
+    if h.node != NONE { let _ = marks.written(d, d.units[h.file.to_u64()], h.node, if kind == marks.METHOD { "" } else { "return" }, bits, mut r) }
     if method < world.MADE && x.marks & world.ACCESSOR != 0 && kind == marks.METHOD {
         let p = d.w.property_of(method)
         if p != NONE { let _ = marks.written(d, u, d.w.properties[p.to_u64()].node, "", bits, mut r) }
@@ -475,7 +486,7 @@ fn Walk.variable(mut w: Walk, mut b: bound.Body, d: code.Program, v: u32) -> u32
         let method = if x.function == 0 { b.home } else { f.method }
         let i = v - f.first
         if (x.function == 0 || !f.is_lambda) && method != NONE && i < b.method(d, method).count {
-            r = w.shapes.of_method(mut b, d, mut w.notes, method, i + 1)
+            r = w.shapes.of_method_at(mut b, d, mut w.notes, method, i + 1, true)
             if w.shapes.ty(r) != x.ty { r = w.plain(b, x.ty) << 2 }
         }
     } else if x.syntax != NONE && x.ty != types.ERROR && x.ty != types.NULL && x.kind <= bound.CONST_LOCAL {

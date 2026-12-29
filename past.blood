@@ -355,9 +355,17 @@ priv fn bound.Body.placed(mut b: bound.Body, mut n: notes.Notes, d: code.Program
     r
 }
 
-/// What the result (0) or a parameter of a method says, before anything is replaced in it.
-fn bound.Body.form_of(mut b: bound.Body, mut n: notes.Notes, d: code.Program, method: u32, i: u32) -> Known {
+/// What the result (0) or a parameter of a method says, before anything is replaced in it. A partial method is as it is declared.
+fn bound.Body.form_of(mut b: bound.Body, mut n: notes.Notes, d: code.Program, method: u32, i: u32) -> Known { b.form_at(mut n, d, method, i, false) }
+
+/// The same for its own body if `inside`: the half that has it counts then.
+fn bound.Body.form_at(mut b: bound.Body, mut n: notes.Notes, d: code.Program, method: u32, i: u32, inside: bool) -> Known {
     let m = b.method(d, method)
+    let name = if i == 0 { NONE } else { b.param(d, m, i - 1).name }
+    if m.marks & world.PARTIAL != 0 && !inside {
+        let h = d.half_of(method)
+        if h.node != NONE { m.file = h.file; m.node = h.node; if i != 0 { name = d.half_name(method, i - 1, name) } }
+    }
     let ty = if i == 0 { m.ret } else { b.param(d, m, i - 1).ty }
     let r: Vec<u8> = []
     if method < d.source.method {
@@ -369,8 +377,16 @@ fn bound.Body.form_of(mut b: bound.Body, mut n: notes.Notes, d: code.Program, me
         notes.plain(d, b.f.types, at, ty, notes.SILENT, notes.SILENT, mut r)
         return Known { ty, notes: move r }
     }
-    if m.marks & world.ACCESSOR != 0 && i == 0 && ty != types.VOID { let p = d.w.property_of(method); if p != NONE { return b.form_of_property(mut n, d, p) } }
-    if m.marks & world.ACCESSOR != 0 && i == 1 {
+    let on = m.node
+    if m.marks & world.ACCESSOR != 0 {
+        let p = d.w.property_of(method)
+        if p != NONE {
+            if i == 0 && ty != types.VOID || i == m.count && d.w.properties[p.to_u64()].setter == method { return b.form_of_property(mut n, d, p) }
+            // The parameters of an indexer stand there.
+            on = d.w.properties[p.to_u64()].node
+        }
+    }
+    if m.marks & world.ACCESSOR != 0 && i == 1 && on == m.node {
         for e in d.source.event..d.w.events.len().to_u32() {
             let x = d.w.events[e.to_u64()]
             if x.adder != method && x.remover != method { continue }
@@ -382,9 +398,8 @@ fn bound.Body.form_of(mut b: bound.Body, mut n: notes.Notes, d: code.Program, me
     let from = NONE
     if i == 0 { if u.kind(m.node) != node.CONSTRUCTOR_DECLARATION { from = declare.type_child(u, m.node) } }
     else {
-        let name = b.param(d, m, i - 1).name
-        let list = if u.kind(m.node) == node.PARAMETER_LIST { m.node } else { u.find(m.node, node.PARAMETER_LIST) }
-        if list == NONE { list = u.find(m.node, node.BRACKETED_PARAMETER_LIST) }
+        let list = if u.kind(on) == node.PARAMETER_LIST { on } else { u.find(on, node.PARAMETER_LIST) }
+        if list == NONE { list = u.find(on, node.BRACKETED_PARAMETER_LIST) }
         if list != NONE { for q in u.kids(list) { if u.tokens.names[u.node(q).main.to_u64()] == name { from = declare.type_child(u, q) } } }
     }
     n.of(d, b.f.types, at, from, ty, mut r)
@@ -837,7 +852,7 @@ priv fn bound.Body.notes_of_local(mut b: bound.Body, mut n: notes.Notes, d: code
 
 priv fn bound.Body.notes_of_param(mut b: bound.Body, mut n: notes.Notes, d: code.Program, v: u32, x: bound.Var) -> Vec<u8> {
     let f = b.functions[x.function.to_u64()]
-    if x.function == 0 { return if b.home == NONE || v >= d.w.method(b.home).count { [] } else { let k = b.form_of(mut n, d, b.home, v + 1); k.notes.clone() } }
+    if x.function == 0 { return if b.home == NONE || v >= d.w.method(b.home).count { [] } else { let k = b.form_at(mut n, d, b.home, v + 1, true); k.notes.clone() } }
     if !f.is_lambda { let k = b.form_of(mut n, d, f.method, v - f.first + 1); return k.notes.clone() }
     let u = d.units[b.at.file.to_u64()]
     if u.kind(f.syntax) == node.PARENTHESIZED_LAMBDA_EXPRESSION || u.kind(f.syntax) == node.ANONYMOUS_METHOD_EXPRESSION {
@@ -1229,7 +1244,7 @@ pub fn bound.Body.said_of_builder(mut b: bound.Body, d: code.Program, function: 
     let was = b.at.file
     b.at.file = b.functions[function.to_u64()].file
     let lambda = function != 0 && b.functions[function.to_u64()].is_lambda
-    let all: Vec<u8> = if lambda { b.invoked(mut n, d, function, 0) } else { let k = b.form_of(mut n, d, if function == 0 { b.home } else { b.functions[function.to_u64()].method }, 0); k.notes.clone() }
+    let all: Vec<u8> = if lambda { b.invoked(mut n, d, function, 0) } else { let k = b.form_at(mut n, d, if function == 0 { b.home } else { b.functions[function.to_u64()].method }, 0, true); k.notes.clone() }
     b.at.file = was
     b.past.notes = move n
     if all.len() != notes.count(d, b.f.types, maker) { return 0 }

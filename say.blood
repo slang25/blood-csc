@@ -492,6 +492,13 @@ pub fn bound.Body.shape_name(b: bound.Body, d: code.Program, s: shape.Shapes, x:
     text_of(move out)
 }
 
+/// The same for a place.
+pub fn bound.Body.said_shape(b: bound.Body, d: code.Program, s: shape.Shapes, said: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    b.f.put_shape(d, s, said, b.around(), true, mut out)
+    text_of(move out)
+}
+
 /// The same for a place, with namespaces and with what is said of it itself.
 pub fn bound.Body.said_name(b: bound.Body, d: code.Program, s: shape.Shapes, said: u32) -> str {
     let out = std.bytes.Bytes.new()
@@ -593,7 +600,12 @@ priv fn find.Finder.put_shape_def(f: find.Finder, d: code.Program, s: shape.Shap
 
 /// `string? C<int>.M<T>(T x, ref string? y)`: a method that is looked at in the shape `me`, with the list of type
 /// arguments `args`.
-pub fn bound.Body.whole_method_name(mut b: bound.Body, mut s: shape.Shapes, mut n: notes.Notes, d: code.Program, method: u32, me: u32, args: u32) -> str {
+pub fn bound.Body.whole_method_name(mut b: bound.Body, mut s: shape.Shapes, mut n: notes.Notes, d: code.Program, method: u32, me: u32, args: u32) -> str { b.method_in_full(mut s, mut n, d, method, me, args, false) }
+
+/// The same, for an accessor its own.
+pub fn bound.Body.accessor_or_method(mut b: bound.Body, mut s: shape.Shapes, mut n: notes.Notes, d: code.Program, method: u32, me: u32) -> str { b.method_in_full(mut s, mut n, d, method, me, 0, true) }
+
+priv fn bound.Body.method_in_full(mut b: bound.Body, mut s: shape.Shapes, mut n: notes.Notes, d: code.Program, method: u32, me: u32, args: u32, accessor: bool) -> str {
     let out = std.bytes.Bytes.new()
     let m = b.method(d, method)
     let around = b.around()
@@ -606,7 +618,7 @@ pub fn bound.Body.whole_method_name(mut b: bound.Body, mut s: shape.Shapes, mut 
     let is_ctor = m.name == import.name_of(import.CTOR)
     let turns = std.slice.eq(name, "op_Implicit") || std.slice.eq(name, "op_Explicit")
     let property = if m.marks & world.ACCESSOR != 0 && method < world.MADE { d.w.property_of(method) } else { NONE }
-    let result = if property != NONE { s.of_property(mut b, d, mut n, property) } else if m.ret == types.VOID { 0 } else { s.of_method(mut b, d, mut n, method, 0) }
+    let result = if accessor && m.ret == types.VOID { 0 } else if property != NONE { s.of_property(mut b, d, mut n, property) } else if m.ret == types.VOID { 0 } else { s.of_method(mut b, d, mut n, method, 0) }
     if (own || me == 0) && args == 0 { } else if result != 0 { result = s.put(mut b, d, mut n, result, given) }
     if !is_ctor && !turns {
         if m.ret_ref == world.IN || m.ret_ref == world.REF_READONLY { out.push_str("ref readonly ") } else if m.ret_ref != 0 { out.push_str("ref ") }
@@ -631,7 +643,8 @@ pub fn bound.Body.whole_method_name(mut b: bound.Body, mut s: shape.Shapes, mut 
         out.push_byte('>')
     }
     let count = if property != NONE { d.w.properties[property.to_u64()].count } else { m.count }
-    if property != NONE && count == 0 { return text_of(move out) }
+    let end = if !accessor || property == NONE { "" } else if d.w.properties[property.to_u64()].getter == method { ".get" } else if m.marks & world.INIT != 0 { ".init" } else { ".set" }
+    if property != NONE && count == 0 { out.push_str(end); return text_of(move out) }
     out.push_byte(if property != NONE { '[' } else { '(' })
     for i in 0..count {
         let q = b.param(d, m, i)
@@ -646,6 +659,7 @@ pub fn bound.Body.whole_method_name(mut b: bound.Body, mut s: shape.Shapes, mut 
         if q.marks & world.OPTIONAL != 0 && q.value != 0 { out.push_str(" = "); out.push_str(b.default_text(d, q)) }
     }
     out.push_byte(if property != NONE { ']' } else { ')' })
+    out.push_str(end)
     text_of(move out)
 }
 

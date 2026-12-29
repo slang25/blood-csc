@@ -1,0 +1,294 @@
+/// Members that stand for others: overrides, what implements an interface. What they say of null has to go with that of the other.
+namespace watch
+
+/// How a member stands for another.
+const OVERRIDES: u8 = 0
+const IMPLEMENTS: u8 = 1
+const EXPLICITLY: u8 = 2
+/// The half of a partial method that has the body, for the one that says what it is.
+const PARTIALLY: u8 = 3
+
+/// Where to tell something: at a token of a file.
+@derive(Copy)
+priv struct Place { file: u32, token: u32, node: u32 }
+
+/// Compares the members of a type with those that they stand for.
+fn Walk.agrees_all(mut w: Walk, mut b: bound.Body, d: code.Program, def: u32) {
+    let x = d.w.def(def)
+    if x.kind == world.CLASS || x.kind == world.STRUCT {
+        for m in d.w.members_of(def) {
+            let i = world.member_index(m)
+            match world.member_kind(m) {
+                world.METHODS => if d.w.method(i).marks & (world.ACCESSOR | world.SYNTHESIZED) == 0 { w.halves_agree(mut b, d, i); w.agrees_above(mut b, d, i) }
+                world.PROPERTIES => {
+                    let p = d.w.properties[i.to_u64()]
+                    if p.getter != NONE { w.agrees_above(mut b, d, p.getter) }
+                    if p.setter != NONE { w.agrees_above(mut b, d, p.setter) }
+                }
+                world.EVENTS => {
+                    let e = d.w.events[i.to_u64()]
+                    if e.adder == NONE || !replaces(d.w.method(e.adder)) { continue }
+                    let o = d.w.overridden(mut b.f.types, e.adder)
+                    if o.method != NONE && o.method < world.MADE { w.event_agrees(mut b, d, i, event_of(d, o.method), o.ty, OVERRIDES, Place { file: e.file, token: name_token(d, e.file, e.node), node: NONE }) }
+                }
+                _ => ()
+            }
+        }
+    }
+    if def < d.first || def >= world.MADE || (def - d.first).to_u64() >= d.explicit.len() { return }
+    for e in d.explicit[(def - d.first).to_u64()] {
+        if e.method >= world.MADE || e.target >= world.MADE { continue }
+        let m = d.w.method(e.method)
+        if m.marks & world.SYNTHESIZED != 0 || m.node == NONE || !b.cares(d, m.file) { continue }
+        if m.marks & world.ACCESSOR != 0 && d.w.property_of(e.method) == NONE {
+            let i = event_of(d, e.method)
+            if i != NONE && d.w.events[i.to_u64()].adder == e.method { let y = d.w.events[i.to_u64()]; w.event_agrees(mut b, d, i, event_of(d, e.target), e.ty, EXPLICITLY, Place { file: y.file, token: name_token(d, y.file, y.node), node: NONE }) }
+            continue
+        }
+        w.agrees(mut b, d, e.method, e.target, e.ty, EXPLICITLY, place_of(d, e.method))
+    }
+    if x.kind != world.CLASS && x.kind != world.STRUCT { return }
+    for k in 0..x.interface_count {
+        let at = b.f.types.lists[(x.interfaces + k).to_u64()]
+        let i = b.f.types.def(at)
+        if i == types.NO_DEF || i >= world.MADE { continue }
+        for m in d.w.members_of(i) {
+            let j = world.member_index(m)
+            match world.member_kind(m) {
+                world.METHODS => if d.w.method(j).marks & world.ACCESSOR == 0 { w.agrees_with(mut b, d, def, at, j) }
+                world.PROPERTIES => {
+                    let p = d.w.properties[j.to_u64()]
+                    if p.getter != NONE { w.agrees_with(mut b, d, def, at, p.getter) }
+                    if p.setter != NONE { w.agrees_with(mut b, d, def, at, p.setter) }
+                }
+                world.EVENTS => {
+                    let mine = b.implementing(d, def, at, d.w.events[j.to_u64()].adder)
+                    if mine == NONE || mine >= world.MADE { continue }
+                    let e = event_of(d, mine)
+                    if e == NONE { continue }
+                    let y = d.w.events[e.to_u64()]
+                    if !b.cares(d, y.file) && y.owner == def { continue }
+                    let place = if y.owner == def { Place { file: y.file, token: name_token(d, y.file, y.node), node: NONE } } else { b.place_in_list(d, def, at) }
+                    w.event_agrees(mut b, d, e, j, at, IMPLEMENTS, place)
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+/// Does it take the place of one above?
+priv fn replaces(m: world.Method) -> bool { m.marks & world.OVERRIDE != 0 }
+
+priv fn event_of(d: code.Program, accessor: u32) -> u32 {
+    for x in d.w.members_of(d.w.method(accessor).owner) {
+        if world.member_kind(x) != world.EVENTS { continue }
+        let e = d.w.events[world.member_index(x).to_u64()]
+        if e.adder == accessor || e.remover == accessor { return world.member_index(x) }
+    }
+    NONE
+}
+
+priv fn name_token(d: code.Program, file: u32, id: u32) -> u32 { if id == NONE { NONE } else { d.units[file.to_u64()].node(id).main } }
+
+/// Where a method is told of: at its name, or what a property gives after `=>`.
+priv fn place_of(d: code.Program, method: u32) -> Place {
+    let m = d.w.method(method)
+    let h = d.half_of(method)
+    if h.node != NONE { return Place { file: h.file, token: d.units[h.file.to_u64()].node(h.node).main, node: NONE } }
+    if m.node == NONE { return Place { file: m.file, token: NONE, node: NONE } }
+    let u = d.units[m.file.to_u64()]
+    if u.kind(m.node) == node.ARROW_EXPRESSION_CLAUSE { return Place { file: m.file, token: NONE, node: u.kid(m.node, 0) } }
+    Place { file: m.file, token: u.node(m.node).main, node: NONE }
+}
+
+/// Where a type lists an interface.
+fn bound.Body.place_in_list(mut b: bound.Body, d: code.Program, def: u32, at: u32) -> Place {
+    let of = b.entry_for(d, def, d.parts_of(def).to_vec(), b.f.types.plain(at))
+    if of.0 != NONE { return Place { file: of.0, token: NONE, node: of.1 } }
+    let p = d.parts_of(def)[0]
+    Place { file: p.file, token: d.units[p.file.to_u64()].node(p.node).main, node: NONE }
+}
+
+priv fn Walk.agrees_above(mut w: Walk, mut b: bound.Body, d: code.Program, method: u32) {
+    let m = d.w.method(method)
+    if m.node == NONE || !replaces(m) || !b.cares(d, m.file) { return }
+    let o = d.w.overridden(mut b.f.types, method)
+    if o.method == NONE || o.method >= world.MADE { return }
+    w.agrees(mut b, d, method, o.method, o.ty, OVERRIDES, place_of(d, method))
+}
+
+/// Says a partial method the same where it has a body as where it is declared?
+priv fn Walk.halves_agree(mut w: Walk, mut b: bound.Body, d: code.Program, method: u32) {
+    let m = d.w.method(method)
+    if d.half_of(method).node == NONE || !b.cares(d, m.file) { return }
+    let own = w.this_shape(mut b, d)
+    w.agrees(mut b, d, method, method, w.shapes.all[own.to_u64()].ty, PARTIALLY, Place { file: m.file, token: d.units[m.file.to_u64()].node(m.node).main, node: NONE })
+}
+
+/// The method `target` of the interface `at` and what implements it by its name.
+priv fn Walk.agrees_with(mut w: Walk, mut b: bound.Body, d: code.Program, def: u32, at: u32, target: u32) {
+    let mine = b.implementing(d, def, at, target)
+    if mine == NONE || mine >= world.MADE { return }
+    let m = d.w.method(mine)
+    if m.marks & world.SYNTHESIZED != 0 { return }
+    let place = if m.owner == def { place_of(d, mine) } else { b.place_in_list(d, def, at) }
+    w.agrees(mut b, d, mine, target, at, IMPLEMENTS, place)
+}
+
+/// The shape of the type `at` as the type around has it.
+priv fn Walk.seen_exactly(mut w: Walk, mut b: bound.Body, d: code.Program, at: u32) -> u32 {
+    if b.f.types.get(at).count == 0 { return w.plain(b, at) }
+    let all: Vec<u32> = []
+    w.shapes.gather(mut b, d, mut w.notes, w.this_shape(mut b, d), b.f.types.def(at), mut all)
+    for x in all { if same(b, w.shapes.all[x.to_u64()].ty, at) { return x } }
+    w.plain(b, at)
+}
+
+priv fn Walk.event_agrees(mut w: Walk, mut b: bound.Body, d: code.Program, mine: u32, other: u32, at: u32, how: u8, p: Place) {
+    if other == NONE || p.token == NONE && p.node == NONE { return }
+    if b.at.method != NONE { b.at.method = NONE; w.shapes.elsewhere() }
+    let me = w.seen_exactly(mut b, d, at)
+    let to = w.member_said(mut b, d, OF_EVENT, other, me)
+    let own = w.seen(mut b, d, w.this_shape(mut b, d), d.w.def(d.w.events[mine.to_u64()].owner).this)
+    let said = w.member_said(mut b, d, OF_EVENT, mine, own)
+    if w.shapes.fits_outside(mut b, d, mut w.notes, to, said) && w.shapes.converts(mut b, d, mut w.notes, to >> 2, said >> 2) { return }
+    w.reads(mut b, d, p.file)
+    let code = match how { OVERRIDES => err.NULLABILITY_MISMATCH_IN_TYPE_ON_OVERRIDE, IMPLEMENTS => err.NULLABILITY_MISMATCH_IN_TYPE_ON_IMPLICIT_IMPLEMENTATION, _ => err.NULLABILITY_MISMATCH_IN_TYPE_ON_EXPLICIT_IMPLEMENTATION }
+    let parts: Vec<str> = []
+    if how == IMPLEMENTS { parts.push(w.event_text(b, d, mine, said, own)) }
+    if how != OVERRIDES { parts.push(w.event_text(b, d, other, to, me)) }
+    if p.token != NONE { w.tell_token(mut b, d, code, p.token, parts) } else { w.tell(mut b, d, code, p.node, parts) }
+}
+
+priv fn Walk.event_text(w: Walk, b: bound.Body, d: code.Program, event: u32, said: u32, me: u32) -> str { "event ${b.said_shape(d, w.shapes, said)} ${b.shape_name(d, w.shapes, me)}.${b.short_name(d, d.w.events[event.to_u64()].name)}" }
+
+/// Compares a method with the one it stands for, which is in the type `at`.
+fn Walk.agrees(mut w: Walk, mut b: bound.Body, d: code.Program, mine: u32, other: u32, at: u32, how: u8, p: Place) {
+    if p.token == NONE && p.node == NONE { return }
+    let m = d.w.method(mine)
+    let o = d.w.method(other)
+    if m.count != o.count { return }
+    if b.at.method != mine { b.at.method = mine; w.shapes.elsewhere() }
+    let me = w.seen_exactly(mut b, d, at)
+    let own = w.seen(mut b, d, w.this_shape(mut b, d), d.w.def(m.owner).this)
+    if w.marks_of(b, d, marks.METHOD, other) & marks.DOES_NOT_RETURN != 0 && w.marks_of(b, d, marks.METHOD, mine) & marks.DOES_NOT_RETURN == 0 {
+        let q = place_of(d, mine)
+        w.reads(mut b, d, q.file)
+        let text = b.accessor_or_method(mut w.shapes, mut w.notes, d, mine, own)
+        if q.token != NONE { w.tell_token(mut b, d, err.DOES_NOT_RETURN_MISMATCH, q.token, [text]) }
+    }
+    w.reads(mut b, d, p.file)
+    if m.ret != types.VOID && o.ret != types.VOID {
+        let got = w.said_by(mut b, d, mine, 0, own, how)
+        if w.never_by_names(mut b, d, mine, other, me, w.mark_names(b, d, marks.RESULT, mine, marks.IF_NOT_NULL)) { got = got & ~3u32 | shape.NEVER }
+        let wants = w.method_said(mut b, d, other, 0, me, 0)
+        let passed = if m.ret_ref == world.REF { world.REF } else { world.OUT }
+        let inside = if passed == world.REF { w.identical_inside(mut b, d, got, wants) } else { w.shapes.converts(mut b, d, mut w.notes, got >> 2, wants >> 2) }
+        let fits = inside && w.passes(mut b, d, passed, wants, w.marks_of(b, d, marks.RESULT, other), got, w.marks_of(b, d, marks.RESULT, mine))
+        if !fits {
+            let code = match how {
+                OVERRIDES => if inside { err.TOP_LEVEL_NULLABILITY_MISMATCH_IN_RETURN_TYPE_ON_OVERRIDE } else { err.NULLABILITY_MISMATCH_IN_RETURN_TYPE_ON_OVERRIDE }
+                PARTIALLY => err.NULLABILITY_MISMATCH_IN_RETURN_TYPE_ON_PARTIAL
+                IMPLEMENTS => if inside { err.TOP_LEVEL_NULLABILITY_MISMATCH_IN_RETURN_TYPE_ON_IMPLICIT_IMPLEMENTATION } else { err.NULLABILITY_MISMATCH_IN_RETURN_TYPE_ON_IMPLICIT_IMPLEMENTATION }
+                _ => if inside { err.TOP_LEVEL_NULLABILITY_MISMATCH_IN_RETURN_TYPE_ON_EXPLICIT_IMPLEMENTATION } else { err.NULLABILITY_MISMATCH_IN_RETURN_TYPE_ON_EXPLICIT_IMPLEMENTATION }
+            }
+            w.disagrees(mut b, d, code, "", mine, own, other, me, how, p)
+            return
+        }
+    }
+    for i in 0..m.count {
+        let q = d.w.param(m, i)
+        let to = w.said_by(mut b, d, mine, i + 1, own, how)
+        let given = w.method_said(mut b, d, other, i + 1, me, 0)
+        let am = w.param_marks(b, d, mine, i)
+        if am & marks.IF_NOT_NULL != 0 && w.never_by_names(mut b, d, mine, other, me, w.names_kept(b, d, mine, i)) { to = to & ~3u32 | shape.NEVER }
+        let inside = match q.ref_kind {
+            world.REF => w.identical_inside(mut b, d, given, to)
+            world.OUT => w.shapes.converts(mut b, d, mut w.notes, to >> 2, given >> 2)
+            _ => w.shapes.converts(mut b, d, mut w.notes, given >> 2, to >> 2)
+        }
+        if inside && w.passes(mut b, d, q.ref_kind, given, w.param_marks(b, d, other, i), to, am) { continue }
+        let code = match how {
+            OVERRIDES => if inside { err.TOP_LEVEL_NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_ON_OVERRIDE } else { err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_ON_OVERRIDE }
+            PARTIALLY => err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_ON_PARTIAL
+            IMPLEMENTS => if inside { err.TOP_LEVEL_NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_ON_IMPLICIT_IMPLEMENTATION } else { err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_ON_IMPLICIT_IMPLEMENTATION }
+            _ => if inside { err.TOP_LEVEL_NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_ON_EXPLICIT_IMPLEMENTATION } else { err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_ON_EXPLICIT_IMPLEMENTATION }
+        }
+        w.disagrees(mut b, d, code, b.short_name(d, q.name), mine, own, other, me, how, p)
+    }
+}
+
+priv fn Walk.said_by(mut w: Walk, mut b: bound.Body, d: code.Program, method: u32, i: u32, own: u32, how: u8) -> u32 {
+    let form = w.shapes.of_method_at(mut b, d, mut w.notes, method, i, how == PARTIALLY)
+    w.placed(mut b, d, form, method, own, 0)
+}
+
+priv fn Walk.disagrees(mut w: Walk, mut b: bound.Body, d: code.Program, code: u16, name: str, mine: u32, own: u32, other: u32, me: u32, how: u8, p: Place) {
+    let parts: Vec<str> = []
+    if name != "" { parts.push(name.clone()) }
+    if how == IMPLEMENTS { parts.push(b.accessor_or_method(mut w.shapes, mut w.notes, d, mine, own)) }
+    if how == IMPLEMENTS || how == EXPLICITLY { parts.push(b.accessor_or_method(mut w.shapes, mut w.notes, d, other, me)) }
+    if p.token != NONE { w.tell_token(mut b, d, code, p.token, parts) } else { w.tell(mut b, d, code, p.node, parts) }
+}
+
+/// Are the parameters of `mine` with one of these names never null for who calls `other`?
+priv fn Walk.never_by_names(mut w: Walk, mut b: bound.Body, d: code.Program, mine: u32, other: u32, me: u32, names: Vec<u32>) -> bool {
+    if names.len() == 0 { return false }
+    let m = d.w.method(mine)
+    for i in 0..m.count {
+        for n in names {
+            if n != d.w.param(m, i).name { continue }
+            let said = w.method_said(mut b, d, other, i + 1, me, 0)
+            let k = w.param_marks(b, d, other, i)
+            if w.arrives(mut b, d, said, k) == shape.NOT_NULL { return true }
+        }
+    }
+    false
+}
+
+/// What a parameter may be at first.
+priv fn Walk.arrives(mut w: Walk, mut b: bound.Body, d: code.Program, said: u32, m: u32) -> u32 {
+    if m & marks.ALLOW_NULL != 0 { return w.fit(mut b, d, said >> 2, shape.MAYBE_DEFAULT) & 3 }
+    if m & marks.DISALLOW_NULL != 0 { return shape.NOT_NULL }
+    w.value_of(mut b, d, said) & 3
+}
+
+/// Can one that takes or gives what `mine` says stand for one of `other`?
+priv fn Walk.passes(mut w: Walk, mut b: bound.Body, d: code.Program, how: u8, other: u32, om: u32, mine: u32, mm: u32) -> bool {
+    if how == world.REF { return w.passes_in(mut b, d, other, om, mine, mm, true) && w.passes_out(mut b, d, other, om, mine, mm) }
+    if how == world.OUT { w.passes_out(mut b, d, other, om, mine, mm) } else { w.passes_in(mut b, d, other, om, mine, mm, false) }
+}
+
+priv fn Walk.passes_in(mut w: Walk, mut b: bound.Body, d: code.Program, other: u32, om: u32, mine: u32, mm: u32, by_ref: bool) -> bool {
+    let state = w.arrives(mut b, d, other, om)
+    if w.is_bad(mut b, d, state, other, mine, mm) { return false }
+    if by_ref { return true }
+    if om & marks.NOT_NULL == marks.NOT_NULL && mm & marks.NOT_NULL != marks.NOT_NULL { return false }
+    om & marks.MAYBE_NULL != marks.MAYBE_NULL || mm & marks.MAYBE_NULL == marks.MAYBE_NULL
+}
+
+priv fn Walk.passes_out(mut w: Walk, mut b: bound.Body, d: code.Program, other: u32, om: u32, mine: u32, mm: u32) -> bool {
+    for when in [true, false] {
+        let own = always(mm, when)
+        let v = w.value_of(mut b, d, mine)
+        let state = w.given(mut b, d, v, own) & 3
+        if w.is_bad(mut b, d, state, mine, other, inward(always(om, when))) { return false }
+    }
+    true
+}
+
+/// The marks for one of the two results that a method may give.
+priv fn always(m: u32, when: bool) -> u32 {
+    let never = if when { marks.NEVER_WHEN_TRUE } else { marks.NEVER_WHEN_FALSE }
+    let maybe = if when { marks.MAYBE_WHEN_TRUE } else { marks.MAYBE_WHEN_FALSE }
+    (if m & never != 0 { marks.NOT_NULL } else { 0 }) | (if m & maybe != 0 { marks.MAYBE_NULL } else { 0 })
+}
+
+/// Must a value with this state of the type in `from` not get to `to`?
+priv fn Walk.is_bad(mut w: Walk, mut b: bound.Body, d: code.Program, state: u32, from: u32, to: u32, m: u32) -> bool {
+    if w.refuses(mut b, d, wanted(to, m), state) { return true }
+    if m & marks.DISALLOW_NULL == 0 || state == shape.NOT_NULL { return false }
+    let t = w.traits(mut b, d, w.shapes.ty(from))
+    t & shape.NULLABLE != 0 || t & shape.PARAM != 0 && t & shape.REFERENCE == 0
+}
