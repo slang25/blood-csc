@@ -782,7 +782,11 @@ priv fn bound.Body.declared_near(b: bound.Body, d: code.Program, name: u32, id: 
         i -= 1
         let at = path[i]
         if is_type_kind(u.kind(at)) { return 0 }
-        let v = u.declares(at, name, true)
+        // What lies on the way down was looked through before.
+        let v = NONE
+        if i + 1 == path.len() { v = u.declares(at, name, true) }
+        else { for k in u.kids(at) { if k != path[i + 1] { v = u.declares(k, name, false); if v != NONE { break } } } }
+        if v == NONE && u.declares_itself(at, name) { v = at }
         if v != NONE { return if u.node(v).first > u.node(id).first { 2 } else { 1 } }
     }
     0
@@ -790,12 +794,15 @@ priv fn bound.Body.declared_near(b: bound.Body, d: code.Program, name: u32, id: 
 
 priv fn is_type_kind(k: u16) -> bool { k == node.CLASS_DECLARATION || k == node.STRUCT_DECLARATION || k == node.INTERFACE_DECLARATION || k == node.RECORD_DECLARATION || k == node.RECORD_STRUCT_DECLARATION || k == node.ENUM_DECLARATION }
 
+@inline
+priv fn code.Unit.declares_itself(u: code.Unit, id: u32, name: u32) -> bool {
+    let k = u.kind(id)
+    (k == node.VARIABLE_DECLARATOR || k == node.SINGLE_VARIABLE_DESIGNATION || k == node.CATCH_DECLARATION || k == node.LOCAL_FUNCTION_STATEMENT) && u.name(id) == name
+}
+
 /// The node that declares a variable `name` in the scope that `id` is, or NONE.
 pub fn code.Unit.declares(u: code.Unit, id: u32, name: u32, top: bool) -> u32 {
-    match u.kind(id) {
-        node.VARIABLE_DECLARATOR | node.SINGLE_VARIABLE_DESIGNATION | node.CATCH_DECLARATION | node.LOCAL_FUNCTION_STATEMENT => if u.name(id) == name { return id }
-        _ => {}
-    }
+    if u.declares_itself(id, name) { return id }
     if !top {
         match u.kind(id) {
             node.BLOCK | node.SWITCH_SECTION | node.PARENTHESIZED_LAMBDA_EXPRESSION | node.SIMPLE_LAMBDA_EXPRESSION | node.ANONYMOUS_METHOD_EXPRESSION | node.LOCAL_FUNCTION_STATEMENT => return NONE

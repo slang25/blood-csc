@@ -356,6 +356,15 @@ priv fn bound.Body.block_at(mut b: bound.Body, d: code.Program, id: u32) -> u32 
 
 /// The statement under an `if` or a around; what it declares is its own.
 fn bound.Body.embedded(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    if b.careful {
+        match d.units[b.at.file.to_u64()].kind(id) {
+            node.LOCAL_DECLARATION_STATEMENT | node.LABELED_STATEMENT | node.LOCAL_FUNCTION_STATEMENT => {
+                b.note(d, err.BAD_EMBEDDED_STMT, id, [])
+                if d.units[b.at.file.to_u64()].kind(id) == node.LOCAL_FUNCTION_STATEMENT { return }
+            }
+            _ => {}
+        }
+    }
     let s = b.open()
     let all: Vec<u32> = []
     b.statement_of(d, id, mut all)
@@ -660,7 +669,7 @@ priv fn bound.Body.natural(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
 
 /// `var x = null;` and the like.
 @cold
-priv fn bound.Body.untyped(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
+pub fn bound.Body.untyped(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
     let n = b.node(e)
     match n.op {
         bound.LAMBDA | bound.GROUP => b.err(d, err.CANNOT_INFER_DELEGATE_TYPE, n.syntax, [])
@@ -1165,14 +1174,15 @@ priv fn bound.Body.walk_later(mut b: bound.Body, d: code.Program, x: u32, id: u3
             let as_that = b.holder(through, id)
             start = b.own_call(d, as_that, name, id)
             if b.stop { return r }
-            b.nodes[start.to_u64()].a = me
+            if start != NONE { b.nodes[start.to_u64()].a = me }
         } else {
             if !b.has_extension(d, name, 0) { b.no_foreach(d, x, true, id); return r }
             let f = b.member_of(d, x, id, name, 0, 0, true, id)
             start = b.call_made(d, f, [], id)
         }
-        if start == NONE { let _ = b.give_up("no async enumerator", id); return r }
     }
+    if b.stop { return r }
+    if start == NONE { let _ = b.give_up("no async enumerator", id); return r }
     let made = b.lower(d, start, true)
     if b.stop { return r }
     let ty = b.ty(made)
@@ -1203,6 +1213,7 @@ priv fn bound.Body.dispose_of(mut b: bound.Body, d: code.Program, me: u32, waits
     }
     let ty = b.def(d, d.w.known[import.ASYNC_DISPOSABLE.to_u64()]).this
     let m = b.simple_method(d, ty, import.name_of(import.DISPOSE_ASYNC))
+    if m.method == NONE { return b.give_up("missing DisposeAsync", id) }
     let x = b.call_target(d, m, me, NONE, id)
     b.waited(d, x, id)
 }

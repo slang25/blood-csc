@@ -668,6 +668,15 @@ priv fn code.Program.members(mut d: code.Program, mut f: find.Finder, def: u32) 
 
 /// Declares the members of an `extension` block as those of the class around it.
 priv fn code.Program.extension_block(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, x: world.Def) {
+    if x.outer != world.NONE || x.arity > 0 || x.flags & (world.TYPE_SEALED | world.TYPE_ABSTRACT) != world.TYPE_SEALED | world.TYPE_ABSTRACT {
+        f.tell_first(d, c, err.BAD_EXTENSION_CONTAINING_TYPE, id)
+        return
+    }
+    let list = d.units[c.file.to_u64()].find(id, node.PARAMETER_LIST)
+    if list != world.NONE && d.units[c.file.to_u64()].kids(list).len() > 1 {
+        for i in 1..d.units[c.file.to_u64()].kids(list).len() { f.tell(d, c, err.RECEIVER_PARAMETER_ONLY_ONE, d.units[c.file.to_u64()].kid(list, i), []) }
+        return
+    }
     d.w.defs[c.def.to_u64()].marks |= world.EXTENSION
     d.block = id
     let index = d.blocks.len()
@@ -680,6 +689,7 @@ priv fn code.Program.extension_block(mut d: code.Program, mut f: find.Finder, c:
         match u.kind(k) {
             node.METHOD_DECLARATION => {
                 let i = d.w.methods.len()
+                if mods & code.PARTIAL != 0 { f.error(d, c.file, k, "not supported yet: partial members of extension blocks"); continue }
                 d.method(mut f, c, k, mods | code.STATIC, x)
                 d.blocks[index].members.push(world.member(d.w.methods[i].name, world.METHODS, i.to_u32()))
                 if !is_static { d.w.methods[i].marks |= world.EXTENSION; continue }

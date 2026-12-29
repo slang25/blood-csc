@@ -7,8 +7,9 @@ const NONE: u32 = 0xFFFFFFFF
 /// Looks at everything the source declares.
 pub fn bound.Body.check_declarations(mut b: bound.Body, d: code.Program) {
     b.careful = true
+    let round = b.round_bounds(d)
     for i in 0..d.units.len().to_u32() { if i != d.made.file { b.strays(d, i) } }
-    for t in d.first..d.w.defs.len().to_u32() {
+    for t in d.first..(if round { d.first } else { d.w.defs.len().to_u32() }) {
         let parts = d.parts_of(t).to_vec()
         if parts.len() == 0 || parts[0].file == d.made.file || d.w.def(t).marks & world.EXTENSION != 0 && d.units[parts[0].file.to_u64()].kind(parts[0].node) == node.EXTENSION_BLOCK_DECLARATION { continue }
         if d.units[parts[0].file.to_u64()].kind(parts[0].node) == node.UNION_DECLARATION { b.f.error(d, parts[0].file, parts[0].node, "not supported yet: union types"); continue }
@@ -18,6 +19,73 @@ pub fn bound.Body.check_declarations(mut b: bound.Body, d: code.Program) {
     b.careful = false
     b.stop = false
     b.failed = false
+}
+
+/// Type parameters whose bounds lead back to them, which nothing that asks about types may see.
+priv fn bound.Body.round_bounds(mut b: bound.Body, d: code.Program) -> bool {
+    let any = false
+    for t in d.first..d.w.defs.len().to_u32() {
+        let x = d.w.def(t)
+        let parts = d.parts_of(t)
+        if x.arity > 0 && parts.len() > 0 && x.marks & world.EXTENSION == 0 { if b.round_in(d, parts[0].file, parts[0].node, x.type_params, x.arity, x.outer_arity, types.VAR) { any = true } }
+    }
+    for i in d.source.method.to_u64()..d.w.methods.len() {
+        let m = d.w.methods[i]
+        if m.arity == 0 || m.marks & (world.PROBE | world.SHELL | world.EXTENSION) != 0 || m.owner < d.first || m.file == d.made.file || m.node == NONE { continue }
+        if d.units[m.file.to_u64()].kind(m.node) == node.METHOD_DECLARATION && b.round_in(d, m.file, m.node, m.type_params, m.arity, 0, types.MVAR) { any = true }
+    }
+    any
+}
+
+priv fn bound.Body.round_in(mut b: bound.Body, d: code.Program, file: u32, id: u32, first: u32, arity: u32, outer: u32, kind: u8) -> bool {
+    if first >= world.MADE { return false }
+    let any = false
+    for i in outer..arity {
+        // Those reached, each once, by the last one of which it goes back.
+        let seen: Vec<u32> = [i]
+        let at: u64 = 0
+        let last = NONE
+        while at < seen.len() && last == NONE {
+            let g = d.w.type_params[(first + seen[at]).to_u64()]
+            for k in 0..g.bound_count {
+                let ty = b.f.types.lists[(g.bounds + k).to_u64()]
+                if b.f.types.kind(ty) != kind { continue }
+                let n = b.f.types.get(ty).of
+                if n == i { last = seen[at]; break }
+                let known = n >= arity
+                for s in seen { if s == n { known = true } }
+                if !known { seen.push(n) }
+            }
+            at += 1
+        }
+        if last == NONE || last < i { any = any || last != NONE; continue }
+        any = true
+        let u = d.units[file.to_u64()]
+        let list = u.find(id, node.TYPE_PARAMETER_LIST)
+        if list == NONE || u.kids(list).len() <= (i - outer).to_u64() { continue }
+        b.at.file = file
+        b.tell_token(d, err.CIRCULAR_CONSTRAINT, u.node(u.kid(list, (i - outer).to_u64())).main, [b.short_name(d, d.w.type_params[(first + i).to_u64()].name), b.short_name(d, d.w.type_params[(first + last).to_u64()].name)])
+    }
+    any
+}
+
+/// Does a value of the struct `ty` hold one of the struct `def`?
+priv fn bound.Body.lies_in(mut b: bound.Body, d: code.Program, ty: u32, def: u32, mut seen: Vec<u32>) -> bool {
+    if ty < types.FIXED_COUNT || b.f.types.kind(ty) != types.NAMED { return false }
+    let t = b.f.types.def(ty)
+    if t == types.NO_DEF || t >= world.MADE || d.w.def(t).kind != world.STRUCT || seen.len() > 60 { return false }
+    if t == def { return true }
+    if t < d.first { return b.f.types.get(ty).count == 1 && b.strip_nullable(d, ty) != ty && b.lies_in(d, b.strip_nullable(d, ty), def, mut seen) }
+    for s in seen { if s == ty { return false } }
+    seen.push(ty)
+    for m in d.w.members_of(t).to_vec() {
+        if world.member_kind(m) != world.FIELDS { continue }
+        let f = d.w.field(world.member_index(m))
+        if f.flags & world.STATIC != 0 { continue }
+        let inside = b.f.types.subst(f.ty, b.f.types.subst_of(ty))
+        if b.lies_in(d, inside, def, mut seen) { return true }
+    }
+    false
 }
 
 /// Says something about a token of the current file.
@@ -196,6 +264,21 @@ priv fn bound.Body.type_checks(mut b: bound.Body, d: code.Program, t: u32, parts
         for k in u.kids(p.node).to_vec() { b.member_checks(d, k, mods, x) }
     }
     b.at = code.Context { file: first.file, scope: first.scope, def: t, method: NONE }
+    if x.kind == world.STRUCT {
+        for m in d.w.members_of(t).to_vec() {
+            if world.member_kind(m) != world.FIELDS { continue }
+            let i = world.member_index(m)
+            let f = d.w.field(i)
+            if f.flags & world.STATIC != 0 || !b.lies_in(d, f.ty, t, mut []) { continue }
+            // That of a property counts as the property.
+            let row = row_of(d, t, f.file, f.node)
+            if row.1 == NONE || f.node == NONE { continue }
+            b.at.file = f.file
+            b.tell_token(d, err.STRUCT_LAYOUT_CYCLE, name_of(d.units[f.file.to_u64()], f.node), [b.row_name(d, row, x.this), b.type_name(d, f.ty)])
+            break
+        }
+        b.at.file = first.file
+    }
     if x.kind == world.CLASS || x.kind == world.STRUCT {
         if x.kind == world.CLASS && mods & (code.ABSTRACT | code.STATIC) == 0 && d.based[(t - d.first).to_u64()] != code.BROKEN_BASE { b.left_abstract(d, t, main) }
         b.not_implemented(d, t, parts)
@@ -344,6 +427,11 @@ priv fn bound.Body.member_checks(mut b: bound.Body, d: code.Program, id: u32, ou
     }
     if row.1 == NONE { return }
     let what = b.row_name(d, row, x.this)
+    if row.0 == world.PROPERTIES {
+        let p = d.w.properties[row.1.to_u64()]
+        if p.ty == types.VOID { b.tell_token(d, if k == node.INDEXER_DECLARATION { err.INDEXER_CANT_HAVE_VOID_TYPE } else { err.PROPERTY_CANT_HAVE_VOID_TYPE }, name, [what.clone()]) }
+        if p.getter == NONE && p.setter == NONE { b.tell_token(d, err.PROPERTY_WITH_NO_ACCESSORS, name, [what]); return }
+    }
     if k == node.CONSTRUCTOR_DECLARATION && mods & code.STATIC != 0 {
         if mods & code.ACCESS != 0 { b.tell_token(d, err.STATIC_CONSTRUCTOR_WITH_ACCESS_MODIFIERS, name, [what.clone()]) }
         if u.kids(u.find(id, node.PARAMETER_LIST)).len() > 0 { b.tell_token(d, err.STATIC_CONST_PARAM, name, [what.clone()]) }
@@ -376,6 +464,9 @@ priv fn bound.Body.member_checks(mut b: bound.Body, d: code.Program, id: u32, ou
         else if body && mods & code.EXTERN != 0 { b.tell_token(d, err.EXTERN_HAS_BODY, name, [what.clone()]) }
         else if !body && mods & (code.ABSTRACT | code.EXTERN | code.PARTIAL) == 0 && (!inside || explicit || mods & (code.STATIC | code.PRIVATE | code.SEALED | code.VIRTUAL) != 0) { b.tell_token(d, err.CONCRETE_MISSING_BODY, name, [what.clone()]) }
         let m = d.w.method(row.1)
+        if mods & code.EXTERN != 0 && !body && mods & code.ABSTRACT == 0 && u.find(id, node.ATTRIBUTE_LIST) == NONE {
+            b.tell_token(d, if k == node.CONSTRUCTOR_DECLARATION { err.EXTERN_CTOR_NO_IMPLEMENTATION } else { err.EXTERN_METHOD_NO_IMPLEMENTATION }, name, [what.clone()])
+        }
         if k == node.METHOD_DECLARATION {
             b.same_as_outer(d, id, b.at.def)
             if x.kind == world.CLASS && m.count == 0 && m.arity == 0 && m.ret == types.VOID && mods & code.OVERRIDE == 0 && std.slice.eq(d.names.text(m.name), "Finalize") { b.tell_token(d, err.FINALIZE_METHOD, name, []) }
@@ -395,6 +486,7 @@ priv fn bound.Body.member_checks(mut b: bound.Body, d: code.Program, id: u32, ou
             if mods & code.ABSTRACT != 0 && !inside && outer_mods & code.ABSTRACT == 0 { b.tell_token(d, err.ABSTRACT_IN_CONCRETE_CLASS, token, [b.method_name(d, m, x.this, 0), b.type_name(d, x.this)]) }
             else if mods & code.ABSTRACT != 0 && has_body(u, a) { b.tell_token(d, err.ABSTRACT_HAS_BODY, token, [b.method_name(d, m, x.this, 0)]) }
             else if mods & code.EXTERN != 0 && has_body(u, a) { b.tell_token(d, err.EXTERN_HAS_BODY, token, [b.method_name(d, m, x.this, 0)]) }
+            else if mods & code.EXTERN != 0 && u.find(a, node.ATTRIBUTE_LIST) == NONE && u.find(id, node.ATTRIBUTE_LIST) == NONE { b.tell_token(d, err.EXTERN_METHOD_NO_IMPLEMENTATION, token, [b.method_name(d, m, x.this, 0)]) }
             else if k == node.INDEXER_DECLARATION && !inside && !has_body(u, a) && mods & (code.ABSTRACT | code.EXTERN | code.PARTIAL) == 0 { b.tell_token(d, err.CONCRETE_MISSING_BODY, token, [b.method_name(d, m, x.this, 0)]) }
         }
     }
@@ -718,6 +810,7 @@ priv fn bound.Body.override_check(mut b: bound.Body, d: code.Program, row: (u32,
     let own: Vec<u32> = []
     for i in 0..m.arity { own.push(b.f.types.wrap(types.MVAR, i)) }
     let ret = b.f.types.subst(o.ret, s)
+    if m.arity > 0 && b.f.types.kind(ret) == types.MVAR { return }
     if b.f.types.plain(ret) != b.f.types.plain(m.ret) && !(b.is_reference(d, m.ret) && b.is_reference(d, ret)) { b.tell_token(d, err.CANT_CHANGE_RETURN_TYPE_ON_OVERRIDE, name, [what, theirs, b.type_name(d, ret)]) }
 }
 

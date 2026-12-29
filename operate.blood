@@ -174,6 +174,15 @@ pub fn bound.Body.no_operator(mut b: bound.Body, d: code.Program, o: u8, x: u32,
         if n.op == bound.TYPE || n.op == bound.SPACE { return b.not_a_value(d, e) }
         if n.op == bound.BAD || n.ty != types.ERROR && b.is_broken(n.ty) { return b.hush(id) }
     }
+    let u = d.units[b.at.file.to_u64()]
+    let same = u.kind(id) == node.EQUALS_EXPRESSION || u.kind(id) == node.NOT_EQUALS_EXPRESSION
+    let empty = b.op(x) == bound.DEFAULT_LITERAL || b.op(y) == bound.DEFAULT_LITERAL
+    if empty && !same { return b.err(d, err.BAD_OP_ON_NULL_OR_DEFAULT_OR_NEW, id, [b.sign_at(d, id), "default"]) }
+    if b.op(x) == bound.DEFAULT_LITERAL && b.op(y) == bound.DEFAULT_LITERAL { return b.err(d, err.AMBIG_BINARY_OPS_ON_DEFAULT, id, [b.sign_at(d, id), "default", "default"]) }
+    for e in [x, y] {
+        if empty && b.op(e) != bound.DEFAULT_LITERAL && b.is_type_param(b.ty(e)) { return b.err(d, err.AMBIG_BINARY_OPS_ON_UNCONSTRAINED_DEFAULT, id, [b.sign_at(d, id), b.type_name(d, b.ty(e))]) }
+    }
+    for e in [x, y] { if b.op(e) == bound.NAMELESS_NEW { return b.err(d, err.BAD_OP_ON_NULL_OR_DEFAULT_OR_NEW, id, [b.sign_at(d, id), b.shown(d, e)]) } }
     let code = if b.mixes_signs(d, o, x, y) { err.AMBIG_BINARY_OPS } else { err.BAD_BINARY_OPS }
     b.err(d, code, id, [b.sign_at(d, id), b.shown(d, x), b.shown(d, y)])
 }
@@ -616,6 +625,9 @@ pub fn bound.Body.unary(mut b: bound.Body, d: code.Program, o: u8, kid: u32, id:
     if kind == 0 {
         if !b.tells() { return b.wrong("no unary operator", id) }
         if b.op(e) == bound.BAD || ty != types.ERROR && b.is_broken(ty) { return b.hush(id) }
+        if b.op(e) == bound.NAMELESS_NEW || ty == types.NULL { return b.err(d, err.BAD_OP_ON_NULL_OR_DEFAULT_OR_NEW, id, [b.sign_at(d, id), b.shown(d, e)]) }
+        if b.op(e) == bound.DEFAULT_LITERAL { return b.err(d, err.DEFAULT_LITERAL_NO_TARGET_TYPE, b.node(e).syntax, []) }
+        if b.op(e) == bound.COLLECTION { return b.err(d, err.COLLECTION_EXPRESSION_NO_TARGET_TYPE, b.node(e).syntax, []) }
         return b.err(d, if p == types.ULONG && o == bound.NEGATE { err.AMBIG_UNARY_OP } else { err.BAD_UNARY_OP }, id, [b.sign_at(d, id), b.shown(d, e)])
     }
     let to = lifted_type(mut b, d, kind, lifted)
