@@ -262,7 +262,7 @@ fn Walk.identical_inside(mut w: Walk, mut b: bound.Body, d: code.Program, p: u32
 
 /// `Interlocked.CompareExchange` of objects.
 priv fn is_exchange(d: code.Program, method: u32, m: world.Method) -> bool {
-    method < d.source.method && m.count == 3 && std.slice.eq(d.names.text(m.name), "CompareExchange") && std.slice.eq(d.names.text(d.w.def(m.owner).name), "Interlocked")
+    (method < d.source.method || method < world.MADE) && m.count == 3 && std.slice.eq(d.names.text(m.name), "CompareExchange") && std.slice.eq(d.names.text(d.w.def(m.owner).name), "Interlocked")
 }
 
 fn Walk.names_kept(w: Walk, b: bound.Body, d: code.Program, method: u32, i: u32) -> Vec<u32> {
@@ -362,7 +362,7 @@ fn Walk.members_from(mut w: Walk, mut b: bound.Body, d: code.Program, on: u32, o
         let m = b.method(d, at)
         if k & (marks.MEMBERS | marks.MEMBERS_WHEN_TRUE | marks.MEMBERS_WHEN_FALSE) != 0 {
             let slot: u32 = 0
-            if m.flags & world.STATIC == 0 { slot = if own != 0 { own } else if on == NONE { w.this_slot(mut b, d) } else { w.slot_of(mut b, d, on) }; if slot == 0 { return } }
+            if m.flags & world.STATIC == 0 || at >= world.MADE && b.at.def != NONE && !b.me.is_static { slot = if at >= world.MADE { w.this_slot(mut b, d) } else if own != 0 { own } else if on == NONE { w.this_slot(mut b, d) } else { w.slot_of(mut b, d, on) }; if slot == 0 { return } }
             if k & marks.MEMBERS != 0 { w.set_members(mut b, d, slot, m.owner, w.mark_names(b, d, marks.METHOD, at, marks.MEMBERS), 0) }
             if m.ret == types.BOOL {
                 if k & marks.MEMBERS_WHEN_TRUE != 0 { w.fork(); w.set_members(mut b, d, slot, m.owner, w.mark_names(b, d, marks.METHOD, at, marks.MEMBERS_WHEN_TRUE), 1) }
@@ -423,6 +423,39 @@ fn is_static_property(d: code.Program, i: u32) -> bool {
 
 // ---- Equals ----
 
+/// Is it a library type of that name?
+priv fn is_called(d: code.Program, def: u32, name: str) -> bool { def < d.first && std.slice.eq(d.names.text(d.w.def(def).name), std.bytes.of_str(name)) }
+
+/// Is it `Equals` of `IEquatable<T>` or `IEqualityComparer<T>`, or what stands for that in the type of `me`?
+priv fn Walk.is_equality(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Target, me: u32, m: world.Method) -> bool {
+    let name = if m.count == 1 { "IEquatable" } else { "IEqualityComparer" }
+    if m.owner < world.MADE && is_called(d, m.owner, name) { return true }
+    if me >> 2 == 0 { return false }
+    let param = b.f.types.plain(b.f.types.subst(b.param(d, m, 0).ty, b.f.types.subst_of(t.owner)))
+    let ty = w.shapes.ty(me)
+    for _ in 0..32 {
+        let def = b.f.types.def(ty)
+        if ty == 0 || def == types.NO_DEF || def >= world.MADE { return false }
+        let x = d.w.def(def)
+        for k in 0..x.interface_count {
+            let at = b.f.types.lists[(x.interfaces + k).to_u64()]
+            let i = b.f.types.def(at)
+            if i == types.NO_DEF || i >= world.MADE || !is_called(d, i, name) { continue }
+            let own = b.f.types.subst(at, b.f.types.subst_of(ty))
+            if b.f.types.plain(b.f.types.arg(own, 0)) != param { continue }
+            if def < d.first { return true }
+            for q in d.w.members_of(i) {
+                if world.member_kind(q) != world.METHODS { continue }
+                let stands = b.implementing(d, def, at, world.member_index(q))
+                let o = t.method
+                for _ in 0..16 { if o == NONE { break }; if o == stands { return true }; o = overridden(b, d, o) }
+            }
+        }
+        ty = d.w.base_of(mut b.f.types, ty)
+    }
+    false
+}
+
 /// `Equals` says which side is not null either.
 priv fn Walk.learn_equals(mut w: Walk, mut b: bound.Body, d: code.Program, n: bound.Node, t: bound.Target, me: u32, handed: Vec<Handed>) {
     if handed.len() == 0 || handed.len() > 2 || t.method >= world.MADE { return }
@@ -434,7 +467,7 @@ priv fn Walk.learn_equals(mut w: Walk, mut b: bound.Body, d: code.Program, n: bo
         if m.owner == b.f.types.def(types.OBJECT) && handed.len() == 2 { w.learn_equal(mut b, d, handed[0].operand, handed[0].value, handed[1].operand, handed[1].value) }
         return
     }
-    if refers { return }
+    if refers || !(m.count == 1 && b.param(d, m, 0).ty == types.OBJECT && m.flags & world.VIRTUAL != 0) && !w.is_equality(mut b, d, t, me, m) { return }
     if handed.len() == 2 { w.learn_equal(mut b, d, handed[0].operand, handed[0].value, handed[1].operand, handed[1].value); return }
     if n.a != NONE { w.learn_equal(mut b, d, n.a, me, handed[0].operand, handed[0].value) }
 }
@@ -520,12 +553,7 @@ priv fn Walk.limit_late(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32
             }
             if gives >> 2 != 0 { w.limit(mut b, d, gives, into, shape.OUT, mut limits) }
         }
-        bound.CONDITIONAL => {
-            for e in [n.b, n.c] { let o = peel(b, e, false).operand; w.limit_quietly(mut b, d, o, form, t, me, args, start, mut limits) }
-        }
-        bound.SWITCH_VALUE => {
-            for k in 0..b.old_count(n.b) / 4 { let o = peel(b, b.old_item(n.b, k * 4 + 2), false).operand; w.limit_quietly(mut b, d, o, form, t, me, args, start, mut limits) }
-        }
+        // A choice that has no type by itself says nothing.
         bound.MADE_COLLECTION => {
             if w.shapes.count(form >> 2) != 1 { return }
             let item = w.shapes.arg(form >> 2, 0)
@@ -1062,12 +1090,14 @@ priv fn Walk.anonymous(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32)
     let me = w.shapes.named(mut b.f.types, def, saids)
     let s = w.node_slot(mut b, d, id, me << 2)
     w.put(s, shape.NOT_NULL)
-    let i: u64 = 0
     for m in d.w.members_of(def) {
-        if world.member_kind(m) != world.PROPERTIES || i >= all.len() { continue }
+        if world.member_kind(m) != world.PROPERTIES { continue }
+        // They need not come in the order they were written.
+        let k = b.f.types.get(d.w.properties[world.member_index(m).to_u64()].ty)
+        let i = k.of.to_u64()
+        if k.kind != types.VAR || i >= all.len() { continue }
         let at = w.member_slot(mut b, d, s, OF_PROPERTY, world.member_index(m), 0, true)
         if at != 0 { w.track(mut b, d, w.slots[at.to_u64()].said, at, all[i], slots[i], false) }
-        i += 1
     }
     me << 2
 }

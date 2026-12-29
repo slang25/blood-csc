@@ -321,7 +321,13 @@ priv fn Walk.assign(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n:
     let said = w.target(mut b, d, n.a)
     if n.flags & bound.BY_REF != 0 {
         let r = w.referred(mut b, d, n.b, said)
-        if said >> 2 == 0 || b.old(n.a).op == bound.DISCARD { return r }
+        if b.old(n.a).op == bound.DISCARD {
+            // `_` is what a `var` would be.
+            let is = w.place
+            if is >> 2 != 0 && !w.is_suppressed(b, d, n.b) && w.can_be_null(mut b, d, w.shapes.ty(is)) && w.traits(mut b, d, w.shapes.ty(is)) & (shape.VALUE | shape.PARAM) == 0 && is & 3 == shape.NEVER { w.places_differ(mut b, d, syntax_of(b, n.b), is, is & ~3u32 | shape.MAYBE) }
+            return r
+        }
+        if said >> 2 == 0 { return r }
         let to = w.slot_of(mut b, d, n.a)
         let from = w.slot_of(mut b, d, n.b)
         w.track(mut b, d, said, to, r, from, false)
@@ -776,7 +782,11 @@ priv fn Walk.arm(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> Ar
     let waits = w.takes_type(b, d, p.operand)
     let state = if waits { w.now.clone() } else { State.new() }
     let v: u32 = 0
-    if !waits { v = w.value(mut b, d, p.operand) }
+    if !waits {
+        // `true` leaves nothing for when it is false.
+        if b.old(id).ty == types.BOOL && constant_of(b, p.operand) != 0 { w.condition(mut b, d, p.operand); v = w.plain(b, types.BOOL) << 2 }
+        else { v = w.value(mut b, d, p.operand) }
+    }
     Arrived { node: id, peel: p, value: v, live, waits, state }
 }
 
@@ -807,15 +817,13 @@ priv fn Walk.arrive_at(mut w: Walk, mut b: bound.Body, d: code.Program, arms: Ve
         }
         if !a.live { continue }
         if !w.now.live { w.now.live = true }
-        let r = w.convert(mut b, d, Cast { id: a.peel.id, operand: a.peel.operand, mode: a.peel.mode, said, legacy: false, who: NOBODY, top: by_target && aim != NONE, rest: true, track: false, explicit: false, quiet: false, token: NONE, made: false }, v)
+        let r = w.convert(mut b, d, Cast { id: a.peel.id, operand: a.peel.operand, mode: a.peel.mode, said, legacy: false, who: NOBODY, top: false, rest: true, track: false, explicit: false, quiet: false, token: NONE, made: false }, v)
         state |= r & 3
     }
     w.now = now
     w.split = split
     w.yes = y
     w.no = z
-    // Told already where the arms are.
-    if by_target && aim != NONE && aim & 3 != shape.MAYBE { state = 0 }
     w.fit(mut b, d, said >> 2, state)
 }
 

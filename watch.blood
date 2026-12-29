@@ -371,6 +371,10 @@ fn parameter_node(d: code.Program, m: world.Method, i: u32, name: u32) -> u32 {
     let u = d.units[m.file.to_u64()]
     let list = if u.kind(m.node) == node.PARAMETER_LIST { m.node } else { u.find(m.node, node.PARAMETER_LIST) }
     if list == NONE { list = u.find(m.node, node.BRACKETED_PARAMETER_LIST) }
+    // Those of an indexer.
+    if list == NONE && m.marks & world.ACCESSOR != 0 {
+        for k in u.path(m.node) { if u.kind(k) == node.INDEXER_DECLARATION { list = u.find(k, node.BRACKETED_PARAMETER_LIST) } }
+    }
     if list != NONE { for q in u.kids(list) { if u.tokens.names[u.node(q).main.to_u64()] == name { return q } } }
     past.receiver_node(u, m, name)
 }
@@ -404,7 +408,8 @@ fn Walk.param_marks(mut w: Walk, b: bound.Body, d: code.Program, method: u32, i:
             w.marks_known.set(key, r)
         }
     }
-    if m.ret != types.BOOL {
+    // `T` may be that.
+    if m.ret != types.BOOL && b.f.types.kind(m.ret) != types.MVAR && b.f.types.kind(m.ret) != types.VAR {
         let never = r & marks.NOT_NULL
         if never != 0 && never != marks.NOT_NULL { r &= ~marks.NOT_NULL }
         let maybe = r & marks.MAYBE_NULL
