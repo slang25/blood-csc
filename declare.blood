@@ -692,10 +692,15 @@ priv fn code.Program.extension_block(mut d: code.Program, mut f: find.Finder, c:
             node.PROPERTY_DECLARATION => {
                 d.added_property(mut f, c, k, mods, x)
                 let i = d.w.properties.len() - 1
+                let name = d.names.text(d.w.properties[i].name)
+                if std.slice.eq(name, "Length") || std.slice.eq(name, "Count") { d.odd_blocks = true }
                 d.blocks[index].members.push(world.member(d.w.properties[i].name, world.PROPERTIES, i.to_u32()))
             }
+            node.INDEXER_DECLARATION => { d.odd_blocks = true; f.error(d, c.file, k, "not supported yet: indexers in extension blocks") }
             node.OPERATOR_DECLARATION => {
                 d.receives = false
+                d.odd_blocks = true
+                if u.find(id, node.TYPE_PARAMETER_LIST) != world.NONE || !is_static { f.error(d, c.file, k, "not supported yet: such operators in extension blocks"); continue }
                 d.operator(mut f, c, k, mods, x)
                 let i = d.w.methods.len() - 1
                 d.blocks[index].members.push(world.member(d.w.methods[i].name, world.METHODS, i.to_u32()))
@@ -912,6 +917,15 @@ priv fn code.Program.join_partial(mut d: code.Program, index: u32) {
             for p in 0..m.count { if d.w.param(o, p).ty != d.w.param(m, p).ty { same = false } }
             if same {
                 let keep = if m.marks & world.HAS_BODY != 0 { m } else { o }
+                // Default values and the like count where the method is declared.
+                let said = if m.marks & world.HAS_BODY != 0 { o } else { m }
+                for p in 0..m.count {
+                    let from = d.w.param(said, p)
+                    let q = (keep.params + p).to_u64()
+                    let which = world.OPTIONAL | world.VALUE_LATER | world.CALLER_LINE | world.CALLER_FILE | world.CALLER_MEMBER | world.CALLER_ARGUMENT
+                    d.w.params[q].marks = d.w.params[q].marks & (0xFFFFu16 ^ which) | from.marks & which
+                    if from.marks & world.CALLER_ARGUMENT != 0 { d.w.params[q].takes = from.takes }
+                }
                 keep.marks |= (o.marks | m.marks) & (world.EXTENSION | world.HAS_BODY)
                 let shown = if m.marks & world.HAS_BODY != 0 { o } else { m }
                 d.halves.push(code.Half { method: i, file: shown.file, node: shown.node })

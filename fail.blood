@@ -107,7 +107,16 @@ pub fn bound.Body.no_type_conversion(mut b: bound.Body, d: code.Program, e: u32,
         }
         return b.err(d, err.NO_IMPLICIT_CONV_CAST, at, [b.type_name(d, from), b.type_name(d, to)])
     }
+    if b.is_inline_array(d, from) { return b.give_up("inline array", at) }
     b.err(d, err.NO_IMPLICIT_CONV, at, [b.type_name(d, from), b.type_name(d, to)])
+}
+
+/// Is it a struct of the source with `[InlineArray(n)]`?
+pub fn bound.Body.is_inline_array(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    let def = b.f.types.def(ty)
+    if def == types.NO_DEF || def < d.first || def >= world.MADE || d.w.def(def).kind != world.STRUCT { return false }
+    for p in d.parts_of(def) { let u = d.units[p.file.to_u64()]; if unused.has_attribute(u, u.kids(p.node), ["InlineArray"]) { return true } }
+    false
 }
 
 /// Says why a cast is not possible.
@@ -476,6 +485,7 @@ priv fn bound.Body.judged(mut b: bound.Body, d: code.Program, c: bound.Method, a
 @cold
 pub fn bound.Body.no_call(mut b: bound.Body, d: code.Program, x: Failed, base: u64) -> u32 {
     if !b.tells() { return b.wrong("no overload", x.at) }
+    for i in base..b.s.args.len() { if b.ty(b.s.args[i].node) == types.DYNAMIC { return b.give_up("dynamic", x.at) } }
     if b.s.ambiguous { return b.ambiguous(d, x.at) }
     let was = b.s.extended
     b.s.extended = x.extended
@@ -657,7 +667,7 @@ pub fn bound.Body.unmet(mut b: bound.Body, d: code.Program, row: u32, a: u32, s:
         let t = b.f.types.subst(b.f.types.lists[(g.bounds + k).to_u64()], s)
         if b.is_broken(t) || b.f.types.plain(a) == b.f.types.plain(t) { continue }
         let c = b.implicit(d, a, t)
-        if c == bound.IDENTITY || c == bound.REFERENCE || c == bound.BOXING { continue }
+        if c == bound.IDENTITY || c == bound.REFERENCE || c == bound.BOXING || b.is_ref_like(d, a) && b.is_interface(d, t) && b.up(d, a, t) { continue }
         let which = if b.is_reference(d, a) { err.GENERIC_CONSTRAINT_NOT_SATISFIED_REF_TYPE }
             else if b.is_nullable(d, a) { if b.is_interface(d, t) { err.GENERIC_CONSTRAINT_NOT_SATISFIED_NULLABLE_INTERFACE } else { err.GENERIC_CONSTRAINT_NOT_SATISFIED_NULLABLE_ENUM } }
             else if b.is_type_param(a) { err.GENERIC_CONSTRAINT_NOT_SATISFIED_TY_VAR } else { err.GENERIC_CONSTRAINT_NOT_SATISFIED_VAL_TYPE }

@@ -665,32 +665,40 @@ pub fn bound.Body.lacks_object(mut b: bound.Body, d: code.Program, e: u32) -> bo
     false
 }
 
-/// `t.Item3` or `t.name`; NONE if the tuple has no such element.
-priv fn bound.Body.element_of(mut b: bound.Body, d: code.Program, tuple: u32, name: u32, id: u32) -> u32 {
-    let at = tuple
-    let ty = b.ty(tuple)
+/// Which element of a tuple a name means, from 0 on, or NONE. After the seventh they are in the tuple that `Rest` holds, with their names.
+pub fn bound.Body.element_index(b: bound.Body, d: code.Program, tuple: u32, name: u32) -> u32 {
+    let text = d.names.text(name)
+    let number: u32 = 0
+    if text.len() > 4 && text.len() < 9 && std.slice.eq(text[0..4], "Item") && text[4] != '0' {
+        for c in text[4..text.len()] { if c >= '0' && c <= '9' { number = number * 10 + (c - '0').to_u32() } else { number = 0; break } }
+    }
+    let ty = tuple
     let first: u32 = 0
     while true {
         let t = b.f.types.get(ty)
         let own = if t.count == 8 { 7 } else { t.count }
-        for i in 0..own {
-            if t.labels != 0 && b.f.types.lists[(t.labels + i).to_u64()] == name || first == 0 && name == import.name_of(import.ITEM_1 + i) {
-                return b.item_field(d, at, ty, i, id)
-            }
-        }
+        for i in 0..own { if number == first + i + 1 || t.labels != 0 && b.f.types.lists[(t.labels + i).to_u64()] == name { return first + i } }
         if t.count != 8 { return NONE }
-        let rest = b.f.types.arg(ty, 7)
-        if !b.is_tuple(d, rest) { return NONE }
+        ty = b.f.types.arg(ty, 7)
+        if !b.is_tuple(d, ty) { return NONE }
         first += 7
-        // Names of later elements are kept with the nested tuple.
-        let inner = b.f.types.get(rest)
-        let has = false
-        for i in 0..inner.count { if inner.labels != 0 && b.f.types.lists[(inner.labels + i).to_u64()] == name { has = true } }
-        if !has { return NONE }
-        at = b.item_field(d, at, ty, 7, id)
-        ty = rest
     }
     NONE
+}
+
+/// `t.Item3` or `t.name`; NONE if the tuple has no such element.
+priv fn bound.Body.element_of(mut b: bound.Body, d: code.Program, tuple: u32, name: u32, id: u32) -> u32 {
+    let at = tuple
+    let ty = b.ty(tuple)
+    let k = b.element_index(d, ty, name)
+    if k == NONE { return NONE }
+    while k >= 7 {
+        let rest = b.f.types.arg(ty, 7)
+        at = b.item_field(d, at, ty, 7, id)
+        ty = rest
+        k -= 7
+    }
+    b.item_field(d, at, ty, k, id)
 }
 
 /// Field `i` of a tuple with that type; 7 is `Rest`.

@@ -102,7 +102,7 @@ priv fn bound.Body.params_element(mut b: bound.Body, d: code.Program, ty: u32) -
 /// Quick look at counts and names, before any types.
 priv fn bound.Body.may_take(b: bound.Body, d: code.Program, m: world.Method, base: u64, expanded: bool) -> bool {
     let n = (b.s.args.len() - base).to_u32()
-    if !expanded && n > m.count { return false }
+    if !expanded && n > m.count || m.marks & world.VARARG != 0 { return false }
     let given: u64 = 0
     for i in 0..n {
         let a = b.s.args[base + i.to_u64()]
@@ -183,7 +183,7 @@ pub fn bound.Body.satisfies(mut b: bound.Body, d: code.Program, p: Pick) -> bool
             let t = b.f.types.subst(b.f.types.lists[(g.bounds + k).to_u64()], s)
             if b.f.types.plain(a) == b.f.types.plain(t) { continue }
             let c = b.implicit(d, a, t)
-            if c != bound.IDENTITY && c != bound.REFERENCE && c != bound.BOXING { return false }
+            if c != bound.IDENTITY && c != bound.REFERENCE && c != bound.BOXING && !(b.is_ref_like(d, a) && b.is_interface(d, t) && b.up(d, a, t)) { return false }
         }
     }
     true
@@ -1263,6 +1263,7 @@ priv fn bound.Body.no_indexer(mut b: bound.Body, d: code.Program, e: u32, from: 
             b.found.truncate(to.to_u64())
             return b.err(d, err.BAD_ACCESS, id, [b.property_name(d, d.w.property_of(m.method), m.owner)])
         }
+        if b.is_inline_array(d, ty) { return b.give_up("inline array", id) }
         return b.err(d, err.BAD_INDEX_LHS, id, [b.type_name(d, ty)])
     }
     b.no_call(d, fail.Failed { from, to, args: 0, what: fail.INDEXER, name: import.name_of(import.ITEM), ty, at: id, whole: id, limit: 0, extended: false }, base)
