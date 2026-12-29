@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares the stand-in's `dotnet test` with the real one.
 
-    accel/verify_test.py <folder with the stand-in> [SDK version ...] [--only vstest|mtp|talk|pipe|terminal] [--no-terminal] [--no-pipe] [-v]
+    accel/verify_test.py <folder with the stand-in> [SDK version ...] [--only vstest|mtp|talk|pipe|terminal] [--no-terminal] [--no-pipe] [--signals] [-v]
 
 Makes small solutions under ~/.cache/blood-verify-test, each twice, makes the same edits to both, and
 tests one with the real `dotnet` and the other with the stand-in: with VSTest and with
@@ -12,7 +12,7 @@ Says how often the stand-in did the build itself (`own`), or left it all to the 
 and how often it ran the tests itself as well (`played`). With Microsoft.Testing.Platform a program that
 says odd things on purpose (verify_talk.cs) is compared too.
 """
-import collections, concurrent.futures as cf, fcntl, hashlib, json, os, pty, re, shlex, shutil, struct, subprocess, sys, termios
+import collections, concurrent.futures as cf, fcntl, hashlib, json, os, pty, re, shlex, shutil, signal, struct, subprocess, sys, termios, threading, time
 
 args = [a for a in sys.argv[1:] if not a.startswith("-")]
 only = None
@@ -176,6 +176,11 @@ def seen(path):
     return r
 
 
+def deaf():
+    """As a shell without jobs does for what it starts in the background."""
+    for x in (signal.SIGINT, signal.SIGQUIT): signal.signal(x, signal.SIG_IGN)
+
+
 class Pair:
     def __init__(s, version, runner, terminal, part=0):
         s.version, s.runner, s.terminal, s.part = version, runner, terminal, part; s.pool = cf.ThreadPoolExecutor(1)
@@ -201,7 +206,16 @@ class Pair:
         for side in ("real", "ours"):
             f = f"{s.root}/{side}/{path}"; os.makedirs(os.path.dirname(f), exist_ok=True); open(f, "w").write(text)
 
-    def one(s, side, given, env):
+    def poke(s, p, to, signals):
+        """Sends signals once the test program is ready: to all as a terminal does, or `term` to the one that we started."""
+        end = time.time() + 20
+        while not os.path.exists(to + ".ready") and time.time() < end and p.poll() is None: time.sleep(0.01)
+        for x in signals.removeprefix("deaf ").split():
+            time.sleep(0.4)
+            try: os.kill(p.pid, signal.SIGTERM) if x == "term" else os.killpg(p.pid, {"int": signal.SIGINT, "quit": signal.SIGQUIT}[x])
+            except ProcessLookupError: pass
+
+    def one(s, side, given, env, signals=""):
         root = f"{s.root}/{side}"; to = f"{s.root}/seen-{side}"
         for f in os.listdir(s.root):
             if f.startswith(f"seen-{side}."): os.remove(f"{s.root}/{f}")
@@ -210,10 +224,13 @@ class Pair:
         err = open(f"{s.root}/err-{side}", "w+b")
         cmd = [real if side == "real" else shim + "/dotnet", "test", *given]
         if not s.terminal:
-            p = subprocess.run(cmd, cwd=root, env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err); code, out = p.returncode, p.stdout.decode("utf8", "replace")
+            p = subprocess.Popen(cmd, cwd=root, env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, start_new_session=True, preexec_fn=deaf if "deaf" in signals else None)
+            if signals: threading.Thread(target=s.poke, args=(p, to, signals)).start()
+            out = p.communicate()[0].decode("utf8", "replace"); code = p.returncode
         else:
             m, t = pty.openpty(); fcntl.ioctl(t, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
-            p = subprocess.Popen(cmd, cwd=root, env=e, stdin=t, stdout=t, stderr=err, start_new_session=True); os.close(t); b = b""
+            p = subprocess.Popen(cmd, cwd=root, env=e, stdin=t, stdout=t, stderr=err, start_new_session=True, preexec_fn=deaf if "deaf" in signals else None); os.close(t); b = b""
+            if signals: threading.Thread(target=s.poke, args=(p, to, signals)).start()
             while True:
                 try: x = os.read(m, 65536)
                 except OSError: break
@@ -231,8 +248,8 @@ class Pair:
         return dict(code=code, out=plain(out, root, s.runner == "talk"), err=plain("\n".join(l for l in said if not l.startswith("accel: ")), root), files=files,
                     seen={f[len(f"seen-{side}"):]: [l.replace(root, "ROOT") for l in seen(f"{s.root}/{f}")] for f in sorted(os.listdir(s.root)) if f.startswith(f"seen-{side}.")}), how
 
-    def test(s, name, *given, want=None, **env):
-        theirs = s.pool.submit(s.one, "real", given, env); b, how = s.one("ours", given, env); a, _ = theirs.result(); s.count += 1
+    def test(s, name, *given, want=None, signals="", **env):
+        theirs = s.pool.submit(s.one, "real", given, env, signals); b, how = s.one("ours", given, env, signals); a, _ = theirs.result(); s.count += 1
         own = any("handing over" in l or "running the tests" in l or "looking on" in l for l in how); played = any("running the tests" in l for l in how); s.ways["own" if own else "real"] += 1; s.ways["played"] += played
         if want == "played": want = "own"; expected = played
         else: expected = True
@@ -244,6 +261,8 @@ class Pair:
         for k in a:
             # projects tested at once break each other's lines
             if k == "out" and s.runner != "talk" and sorted(" ".join(a[k]).split()) == sorted(" ".join(b[k]).split()): continue
+            # version 11 ends in one of several ways when it is asked twice, of which this is the first
+            if signals == "int int" and s.version[:2] == "11" and k in ("code", "out") and b["code"] in (3, a["code"]): continue
             if a[k] != b[k]:
                 if k == "seen": A, B = [f"{f} {l}" for f in a[k] for l in a[k][f]], [f"{f} {l}" for f in b[k] for l in b[k][f]]
                 elif k == "code": A, B = [str(a[k])], [str(b[k])]
@@ -258,12 +277,14 @@ class Pair:
     def talk(s):
         """What programs can say. One part of it, for it goes on for long."""
         D = ["--project", "d/D.csproj"]; s.test("talk", *D, SAY="hi start pass end"); s.test("talk again", *D, SAY="hi start pass end", want="played")
-        for x in SAYS[s.part - 1::PARTS]:
+        for x in ([] if "--signals" in sys.argv else SAYS[s.part - 1::PARTS]):
             x, _, more = x.partition(" | "); more = shlex.split(more)
             if more: s.test("first: " + " ".join(more), *D, *more, SAY="hi start pass end")
             s.test(f"says {x!r} {' '.join(more)}", *D, *more, want="played", SAY=x)
         x = ("GITHUB_ACTIONS", "TF_BUILD", "CLAUDECODE")[s.part % 3]
         for y in SAYS[:3] + SAYS[17:18]: s.test(f"{x}, says {y!r}", *D, want="played", SAY=y.partition(" | ")[0], **{x: "true"})
+        for i, (x, y) in enumerate((a, b) for a in ("int", "int int", "term", "quit", "deaf int", "deaf quit", "deaf term") for b in ("hi start pass ready wait=2500 end", "stubborn hi start pass ready wait=2500 end", "stubborn hi start pass ready wait=2500 fail end code=2")):
+            if i % PARTS == s.part - 1: s.test(f"{x}, says {y!r}", *D, want="played", signals=x, SAY=y)
         return s
 
     def all(s):
@@ -298,6 +319,7 @@ class Pair:
 
 
 PARTS = 7
+for x in (signal.SIGINT, signal.SIGQUIT): signal.signal(x, signal.SIG_DFL)
 jobs = [(v, r, t, p) for v in versions for r in ("vstest", "mtp", "talk") for t in (False, True) if not ("--no-terminal" in sys.argv and t or "--no-pipe" in sys.argv and not t) for p in (range(1, PARTS + 1) if r == "talk" else [0]) if only in (None, r, "terminal" if t else "pipe")]
 # another language, or a computer that builds for others, prints other things
 for v in ("CI", "TF_BUILD", "GITHUB_ACTIONS", "DOTNET_CLI_UI_LANGUAGE", "MSBUILDTERMINALLOGGER", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"): os.environ.pop(v, None)

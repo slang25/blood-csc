@@ -278,7 +278,12 @@ priv fn result_with(so_far: Option<i32>, code: i32) -> i32 {
 
 /// Runs the tests and reports on them.
 priv fn conduct(job: Job) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, Calls } {
-    let ears = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Quit, std.sys.Signal.Term].to_vec()) ?? { return 1 }
+    // who started us can have seen to it that we do not hear the first two, as a shell does in the background
+    let heard: Vec<std.sys.Signal> = [std.sys.Signal.Term].to_vec()
+    let deaf = ignored()
+    if deaf & 2 == 0 { heard.push(std.sys.Signal.Int) }
+    if deaf & 4 == 0 { heard.push(std.sys.Signal.Quit) }
+    let ears = std.sys.Signals.open(heard) ?? { return 1 }
     let ten = job.sdk.starts_with("10.")
     let plain = job.wants.plain || has_model(ten)
     let ci = (std.sys.Env.var("TF_BUILD") ?? "").lower() == "true" || (std.sys.Env.var("GITHUB_ACTIONS") ?? "").lower() == "true"
@@ -382,7 +387,7 @@ priv fn bar_down(mut h: Hall, wipe: bool) needs { std.os.Libc, std.sys.Clock } {
 
 /// Starts the first program of the next group, if there is one.
 priv fn start_group(mut h: Hall) needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, Calls } {
-    while !h.report.cancelled && h.next_group < h.groups.len() {
+    while (h.ten || !h.report.cancelled) && h.next_group < h.groups.len() {
         let g = h.next_group
         h.next_group += 1
         if start_after(mut h, g, .None) { return }
@@ -393,7 +398,7 @@ priv fn start_group(mut h: Hall) needs { std.sys.Fs, std.sys.Env, std.sys.ProcSy
 priv fn start_after(mut h: Hall, group: u64, last: Option<u64>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Unix, std.sys.Clock, std.sys.Random, std.os.Libc, Calls } {
     let past = last is .None
     for s in h.groups[group].clone() {
-        if past { if h.report.cancelled { return false }; if start_suite(mut h, group, s) { return true }; continue }
+        if past { if h.report.cancelled && !h.ten { return false }; if start_suite(mut h, group, s) { return true }; continue }
         if last == .Some(s) { past = true }
     }
     false
@@ -727,12 +732,27 @@ priv fn crash(mut h: Hall, why: str) -> u8 needs { std.sys.Fs, std.sys.ProcSys, 
     die_by(6)
 }
 
+/// The signals that this process ignores, a bit for each, the lowest for the first.
+priv fn ignored() -> u64 needs { std.sys.Fs } {
+    for l in std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/status") ?? Vec.new<u8>()).split("\n") {
+        if !l.starts_with("SigIgn:") || l.len() < 2 { continue }
+        return (std.enc.hex_nibble(l.byte(l.len() - 1)) ?? 0).to_u64()
+    }
+    0
+}
+
 /// Acts on signals. If they are to end us, says with what.
 priv fn heed(mut h: Hall, ears: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Fs, std.sys.Signals, std.sys.ProcSys, std.sys.Process, std.os.Libc, std.sys.Clock } {
     while true {
         let s = (std.sys.Signals.try_recv(ears) ?? .None) ?? { return .None }
-        if s == std.sys.Signal.Term { bar_down(mut h, false); for p in h.playing { if !p.over { remove_pipes(p) } }; return .Some(143) }
+        if s == std.sys.Signal.Term || s == std.sys.Signal.Quit && !h.ten {
+            bar_down(mut h, false)
+            for p in h.playing { if !p.over { remove_pipes(p) } }
+            return .Some(if s == std.sys.Signal.Term { 0 } else { 1 })
+        }
         if h.report.cancelled {
+            // version 10 goes on until the test programs end, however often it is asked
+            if h.ten { continue }
             bar_down(mut h, false)
             for p in h.playing { if !p.over { kill_tree(p.pid); remove_pipes(p) } }
             return .Some(3)
@@ -742,12 +762,6 @@ priv fn heed(mut h: Hall, ears: std.sys.SignalWatcher) -> Option<u8> needs { std
         put_line(mut h.report.page, "Canceling the test session...")
         if !h.ten { put_line(mut h.report.page, "Press Ctrl+C again to force exit.") }
         put_line(mut h.report.page, "")
-        if h.ten {
-            print_page(mut h)
-            bar_down(mut h, false)
-            for p in h.playing { if !p.over { remove_pipes(p) } }
-            return .Some(die_by(if s == std.sys.Signal.Quit { 3 } else { 2 }))
-        }
     }
     .None
 }

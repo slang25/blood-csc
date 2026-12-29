@@ -65,6 +65,8 @@ foreach (var what in (Environment.GetEnvironmentVariable("SAY") ?? "").Split(' '
         case "die": Environment.FailFast("no more"); break;
         case "kill": System.Diagnostics.Process.GetCurrentProcess().Kill(); break;
         case "child": System.Diagnostics.Process.Start("sleep", what[6..]); break;
+        case "ready": File.WriteAllText(Environment.GetEnvironmentVariable("SEEN") + ".ready", ""); break;
+        case "stubborn": Console.CancelKeyPress += (_, e) => e.Cancel = true; break;
         case "code": code = int.Parse(what[5..]); break;
         default: throw new(what);
     }
