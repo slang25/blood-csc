@@ -48,32 +48,26 @@ priv const IGNORED: [str; 21] = [
     "a", "additionalfile", "analyzerconfig", "features", "langversion", "deterministic", "deterministic+", "delaysign-", "debug-", "checked-",
 ]
 
-/// The numbers in a list of warnings, `CS0168;219;nullable`. Words that name no warning of this compiler are left out.
+/// The numbers in a list of warnings, `CS0168;219;nullable`. Others have a number made from their letters.
 priv fn numbers(value: str, mut all: Vec<u32>) {
     for w in value.replace(",", ";").replace(" ", ";").split(";") {
-        let word = w.lower()
-        if word == "nullable" { all.push(1); continue }
-        let digits: str = if word.starts_with("cs") { word[2..].clone() } else { word.clone() }
-        let n: u32 = 0
-        let bytes = std.bytes.of_str(digits)
-        if bytes.len() == 0 || bytes.len() > 6 { continue }
-        for c in bytes { n = if c >= '0' && c <= '9' && n != NOT_A_NUMBER { n * 10 + (c - '0').to_u32() } else { NOT_A_NUMBER } }
-        if n != NOT_A_NUMBER { all.push(n) }
+        if w != "" { all.push(diag.number_of(std.bytes.of_str(if w.lower() == "nullable" { "nullable" } else { w.clone() }))) }
     }
 }
-priv const NOT_A_NUMBER: u32 = 0xFFFFFFFF
 
-priv fn holds(all: Vec<u32>, code: u16) -> bool {
-    for n in all { if n == code.to_u32() || n == 1 && diag.of_nullable(code) { return true } }
+priv fn holds(all: Vec<u32>, x: diag.Item) -> bool {
+    let id = if x.id != 0 { x.id } else { x.code.to_u32() }
+    for n in all { if n == id || n == 1 && diag.of_nullable(x.code) { return true } }
     false
 }
 
 /// What the command line makes of something that was found: 0 nothing, 1 a warning, 2 an error.
-priv fn Command.weight(c: Command, code: u16) -> u8 {
-    let level = diag.level(code)
+priv fn Command.weight(c: Command, x: diag.Item) -> u8 {
+    if diag.is_experimental(x.code) { return if holds(c.off, x) { 0 } else { 2 } }
+    let level = diag.level(x.code)
     if level == 0 { return 2 }
-    if level.to_u32() > c.level || holds(c.off, code) { return 0 }
-    if holds(c.strict, code) || c.all_strict && !holds(c.lenient, code) { 2 } else { 1 }
+    if level.to_u32() > c.level || holds(c.off, x) { return 0 }
+    if holds(c.strict, x) || c.all_strict && !holds(c.lenient, x) { 2 } else { 1 }
 }
 
 /// Prints what was found as `csc` does; true if there is an error. Reading the text of a file for its lines is only done here.
@@ -82,11 +76,11 @@ priv fn Command.print(c: Command, mut l: diag.Log, d: code.Program) -> bool need
     l.sort()
     // What cannot be told better only matters if there is nothing else.
     let real = false
-    for x in l.all { if x.code != 0 && c.weight(x.code) == 2 { real = true } }
+    for x in l.all { if x.code != 0 && c.weight(x) == 2 { real = true } }
     let bad = false
     let out = std.bytes.Bytes.new()
     for i in 0..l.all.len() {
-        let w = if l.all[i].code == 0 { if real { 0u8 } else { 2 } } else { c.weight(l.all[i].code) }
+        let w = if l.all[i].code == 0 { if real { 0u8 } else { 2 } } else { c.weight(l.all[i]) }
         if w == 0 { continue }
         if w == 2 { bad = true }
         out.push_str(line_of(d, l, i, w == 2))

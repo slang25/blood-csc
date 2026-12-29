@@ -2,9 +2,10 @@
 /// it; it is then bound once more, slowly, to say all there is to say.
 namespace diag
 
+/// `id` is 0, or the number of a code that is not one of the compiler; `word` is then its text.
 /// `start` and `end` are bytes of the file, or both 0 with `file` NONE. `code` 0: something the compiler cannot tell more about.
 @derive(Copy)
-pub struct Item { pub code: u16, pub file: u32, pub start: u32, pub end: u32, pub text: u32 }
+pub struct Item { pub code: u16, pub file: u32, pub start: u32, pub end: u32, pub text: u32, pub id: u32, pub word: u32 }
 
 pub struct Log { pub all: Vec<Item>, pub texts: Vec<str> }
 
@@ -52,8 +53,37 @@ pub fn message(code: u16, parts: [str]) -> str {
 
 pub fn Log.add(mut l: Log, code: u16, file: u32, start: u32, end: u32, parts: [str]) {
     l.texts.push(message(code, parts))
-    l.all.push(Item { code, file, start, end, text: l.texts.len().to_u32() - 1 })
+    l.all.push(Item { code, file, start, end, text: l.texts.len().to_u32() - 1, id: 0, word: 0 })
 }
+
+/// Like `add`, with a code of its own if `word` is not empty.
+pub fn Log.add_as(mut l: Log, word: str, code: u16, file: u32, start: u32, end: u32, parts: [str]) {
+    l.add(code, file, start, end, parts)
+    if word == "" { return }
+    let i = l.all.len() - 1
+    l.texts.push(word.clone())
+    l.all[i].id = number_of(std.bytes.of_str(word))
+    l.all[i].word = l.texts.len().to_u32() - 1
+}
+
+/// The number of a word that turns a warning on or off: that of `CS0168`, 1 for all on null, and one with the top bit for others.
+@overflow(wrap)
+pub fn number_of(w: [u8]) -> u32 {
+    if std.slice.eq(w, "nullable") { return 1 }
+    let r: u32 = 0
+    for c in if w.len > 2 && (w[0] | 0x20) == 'c' && (w[1] | 0x20) == 's' { w[2..w.len] } else { w } {
+        if c < '0' || c > '9' || r > 100000 {
+            let h: u32 = 0x811C9DC5
+            for x in w { h = (h ^ x.to_u32()) * 0x01000193 }
+            return h | 0x80000000
+        }
+        r = r * 10 + (c - '0').to_u32()
+    }
+    if r < 3 { 2 } else { r }
+}
+
+/// What to call it.
+pub fn Log.name_of(l: Log, x: Item) -> str { if x.id == 0 { id_of(x.code) } else { l.texts[x.word.to_u64()].clone() } }
 
 pub fn Log.has_errors(l: Log) -> bool {
     for x in l.all { if level(x.code) == 0 { return true } }
@@ -64,7 +94,9 @@ pub fn Log.has_errors(l: Log) -> bool {
 pub fn Log.join(mut l: Log, other: Log) {
     for x in other.all {
         l.texts.push(other.texts[x.text.to_u64()].clone())
-        l.all.push(Item { text: l.texts.len().to_u32() - 1, ..x })
+        let text = l.texts.len().to_u32() - 1
+        if x.id != 0 { l.texts.push(other.texts[x.word.to_u64()].clone()) }
+        l.all.push(Item { text, word: l.texts.len().to_u32() - 1, ..x })
     }
 }
 
@@ -91,9 +123,12 @@ pub fn Log.quiet(mut l: Log, units: Vec<code.Unit>) {
     for u in units { if u.tokens.pragmas.len() > 0 { any = true } }
     if !any { return }
     let all: Vec<Item> = []
-    for x in l.all { if level(x.code) == 0 || x.file.to_u64() >= units.len() || !silenced(units[x.file.to_u64()].tokens.pragmas, x) { all.push(x) } }
+    for x in l.all { if level(x.code) == 0 && !is_experimental(x.code) || x.file.to_u64() >= units.len() || !silenced(units[x.file.to_u64()].tokens.pragmas, x) { all.push(x) } }
     l.all = move all
 }
+
+/// These are errors unless they are turned off.
+pub fn is_experimental(code: u16) -> bool { code == err.EXPERIMENTAL || code == err.EXPERIMENTAL_WITH_MESSAGE }
 
 /// Is it one of the warnings about null?
 pub fn of_nullable(code: u16) -> bool { code >= 8597 && code <= 8851 && code != 8632 }
@@ -102,7 +137,7 @@ priv fn silenced(pragmas: Vec<(u32, u32, bool)>, x: Item) -> bool {
     let off = false
     for p in pragmas {
         if p.0 > x.start { break }
-        if p.1 == 0 || p.1 == x.code.to_u32() || p.1 == 1 && of_nullable(x.code) { off = p.2 }
+        if p.1 == 0 || p.1 == (if x.id != 0 { x.id } else { x.code.to_u32() }) || p.1 == 1 && of_nullable(x.code) { off = p.2 }
     }
     off
 }

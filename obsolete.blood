@@ -1,0 +1,185 @@
+/// Uses of what an `Obsolete` or `Experimental` attribute is on. They are noted where they are found, which is
+/// cheap as a mark tells of the attribute, and told once it is known what the attributes of the source say.
+namespace obsolete
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// `kind` and `index` as in `world.member`; `ty` is the type itself or the one a member is in. `adds`: it is the `Add` of a
+/// collection initializer.
+@derive(Copy)
+pub struct Use { pub kind: u32, pub index: u32, pub ty: u32, pub file: u32, pub syntax: u32, pub adds: bool }
+
+pub fn key_of(kind: u32, index: u32) -> u64 { kind.to_u64() << 32 | index.to_u64() }
+
+/// Notes that `id` names the type `ty`.
+@inline
+pub fn find.Finder.uses_type(mut f: find.Finder, d: code.Program, ty: u32, file: u32, id: u32) {
+    let def = f.types.def(ty)
+    if def < world.MADE && d.w.defs[def.to_u64()].marks & world.OLD != 0 { f.olds.push(Use { kind: world.TYPES, index: def, ty, file, syntax: id, adds: false }) }
+}
+
+/// Notes the use of a method in `owner`.
+@inline
+pub fn bound.Body.uses_method(mut b: bound.Body, d: code.Program, method: u32, owner: u32, id: u32) {
+    if method < world.MADE && d.w.methods[method.to_u64()].marks & world.OLD != 0 && b.tells() { b.f.olds.push(Use { kind: world.METHODS, index: method, ty: owner, file: b.at.file, syntax: id, adds: b.s.adding }) }
+}
+
+pub fn bound.Body.uses_member(mut b: bound.Body, d: code.Program, kind: u32, index: u32, owner: u32, id: u32) {
+    if index >= world.MADE || !b.tells() { return }
+    let marks = match kind { world.FIELDS => d.w.fields[index.to_u64()].marks, world.PROPERTIES => d.w.properties[index.to_u64()].marks, _ => d.w.events[index.to_u64()].marks }
+    if marks & world.OLD != 0 { b.f.olds.push(Use { kind, index, ty: owner, file: b.at.file, syntax: id, adds: false }) }
+}
+
+/// The name at `id` turned out to mean something else.
+pub fn bound.Body.forget_use(mut b: bound.Body, id: u32) {
+    let n = b.f.olds.len()
+    while n > 0 && b.f.olds[n - 1].syntax == id && b.f.olds[n - 1].file == b.at.file { n -= 1 }
+    b.f.olds.truncate(n)
+}
+
+// ---- Attributes of the source ----
+
+/// An attribute of the source, and what it is on.
+@derive(Copy)
+pub struct Source { pub kind: u32, pub index: u32, pub def: u32, pub file: u32, pub scope: u32, pub node: u32 }
+
+/// The attribute among those on a declaration, or NONE.
+priv fn attribute_on(u: code.Unit, id: u32) -> u32 {
+    for l in u.kids(id) {
+        if u.kind(l) != node.ATTRIBUTE_LIST { break }
+        for a in u.kids(l) {
+            if u.kind(a) != node.ATTRIBUTE { continue }
+            let name = declare.attribute_name(u, a)
+            if std.slice.eq(name, "Obsolete") || std.slice.eq(name, "Experimental") { return a }
+        }
+    }
+    NONE
+}
+
+pub fn code.Program.mark_old_types(mut d: code.Program) {
+    for p in d.parts.clone() {
+        let a = attribute_on(d.units[p.file.to_u64()], p.node)
+        if a == NONE { continue }
+        d.w.defs[p.def.to_u64()].marks |= world.OLD
+        d.old_source.push(Source { kind: world.TYPES, index: p.def, def: p.def, file: p.file, scope: p.scope, node: a })
+    }
+}
+
+pub fn code.Program.mark_old_members(mut d: code.Program) {
+    for p in d.parts.clone() {
+        if p.file == d.made.file { continue }
+        for m in d.units[p.file.to_u64()].kids(p.node).to_vec() {
+            let u = d.units[p.file.to_u64()]
+            let a = attribute_on(u, m)
+            if a == NONE { continue }
+            let list = u.find(m, node.VARIABLE_DECLARATION)
+            let ids: Vec<u32> = if list == NONE { [m] } else { u.kids(list).to_vec() }
+            for id in ids {
+                let r = legal.row_of(d, p.def, p.file, id)
+                if r.1 == NONE { continue }
+                match r.0 {
+                    world.METHODS => d.w.methods[r.1.to_u64()].marks |= world.OLD
+                    world.PROPERTIES => d.w.properties[r.1.to_u64()].marks |= world.OLD
+                    world.EVENTS => d.w.events[r.1.to_u64()].marks |= world.OLD
+                    _ => d.w.fields[r.1.to_u64()].marks |= world.OLD
+                }
+                d.old_source.push(Source { kind: r.0, index: r.1, def: p.def, file: p.file, scope: p.scope, node: a })
+            }
+        }
+    }
+}
+
+// ---- Telling ----
+
+/// Is a place inside something that is obsolete itself, or where nobody is told?
+priv fn is_quiet(d: code.Program, x: Use, experimental: bool) -> bool {
+    let u = d.units[x.file.to_u64()]
+    for k in u.path(x.syntax) {
+        let what = u.kind(k)
+        if what == node.EXPLICIT_INTERFACE_SPECIFIER || what == node.USING_DIRECTIVE && u.kind(u.kid(k, 0)) == node.NAME_EQUALS { return true }
+        let a = attribute_on(u, k)
+        if a != NONE && std.slice.eq(declare.attribute_name(u, a), "Experimental") == experimental { return true }
+        // Another part of the type may have it.
+        if experimental || !declares_type(what) { continue }
+        for p in d.parts { if p.file == x.file && p.node == k && d.w.def(p.def).marks & world.OLD != 0 { return true } }
+    }
+    false
+}
+
+priv fn declares_type(k: u16) -> bool {
+    k == node.CLASS_DECLARATION || k == node.STRUCT_DECLARATION || k == node.INTERFACE_DECLARATION || k == node.RECORD_DECLARATION || k == node.RECORD_STRUCT_DECLARATION
+}
+
+/// Tells of all uses that were noted.
+pub fn bound.Body.tell_old(mut b: bound.Body, d: code.Program) {
+    if b.f.olds.len() == 0 { return }
+    let all = std.mem.replace(mut b.f.olds, [])
+    for x in all {
+        if x.file == d.made.file || x.file.to_u64() >= d.units.len() { continue }
+        let i = d.w.old.get(key_of(x.kind, x.index))
+        if i == NONE { continue }
+        let n = d.w.olds[i.to_u64()]
+        if is_quiet(d, x, n.experimental) { continue }
+        b.at.file = x.file
+        b.at.def = NONE
+        let what = match x.kind {
+            world.TYPES => b.type_name(d, x.ty)
+            world.METHODS => b.method_name(d, x.index, x.ty, 0)
+            world.PROPERTIES => b.property_name(d, x.index, x.ty)
+            world.EVENTS => b.event_name(d, x.index, x.ty)
+            _ => b.field_name(d, x.index, x.ty)
+        }
+        let said = if n.text == NONE { "" } else { std.text.from_utf8_lossy(d.names.text(n.text)) }
+        let code = if n.experimental { if said == "" { err.EXPERIMENTAL } else { err.EXPERIMENTAL_WITH_MESSAGE } }
+            else if n.text == NONE { if x.adds { err.DEPRECATED_COLLECTION_INIT_ADD } else { err.DEPRECATED_SYMBOL } }
+            else if n.is_error { if x.adds { err.ERR_DEPRECATED_COLLECTION_INIT_ADD_STR } else { err.ERR_DEPRECATED_SYMBOL_STR } }
+            else if x.adds { err.DEPRECATED_COLLECTION_INIT_ADD_STR } else { err.DEPRECATED_SYMBOL_STR }
+        let u = d.units[x.file.to_u64()]
+        let at = d.span(x.file, x.syntax)
+        if u.kind(x.syntax) == node.FOR_EACH_STATEMENT { let t = u.node(x.syntax).first.to_u64(); at.start = u.tokens.starts[t]; at.end = u.tokens.ends[t] }
+        b.f.log.add_as(if n.id == 0 { "" } else { std.text.from_utf8_lossy(d.names.text(n.id)) }, code, x.file, at.start, at.end, [what, said])
+    }
+}
+
+/// Is it obsolete, not only experimental?
+priv fn is_old(d: code.Program, kind: u32, index: u32) -> bool {
+    let i = d.w.old.get(key_of(kind, index))
+    i != NONE && !d.w.olds[i.to_u64()].experimental
+}
+
+/// Members that are obsolete where what they override is not, or the other way round.
+pub fn bound.Body.tell_old_overrides(mut b: bound.Body, d: code.Program) {
+    if d.w.olds.len() == 0 { return }
+    for i in d.source.method..d.w.methods.len().to_u32() {
+        let m = d.w.method(i)
+        if m.marks & world.OVERRIDE == 0 || m.file == d.made.file || m.marks & world.SYNTHESIZED != 0 { continue }
+        let up = d.w.overridden(mut b.f.types, i)
+        if up.method == NONE { continue }
+        // The one first declared counts.
+        while d.w.method(up.method).marks & world.OVERRIDE != 0 {
+            let next = d.w.overridden(mut b.f.types, up.method)
+            if next.method == NONE { break }
+            up = next
+        }
+        let mine = is_old(d, world.METHODS, i)
+        let theirs = is_old(d, world.METHODS, up.method)
+        let name = ("", "")
+        let id = m.node
+        if m.marks & world.ACCESSOR != 0 {
+            let p = d.w.property_of(i)
+            let q = d.w.property_of(up.method)
+            if p == NONE || q == NONE || d.w.properties[p.to_u64()].getter != NONE && d.w.properties[p.to_u64()].getter != i { continue }
+            mine = is_old(d, world.PROPERTIES, p)
+            theirs = is_old(d, world.PROPERTIES, q)
+            if mine == theirs { continue }
+            id = d.w.properties[p.to_u64()].node
+            name = (b.property_name(d, p, d.w.def(m.owner).this), b.property_name(d, q, d.w.def(d.w.method(up.method).owner).this))
+        } else {
+            if mine == theirs { continue }
+            name = (b.method_name(d, i, d.w.def(m.owner).this, 0), b.method_name(d, up.method, d.w.def(d.w.method(up.method).owner).this, 0))
+        }
+        let u = d.units[m.file.to_u64()]
+        let t = u.node(id).main.to_u64()
+        b.f.log.add(if mine { err.OBSOLETE_OVERRIDING_NON_OBSOLETE } else { err.NON_OBSOLETE_OVERRIDING_OBSOLETE }, m.file, u.tokens.starts[t], u.tokens.ends[t], [name.0, name.1])
+    }
+}

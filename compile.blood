@@ -39,6 +39,40 @@ pub fn prepare(mut d: code.Program, mut b: bound.Body, defines: Vec<str>) {
     }
     for i in d.source.field..d.w.fields.len().to_u32() { if d.w.field(i).flags & world.LITERAL != 0 || d.w.field(i).marks & world.CONST_DECIMAL != 0 { evaluate(mut d, mut b, i) } }
     for i in d.source.method..d.w.methods.len().to_u32() { method_constants(mut d, mut b, i) }
+    for x in d.old_source.clone() { obsolete_says(mut d, mut b, x) }
+    b.tell_old_overrides(d)
+    b.tell_old(d)
+}
+
+/// Keeps what an `Obsolete` or `Experimental` attribute of the source says.
+priv fn obsolete_says(mut d: code.Program, mut b: bound.Body, x: obsolete.Source) {
+    let c = code.Context { file: x.file, scope: x.scope, def: x.def, method: NONE }
+    let r = world.Old { text: NONE, id: 0, is_error: false, experimental: std.slice.eq(declare.attribute_name(d.units[x.file.to_u64()], x.node), "Experimental") }
+    let kids = d.units[x.file.to_u64()].kids(x.node)
+    let args: Vec<u32> = if kids.len() < 2 { [] } else { d.units[x.file.to_u64()].kids(kids[1]).to_vec() }
+    let place: u64 = 0
+    for a in args {
+        let u = d.units[x.file.to_u64()]
+        let parts = u.kids(a)
+        let name: str = if parts.len() < 2 { "" } else { std.text.from_utf8_lossy(u.token_text(u.node(u.kid(parts[0], 0)).main)) }
+        let e = parts[parts.len() - 1]
+        if name == "UrlFormat" { continue }
+        if name == "error" || name == "" && place == 1 {
+            let v = constant(mut d, mut b, c, e, types.BOOL)
+            r.is_error = v != NONE && b.constant_of(v).bits != 0
+        } else {
+            let v = constant(mut d, mut b, c, e, types.STRING)
+            if v != NONE && b.constant_of(v).ty != types.NULL {
+                let words = std.bytes.Bytes.new()
+                literal.to_utf8(b.string_of(b.constant_of(v)), mut words)
+                let s = import.add_name(mut d.names, words)
+                if name == "DiagnosticId" || r.experimental && name != "Message" { r.id = s } else { r.text = s }
+            }
+        }
+        place += 1
+    }
+    d.w.old.set(obsolete.key_of(x.kind, x.index), d.w.olds.len().to_u32())
+    d.w.olds.push(r)
 }
 
 /// The other half of a partial method; its `node` is NONE if there is none.
