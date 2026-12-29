@@ -437,11 +437,17 @@ pub struct Body {
     pub home: u32
     /// Why the method cannot be compiled yet, or "".
     pub bail: str
-    /// Set with `bail`, or when an answer is needed first: nothing more needs binding.
+    /// What is being bound is not right, or not known well enough, so that nothing more can be made of it.
     pub stop: bool
+    /// Are errors told, and binding goes on after them? If not, the first one ends it.
+    pub careful: bool
+    /// Something was wrong, so there will be no instructions.
+    pub failed: bool
     /// The constant field whose value must be worked out before this can go on, or NONE.
     pub need: u32
     pub bail_node: u32
+    /// What is wrong and has no code yet.
+    pub untold: Vec<Untold>
     /// The method turned out to do nothing, and so is not made.
     pub nothing: bool
     /// The function being emitted.
@@ -515,7 +521,7 @@ pub const NO_FUNCTION: Function = Function { ty: 0, is_static: true, is_ctor: fa
 pub fn Body.new(move f: find.Finder) -> Body {
     Body {
         f: move f, converts: world.Table.new(1 << 12), nodes: [], lists: [], vars: [], targets: [], accesses: [], catches: [], awaits: [], compounds: [], steps: [], compares: [], implicit_accesses: [], values: [world.Const { ty: 0, bits: 0 }], text: [], decimals: [],
-        symbols: [], symbol_index: world.Table.new(1 << 10), data: [], data_symbols: [], labels: 0, at: code.Context { file: 0, scope: 0, def: NONE, method: NONE }, home: NONE, bail: "", stop: false, need: NONE, bail_node: NONE, nothing: false,
+        symbols: [], symbol_index: world.Table.new(1 << 10), data: [], data_symbols: [], labels: 0, at: code.Context { file: 0, scope: 0, def: NONE, method: NONE }, home: NONE, bail: "", stop: false, careful: false, failed: false, need: NONE, bail_node: NONE, untold: [], nothing: false,
         me: NO_FUNCTION, il: il.Builder.new(), e: emit.State.new(), found: [], groups: [], s: bind.State.new(), pats: [], dags: [], functions: [], lambdas: [], lambda_params: [], tries: [], seen: [], hidden: [], results: [], failure: "", failure_node: NONE, caching: false, used: 0, embedded: 0, outputs: [], numbered: 0, frames: 0, generic_caches: [], per_type: closure.PerType.new(), past: past.Past.new(),
     }
 }
@@ -555,8 +561,11 @@ pub fn Body.reset(mut b: Body) {
     b.labels = 0
     b.bail = ""
     b.stop = false
+    b.careful = false
+    b.failed = false
     b.need = NONE
     b.bail_node = NONE
+    b.untold.clear()
     b.nothing = false
 }
 
@@ -572,16 +581,68 @@ pub fn Body.give_up(mut b: Body, why: str, syntax: u32) -> u32 {
     b.add(BAD, types.ERROR, 0, 0, 0, syntax)
 }
 
-/// Something that valid code would not do, as far as we understand it. While trying out what fits
-/// it only ends the attempt.
+/// Something that valid code would not do, as far as we understand it, and that has no code of its own yet.
+/// While trying out what fits it only ends the attempt.
 @cold
 pub fn Body.wrong(mut b: Body, why: str, syntax: u32) -> u32 {
-    if b.bail.len() == 0 {
+    if b.tells() { b.untold.push(Untold { why: why.clone(), file: b.at.file, syntax }) }
+    else if b.bail.len() == 0 {
         b.bail = why.clone()
         b.bail_node = syntax
     }
+    b.hush(syntax)
+}
+
+pub struct Untold { pub why: str, pub file: u32, pub syntax: u32 }
+
+/// Do errors matter now? Not while something is only tried.
+@inline
+pub fn Body.tells(b: Body) -> bool { b.careful && b.s.trying == 0 }
+
+/// What is wrong here was said already, or follows from it.
+@cold
+pub fn Body.hush(mut b: Body, syntax: u32) -> u32 {
     b.stop = true
     b.add(BAD, types.ERROR, 0, 0, 0, syntax)
+}
+
+/// Says what is wrong with a node.
+@cold
+pub fn Body.err(mut b: Body, d: code.Program, code: u16, syntax: u32, parts: [str]) -> u32 {
+    if !b.tells() { return b.wrong("CS$code", syntax) }
+    let at = d.span(b.at.file, syntax)
+    b.f.log.add(code, b.at.file, at.start, at.end, parts)
+    b.hush(syntax)
+}
+
+/// Says what is wrong with a token.
+@cold
+pub fn Body.err_at(mut b: Body, d: code.Program, code: u16, token: u32, syntax: u32, parts: [str]) -> u32 {
+    if !b.tells() { return b.wrong("CS$code", syntax) }
+    let t = d.units[b.at.file.to_u64()].tokens
+    b.f.log.add(code, b.at.file, t.starts[token.to_u64()], t.ends[token.to_u64()], parts)
+    b.hush(syntax)
+}
+
+/// Something that may be wrong, or that is wrong without spoiling what is around it.
+@cold
+pub fn Body.note(mut b: Body, d: code.Program, code: u16, syntax: u32, parts: [str]) {
+    if !b.tells() { return }
+    let at = d.span(b.at.file, syntax)
+    b.f.log.add(code, b.at.file, at.start, at.end, parts)
+    if diag.level(code) == 0 { b.failed = true }
+}
+
+/// After a part of the source that stands on its own: goes on if it was wrong, now that it has been said. True if it must end here.
+@inline
+pub fn Body.over(mut b: Body) -> bool { if b.stop { b.pass() } else { false } }
+
+@cold
+priv fn Body.pass(mut b: Body) -> bool {
+    if !b.tells() || b.need != NONE { return true }
+    b.failed = true
+    b.stop = false
+    false
 }
 
 // ---- Definitions, those made for this body among them ----

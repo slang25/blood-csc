@@ -155,9 +155,12 @@ priv fn ref_word(u: code.Unit, from: u32, to: u32) -> u8 {
 }
 
 /// The index of the try with these types, made now if need be.
-priv fn bound.Body.try_lambda(mut b: bound.Body, d: code.Program, l: u32, params: u32, ret: u32, ret_ref: u8, tree: bool) -> u32 {
+priv fn bound.Body.try_lambda(mut b: bound.Body, d: code.Program, l: u32, params: u32, ret: u32, ret_ref: u8, tree: bool) -> u32 { b.bind_lambda(d, l, params, ret, ret_ref, tree, false) }
+
+/// As `try_lambda`; `aloud` says what is wrong with it instead, and gives NONE.
+priv fn bound.Body.bind_lambda(mut b: bound.Body, d: code.Program, l: u32, params: u32, ret: u32, ret_ref: u8, tree: bool, aloud: bool) -> u32 {
     let x = b.lambdas[l.to_u64()]
-    let at = x.tries
+    let at = if aloud { NONE } else { x.tries }
     while at != NONE {
         let t = b.tries[at.to_u64()]
         if t.params == params && t.ret == ret && t.tree == tree { return at }
@@ -167,7 +170,7 @@ priv fn bound.Body.try_lambda(mut b: bound.Body, d: code.Program, l: u32, params
     for i in x.names..x.names_end { s.names.push(b.seen[i.to_u64()]) }
     s.checked = x.checked
     s.backing = x.backing
-    s.trying = b.s.trying
+    s.trying = b.s.trying + if aloud { 0 } else { 1 }
     s.tree = tree
     let first = b.vars.len().to_u32()
     let index = b.functions.len().to_u32()
@@ -194,6 +197,7 @@ priv fn bound.Body.try_lambda(mut b: bound.Body, d: code.Program, l: u32, params
     if !b.stop && result != types.VOID && result != GUESS && d.units[b.at.file.to_u64()].kind(x.body) == node.BLOCK && b.may_finish(body) { let _ = b.wrong("lambda does not return a value", x.syntax) }
     b.me = me
     let inner = std.mem.replace(mut b.s, move outer)
+    if aloud { b.stop = true; return NONE }
     let made = Try { next: x.tries, params, ret, tree, function: index, inferred: types.VOID, from: b.results.len().to_u32(), to: 0 }
     if b.stop {
         if inner.unsupported || b.need != NONE { b.s.unsupported = true; return NONE }

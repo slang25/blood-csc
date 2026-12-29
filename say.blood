@@ -1,0 +1,313 @@
+/// How types, members and expressions are named in messages: as `C# error message format` of Roslyn has it.
+namespace say
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// Where type parameters get their names from, and what stands for them: `owner` has the arguments of the type
+/// (0 if they stand for themselves), `args` those of the method.
+@derive(Copy)
+struct Inside { def: u32, method: u32, owner: u32, args: u32 }
+
+priv fn bound.Body.around(b: bound.Body) -> Inside { Inside { def: b.at.def, method: b.at.method, owner: 0, args: 0 } }
+
+priv fn text_of(move out: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str_lossy(move out) }
+
+/// `int`, `System.Collections.Generic.List<string>`, `(int a, T)?`
+pub fn bound.Body.type_name(b: bound.Body, d: code.Program, ty: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    b.put_type(d, ty, b.around(), mut out)
+    text_of(move out)
+}
+
+/// The words for types that have them, or "".
+priv fn word(ty: u32) -> str {
+    match ty {
+        types.OBJECT => "object"
+        types.VOID => "void"
+        types.BOOL => "bool"
+        types.CHAR => "char"
+        types.SBYTE => "sbyte"
+        types.BYTE => "byte"
+        types.SHORT => "short"
+        types.USHORT => "ushort"
+        types.INT => "int"
+        types.UINT => "uint"
+        types.LONG => "long"
+        types.ULONG => "ulong"
+        types.NINT => "nint"
+        types.NUINT => "nuint"
+        types.FLOAT => "float"
+        types.DOUBLE => "double"
+        types.DECIMAL => "decimal"
+        types.STRING => "string"
+        types.DYNAMIC => "dynamic"
+        types.NULL => "<null>"
+        _ => ""
+    }
+}
+
+/// The reserved words.
+priv const WORDS: [str; 77] = ["abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event", "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is", "lock", "long", "namespace", "new", "null", "object", "operator", "out", "override", "params", "private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual", "void", "volatile", "while"]
+
+priv fn is_word(t: [u8]) -> bool { for w in WORDS { if std.slice.eq(t, std.bytes.of_str(w)) { return true } }; false }
+
+fn bound.Body.put_name(b: bound.Body, d: code.Program, name: u32, mut out: std.bytes.Bytes) {
+    let t = world.any_name(d.names, b.f.types, name)
+    if is_word(t) { out.push_byte('@') }
+    out.push_bytes(t)
+}
+
+priv fn bound.Body.put_type(b: bound.Body, d: code.Program, ty: u32, x: Inside, mut out: std.bytes.Bytes) {
+    let w = word(ty)
+    if w != "" { out.push_str(w); return }
+    let t = b.f.types.get(ty)
+    match t.kind {
+        types.NAMED => {
+            if t.of == types.NO_DEF { out.push_byte('?'); return }
+            if t.of == d.w.known[import.NULLABLE.to_u64()] && b.f.types.arg(ty, 0) != 0 { b.put_type(d, b.f.types.arg(ty, 0), x, mut out); out.push_byte('?'); return }
+            if t.count >= 2 && b.is_tuple(d, ty) { b.put_tuple(d, ty, x, mut out); return }
+            if d.is_anonymous(t.of) { b.put_anonymous(d, ty, x, mut out); return }
+            b.put_def(d, ty, t.of, x, mut out)
+        }
+        types.SZ_ARRAY | types.MD_ARRAY => {
+            let of = ty
+            while b.f.types.kind(of) == types.SZ_ARRAY || b.f.types.kind(of) == types.MD_ARRAY { of = b.f.types.get(of).of }
+            b.put_type(d, of, x, mut out)
+            of = ty
+            while b.f.types.kind(of) == types.SZ_ARRAY || b.f.types.kind(of) == types.MD_ARRAY {
+                let a = b.f.types.get(of)
+                if a.kind == types.SZ_ARRAY { out.push_str("[]") }
+                else {
+                    out.push_str("[*")
+                    for _ in 1..a.rank { out.push_str(",*") }
+                    out.push_byte(']')
+                }
+                of = a.of
+            }
+        }
+        types.POINTER => { b.put_type(d, t.of, x, mut out); out.push_byte('*') }
+        types.BYREF => { out.push_str("ref "); b.put_type(d, t.of, x, mut out) }
+        types.VAR => {
+            if x.owner != 0 && t.of < b.f.types.get(x.owner).count { b.put_type(d, b.f.types.arg(x.owner, t.of), b.around(), mut out) }
+            else if x.def != NONE { b.put_name(d, b.type_param_row(d, b.def(d, x.def).type_params + t.of).name, mut out) }
+        }
+        types.MVAR => {
+            if x.args != 0 { b.put_type(d, b.f.types.arg(x.args, t.of), b.around(), mut out) }
+            else if x.method != NONE { b.put_name(d, b.type_param_row(d, b.method(d, x.method).type_params + t.of).name, mut out) }
+        }
+        types.FN_POINTER => {
+            out.push_str("delegate*")
+            out.push_str(match t.of { 0 => "", 1 => " unmanaged[Cdecl]", 2 => " unmanaged[Stdcall]", 3 => " unmanaged[Thiscall]", 4 => " unmanaged[Fastcall]", _ => " unmanaged" })
+            out.push_byte('<')
+            for i in 1..t.count { b.put_type(d, b.f.types.arg(ty, i), x, mut out); out.push_str(", ") }
+            b.put_type(d, b.f.types.arg(ty, 0), x, mut out)
+            out.push_byte('>')
+        }
+        _ => out.push_byte('?')
+    }
+}
+
+priv fn bound.Body.put_tuple(b: bound.Body, d: code.Program, ty: u32, x: Inside, mut out: std.bytes.Bytes) {
+    out.push_byte('(')
+    let at = ty
+    let first = true
+    while true {
+        let t = b.f.types.get(at)
+        let own = if t.count == 8 { 7 } else { t.count }
+        for i in 0..own {
+            if !first { out.push_str(", ") }
+            first = false
+            b.put_type(d, b.f.types.arg(at, i), x, mut out)
+            if t.labels != 0 && b.f.types.lists[(t.labels + i).to_u64()] != 0 { out.push_byte(' '); b.put_name(d, b.f.types.lists[(t.labels + i).to_u64()], mut out) }
+        }
+        if t.count != 8 { break }
+        at = b.f.types.arg(at, 7)
+    }
+    out.push_byte(')')
+}
+
+priv fn bound.Body.put_anonymous(b: bound.Body, d: code.Program, ty: u32, x: Inside, mut out: std.bytes.Bytes) {
+    out.push_str("<anonymous type: ")
+    let first = true
+    let def = b.f.types.def(ty)
+    for m in d.w.members_of(def) {
+        if world.member_kind(m) != world.PROPERTIES { continue }
+        let p = d.w.properties[world.member_index(m).to_u64()]
+        if !first { out.push_str(", ") }
+        first = false
+        b.put_type(d, p.ty, Inside { def, method: NONE, owner: ty, args: 0 }, mut out)
+        out.push_byte(' ')
+        b.put_name(d, p.name, mut out)
+    }
+    out.push_byte('>')
+}
+
+/// A definition, with the arguments that the type `ty` has for it.
+priv fn bound.Body.put_def(b: bound.Body, d: code.Program, ty: u32, def: u32, x: Inside, mut out: std.bytes.Bytes) {
+    let k = b.def(d, def)
+    if k.outer != NONE { b.put_def(d, ty, k.outer, x, mut out); out.push_byte('.') }
+    else if k.space != 0 { d.w.show_space(d.names, k.space, mut out); out.push_byte('.') }
+    b.put_name(d, k.name, mut out)
+    if k.arity == k.outer_arity { return }
+    let count = b.f.types.get(ty).count
+    out.push_byte('<')
+    for i in k.outer_arity..k.arity {
+        // `Name<>` has nothing in it.
+        let a = if i < count { b.f.types.arg(ty, i) } else { 0 }
+        if i > k.outer_arity { out.push_byte(','); if a != 0 { out.push_byte(' ') } }
+        if a != 0 { b.put_type(d, a, x, mut out) }
+    }
+    out.push_byte('>')
+}
+
+pub fn bound.Body.space_name(b: bound.Body, d: code.Program, space: u32) -> str {
+    if space == 0 { return "<global namespace>" }
+    let out = std.bytes.Bytes.new()
+    d.w.show_space(d.names, space, mut out)
+    text_of(move out)
+}
+
+/// The simple name of a definition.
+pub fn bound.Body.short_name(b: bound.Body, d: code.Program, name: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(world.any_name(d.names, b.f.types, name))
+    text_of(move out)
+}
+
+priv fn sign_of(name: [u8]) -> str {
+    for p in SIGNS { if std.slice.eq(name[3..name.len()], std.bytes.of_str(p.0)) { return p.1.clone() } }
+    ""
+}
+
+priv const SIGNS: [(str, str); 27] = [
+    ("Addition", "+"), ("Subtraction", "-"), ("Multiply", "*"), ("Division", "/"), ("Modulus", "%"), ("BitwiseAnd", "&"), ("BitwiseOr", "|"), ("ExclusiveOr", "^"), ("LeftShift", "<<"), ("RightShift", ">>"),
+    ("UnsignedRightShift", ">>>"), ("Equality", "=="), ("Inequality", "!="), ("LessThan", "<"), ("GreaterThan", ">"), ("LessThanOrEqual", "<="), ("GreaterThanOrEqual", ">="), ("LogicalNot", "!"), ("OnesComplement", "~"),
+    ("UnaryPlus", "+"), ("UnaryNegation", "-"), ("Increment", "++"), ("Decrement", "--"), ("True", "true"), ("False", "false"), ("AdditionAssignment", "+="), ("SubtractionAssignment", "-="),
+]
+
+priv fn how_passed(r: u8) -> str { match r { world.REF => "ref ", world.OUT => "out ", world.IN => "in ", world.REF_READONLY => "ref readonly ", _ => "" } }
+
+priv fn bound.Body.put_params(b: bound.Body, d: code.Program, m: world.Method, count: u32, x: Inside, mut out: std.bytes.Bytes) {
+    for i in 0..count {
+        let q = b.param(d, m, i)
+        if i > 0 { out.push_str(", ") }
+        if q.marks & world.PARAMS != 0 { out.push_str("params ") }
+        out.push_str(how_passed(q.ref_kind))
+        b.put_type(d, q.ty, x, mut out)
+    }
+}
+
+/// `C<int>.M<T>(T, ref string)`: a method in the type `owner`; `args` are its type arguments, or 0 for its parameters.
+pub fn bound.Body.method_name(b: bound.Body, d: code.Program, method: u32, owner: u32, args: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let m = b.method(d, method)
+    let x = Inside { def: m.owner, method, owner, args }
+    // Accessors are called by what they are of.
+    if m.marks & world.ACCESSOR != 0 && method < world.MADE {
+        let p = d.w.property_of(method)
+        if p != NONE {
+            out.push_str(b.property_name(d, p, owner))
+            out.push_str(if d.w.properties[p.to_u64()].getter == method { ".get" } else { ".set" })
+            return text_of(move out)
+        }
+    }
+    let local = method >= world.MADE
+    if !local { b.put_type(d, owner, b.around(), mut out); out.push_byte('.') }
+    let name = world.any_name(d.names, b.f.types, m.name)
+    let def = b.def(d, m.owner)
+    if m.name == import.name_of(import.CTOR) || m.name == import.name_of(import.CCTOR) { b.put_name(d, def.name, mut out) }
+    else if m.flags & world.SPECIAL_NAME != 0 && std.bytes.starts_with(name, "op_") {
+        if std.slice.eq(name, "op_Implicit") || std.slice.eq(name, "op_Explicit") {
+            out.push_str(if name[3] == 'I' { "implicit operator " } else { "explicit operator " })
+            b.put_type(d, m.ret, x, mut out)
+        } else { out.push_str("operator "); out.push_str(sign_of(name)) }
+    }
+    else if std.slice.eq(name, "Finalize") && m.count == 0 && m.file != NONE && d.units[m.file.to_u64()].kind(m.node) == node.DESTRUCTOR_DECLARATION { out.push_byte('~'); b.put_name(d, def.name, mut out) }
+    else { b.put_name(d, m.name, mut out) }
+    if m.arity > m.outer_arity {
+        out.push_byte('<')
+        for i in m.outer_arity..m.arity {
+            if i > m.outer_arity { out.push_str(", ") }
+            if args != 0 { b.put_type(d, b.f.types.arg(args, i), b.around(), mut out) } else { b.put_name(d, b.type_param_row(d, m.type_params + i).name, mut out) }
+        }
+        out.push_byte('>')
+    }
+    out.push_byte('(')
+    b.put_params(d, m, m.count, x, mut out)
+    out.push_byte(')')
+    text_of(move out)
+}
+
+/// `C.P` or `C.this[int]`
+pub fn bound.Body.property_name(b: bound.Body, d: code.Program, index: u32, owner: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let p = d.w.properties[index.to_u64()]
+    b.put_type(d, owner, b.around(), mut out)
+    out.push_byte('.')
+    if p.count == 0 { b.put_name(d, p.name, mut out); return text_of(move out) }
+    out.push_str("this[")
+    let accessor = if p.getter != NONE { p.getter } else { p.setter }
+    b.put_params(d, b.method(d, accessor), p.count, Inside { def: p.owner, method: NONE, owner, args: 0 }, mut out)
+    out.push_byte(']')
+    text_of(move out)
+}
+
+/// `C.f`
+pub fn bound.Body.field_name(b: bound.Body, d: code.Program, index: u32, owner: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    b.put_type(d, owner, b.around(), mut out)
+    out.push_byte('.')
+    b.put_name(d, b.field_row(d, index).name, mut out)
+    text_of(move out)
+}
+
+pub fn bound.Body.event_name(b: bound.Body, d: code.Program, index: u32, owner: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    b.put_type(d, owner, b.around(), mut out)
+    out.push_byte('.')
+    b.put_name(d, d.w.events[index.to_u64()].name, mut out)
+    text_of(move out)
+}
+
+/// What a lookup found; for methods the first.
+pub fn bound.Body.hit_name(b: bound.Body, d: code.Program, h: look.Hit) -> str {
+    match h.kind {
+        world.METHODS => { let m = b.found[h.from.to_u64()]; b.method_name(d, m.method, m.owner, 0) }
+        world.FIELDS => b.field_name(d, h.index, h.owner)
+        world.PROPERTIES => b.property_name(d, h.index, h.owner)
+        world.EVENTS => b.event_name(d, h.index, h.owner)
+        _ => b.type_name(d, b.def(d, h.index).this)
+    }
+}
+
+/// An expression as an operand in a message: its type, or what it is if it has none.
+pub fn bound.Body.shown(b: bound.Body, d: code.Program, e: u32) -> str {
+    let n = b.node(e)
+    match n.op {
+        bound.LITERAL => if n.ty == types.NULL { "<null>" } else { b.type_name(d, n.ty) }
+        bound.LAMBDA => if d.units[b.at.file.to_u64()].kind(n.syntax) == node.ANONYMOUS_METHOD_EXPRESSION { "anonymous method" } else { "lambda expression" }
+        bound.GROUP => "method group"
+        bound.THROW_VALUE => "<throw expression>"
+        bound.DISCARD => if n.ty == types.ERROR { "_" } else { b.type_name(d, n.ty) }
+        bound.DEFAULT_LITERAL => "default"
+        bound.COLLECTION => "collection expressions"
+        bound.SWITCH_VALUE => if n.ty == types.ERROR { "<switch expression>" } else { b.type_name(d, n.ty) }
+        bound.CONDITIONAL => if n.ty == types.ERROR { "target-typed conditional expression" } else { b.type_name(d, n.ty) }
+        bound.TUPLE => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte('(')
+            for i in 0..b.count(n.a) { if i > 0 { out.push_str(", ") }; out.push_str(b.shown(d, b.item(n.a, i))) }
+            out.push_byte(')')
+            text_of(move out)
+        }
+        bound.NAMELESS_NEW => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("new(")
+            let list = d.units[b.at.file.to_u64()].find(n.syntax, node.ARGUMENT_LIST)
+            if list != NONE { out.push_str("...") }
+            out.push_byte(')')
+            text_of(move out)
+        }
+        _ => b.type_name(d, n.ty)
+    }
+}

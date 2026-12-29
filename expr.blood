@@ -9,7 +9,19 @@ priv const NONE: u32 = 0xFFFFFFFF
 /// Binds an expression. The result can also be a type, namespace, method group or something that
 /// has no type yet; `value` is for places that need a value.
 pub fn bound.Body.expr(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
-    if b.stop { return b.bad(id) }
+    if b.stop { return b.expr_after(d, id) }
+    b.expr_here(d, id)
+}
+
+/// What stands beside something wrong is looked at as well, but the whole stays wrong.
+@cold
+priv fn bound.Body.expr_after(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    if b.over() { return b.bad(id) }
+    let _ = b.expr_here(d, id)
+    b.hush(id)
+}
+
+priv fn bound.Body.expr_here(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     let u = d.units[b.at.file.to_u64()]
     let k = u.kind(id)
     match k {
@@ -226,9 +238,11 @@ priv fn bound.Body.no_conversion(mut b: bound.Body, d: code.Program, e: u32, to:
 }
 
 pub fn bound.Body.type_at(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let said = b.f.log.all.len()
     let ty = b.f.ty(d, b.at, id)
-    if ty == types.ERROR { let _ = b.wrong("unknown type", id) }
-    ty
+    if ty != types.ERROR && b.f.log.all.len() == said { return ty }
+    let _ = if b.f.log.all.len() == said { b.wrong("unknown type", id) } else { b.hush(id) }
+    types.ERROR
 }
 
 priv fn bound.Body.type_node(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
@@ -384,7 +398,17 @@ pub fn code.Program.primary_parameter(d: code.Program, def: u32, name: u32) -> b
 pub fn bound.Body.named(mut b: bound.Body, d: code.Program, n: bind.Name, id: u32) -> u32 {
     if n.kind == bind.LOCAL_FUNCTION { return b.local_group(d, n.index, 0, 0, id) }
     if n.kind == bind.HIDDEN { return b.hidden_variable(d, n.index, id) }
+    let v = b.vars[n.index.to_u64()]
+    if v.ty == types.ERROR && !b.stop { return b.unknown_variable(d, v, id) }
     b.variable(n.index, id)
+}
+
+/// A variable whose type is not known: because of something wrong before, or because it is not there yet.
+@cold
+priv fn bound.Body.unknown_variable(mut b: bound.Body, d: code.Program, v: bound.Var, id: u32) -> u32 {
+    if v.value == bind.STARTING { return b.err(d, err.VARIABLE_USED_BEFORE_DECLARATION, id, [b.short_name(d, v.name)]) }
+    if v.value == bind.GOING_OUT && !b.failed { return b.err(d, err.IMPLICITLY_TYPED_VARIABLE_USED_IN_FORBIDDEN_ZONE, id, [b.short_name(d, v.name)]) }
+    b.hush(id)
 }
 
 pub fn bound.Body.variable(mut b: bound.Body, index: u32, id: u32) -> u32 {

@@ -91,6 +91,7 @@ priv fn extent(d: code.Program, file: u32, id: u32) -> u64 {
 pub fn one(mut b: bound.Body, d: code.Program, fields: Fields, i: u32, mut pass: optimize.Pass, mut kept: write.Bodies, mut t: Tally) {
     let m = d.w.method(i)
     let s0 = std.perf.now_ns()
+    let logged = b.f.log.all.len()
     let body = tree(mut b, d, fields, i)
     let e0 = std.perf.now_ns()
     t.binding += e0 - s0
@@ -109,11 +110,18 @@ pub fn one(mut b: bound.Body, d: code.Program, fields: Fields, i: u32, mut pass:
         }
         if b.stop {
             t.given_up += 1
-            let where = d.span(b.at.file, if b.bail_node == NONE { m.node } else { b.bail_node })
-            b.f.log.add(0, b.at.file, where.start, where.end, [b.bail.clone()])
-            t.why.push_str(b.bail)
+            // What cannot be told better is only told if there is nothing else.
+            let said = b.f.log.all.len()
+            if b.bail.len() > 0 { b.untold.push(bound.Untold { why: b.bail.clone(), file: b.at.file, syntax: if b.bail_node == NONE { m.node } else { b.bail_node } }) }
+            for x in b.untold {
+                let where = d.span(x.file, x.syntax)
+                b.f.log.add(0, x.file, where.start, where.end, [x.why.clone()])
+            }
+            if b.f.log.all.len() == said && said == logged { b.f.log.add(0, b.at.file, 0, 0, ["something is wrong"]) }
+            let last = b.f.log.all[b.f.log.all.len() - 1]
+            t.why.push_str(b.f.log.texts[last.text.to_u64()])
             t.why.push_byte('\t')
-            let at = if b.bail_node == NONE { m.node } else { b.bail_node }
+            let at = if b.untold.len() == 0 { m.node } else { b.untold[b.untold.len() - 1].syntax }
             t.why.push_str(d.place(b.at.file, at))
             t.why.push_byte('\t')
             dis.method_name(d.w, b.f.types, d.names, index, 0, 0, mut t.why)
