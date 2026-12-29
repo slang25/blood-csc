@@ -101,19 +101,24 @@ priv fn Walk.tell_limit(mut w: Walk, mut b: bound.Body, d: code.Program, code: u
     let start = if at.token != NONE { u.tokens.starts[at.token.to_u64()] } else { d.span(w.file, at.node).start }
     if !w.on_at(d, start) { return }
     let parts: Vec<str> = []
-    parts.push(if h.method == NONE { b.limited_type(d, h.def) } else { b.limited_method(mut w.shapes, mut w.notes, d, h.method, h.me) })
-    if to != 0 { parts.push(b.said_shape(d, w.shapes, to)) }
+    parts.push(if h.method == NONE { b.limited_type(d, w.shapes, h.def, h.me) } else { b.limited_method(mut w.shapes, mut w.notes, d, h.method, h.me) })
+    if to != 0 { let plain = w.shapes.dressed(b.f.types, to >> 2, b.f.types.plain(w.shapes.ty(to))) << 2 | to & 3; parts.push(b.said_name(d, w.shapes, plain)) }
     parts.push(b.short_name(d, b.type_param_row(d, row).name))
-    parts.push(b.said_shape(d, w.shapes, said))
+    parts.push(b.said_name(d, w.shapes, said))
     if at.token != NONE { b.f.log.add(code, w.file, start, u.tokens.ends[at.token.to_u64()], parts) } else { let s = d.span(w.file, at.node); b.f.log.add(code, w.file, s.start, s.end, parts) }
 }
 
 /// Tells if type arguments of a call may be null that must not be.
 fn Walk.bounds(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, t: bound.Target, me: u32, args: u32) {
-    if args == 0 || !w.speaks() || !w.shapes.all[args.to_u64()].says && b.f.types.get(w.shapes.all[args.to_u64()].ty).has == 0 { return }
+    if args == 0 || !w.speaks() { return }
     let m = b.method(d, t.method)
     let u = d.units[w.file.to_u64()]
-    let at = if syntax.to_u64() < u.tree.nodes.len() && u.kind(syntax) == node.INVOCATION_EXPRESSION { u.kid(syntax, 0) } else { syntax }
+    let at = syntax
+    if syntax.to_u64() < u.tree.nodes.len() { match u.kind(syntax) {
+        node.INVOCATION_EXPRESSION => at = u.kid(syntax, 0)
+        node.FOR_EACH_STATEMENT | node.FOR_EACH_VARIABLE_STATEMENT => at = u.kid(syntax, u.kids(syntax).len() - 2)
+        _ => ()
+    } }
     for i in m.outer_arity..m.arity { let _ = w.limited(mut b, d, Holder { method: t.method, def: m.owner, me, args }, m.type_params + i, w.shapes.arg(args, i), true, Place { file: w.file, token: NONE, node: at }) }
 }
 
@@ -124,7 +129,6 @@ priv fn Walk.breaks(mut w: Walk, mut b: bound.Body, d: code.Program, me: u32) ->
     let x = w.shapes.all[me.to_u64()]
     if x.count == 0 { return false }
     let t = b.f.types.get(x.ty)
-    if !x.says && t.has == 0 { return false }
     let known = if t.has == 0 { w.asked.fine.get(me.to_u64()) } else { NONE }
     if known != NONE { return known == 1 }
     let r = false
@@ -192,9 +196,17 @@ priv fn Walk.break_all(mut w: Walk, mut b: bound.Body, d: code.Program, me: u32,
     }
 }
 
+/// Where the type of a method's result is told of: a conversion has no other name.
+priv fn result_place(d: code.Program, method: u32) -> Place {
+    let m = d.w.method(method)
+    let u = d.units[m.file.to_u64()]
+    if u.kind(m.node) == node.CONVERSION_OPERATOR_DECLARATION { Place { file: m.file, token: NONE, node: declare.type_child(u, m.node) } } else { place_of(d, method) }
+}
+
 /// Looks at the types in what a type declares.
 fn Walk.breaks_in_members(mut w: Walk, mut b: bound.Body, d: code.Program, def: u32) {
     let x = d.w.def(def)
+    if x.kind == world.DELEGATE { w.breaks_in_delegate(mut b, d, def); return }
     for m in d.w.members_of(def) {
         let i = world.member_index(m)
         match world.member_kind(m) {
@@ -219,7 +231,7 @@ fn Walk.breaks_in_members(mut w: Walk, mut b: bound.Body, d: code.Program, def: 
                 let y = d.w.method(i)
                 if y.node == NONE || y.marks & (world.ACCESSOR | world.SYNTHESIZED) != 0 || !b.cares(d, y.file) { continue }
                 if b.at.method != i { b.at.method = i; w.shapes.elsewhere() }
-                if y.ret != types.VOID { let r = w.shapes.of_method(mut b, d, mut w.notes, i, 0); w.break_all(mut b, d, r >> 2, place_of(d, i)) }
+                if y.ret != types.VOID { let r = w.shapes.of_method(mut b, d, mut w.notes, i, 0); w.break_all(mut b, d, r >> 2, result_place(d, i)) }
                 for k in 0..y.count { w.breaks_in_parameter(mut b, d, i, k, y.node) }
                 w.breaks_in_clauses(mut b, d, y.file, y.node, y.type_params + y.outer_arity, y.arity - y.outer_arity)
             }
@@ -236,6 +248,25 @@ fn Walk.breaks_in_members(mut w: Walk, mut b: bound.Body, d: code.Program, def: 
         for s in w.shapes.inherited(mut b, d, mut w.notes, def) { w.break_all(mut b, d, s, Place { file: p.file, token: d.units[p.file.to_u64()].node(p.node).main, node: NONE }) }
         return
     }
+}
+
+/// The types of a delegate are looked at where they are written.
+priv fn Walk.breaks_in_delegate(mut w: Walk, mut b: bound.Body, d: code.Program, def: u32) {
+    let i = d.invoke_of(def)
+    let p = d.parts_of(def)[0]
+    if i == NONE || !b.cares(d, p.file) { return }
+    let u = d.units[p.file.to_u64()]
+    w.reads(mut b, d, p.file)
+    let m = d.w.method(i)
+    if m.ret != types.VOID { let r = w.shapes.of_method(mut b, d, mut w.notes, i, 0); w.breaks_at(mut b, d, declare.type_child(u, p.node), r) }
+    for k in 0..m.count {
+        let id = parameter_node(d, m, k, d.w.param(m, k).name)
+        if id == NONE { continue }
+        let r = w.shapes.of_method(mut b, d, mut w.notes, i, k + 1)
+        w.breaks_at(mut b, d, declare.type_child(u, id), r)
+    }
+    let x = d.w.def(def)
+    w.breaks_in_clauses(mut b, d, p.file, p.node, x.type_params + x.outer_arity, x.arity - x.outer_arity)
 }
 
 priv fn Walk.breaks_in_parameter(mut w: Walk, mut b: bound.Body, d: code.Program, method: u32, i: u32, on: u32) {

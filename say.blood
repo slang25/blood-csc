@@ -599,7 +599,22 @@ priv fn find.Finder.put_shape_def(f: find.Finder, d: code.Program, s: shape.Shap
 }
 
 /// What has a type parameter whose constraints are spoken of: a type.
-pub fn bound.Body.limited_type(b: bound.Body, d: code.Program, def: u32) -> str { b.type_name(d, b.def(d, def).this) }
+pub fn bound.Body.limited_type(b: bound.Body, d: code.Program, s: shape.Shapes, def: u32, me: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let k = b.def(d, def)
+    if k.outer_arity > 0 && me != 0 {
+        // The types around it are as they are looked at.
+        b.f.put_shape_def(d, s, me, k.outer, b.around(), false, mut out)
+        out.push_byte('.')
+        b.f.put_name(d, k.name, mut out)
+        out.push_byte('<')
+        for i in k.outer_arity..k.arity { if i > k.outer_arity { out.push_str(", ") }; b.f.put_name(d, b.type_param_row(d, k.type_params + i).name, mut out) }
+        out.push_byte('>')
+        return text_of(move out)
+    }
+    b.f.put_type(d, b.def(d, def).this, Inside { def, method: NONE, ..b.around() }, mut out)
+    text_of(move out)
+}
 
 /// `C<int>.M<T>(T, ref string?)`: a method.
 pub fn bound.Body.limited_method(mut b: bound.Body, mut s: shape.Shapes, mut n: notes.Notes, d: code.Program, method: u32, me: u32) -> str {
@@ -609,7 +624,7 @@ pub fn bound.Body.limited_method(mut b: bound.Body, mut s: shape.Shapes, mut n: 
     let x = Inside { def: m.owner, method, ..b.around() }
     let own = me == 0 || s.all[me.to_u64()].ty == def.this && !s.all[me.to_u64()].says
     if method < world.MADE {
-        if me == 0 { b.f.put_type(d, def.this, x, mut out) } else { b.f.put_shape(d, s, me << 2, x, false, mut out) }
+        if own { b.f.put_type(d, def.this, x, mut out) } else { b.f.put_shape(d, s, me << 2, b.around(), false, mut out) }
         out.push_byte('.')
     }
     let name = world.any_name(d.names, b.f.types, m.name).to_vec()
