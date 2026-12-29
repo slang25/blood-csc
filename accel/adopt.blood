@@ -137,10 +137,11 @@ priv fn note_literals(text: str, mut to: Vec<str>) {
 /// does not show, such as a hash: they are only trusted once what they made in two checkouts was the same.
 priv const GENERATORS: [str; 6] = ["PolySharp.SourceGenerators", "CsvHelper.Generators", "Microsoft.Extensions.Logging.Generators", "MemoryPack.Generator", "InterfaceStubGeneratorV2", "Microsoft.AspNetCore.App.SourceGenerators"]
 
-/// The generator that made the source `name` in a debug file, if one did and we do not know it.
-priv fn unstudied(name: str, root: str) -> str needs { std.sys.Fs } {
+/// The generator that made the source `name` in a debug file, if one did and we do not know it. `into`: where
+/// the project has its generators write files, or nothing.
+priv fn unstudied(name: str, root: str, into: str) -> str needs { std.sys.Fs } {
     let path = if name.starts_with("/_/") { "$root/${name[3..]}" } else { name.clone() }
-    if !look(path).is_gone() { return "" }
+    if (into == "" || !path.starts_with("$into/")) && !look(path).is_gone() { return "" }
     let parts = path.split("/")
     if parts.len() < 3 { return name.clone() }
     let g = parts[parts.len() - 3].clone()
@@ -155,8 +156,10 @@ priv fn unseen_by(x: Step, debug: [u8], way: Way) -> Vec<(str, str)> needs { std
     if debug.len() == 0 { return all }
     let once = Set.new<str>()
     let blank = Way { from: way.from.clone(), to: way.from.clone(), old: way.old.clone(), new: "0".repeat(way.old.len()) }
+    let into = option_of(x.args, "/generatedfilesout:")
+    if into != "" { into = absolute(std.path.parent(x.project) ?? "/", into) }
     for n in documents(debug)? {
-        let g = unstudied(n, way.from)
+        let g = unstudied(n, way.from, into)
         if g == "" || once.contains(g) { continue }
         once.insert(g.clone())
         let from = ""
@@ -837,7 +840,7 @@ priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks } fails 
         try {
             let data = g.moved(way)?
             let to = way.text(g.path)?
-            let same = data == g.data || way.old != "" && data == g.moved(way.only_commit())? || g.path.ends_with(".editorconfig") || g.path.ends_with(".sourcelink.json")
+            let same = data == g.data || way.old != "" && data == g.moved(way.only_commit())? || g.path.ends_with(".editorconfig") || g.path.ends_with(".sourcelink.json") || g.path.ends_with(".cs")
             write_new(to, data, d.modes[x.0])?
             let time = x.1
             if g.kind == COPIED { if index.lookup(way.text(g.from[0])?) is .Some(i) { if !seen[i.to_u64()].is_gone() { time = seen[i.to_u64()].modified } } }

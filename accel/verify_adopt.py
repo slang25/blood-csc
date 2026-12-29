@@ -7,7 +7,8 @@ FOLDER holds the stand-in (accel/build.sh). WORK is made if need be, and holds t
 `one` and `other`, and a cache of their own. `one` is built with the stand-in, which puts the build on the
 shelf. `other` is built with the real `dotnet`, cleaned, and built with the stand-in at the same path. Then every file, the
 text printed and the exit code are compared, and the real `dotnet` builds `other` once more: it should find
-nothing to compile, and change nothing. Set KEEP_TRUTH=1 to use the real build of `other` of an
+nothing to compile, and change nothing. If there were generators that had not been seen in two checkouts, the
+same is done in a third, where what they made is moved. Set KEEP_TRUTH=1 to use the real build of `other` of an
 earlier run, and OTHER=path to have it somewhere else. With EDIT=file, `other`
 is one commit further than `one`, and that commit adds a line to the file, or changes nothing if the
 file is `-`. An assembly of a project that says
@@ -78,58 +79,69 @@ def differ(x, y, what):
     return len(bad)
 
 
-for w in (a, b):
+def checkout(w):
     if not os.path.exists(w):
         subprocess.run(["git", "-C", clone, "worktree", "prune"])
         git(clone, "worktree", "add", "--detach", w, "HEAD")
     # not another version than the donor's
     git(w, "checkout", "-q", "--detach", subprocess.run(["git", "-C", clone, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip())
 
-if edit := os.environ.get("EDIT"):
-    if edit != "-":
-        with open(b + "/" + edit, "a") as f:
-            f.write("// one more line\n")
-    git(b, "-c", "user.name=Someone", "-c", "user.email=someone@example.com", "commit", "-q", "--allow-empty", "-am", "One more line")
 
-wrong = 0
-saved = work + "/truth" + (edit or "").replace("/", "_") + ".json"
-if os.environ.get("KEEP_TRUTH") and os.path.exists(saved):
-    code, text, t_real, truth = json.load(open(saved))
-else:
+def check(b):
+    """Compares taking over in `b` with a real build there. How much is wrong, and what was said."""
+    checkout(b)
+    if edit := os.environ.get("EDIT"):
+        if edit != "-":
+            with open(b + "/" + edit, "a") as f:
+                f.write("// one more line\n")
+        git(b, "-c", "user.name=Someone", "-c", "user.email=someone@example.com", "commit", "-q", "--allow-empty", "-am", "One more line")
+    print(f"  in {b}:")
+    wrong = 0
+    saved = work + "/truth-" + (b + (edit or "")).replace("/", "_") + ".json"
+    if os.environ.get("KEEP_TRUTH") and os.path.exists(saved):
+        code, text, t_real, truth = json.load(open(saved))
+    else:
+        git(b, "clean", "-xdfq")
+        code, text, _, t_real = build(b, "off")
+        truth = tree(b)
+        json.dump([code, text, t_real, truth], open(saved, "w"))
+    print(f"  dotnet: exit {code}, {t_real:.2f} s")
+
     git(b, "clean", "-xdfq")
-    code, text, _, t_real = build(b, "off")
-    truth = tree(b)
-    json.dump([code, text, t_real, truth], open(saved, "w"))
-print(f"  dotnet: exit {code}, {t_real:.2f} s")
+    c, said, notes, t = build(b, "explain")
+    print(f"  adopted: exit {c}, {t:.2f} s, {t_real / t:.1f} times as fast", *notes, sep="\n    ")
+    if not any("took over" in n for n in notes):
+        print("  WRONG: nothing was taken over")
+        return 1, notes
+    mine = tree(b)
+    wrong += differ(truth, mine, "after dotnet, and after taking over")
+    if c != code:
+        wrong += 1
+        print("  exit codes differ")
+    if lines(said) != lines(text):
+        wrong += 1
+        x, y = lines(text), lines(said)
+        print("  text differs:", *[l for l in x if l not in y][:5], "--", *[l for l in y if l not in x][:5], sep="\n    ")
+
+    facts = work + "/after"
+    c, _, _, t = build(b, "off", f"-logger:Recorder,{recorder};{facts}")
+    compiled = [l for l in open(facts, encoding="utf-8") if l.startswith("command\t") and l.split("\t")[2] == "Csc"]
+    print(f"  dotnet again: exit {c}, {t:.2f} s, {len(compiled)} compilations")
+    wrong += len(compiled) + (c != 0)
+    wrong += differ(mine, tree(b), "before and after dotnet again")
+    print("  RIGHT" if wrong == 0 else f"  WRONG: {wrong}")
+    return wrong, notes
+
 
 if not os.environ.get("KEEP_DONOR"):
     subprocess.run(["rm", "-rf", work + "/cache"])
+    checkout(a)
     git(a, "clean", "-xdfq")
     c, _, notes, t = build(a, "explain")
     print(f"  donor: exit {c}, {t:.2f} s", *notes, sep="\n    ")
-
-subprocess.run(f"rm -rf {b}.tmp", shell=True)
-git(b, "clean", "-xdfq")
-c, said, notes, t = build(b, "explain")
-print(f"  adopted: exit {c}, {t:.2f} s, {t_real / t:.1f} times as fast", *notes, sep="\n    ")
-if not any("took over" in n for n in notes):
-    print("  WRONG: nothing was taken over")
-    sys.exit(1)
-mine = tree(b)
-wrong += differ(truth, mine, "after dotnet, and after taking over")
-if c != code:
-    wrong += 1
-    print("  exit codes differ")
-if lines(said) != lines(text):
-    wrong += 1
-    x, y = lines(text), lines(said)
-    print("  text differs:", *[l for l in x if l not in y][:5], "--", *[l for l in y if l not in x][:5], sep="\n    ")
-
-facts = work + "/after"
-c, _, _, t = build(b, "off", f"-logger:Recorder,{recorder};{facts}")
-compiled = [l for l in open(facts, encoding="utf-8") if l.startswith("command\t") and l.split("\t")[2] == "Csc"]
-print(f"  dotnet again: exit {c}, {t:.2f} s, {len(compiled)} compilations")
-wrong += len(compiled) + (c != 0)
-wrong += differ(mine, tree(b), "before and after dotnet again")
-print("  RIGHT" if wrong == 0 else f"  WRONG: {wrong}")
+wrong, notes = check(b)
+if any("not yet seen" in n for n in notes):
+    # now they have been
+    more, _ = check(work + "/further/third.place")
+    wrong += more
 sys.exit(wrong != 0)
