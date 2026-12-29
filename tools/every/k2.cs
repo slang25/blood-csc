@@ -1,0 +1,4 @@
+class K {enum E : byte { A = 255 } E M0() => E.A + 1; E M01() => unchecked(E.A + 1); int M2() => E.A - (E)3; 
+    void M1() { nint a = nint.MaxValue; const nint n = int.MaxValue; var q = n + 1; var q2 = (nint)3000000000; var q3 = (nint)(1e30); var q4 = unchecked((nint)3000000000); var q5 = ~n; var q6 = -(nint)int.MinValue; var c = checked((byte)300); unchecked { var u = (byte)300; var v = int.MaxValue * 3; var w = 3 / 0; checked { var uu = (byte)300; } } System.Func<int> f = () => int.MaxValue * 2; unchecked { System.Func<int> g = () => int.MaxValue * 2; }
+      int x = 3000000000; int y = 5000000000L; long z = 1 << 20 * 1000000; byte bb = 1000; ushort us = -1; uint ui = -5L; char ch = 65; char ch2 = -1; sbyte sb = 'a'; short sh = 1.0; float fl = 1.0; decimal de = 1.0; int i2 = 1m; int xx = x / 0; double dd = 1.0 / 0; decimal d0 = 1 / 0m; }
+}

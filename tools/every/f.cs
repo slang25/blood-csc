@@ -1,0 +1,11 @@
+using System; using System.Collections; using System.Collections.Generic; using System.Threading.Tasks;
+class E { public int Cur => 1; public bool MoveNext() => true; } class NoE { public E GetEnumerator() => null; } class Many : IEnumerable<int>, IEnumerable<string> { IEnumerator<int> IEnumerable<int>.GetEnumerator() => null; IEnumerator<string> IEnumerable<string>.GetEnumerator() => null; IEnumerator IEnumerable.GetEnumerator() => null; }
+class Pr { private E GetEnumerator() => null; } class D { public void Dispose() { } } class AD : IAsyncDisposable { public ValueTask DisposeAsync() => default; } class SD : IDisposable { public void Dispose() { } } ref struct RS { } ref struct RD { public void Dispose() { } }
+class P
+{
+    void A(int i, IAsyncEnumerable<int> ae, object o, Action act) { foreach (var x in i) { int z = x; x.Foo(); } foreach (int x in new NoE()) { } foreach (var x in new Pr()) { } foreach (var x in ae) { } foreach (var x in null) { } foreach (var x in A) { } foreach (var x in o) { } foreach (var x in act) { } foreach (var (a, b) in i) { } foreach (string s in new int[1]) { } foreach (var x in () => 1) { } }
+    async Task B(int i, IAsyncEnumerable<int> ae, int[] arr, List<int> l) { await foreach (var x in i) { } await foreach (var x in arr) { } await foreach (var x in l) { } foreach (var x in ae) { } await foreach (var x in ae) { } await foreach (var x in null) { } }
+    void U() { using (new D()) { } using (var d = new D()) { } using D e = new D(); using (null) { } using (var a = new AD()) { } using AD a2 = new AD(); using SD s = null; using (RS r = new RS()) { } using (var r2 = new RD()) { } using (U) { } using (new object()) { } using (IDisposable q = null, q2 = new SD()) { } using (int k = 3) { } using (SD n1) { } using SD n2; using (SD n3 = null, n4) { } }
+    async Task V() { await using (new AD()) { } await using (new SD()) { } await using var x = new SD(); await using var y = new object(); await using var z = new AD(); }
+    IEnumerable<int> Y() { try { yield return 1; } catch { yield return 2; yield break; } finally { yield return 3; yield break; } try { yield return 4; } finally { } try { try { yield return 5; } finally { } } catch { } try { yield break; } catch { } }
+}

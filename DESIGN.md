@@ -1,6 +1,6 @@
 # A C# compiler designed for Blood
 
-Status: 28 December 2026. It compiles 16 real assemblies, Roslyn's own two among them, to files that are **byte for byte what Roslyn writes**. It compiles correct code only: it reports syntax errors, but no other errors or warnings, and says so when it meets a feature it does not know. It writes libraries, without PDB or resources.
+Status: 29 December 2026. It compiles 16 real assemblies, Roslyn's own two among them, to files that are **byte for byte what Roslyn writes**, on all cores. It reports the everyday errors and warnings with Roslyn's codes, positions and texts, but **not yet nullable warnings or ref safety errors**, and it still accepts some wrong programs (see [Errors](#errors)). When it meets a feature it does not know, it says so. It writes libraries, without PDB or resources.
 
 ## The idea in one paragraph
 
@@ -66,7 +66,8 @@ Whole process, from start to written file. Ryzen 7 8845HS, 16 threads. Medians o
 | Newtonsoft.Json | 0.09 s | **0.06 s** | 47 MB | 1.6 s | 7.8 s | 259 MB |
 
 - **Cold Roslyn is mostly the JIT.** The fair opponent is a warm compiler server: 2.1 s for the first row, on 16 threads. Against that we are about **2.8x** faster on one thread and **5x** on 16.
-- **We do less work.** No flow analysis, nullable analysis, ref safety or error reporting. Roslyn's time includes them, and ours will grow when they are added.
+- **The table is from before error reporting.** With it, measured in turns on a busy machine on 29 December, compiling takes 3% to 23% longer on one thread and 5% to 19% longer on 16. The largest project is the worst case (19% on 16 threads), which would put its 0.42 s at about 0.50 s. The table should be measured again on an idle machine.
+- **We still do less work.** No nullable analysis or ref safety. Roslyn's time includes them, and ours will grow when they are added.
 - **Only bodies are compiled in parallel:** 0.42 s of work takes 0.07 s, plus 0.01 s to merge. Everything else (reading, parsing, declarations, writing the file) still runs on one thread and is most of what is left. The machine has 8 cores, and going from 8 threads to 16 gains nothing.
 
 ## What is proven phase by phase
@@ -84,7 +85,8 @@ Whole process, from start to written file. Ryzen 7 8845HS, 16 threads. Medians o
 
 ## What is not done
 
-- **Diagnostics:** all errors and warnings after parsing, with the flow, nullable and ref safety analysis they need.
+- **Diagnostics:** nullable warnings, ref safety errors, and a long tail of rarer codes. See [Errors](#errors).
+- **Four known differences in the output** for small test files, none of them in the 16 assemblies: the order of custom attributes on some fields (`ci`), five method rows (`cl`), two custom attributes (`cr`), and a lambda with default parameters (`co`), which is refused. An earlier note that all test files matched was wrong.
 - **Output:** executables, PDB, resources, real signing, `/debug` and unoptimised code.
 - **Options:** `extern alias`, older language versions.
 - **Features refused:** `dynamic` or 8-element tuple equality, user-defined `&&`, fixed buffers, some function pointer forms, extension operators, unions and closed classes, `with(...)` collection arguments, `with` on a type parameter, arguments out of order in expression trees, and a few rarer ones.
@@ -146,7 +148,23 @@ Roslyn builds a syntax tree, a bound tree, several flow analyses over that tree,
 
 ## Errors
 
-The fast path records only "this method has a problem". The method is then bound again by a slow version that collects full diagnostics. Warnings are stored as code, span and ids, and formatted at the end.
+The compiler first compiles, and only a method that has a problem is bound again by a careful version that says what is wrong. Declarations are checked once, on one thread. As in Roslyn, syntax errors stop everything else, and errors in declarations stop the bodies. `/nowarn`, `/warn`, `/warnaserror`, `#pragma warning` and `#nullable` are respected.
+
+**Correct code must not pay for messages.** The first version of the declaration checks built the name of every member before it knew whether it had to be mentioned. That alone was 200 ms of 760 ms for one project; now the checks take about 30 ms.
+
+Measured on the C# in the strings of Roslyn's own tests, without `/nullable`. "Same" means the same codes at the same positions, all of them, for the whole snippet:
+
+| Snippets that Roslyn | How many | All messages the same | Accepted or rejected as Roslyn does | Crashes |
+|---|---|---|---|---|
+| stops at a syntax error (sample) | 6,000 of 77,468 | 89.7% | 99.6% | 0 |
+| stops at an error in a declaration | 10,788 | 42.9% | 73.0% | 0 |
+| takes as far as the bodies: 25,823 correct, 8,958 not | 34,781 | 71.9% | 86.3% | 0 |
+
+- **These are compiler tests, not everyday mistakes.** Much of what is missing is exotic, so the numbers are a lower bound for ordinary code. How far off they are is not measured.
+- **On the 14 projects from outside Roslyn** there is no false error or warning. Only CS2023, about the command line, is missing.
+- **Refused though correct:** 3,027 of the 25,823 correct ones (12%). Nearly all are the refused features above and say so; in a sample of 8,000, 96 (1.2%) got an error that is simply wrong.
+- **Accepted though wrong:** 1,746 of 8,958 with errors in bodies (19%) and 2,910 of 10,788 with errors in declarations (27%). **Until these are closed, a clean compile is no proof that Roslyn would accept the code.**
+- **Largest gaps:** ref safety (CS8352, CS8347, CS8350 and others), nullable (CS8602, CS8603, CS8600, CS8618), names in odd scopes of pattern and `out` variables (CS0103), and rules of declarations.
 
 ## Analyzers and source generators
 
@@ -172,7 +190,7 @@ Phases have explicit inputs, so a body's IL can be cached by its tokens plus the
 
 | Risk | Response |
 |---|---|
-| Missing analysis eats the speed gain | Measure again as flow analysis and diagnostics are added |
+| Missing analysis eats the speed gain | Flow analysis and diagnostics cost 3% to 23%; nullable and ref safety are still to come |
 | C#'s long tail: about 20 years of rules | Recorded corpus; unsupported features fail loudly |
 | Blood is pre-alpha; its checker accepts some unsafe programs | Pin the version; compare against Roslyn at every phase |
 | No `dyn`, no stored capturing closures | Not needed: enums, tables and `match` throughout |
@@ -189,7 +207,7 @@ Phases have explicit inputs, so a body's IL can be cached by its tokens plus the
 | 5 | Lambdas, patterns, iterators, async, nullable attributes, expression trees; grow by corpus pass rate | **Done** for the 16 assemblies above |
 | 6 | Compile Roslyn's C# project | **Done**: 0.76 s on one thread |
 | 7 | Bodies on all cores | **Done**: still byte-identical at any thread count, 0.42 s; gate was 0.5 s |
-| 8 | Flow analysis and diagnostics | same codes and positions as Roslyn's tests; still at least 3x |
+| 8 | Flow analysis and diagnostics | **Partly done**: see Errors. Left: nullable, ref safety, the long tail |
 | 9 | Executables, PDB, resources; run in a real `dotnet build` | |
 
-Milestone 8 is the largest piece left, and the one that can still take the speed gain away.
+Nullable analysis and ref safety are the largest pieces left.

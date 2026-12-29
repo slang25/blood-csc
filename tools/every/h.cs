@@ -1,0 +1,12 @@
+using System; using System.Collections.Generic;
+class B<T> { public void M(T t) { } public virtual void V() { } public int F; public int P { get; set; } public event Action E; public class N { } public class G<U> { } public virtual int Q { get; set; } int Priv; protected static void S() { } internal const int K = 1; public int this[int i] => 1; public virtual int this[string s] => 1; public void Ge<X>() { } public override string ToString() => ""; public T A(T x, ref T y) => x; }
+class D : B<int> { public void M(int t) { } public void V() { } public int F; public int P; public void E() { } public class N { } public class G { } public int Q { get; set; } int Priv; static void S() { } const string K = ""; public int this[int i] => 1; public int this[string s] => 1; public void Ge() { } public string ToString() => ""; public int A(int x, out int y) { y = 0; return x; } }
+class D2 : B<string> { public new void M(string t) { } public new void V() { } public new int F; public new int Zz; public new void M(int x) { } new class N { } new class W { } public new event Action E; public new int this[long l] => 1; public class G<U> { } public void F2() { } public delegate void Ge(); enum P { } public Type GetType() => null; public bool Equals(object o) => true; public int GetHashCode => 1; public static void Finalize() { } void MemberwiseClone() { } }
+abstract class Ab { public abstract void M(); protected abstract int P { get; } internal abstract void I(); public abstract event Action E; }
+abstract class Ab2 : Ab { public void M() { } protected new int P => 1; internal new void I() { } public virtual event Action E; }
+interface I1 { void M(); int P { get; } } interface I2 : I1 { void M(); int P { get; } new void X(); } interface I3 : I2 { new void M(); int M { get; } void P(); }
+class C1 : I3 { void I1.M() { } int I1.P => 1; void I2.M() { } int I2.P => 1; void I2.X() { } void I3.M() { } int I3.M => 1; void I3.P() { } }
+struct S { public string ToString() => ""; new int Y; public bool Equals(S s) => true; }
+record R(int X) { public virtual void V() { } } record R2(int X, int Y) : R(X) { public void V() { } public int X { get; } = 1; }
+class Ov : D { public override void V() { } } class Ov2 : B<int> { public sealed override void V() { } } class Ov3 : Ov2 { void V() { } public override int Q => 1; }
+class Gen<T> { public class T1<T> { void M<T>() { } } void M<T>() { void L<T>() { } } }

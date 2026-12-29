@@ -3,7 +3,8 @@
 Working copies, oracles and the Roslyn checkout are in `~/.cache/blood-csc`.
 
 **Run `regress.sh` after every change.** It builds and checks that all 16 assemblies and every file in `try/`
-are still byte-identical. `crash` and `crash2` always differ: Roslyn itself crashes on them.
+are still byte-identical. `crash` and `crash2` always differ: Roslyn itself crashes on them. `ci`, `cl`, `co` and `cr`
+differ too, and are not fixed yet. It runs the copies in `~/.cache/blood-csc/try`, so **copy a new file from `tools/try` there**.
 
 The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` from the NuGet cache, run with
 `DOTNET_ROLL_FORWARD=LatestMajor`. Decimal constants depend on the .NET version it runs on.
@@ -32,3 +33,21 @@ The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` fro
   `throw null`, so both sides compile the same source.
 - `render_design.py`: turns `DESIGN.md` into one self-contained HTML page.
 - `oracle/*.cs.txt`: the C# programs that write the oracles. `Tokens` also times each Roslyn phase.
+
+## Errors and warnings
+
+- `said.sh`: after `regress.sh`, our messages for the 14 projects against Roslyn's. `missed {'': 1}` is CS2023 and expected.
+- `score.sh [-n COUNT] [-s STAGES] [-v KIND] [-k N] [-w CODE]`: messages for the snippets of Roslyn's tests. Stages, by
+  where Roslyn stopped: `P` syntax errors, `D` errors in declarations, `B` bodies were compiled, correct or not. Kinds: `crash false missed moved text accepted refused`. All of `B` is
+  `-n 34781`, about 30 s. A crash without a trap is a timeout: look for something slow.
+- `show.py CODE [N]`: snippets where Roslyn says CODE and we do not. `show2.py CODE [N]`: the other way round. `falses.py [N]`: what
+  we say about correct code, by frequency. `snip.py ID` (`LEN=99999` for all of it): one snippet.
+- `every/one.sh FILE` (absolute path): messages for one file, `<` Roslyn's, `>` ours. `every/*.cs` are files of everyday mistakes.
+- `syntax_score.py`: the same for syntax errors. `gen_errors.py`: writes `errors.blood` from Roslyn's sources.
+- `one.sh KIND NAME`: one project or file of `regress.sh`.
+
+## Time
+
+- `times.py [RUNS]`: `bin/csc-before` against `bin/csc` in turns, so that both see the same load. `/times` prints the phases.
+- `profile/sample.c`, `profile/read.py`: a sampling profiler for where `perf` is not allowed. Build with `gcc -O1 -shared -fPIC`, run
+  with `LD_PRELOAD` and `PROF_OUT`, then `read.py EXE OUT [FUNCTION]`; with a function, who calls it.
