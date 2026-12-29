@@ -482,3 +482,182 @@ priv fn find.Finder.other_arity(mut f: find.Finder, d: code.Program, c: code.Con
     }
     false
 }
+
+// ---- With what is said of null ----
+
+/// A type with `?` where its shape says so; `said` as in `watch`.
+pub fn bound.Body.shape_name(b: bound.Body, d: code.Program, s: shape.Shapes, x: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    b.f.put_shape(d, s, x << 2, b.around(), true, mut out)
+    text_of(move out)
+}
+
+/// `stars`: arrays of several dimensions are `[*,*]`.
+priv fn find.Finder.put_shape(f: find.Finder, d: code.Program, s: shape.Shapes, said: u32, x: Inside, stars: bool, mut out: std.bytes.Bytes) {
+    let me = said >> 2
+    let ty = s.all[me.to_u64()].ty
+    f.put_bare(d, s, me, x, stars, mut out)
+    if said & 3 == shape.MAYBE && !(f.types.kind(ty) == types.NAMED && f.types.def(ty) != types.NO_DEF && word(ty) == "" && (d.w.any_def(f.types, f.types.def(ty)).kind == world.STRUCT || d.w.any_def(f.types, f.types.def(ty)).kind == world.ENUM)) { out.push_byte('?') }
+}
+
+priv fn find.Finder.put_bare(f: find.Finder, d: code.Program, s: shape.Shapes, me: u32, x: Inside, stars: bool, mut out: std.bytes.Bytes) {
+    let ty = s.all[me.to_u64()].ty
+    let w = word(ty)
+    if w != "" || s.count(me) == 0 { f.put_type(d, ty, x, mut out); return }
+    let t = f.types.get(ty)
+    match t.kind {
+        types.SZ_ARRAY | types.MD_ARRAY => {
+            // Up to an array that may be null.
+            let of = me
+            let n: u32 = 0
+            while true {
+                n += 1
+                let next = s.arg(of, 0)
+                let k = f.types.kind(s.ty(next))
+                if k != types.SZ_ARRAY && k != types.MD_ARRAY || next & 3 == shape.MAYBE { f.put_shape(d, s, next, x, stars, mut out); break }
+                of = next >> 2
+            }
+            of = me
+            for _ in 0..n {
+                let a = f.types.get(s.all[of.to_u64()].ty)
+                if a.kind == types.SZ_ARRAY { out.push_str("[]") }
+                else {
+                    out.push_str(if stars { "[*" } else { "[" })
+                    for _ in 1..a.rank { out.push_str(if stars { ",*" } else { "," }) }
+                    out.push_byte(']')
+                }
+                of = s.arg(of, 0) >> 2
+            }
+        }
+        types.NAMED => {
+            if t.of == types.NO_DEF { out.push_byte('?'); return }
+            if t.of == d.w.known[import.NULLABLE.to_u64()] { f.put_shape(d, s, s.arg(me, 0), x, stars, mut out); out.push_byte('?'); return }
+            if t.count >= 2 && f.is_tuple(d, ty) {
+                out.push_byte('(')
+                let at = me
+                let first = true
+                while true {
+                    let k = f.types.get(s.all[at.to_u64()].ty)
+                    for i in 0..(if k.count == 8 { 7 } else { k.count }) {
+                        if !first { out.push_str(", ") }
+                        first = false
+                        f.put_shape(d, s, s.arg(at, i), x, stars, mut out)
+                        if k.labels != 0 && f.types.lists[(k.labels + i).to_u64()] != 0 { out.push_byte(' '); f.put_name(d, f.types.lists[(k.labels + i).to_u64()], mut out) }
+                    }
+                    if k.count != 8 { break }
+                    at = s.arg(at, 7) >> 2
+                }
+                out.push_byte(')')
+                return
+            }
+            if d.is_anonymous(t.of) {
+                out.push_str("<anonymous type: ")
+                let i: u32 = 0
+                for m in d.w.members_of(t.of) {
+                    if world.member_kind(m) != world.PROPERTIES || i >= s.count(me) { continue }
+                    if i > 0 { out.push_str(", ") }
+                    f.put_shape(d, s, s.arg(me, i), x, stars, mut out)
+                    out.push_byte(' ')
+                    f.put_name(d, d.w.properties[world.member_index(m).to_u64()].name, mut out)
+                    i += 1
+                }
+                out.push_byte('>')
+                return
+            }
+            f.put_shape_def(d, s, me, t.of, x, stars, mut out)
+        }
+        _ => f.put_type(d, ty, x, mut out)
+    }
+}
+
+priv fn find.Finder.put_shape_def(f: find.Finder, d: code.Program, s: shape.Shapes, me: u32, def: u32, x: Inside, stars: bool, mut out: std.bytes.Bytes) {
+    let k = d.w.any_def(f.types, def)
+    if k.outer != NONE { f.put_shape_def(d, s, me, k.outer, x, stars, mut out); out.push_byte('.') }
+    else if k.space != 0 { out.push_byte(diag.SPACE); d.w.show_space(d.names, k.space, mut out); out.push_byte('.'); out.push_byte(diag.END) }
+    f.put_name(d, k.name, mut out)
+    if k.arity == k.outer_arity { return }
+    out.push_byte('<')
+    for i in k.outer_arity..k.arity {
+        if i > k.outer_arity { out.push_str(", ") }
+        if i < s.count(me) { f.put_shape(d, s, s.arg(me, i), x, stars, mut out) }
+    }
+    out.push_byte('>')
+}
+
+/// `string? C<int>.M<T>(T x, ref string? y)`: a method that is looked at in the shape `me`, with the list of type
+/// arguments `args`.
+pub fn bound.Body.whole_method_name(mut b: bound.Body, mut s: shape.Shapes, mut n: notes.Notes, d: code.Program, method: u32, me: u32, args: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let m = b.method(d, method)
+    let around = b.around()
+    let x = Inside { def: if me == 0 { m.owner } else { around.def }, method: if args == 0 { method } else { around.method }, ..around }
+    let def = b.def(d, m.owner)
+    let own = s.all[me.to_u64()].ty == def.this
+    if own { x.def = m.owner }
+    let given = shape.Given { owner: if own { 0 } else { me }, args, class: def.type_params, own: m.type_params }
+    let name = world.any_name(d.names, b.f.types, m.name).to_vec()
+    let is_ctor = m.name == import.name_of(import.CTOR)
+    let turns = std.slice.eq(name, "op_Implicit") || std.slice.eq(name, "op_Explicit")
+    let property = if m.marks & world.ACCESSOR != 0 && method < world.MADE { d.w.property_of(method) } else { NONE }
+    let result = if property != NONE { s.of_property(mut b, d, mut n, property) } else if m.ret == types.VOID { 0 } else { s.of_method(mut b, d, mut n, method, 0) }
+    if (own || me == 0) && args == 0 { } else if result != 0 { result = s.put(mut b, d, mut n, result, given) }
+    if !is_ctor && !turns {
+        if m.ret_ref == world.IN || m.ret_ref == world.REF_READONLY { out.push_str("ref readonly ") } else if m.ret_ref != 0 { out.push_str("ref ") }
+        if result == 0 { out.push_str("void") } else { b.f.put_shape(d, s, result, x, false, mut out) }
+        out.push_byte(' ')
+    }
+    if method < world.MADE {
+        if me == 0 { b.f.put_type(d, def.this, x, mut out) } else { b.f.put_shape(d, s, me << 2, x, false, mut out) }
+        out.push_byte('.')
+    }
+    if is_ctor { b.f.put_name(d, def.name, mut out) }
+    else if property != NONE { if d.w.properties[property.to_u64()].count > 0 { out.push_str("this") } else { b.f.put_name(d, d.w.properties[property.to_u64()].name, mut out) } }
+    else if turns { out.push_str(if name[3] == 'I' { "implicit operator " } else { "explicit operator " }); b.f.put_shape(d, s, result, x, false, mut out) }
+    else if m.flags & world.SPECIAL_NAME != 0 && std.bytes.starts_with(name, "op_") { out.push_str("operator "); out.push_str(sign_of(name)) }
+    else { b.f.put_name(d, m.name, mut out) }
+    if m.arity > m.outer_arity {
+        out.push_byte('<')
+        for i in m.outer_arity..m.arity {
+            if i > m.outer_arity { out.push_str(", ") }
+            if args != 0 { b.f.put_shape(d, s, s.arg(args, i), x, false, mut out) } else { b.f.put_name(d, b.type_param_row(d, m.type_params + i).name, mut out) }
+        }
+        out.push_byte('>')
+    }
+    let count = if property != NONE { d.w.properties[property.to_u64()].count } else { m.count }
+    if property != NONE && count == 0 { return text_of(move out) }
+    out.push_byte(if property != NONE { '[' } else { '(' })
+    for i in 0..count {
+        let q = b.param(d, m, i)
+        if i > 0 { out.push_str(", ") }
+        if q.marks & world.PARAMS != 0 { out.push_str("params ") }
+        out.push_str(how_passed(q.ref_kind))
+        let said = s.of_method(mut b, d, mut n, method, i + 1)
+        if !((own || me == 0) && args == 0) { said = s.put(mut b, d, mut n, said, given) }
+        b.f.put_shape(d, s, said, x, false, mut out)
+        out.push_byte(' ')
+        b.f.put_name(d, q.name, mut out)
+        if q.marks & world.OPTIONAL != 0 && q.value != 0 { out.push_str(" = "); out.push_str(b.default_text(d, q)) }
+    }
+    out.push_byte(if property != NONE { ']' } else { ')' })
+    text_of(move out)
+}
+
+/// The default value of a parameter as it is written.
+priv fn bound.Body.default_text(b: bound.Body, d: code.Program, q: world.Param) -> str {
+    if q.value >= world.MADE { return "default" }
+    let v = d.w.consts[q.value.to_u64()]
+    if v.ty == types.STRING {
+        let units: Vec<u16> = []
+        for i in v.bits >> 32..(v.bits >> 32) + (v.bits & 0xFFFFFFFF) { units.push(d.w.text[i]) }
+        let out = std.bytes.Bytes.new()
+        literal.to_utf8(units, mut out)
+        return "\"${text_of(move out)}\""
+    }
+    if v.ty == types.DECIMAL { return decimal.text(d.w.decimals[v.bits]) }
+    match v.ty {
+        types.NULL => if b.is_reference(d, q.ty) || b.is_nullable(d, q.ty) { "null" } else { let out = std.bytes.Bytes.new(); out.push_str("default("); b.f.put_type(d, q.ty, b.around(), mut out); out.push_str(")"); text_of(move out) }
+        types.BOOL => if v.bits != 0 { "true" } else { "false" }
+        types.CHAR => "'${b.value_text(v)}'"
+        _ => b.value_text(v)
+    }
+}

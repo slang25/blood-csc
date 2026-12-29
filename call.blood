@@ -865,6 +865,12 @@ priv fn bound.Body.name_of(mut b: bound.Body, d: code.Program, arg: u32, id: u32
     b.string(units, id)
 }
 
+/// Is there no lambda among the arguments from `base` on?
+priv fn bound.Body.plain_args(b: bound.Body, base: u64) -> bool {
+    for i in base..b.s.args.len() { if b.s.args[i].node != NONE && b.op(b.s.args[i].node) == bound.LAMBDA { return false } }
+    true
+}
+
 /// Is a call of this method left out, as its Conditional attribute says?
 priv fn bound.Body.omitted(b: bound.Body, d: code.Program, method: u32) -> bool {
     let m = b.method(d, method)
@@ -936,7 +942,7 @@ pub fn bound.Body.call_with(mut b: bound.Body, d: code.Program, f: u32, base: u6
             if q.ref_kind != 0 { b.s.args[base].ref_kind = if q.ref_kind == world.REF { world.REF } else { 0 } }
             let r = b.finish_call(d, p, bound.CALL, NONE, base, id)
             b.nodes[r.to_u64()].flags |= bound.EXTENSION
-            return if b.omitted(d, p.method) { b.add(bound.NOTHING, types.VOID, 0, 0, 0, id) } else { r }
+            return if b.omitted(d, p.method) { b.add(bound.NOTHING, types.VOID, 0, 0, if b.past.wary { r } else { 0 }, id) } else { r }
         }
     }
     if p.method == NONE && !b.stop && g.statically {
@@ -951,7 +957,13 @@ pub fn bound.Body.call_with(mut b: bound.Body, d: code.Program, f: u32, base: u6
         let u = d.units[b.at.file.to_u64()]
         return b.no_call(d, fail.Failed { from, to, args: g.args, what: if b.s.adding { fail.ADDING } else { fail.METHOD }, name: g.name, ty: g.ty, at: u.last_name(whole), whole, limit, extended }, base)
     }
-    if b.omitted(d, p.method) { return b.add(bound.NOTHING, types.VOID, 0, 0, 0, id) }
+    if b.omitted(d, p.method) {
+        // It is still looked through for what may be null.
+        let r: u32 = 0
+        if b.past.wary && b.method(d, p.method).flags & world.STATIC != 0 && b.plain_args(base) { r = b.finish_call(d, p, bound.CALL, b.on_param(d, b.method(d, p.method), g.ty, id), base, id) }
+        if b.stop { return b.bad(id) }
+        return b.add(bound.NOTHING, types.VOID, 0, 0, r, id)
+    }
     let m = b.method(d, p.method)
     if m.flags & world.STATIC != 0 { receiver = b.on_param(d, m, g.ty, id) }
     else if receiver == NONE {

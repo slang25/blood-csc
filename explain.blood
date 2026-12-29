@@ -11,12 +11,14 @@ pub struct Sample { pub text: str, pub unnamed: bool, pub by_when: bool }
 /// The names in messages, with their namespaces.
 priv fn full(name: str) -> str { diag.shown(name, true) }
 
-/// An example of what reaches `otherwise` other than null, if there is any.
-pub fn Dag.left_out(mut g: Dag, mut b: bound.Body, d: code.Program, otherwise: u32) -> Option<Sample> {
+/// An example of what reaches `otherwise`, if there is any. `ways` has for each node 1 if its `yes` is believed to be
+/// taken and 2 for `no`; if it is empty, null is not looked at.
+pub fn Dag.left_out(mut g: Dag, mut b: bound.Body, d: code.Program, otherwise: u32, ways: Vec<u8>) -> Option<Sample> {
+    let nulls = ways.len() > 0
     let p: Vec<u32> = []
     let q: Vec<u32> = []
     for n in g.nodes {
-        let skip = if n.kind == TEST { g.probe(n.probe).kind } else { 0 }
+        let skip = if n.kind == TEST && !nulls { g.probe(n.probe).kind } else { 0 }
         p.push(if skip == NOT_NULL { NONE } else if n.kind == TEST { n.no } else { n.yes })
         q.push(if skip == IS_NULL { NONE } else if n.kind == TEST { n.yes } else { n.no })
     }
@@ -37,6 +39,7 @@ pub fn Dag.left_out(mut g: Dag, mut b: bound.Body, d: code.Program, otherwise: u
         let n = g.nodes[at]
         let yes = if n.yes == NONE { infinity } else { far[n.yes.to_u64()] }
         let no = if n.no == NONE { infinity } else { far[n.no.to_u64()] }
+        if nulls { if ways[at] & 1 == 0 { yes = infinity }; if ways[at] & 2 == 0 { no = infinity } }
         match n.kind {
             LEAF => far[at] = if order[i] == target { 1 } else { infinity }
             ACT => { far[at] = yes; next[at] = n.yes }
@@ -46,7 +49,7 @@ pub fn Dag.left_out(mut g: Dag, mut b: bound.Body, d: code.Program, otherwise: u
             }
             _ => {
                 let probe = g.probe(n.probe).kind
-                let on = if probe == NOT_NULL { true } else if probe == IS_NULL { false } else { yes <= no }
+                let on = if probe == NOT_NULL && !nulls { true } else if probe == IS_NULL && !nulls { false } else { yes <= no }
                 far[at] = 1 + (if on { yes } else { no })
                 next[at] = if on { n.yes } else { n.no }
             }
@@ -66,11 +69,11 @@ pub fn Dag.left_out(mut g: Dag, mut b: bound.Body, d: code.Program, otherwise: u
     // That way was for no value; any other.
     path.clear()
     let tries: u32 = 0
-    g.another(mut b, d, root, target, false, mut path, mut tries)
+    g.another(mut b, d, root, target, false, nulls, mut path, mut tries)
 }
 
 /// Goes through the ways to `target`, in order.
-priv fn Dag.another(mut g: Dag, mut b: bound.Body, d: code.Program, at: u32, target: u32, by_when: bool, mut path: Vec<u32>, mut tries: u32) -> Option<Sample> {
+priv fn Dag.another(mut g: Dag, mut b: bound.Body, d: code.Program, at: u32, target: u32, by_when: bool, nulls: bool, mut path: Vec<u32>, mut tries: u32) -> Option<Sample> {
     if at == NONE || tries > 2000 { return .None }
     let n = g.nodes[at.to_u64()]
     if at == target {
@@ -84,13 +87,13 @@ priv fn Dag.another(mut g: Dag, mut b: bound.Body, d: code.Program, at: u32, tar
     }
     match n.kind {
         LEAF => return .None
-        WHEN => return g.another(mut b, d, n.no, target, true, mut path, mut tries)
+        WHEN => return g.another(mut b, d, n.no, target, true, nulls, mut path, mut tries)
         _ => ()
     }
     let probe = if n.kind == TEST { g.probe(n.probe).kind } else { 0 }
     path.push(at)
-    if probe != IS_NULL { if g.another(mut b, d, n.yes, target, by_when, mut path, mut tries) is .Some(s) { return .Some(s) } }
-    if n.kind == TEST && probe != NOT_NULL { if g.another(mut b, d, n.no, target, by_when, mut path, mut tries) is .Some(s) { return .Some(s) } }
+    if nulls || probe != IS_NULL { if g.another(mut b, d, n.yes, target, by_when, nulls, mut path, mut tries) is .Some(s) { return .Some(s) } }
+    if n.kind == TEST && (nulls || probe != NOT_NULL) { if g.another(mut b, d, n.no, target, by_when, nulls, mut path, mut tries) is .Some(s) { return .Some(s) } }
     path.truncate(path.len() - 1)
     .None
 }

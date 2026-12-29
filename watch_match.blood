@@ -1,0 +1,388 @@
+/// Patterns: along the graph that decides between them, so that each case knows what was found out before it.
+namespace watch
+
+/// A pattern and the condition after it, or NONE.
+@derive(Copy)
+struct Arm { pat: u32, when: u32 }
+
+/// Where the graph has a node: the states that come there. `believed`: it can get there by what is known of null.
+struct Here { state: State, other: State, split: bool, believed: bool }
+
+/// A walk along a graph. `slots` and `forms` (the shapes) are by canonical id of the values in it.
+priv struct Way { slots: Vec<u32>, forms: Vec<u32>, root: u32, value: u32, syntax: u32, parts: Vec<u64>, has_when: bool, when: State }
+
+/// The slot of what is matched.
+priv fn Walk.input_slot(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    if !w.is_suppressed(b, d, id) { return w.slot_of(mut b, d, id) }
+    let ty = b.old(id).ty
+    if ty == types.ERROR || ty == types.NULL { return 0 }
+    w.node_slot(mut b, d, id, w.plain(b, ty) << 2)
+}
+
+/// Goes over a value that is matched: the state for each arm, then that if none of them fits. `whole`: tells if null is
+/// left out.
+fn Walk.matches(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, ty: u32, arms: Vec<Arm>, syntax: u32, whole: bool) -> Vec<State> {
+    let slot = w.input_slot(mut b, d, id)
+    if slot != 0 { for a in arms { w.learn_pattern(mut b, d, slot, ty, a.pat) } }
+    let v = w.value(mut b, d, id)
+    if ty != types.BOOL { w.merge() }
+    let r = w.along(mut b, d, id, ty, v, arms, syntax, whole, false, State.new())
+    let out: Vec<State> = []
+    for h in r { out.push(h.state.clone()) }
+    out
+}
+
+/// `v is ..`; the states for both outcomes are left.
+fn Walk.is_pattern(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) {
+    let pat = n.b
+    let slot = w.input_slot(mut b, d, n.a)
+    if slot != 0 { w.learn_pattern(mut b, d, slot, b.old(n.a).ty, pat) }
+    let negated = false
+    while b.pat_at(pat).kind == pattern.NOT { negated = !negated; pat = b.pat_at(pat).a }
+    let v = w.value(mut b, d, n.a)
+    let has = w.skips && skipping(b, n.a) != NONE
+    let when = if has { w.takes_skipped() } else { State.new() }
+    w.skips = false
+    if b.old(n.a).ty != types.BOOL { w.merge() }
+    let r = w.along(mut b, d, n.a, b.old(n.a).ty, v, [Arm { pat, when: NONE }], n.syntax, false, has, move when)
+    let yes = r[0].state.clone()
+    let no = r[1].state.clone()
+    if negated { w.forked(move no, move yes) } else { w.forked(move yes, move no) }
+}
+
+/// Patterns that ask for null say that it may be there.
+priv fn Walk.learn_pattern(mut w: Walk, mut b: bound.Body, d: code.Program, slot: u32, ty: u32, id: u32) {
+    if slot == 0 { return }
+    let p = b.pat_at(id)
+    match p.kind {
+        pattern.CONSTANT => { let n = b.node(p.a); if n.op == bound.LITERAL && b.values[n.value.to_u64()].ty == types.NULL { w.doubt_slot(mut b, d, slot) } }
+        pattern.TYPE => if p.flags & pattern.EXPLICIT != 0 { w.doubt_slot(mut b, d, slot) }
+        pattern.NOT => w.learn_pattern(mut b, d, slot, ty, p.a)
+        pattern.AND | pattern.OR => { w.learn_pattern(mut b, d, slot, ty, p.b); w.learn_pattern(mut b, d, slot, ty, p.a) }
+        pattern.RECURSIVE => {
+            if p.flags & pattern.EXPLICIT != 0 { w.doubt_slot(mut b, d, slot) }
+            if p.a != NONE && p.c == NONE && b.is_tuple(d, ty) {
+                for i in 0..b.count(p.a) {
+                    let f = item_of(d, b, ty, i)
+                    if f == NONE { break }
+                    let s = w.member_slot(mut b, d, slot, OF_FIELD, f, 0, true)
+                    if s != 0 { w.learn_pattern(mut b, d, s, b.f.types.arg(ty, i), b.item(p.a, i)) }
+                }
+            }
+            let i: u32 = 0
+            while p.b != NONE && i < b.count(p.b) {
+                let member = b.item(p.b, i)
+                let s = w.pattern_slot(mut b, d, member, slot)
+                if s != 0 { w.learn_pattern(mut b, d, s, b.node(member).ty, b.item(p.b, i + 1)) }
+                i += 2
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn Walk.doubt_slot(mut w: Walk, mut b: bound.Body, d: code.Program, slot: u32) {
+    if slot != 0 && w.can_be_null(mut b, d, w.shapes.ty(w.slots[slot.to_u64()].said)) { doubt(mut w.now, w.slots, slot) }
+}
+
+/// What a FIELD or PROPERTY node of a pattern is about: `kind << 32 | index`.
+priv fn member_of(mut b: bound.Body, d: code.Program, member: u32) -> u64 {
+    let n = b.node(member)
+    if n.op == bound.FIELD { return OF_FIELD.to_u64() << 32 | n.b.to_u64() }
+    let t = b.targets[n.b.to_u64()]
+    if member.to_u64() < b.past.nodes.len() && b.old(member).op == bound.PROPERTY { t = b.closest(d, n) }
+    OF_PROPERTY.to_u64() << 32 | t.method.to_u64()
+}
+
+/// The slot of a member that a pattern looks at, maybe the last of a chain.
+priv fn Walk.pattern_slot(mut w: Walk, mut b: bound.Body, d: code.Program, member: u32, slot: u32) -> u32 {
+    let n = b.node(member)
+    if n.op != bound.FIELD && n.op != bound.PROPERTY { return 0 }
+    let hold = b.node(n.a)
+    let within = slot
+    if hold.a != NONE { within = w.pattern_slot(mut b, d, hold.a, slot); if within == 0 { return 0 } }
+    let of = member_of(mut b, d, member)
+    w.member_slot(mut b, d, within, (of >> 32).to_u8(), (of & 0xFFFFFFFF).to_u32(), 0, true)
+}
+
+// ---- Along the graph ----
+
+priv fn dead_end() -> Here { Here { state: State { live: false, safe: false, count: 1, low: 0, more: [] }, other: State.new(), split: false, believed: false } }
+
+priv fn Walk.along(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, ty: u32, value: u32, arms: Vec<Arm>, syntax: u32, whole: bool, has_when: bool, move when: State) -> Vec<Here> {
+    let out: Vec<Here> = []
+    for _ in 0..arms.len() + 1 { out.push(dead_end()) }
+    let last = arms.len().to_u32()
+    let op = b.old(id).op
+    if op == bound.LITERAL || ty == types.DYNAMIC || ty == types.ERROR || ty == types.NULL || !w.live() {
+        w.merge()
+        for i in 0..out.len() { out[i].state = w.now.clone(); out[i].believed = false }
+        return out
+    }
+    let g = b.dags.pop() catch { _ => dag.Dag.new() }
+    g.start(b, ty, syntax)
+    for i in 0..arms.len() {
+        let c = if arms[i].when == NONE || constant_of(b, arms[i].when) == 1 { NONE } else { arms[i].when }
+        if !g.add_case(mut b, d, arms[i].pat, c, i.to_u32(), syntax) || b.stop { break }
+    }
+    if !b.stop { g.build(mut b, d, last, syntax) }
+    if b.stop { b.dags.push(g); return out }
+    let y = Way { slots: [], forms: [], root: 0, value: id, syntax, parts: [], has_when, when }
+    y.root = w.input_slot(mut b, d, id)
+    let form = value >> 2
+    if form == 0 || !same(b, w.shapes.all[form.to_u64()].ty, ty) { form = w.plain(b, ty) }
+    if y.root == 0 {
+        let said = w.said(mut b, d, form << 2 | value & 3, false)
+        y.root = w.temp_slot(mut b, d, syntax, g.temps[0].canon, said)
+        if !w.split { let from = w.slot_of(mut b, d, id); w.track(mut b, d, said, y.root, form << 2 | value & 3, from, false) }
+    }
+    y.set(g.temps[0].canon, y.root, form)
+    y.parts.push(y.root.to_u64() << 32 | id.to_u64())
+    let at: Vec<u32> = Vec.filled(g.nodes.len(), NONE)
+    let here: Vec<Here> = []
+    let ways: Vec<u8> = Vec.filled(g.nodes.len(), 0u8)
+    let root = g.order[0]
+    at[root.to_u64()] = 0
+    here.push(Here { state: if w.split { w.yes.clone() } else { w.now.clone() }, other: if w.split { w.no.clone() } else { State.new() }, split: w.split, believed: true })
+    for k in g.order {
+        let i = at[k.to_u64()]
+        if i == NONE { continue }
+        let n = g.nodes[k.to_u64()]
+        let believed = here[i.to_u64()].believed
+        w.split = here[i.to_u64()].split
+        if w.split { w.yes = here[i.to_u64()].state.clone(); w.no = here[i.to_u64()].other.clone() } else { w.now = here[i.to_u64()].state.clone() }
+        match n.kind {
+            dag.LEAF => {
+                w.merge()
+                let l = n.label.to_u64()
+                let _ = out[l].state.join(mut w.now, w.slots)
+                if believed { out[l].believed = true }
+            }
+            dag.WHEN => {
+                w.merge()
+                for x in n.from..n.to { let v = g.bindings[x.to_u64()]; w.binds(mut b, d, g, mut y, v.var, v.temp) }
+                if n.when != NONE {
+                    w.condition(mut b, d, n.when)
+                    let yes = std.mem.replace(mut w.yes, State.new())
+                    let no = std.mem.replace(mut w.no, State.new())
+                    w.split = false
+                    w.goes(mut at, mut here, n.yes, move yes, believed)
+                    w.goes(mut at, mut here, n.no, move no, believed)
+                    if believed { ways[k.to_u64()] = 3 }
+                } else {
+                    let now = w.now.clone()
+                    w.goes(mut at, mut here, n.yes, move now, believed)
+                    if believed { ways[k.to_u64()] = 1 }
+                }
+            }
+            dag.ACT => {
+                w.acts(mut b, d, g, mut y, n.probe)
+                if believed { ways[k.to_u64()] = 1 }
+                w.goes_on(mut at, mut here, n.yes, believed)
+            }
+            _ => {
+                let t = g.tests[n.probe.to_u64()]
+                let slot = w.temp_home(mut b, d, g, mut y, t.input)
+                w.fork()
+                let yes = std.mem.replace(mut w.yes, State.new())
+                let no = std.mem.replace(mut w.no, State.new())
+                w.split = false
+                let may = believed
+                match t.kind {
+                    dag.NOT_NULL => {
+                        yes.grow(w.slots, false)
+                        if yes.get(slot) == shape.NOT_NULL { may = false }
+                        w.clear_inside(mut no, slot, 2)
+                        if t.explicit && w.can_be_null(mut b, d, w.shapes.ty(w.slots[slot.to_u64()].said)) { doubt(mut no, w.slots, slot) }
+                        w.not_null(mut b, d, y, mut yes, slot)
+                    }
+                    dag.IS_NULL => {
+                        if w.can_be_null(mut b, d, w.shapes.ty(w.slots[slot.to_u64()].said)) { doubt(mut yes, w.slots, slot); w.clear_inside(mut yes, slot, 2) }
+                        w.not_null(mut b, d, y, mut no, slot)
+                    }
+                    dag.IS_VALUE => {
+                        let from = g.temps[t.input.to_u64()].source
+                        if y.has_when && from != NONE && g.evals[from.to_u64()].kind == dag.CAST && g.temps[g.evals[from.to_u64()].input.to_u64()].source == NONE { yes = y.when.clone(); no = y.when.clone() }
+                        else { w.not_null(mut b, d, y, mut yes, slot) }
+                        let c = b.values[t.value.to_u64()]
+                        if c.ty == types.BOOL && c.bits == 0 { std.mem.swap(mut yes, mut no) }
+                    }
+                    _ => w.not_null(mut b, d, y, mut yes, slot)
+                }
+                if believed { ways[k.to_u64()] = if may { 3 } else { 1 } }
+                w.goes(mut at, mut here, n.yes, move yes, believed)
+                w.goes(mut at, mut here, n.no, move no, may)
+            }
+        }
+        w.split = false
+    }
+    if whole && out[last.to_u64()].believed && w.hushed == 0 {
+        w.now = out[last.to_u64()].state.clone()
+        if g.left_out(mut b, d, last, []) is .None {
+            if g.left_out(mut b, d, last, ways) is .Some(s) {
+                let u = d.units[w.file.to_u64()]
+                w.tell_token(mut b, d, if s.by_when { err.SWITCH_EXPRESSION_NOT_EXHAUSTIVE_FOR_NULL_WITH_WHEN } else { err.SWITCH_EXPRESSION_NOT_EXHAUSTIVE_FOR_NULL }, u.node(u.kid(syntax, 0)).end, [s.text])
+            }
+        }
+    }
+    b.dags.push(g)
+    w.dies()
+    out
+}
+
+/// A way to the node `to` with the state `s`.
+priv fn Walk.goes(w: Walk, mut at: Vec<u32>, mut here: Vec<Here>, to: u32, move s: State, believed: bool) {
+    if to == NONE { return }
+    let i = at[to.to_u64()]
+    if i == NONE { at[to.to_u64()] = here.len().to_u32(); here.push(Here { state: s, other: State.new(), split: false, believed }); return }
+    let k = i.to_u64()
+    let x = s
+    if here[k].split { let _ = here[k].other.join(mut x, w.slots) }
+    let _ = here[k].state.join(mut x, w.slots)
+    if believed { here[k].believed = true }
+}
+
+/// The same with the current state, which may be split.
+priv fn Walk.goes_on(mut w: Walk, mut at: Vec<u32>, mut here: Vec<Here>, to: u32, believed: bool) {
+    if !w.split { let now = w.now.clone(); w.goes(mut at, mut here, to, move now, believed); return }
+    if to == NONE { return }
+    let i = at[to.to_u64()]
+    if i == NONE { at[to.to_u64()] = here.len().to_u32(); here.push(Here { state: w.yes.clone(), other: w.no.clone(), split: true, believed }); return }
+    let k = i.to_u64()
+    if !here[k].split { here[k].split = true; here[k].other = here[k].state.clone() }
+    let _ = here[k].state.join(mut w.yes, w.slots)
+    let _ = here[k].other.join(mut w.no, w.slots)
+    if believed { here[k].believed = true }
+}
+
+/// The value in a slot is not null, nor is then the expression that it is of.
+priv fn Walk.not_null(mut w: Walk, mut b: bound.Body, d: code.Program, y: Way, mut s: State, slot: u32) {
+    if y.has_when && slot == y.root { s = y.when.clone() }
+    s.set(w.slots, slot, shape.NOT_NULL)
+    for p in y.parts {
+        if (p >> 32).to_u32() != slot { continue }
+        w.marked.clear()
+        w.mark(mut b, d, (p & 0xFFFFFFFF).to_u32())
+        for m in w.marked { s.set(w.slots, m, shape.NOT_NULL) }
+    }
+}
+
+// ---- The values in it ----
+
+priv fn Way.set(mut y: Way, canon: u32, slot: u32, form: u32) {
+    while y.slots.len() <= canon.to_u64() { y.slots.push(NONE); y.forms.push(0) }
+    y.slots[canon.to_u64()] = slot
+    y.forms[canon.to_u64()] = form
+}
+
+/// A slot for a value that only the graph has.
+priv fn Walk.temp_slot(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, canon: u32, said: u32) -> u32 {
+    let key = syntax.to_u64() << 32 | canon.to_u64()
+    let i = w.temps.get(key)
+    if i == NONE { i = w.temps.count.to_u32(); w.temps.set(key, i) }
+    let s = w.known_slot(OF_TEMP, i, 0)
+    if s != 0 { w.slots[s.to_u64()].said = said; return s }
+    w.slot(mut b, d, OF_TEMP, i, 0, said, w.value_of(mut b, d, said) & 3)
+}
+
+/// The slot of a value in the graph.
+priv fn Walk.temp_home(mut w: Walk, mut b: bound.Body, d: code.Program, g: dag.Dag, mut y: Way, temp: u32) -> u32 {
+    let t = g.temps[temp.to_u64()]
+    let c = t.canon.to_u64()
+    if c < y.slots.len() && y.slots[c] != NONE { return y.slots[c] }
+    if t.source == NONE { return y.root }
+    let e = g.evals[t.source.to_u64()]
+    let within = w.temp_home(mut b, d, g, mut y, e.input)
+    let me = y.forms[g.temps[e.input.to_u64()].canon.to_u64()]
+    let said = w.plain(b, t.ty) << 2
+    let slot: u32 = 0
+    match e.kind {
+        dag.DECONSTRUCT => {
+            let q = b.targets[e.member.to_u64()]
+            let extra: u32 = if b.method(d, q.method).flags & world.STATIC != 0 { 1 } else { 0 }
+            let owner = if extra == 0 { w.seen(mut b, d, me, q.owner) } else { w.plain(b, q.owner) }
+            let args: u32 = 0
+            if q.args != 0 && extra == 1 { args = w.extension_args(mut b, d, q, me) }
+            said = w.method_said(mut b, d, q.method, t.index + 1 + extra, owner, args)
+        }
+        dag.CAST => {
+            let from = g.temps[e.input.to_u64()].ty
+            let k = if same(b, from, t.ty) { bound.IDENTITY } else { b.implicit(d, from, t.ty) }
+            if k == bound.IDENTITY || k == bound.REFERENCE { slot = within; said = if same(b, from, t.ty) { me << 2 } else { w.seen(mut b, d, me, t.ty) << 2 } }
+            else if b.is_nullable(d, from) && same(b, b.f.types.arg(from, 0), t.ty) { slot = w.inner_slot(mut b, d, within); if w.shapes.count(me) == 1 { said = w.shapes.arg(me, 0) } }
+            else { said = said | shape.NEVER }
+        }
+        dag.FIELD | dag.PROPERTY => {
+            let of = member_of(mut b, d, e.member)
+            let kind = (of >> 32).to_u8()
+            let index = (of & 0xFFFFFFFF).to_u32()
+            let whole = b.old(y.value)
+            if kind == OF_FIELD && e.input == 0 && whole.op == bound.TUPLE {
+                for i in 0..b.old_count(whole.a) {
+                    if i > 6 || item_of(d, b, g.temps[0].ty, i) != index { continue }
+                    let part = b.old_item(whole.a, i)
+                    slot = w.input_slot(mut b, d, part)
+                    if slot == 0 { slot = w.member_slot(mut b, d, within, kind, index, 0, true) }
+                    if slot != 0 { y.parts.push(slot.to_u64() << 32 | part.to_u64()) }
+                }
+            }
+            if slot == 0 { slot = w.member_slot(mut b, d, within, kind, index, 0, true) }
+            said = w.member_said(mut b, d, kind, index, me)
+        }
+        dag.ITEM => { let one = w.item_from(mut b, d, me); if one >> 2 != 0 && same(b, w.shapes.ty(one), t.ty) { said = one } }
+        _ => { said = me << 2 }
+    }
+    if slot == 0 { slot = w.temp_slot(mut b, d, y.syntax, t.canon, said) }
+    y.set(t.canon, slot, said >> 2)
+    slot
+}
+
+/// Something is taken out of a value.
+priv fn Walk.acts(mut w: Walk, mut b: bound.Body, d: code.Program, g: dag.Dag, mut y: Way, eval: u32) {
+    let e = g.evals[eval.to_u64()]
+    if e.kind == dag.STORE {
+        let from = w.temp_home(mut b, d, g, mut y, e.input)
+        let form = y.forms[g.temps[e.input.to_u64()].canon.to_u64()]
+        let t = g.temps[e.target.to_u64()]
+        let known = t.canon.to_u64() < y.slots.len() && y.slots[t.canon.to_u64()] != NONE
+        let to = if known { y.slots[t.canon.to_u64()] } else { w.temp_slot(mut b, d, y.syntax, t.canon, form << 2 | shape.MAYBE) }
+        if !known { y.set(t.canon, to, form) }
+        w.merge()
+        let x = w.get(from)
+        w.track(mut b, d, form << 2, to, form << 2 | x, from, false)
+        return
+    }
+    for i in e.out..e.out + e.count { let _ = w.temp_home(mut b, d, g, mut y, i) }
+    match e.kind {
+        dag.CAST => { w.merge(); let s = w.temp_home(mut b, d, g, mut y, e.out); w.now.set(w.slots, s, shape.NOT_NULL) }
+        dag.PROPERTY => {
+            let p = d.w.any_property(b.f.types, (member_of(mut b, d, e.member) & 0xFFFFFFFF).to_u32())
+            if p.getter != NONE { let s = w.temp_home(mut b, d, g, mut y, e.input); w.members_from(mut b, d, NONE, s, p.getter) }
+        }
+        dag.ITEM => {
+            w.merge()
+            let s = w.temp_home(mut b, d, g, mut y, e.out)
+            let said = w.slots[s.to_u64()].said
+            w.track(mut b, d, said, s, w.value_of(mut b, d, said), 0, false)
+        }
+        _ => ()
+    }
+}
+
+/// The variable `v` gets a value of the graph.
+priv fn Walk.binds(mut w: Walk, mut b: bound.Body, d: code.Program, g: dag.Dag, mut y: Way, v: u32, temp: u32) {
+    let from = w.temp_home(mut b, d, g, mut y, temp)
+    let form = y.forms[g.temps[temp.to_u64()].canon.to_u64()]
+    let state = w.get(from)
+    let x = b.vars[v.to_u64()]
+    let id = if x.syntax == NONE { NONE } else { type_of_local(d.units[w.file.to_u64()], x.syntax) }
+    if id != NONE { form = w.written(mut b, d, id, x.ty) >> 2 }
+    if form == 0 || !same(b, w.shapes.all[form.to_u64()].ty, x.ty) { form = w.plain(b, x.ty) }
+    let value = w.fit(mut b, d, form, state)
+    let said = w.said(mut b, d, value, id == NONE)
+    if v.to_u64() < w.types.len() && w.types[v.to_u64()] != NONE && w.met.get(v.to_u64()) != NONE { said = said & ~3u32 | shape.both(said & 3, w.types[v.to_u64()] & 3, shape.OUT) }
+    w.met.set(v.to_u64(), 1)
+    w.declare(mut b, d, v, said)
+    let to = w.var_slot(mut b, d, v)
+    w.track(mut b, d, said, to, value, from, false)
+}

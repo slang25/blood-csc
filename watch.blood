@@ -1,0 +1,995 @@
+/// Where null can go: Roslyn's `NullableWalker`. Once the body is bound this goes over its statements by their syntax, and
+/// over their expressions as they were bound (`past`), with a state for each variable and member that was looked at.
+///
+/// A value is a shape and in the lowest two bits its state (`shape.NOT_NULL` and so on); a place is a `Said`.
+/// This file has the states and what is done to them, `watch_flow` the statements, `watch_values` the expressions,
+/// `watch_casts` conversions, `watch_calls` calls and `watch_match` patterns.
+namespace watch
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// Two bits for each slot, 0 being "not null". Slot 0 stands for nothing.
+/// Of one that is `safe` they are not null unless something was said.
+struct State { live: bool, safe: bool, count: u32, low: u64, more: Vec<u64> }
+
+fn State.new() -> State { State { live: true, safe: false, count: 1, low: 0, more: [] } }
+
+@inline
+fn State.get(s: State, slot: u32) -> u32 {
+    if !s.live || slot >= s.count { return 0 }
+    let k = (slot & 31).to_u64() * 2
+    (if slot < 32 { s.low >> k & 3 } else { s.more[(slot / 32 - 1).to_u64()] >> k & 3 }).to_u32()
+}
+
+fn State.put(mut s: State, slot: u32, x: u32) {
+    if !s.live { return }
+    let k = (slot & 31).to_u64() * 2
+    if slot < 32 { s.low = s.low & ~(3u64 << k) | x.to_u64() << k; return }
+    let i = (slot / 32 - 1).to_u64()
+    s.more[i] = s.more[i] & ~(3u64 << k) | x.to_u64() << k
+}
+
+/// Makes room for slots made since, in the state they start in or as never null.
+fn State.grow(mut s: State, slots: Vec<Slot>, safe: bool) {
+    let n = slots.len().to_u32()
+    if s.count >= n { return }
+    while s.more.len() < (n / 32).to_u64() { s.more.push(0) }
+    let from = s.count
+    s.count = n
+    if !safe && !s.safe { for k in from..n { let x = slots[k.to_u64()].start; if x != 0 { s.put(k, x) } } }
+}
+
+fn State.set(mut s: State, slots: Vec<Slot>, slot: u32, x: u32) { if s.live { s.grow(slots, false); s.put(slot, x) } }
+
+/// Both ways lead here. Does that change `s`?
+fn State.join(mut s: State, mut o: State, slots: Vec<Slot>) -> bool {
+    if !o.live { return false }
+    if !s.live { s = o.clone(); s.grow(slots, false); s.safe = false; return true }
+    s.grow(slots, false)
+    o.grow(slots, false)
+    let was = s.low
+    s.low |= o.low
+    let changed = s.low != was
+    for i in 0..s.more.len() { let x = s.more[i]; s.more[i] = x | o.more[i]; if s.more[i] != x { changed = true } }
+    changed
+}
+
+/// One comes after the other.
+fn State.meet(mut s: State, mut o: State, slots: Vec<Slot>) {
+    if !s.live { return }
+    if !o.live { s.live = false; return }
+    s.grow(slots, false)
+    o.grow(slots, false)
+    s.low &= o.low
+    for i in 0..s.more.len() { s.more[i] &= o.more[i] }
+}
+
+/// What became maybe null: nothing yet.
+fn State.nothing() -> State { State { live: true, safe: true, count: 1, low: 0, more: [] } }
+
+fn State.dead(s: State) -> State { State { live: false, safe: false, count: 1, low: 0, more: [] } }
+
+// What a slot is for.
+const OF_VAR: u8 = 1
+const OF_THIS: u8 = 2
+const OF_FIELD: u8 = 3
+const OF_PROPERTY: u8 = 4
+const OF_EVENT: u8 = 5
+/// What is in a `T?`.
+const OF_VALUE: u8 = 6
+/// An expression that has none by itself; `of` is its node.
+const OF_NODE: u8 = 7
+/// A value that only the graph of a pattern has.
+const OF_TEMP: u8 = 8
+
+/// `of` in `within`, whose type says `said`. `first` is the first slot in it and `next` the next one beside it, or 0.
+@derive(Copy)
+struct Slot { kind: u8, of: u32, within: u32, said: u32, start: u32, first: u32, next: u32 }
+
+/// A jump that has not arrived yet; of a `return` maybe with a state for each outcome.
+struct Jump { to: u64, syntax: u32, node: u32, split: bool, state: State, other: State }
+const RETURN: u64 = 0
+const TO_LABEL: u64 = 1 << 32
+const TO_SECTION: u64 = 2 << 32
+const BREAK: u64 = 3 << 32
+const CONTINUE: u64 = 4 << 32
+/// Not a jump: the start of a loop.
+const LOOP: u64 = 5 << 32
+
+struct Mark { to: u64, state: State }
+
+/// A local function: what is known where it is used.
+struct Local { function: u32, state: State, visited: bool, used: bool }
+
+@derive(Copy)
+struct Name { name: u32, syntax: u32 }
+
+pub struct Walk {
+    pub shapes: shape.Shapes
+    notes: notes.Notes
+    has_notes: bool
+    file: u32
+    /// The function that is gone over.
+    function: u32
+    now: State
+    /// If `split`, these are the states after a condition instead of `now`.
+    yes: State
+    no: State
+    split: bool
+    slots: Vec<Slot>
+    /// `within << 36 | kind << 32 | of` of each slot.
+    index: world.Table
+    /// What the types of variables say, by variable; NONE if that is not known yet.
+    types: Vec<u32>
+    cues: world.Table
+    /// `function << 32 | syntax` -> variable.
+    vars_at: world.Table
+    /// What the last value says as a place, or NONE if that follows from the value.
+    place: u32
+    /// Nothing is told while this is not 0.
+    hushed: u32
+    /// The slot that RECEIVER stands for.
+    receiver: u32
+    receiver_value: u32
+    /// `node << 32 | value` for PLACEHOLDERs, and the slots that go with them.
+    stands: Vec<u64>
+    stand_slots: Vec<u32>
+    /// In a `try`: what became maybe null anywhere in it.
+    ever: State
+    tries: bool
+    jumps: Vec<Jump>
+    window: u64
+    passed: Vec<u64>
+    passed_from: u64
+    marks: Vec<Mark>
+    locals: Vec<Local>
+    names: Vec<Name>
+    around: u32
+    loop_around: u32
+    switch: u32
+    again: bool
+    /// What `return` gives, and marks for it.
+    ret: u32
+    ret_marks: u32
+    /// Marks on the function itself, and its syntax.
+    ends: u32
+    body: u32
+    marked: Vec<u32>
+    /// The marks of members of the source that were looked up.
+    marks_known: world.Table
+    /// `field << 32 | property or event`, for fields that belong to one.
+    owners: world.Table
+    /// Results of lambdas while their return type is worked out.
+    returns: Vec<u32>
+    gathers: bool
+    /// What it says of members that a constructor must give a value.
+    is_ctor: bool
+    /// Lambdas that were gone over in this round.
+    seen: Vec<u32>
+    on: Vec<(u32, bool)>
+    deep: u32
+    on_file: u32
+    /// What the place says that an expression without a type of its own goes to, or NONE.
+    aim: u32
+    /// The last value was a `?.`: `skipped` is the state if that did not stop.
+    skips: bool
+    skipped: State
+    /// Of a `?.` that gives a condition: `skipped` is for true and this for false, if `skipped_split`.
+    skipped_no: State
+    skipped_split: bool
+    /// Where the next lambda starts.
+    start: State
+    has_start: bool
+    /// Numbers for the values that only a graph of patterns has, and the variables that patterns set.
+    temps: world.Table
+    met: world.Table
+}
+
+pub fn Walk.new() -> Walk {
+    Walk {
+        shapes: shape.Shapes.new(), notes: notes.Notes.none(), has_notes: false, file: 0, function: 0, now: State.new(), yes: State.new(), no: State.new(), split: false, slots: [], index: world.Table.new(256),
+        types: [], cues: world.Table.new(256), vars_at: world.Table.new(256), place: NONE, hushed: 0, receiver: 0, receiver_value: 0, stands: [], stand_slots: [], ever: State.nothing(), tries: false, jumps: [], window: 0, passed: [], passed_from: 0, marks: [], locals: [], names: [],
+        around: NONE, loop_around: NONE, switch: NONE, again: false, ret: 0, ret_marks: 0, ends: 0, body: NONE, marked: [], marks_known: world.Table.new(256), owners: world.Table.new(64), returns: [], gathers: false, is_ctor: false, seen: [], on: [], deep: 0, on_file: NONE, aim: NONE, skips: false, skipped: State.new(), skipped_no: State.new(), skipped_split: false, start: State.new(), has_start: false, temps: world.Table.new(64), met: world.Table.new(64),
+    }
+}
+
+// ---- States ----
+
+fn Walk.fork(mut w: Walk) {
+    if w.split { return }
+    w.yes = w.now.clone()
+    w.no = w.now.clone()
+    w.split = true
+}
+
+fn Walk.merge(mut w: Walk) {
+    if !w.split { return }
+    w.split = false
+    w.now = std.mem.replace(mut w.yes, State.new())
+    let other = std.mem.replace(mut w.no, State.new())
+    let _ = w.now.join(mut other, w.slots)
+}
+
+/// Takes the state if a `?.` did not stop.
+fn Walk.takes_skipped(mut w: Walk) -> State {
+    let r = std.mem.replace(mut w.skipped, State.new())
+    if w.skipped_split { let other = std.mem.replace(mut w.skipped_no, State.new()); let _ = r.join(mut other, w.slots); w.skipped_split = false }
+    r
+}
+
+/// The same where the whole was compared to the constant `other`: 1 for true, 2 for false.
+fn Walk.takes_skipped_as(mut w: Walk, other: u8) -> State {
+    if !w.skipped_split || other == 0 { return w.takes_skipped() }
+    w.skipped_split = false
+    if other == 1 { std.mem.replace(mut w.skipped, State.new()) } else { std.mem.replace(mut w.skipped_no, State.new()) }
+}
+
+fn Walk.swap(mut w: Walk) { std.mem.swap(mut w.yes, mut w.no) }
+
+/// Splits: `yes` if it is so, `no` if not.
+fn Walk.forked(mut w: Walk, move yes: State, move no: State) { w.yes = yes; w.no = no; w.split = true }
+
+@inline
+fn Walk.live(w: Walk) -> bool { if w.split { w.yes.live || w.no.live } else { w.now.live } }
+
+fn Walk.dies(mut w: Walk) { w.split = false; w.now = w.now.dead() }
+
+/// Sets a slot, and remembers for a `try` around it that it may have been null.
+fn Walk.put(mut w: Walk, slot: u32, x: u32) {
+    w.now.set(w.slots, slot, x)
+    if x != shape.NOT_NULL && w.tries {
+        w.ever.grow(w.slots, true)
+        w.ever.put(slot, w.ever.get(slot) | x)
+    }
+}
+
+fn Walk.get(mut w: Walk, slot: u32) -> u32 {
+    if !w.now.live { return shape.NOT_NULL }
+    w.now.grow(w.slots, false)
+    w.now.get(slot)
+}
+
+// ---- Types ----
+
+@inline
+fn Walk.traits(mut w: Walk, mut b: bound.Body, d: code.Program, ty: u32) -> u8 { w.shapes.traits(mut b, d, mut w.notes, ty) }
+
+/// The state of a value of a type that says `said`, as a value.
+fn Walk.value_of(mut w: Walk, mut b: bound.Body, d: code.Program, said: u32) -> u32 {
+    if said >> 2 == 0 { return 0 }
+    said & ~3u32 | shape.state_of(w.traits(mut b, d, w.shapes.ty(said)), said & 3)
+}
+
+/// What the type of a value says.
+fn Walk.said(mut w: Walk, mut b: bound.Body, d: code.Program, value: u32, widely: bool) -> u32 {
+    if value >> 2 == 0 { return 0 }
+    let t = w.traits(mut b, d, w.shapes.ty(value))
+    if t & shape.VALUE != 0 { return value & ~3u32 }
+    value & ~3u32 | shape.said_of(t, value & 3, widely)
+}
+
+/// A value of a shape in `state`, as far as that can be.
+fn Walk.fit(mut w: Walk, mut b: bound.Body, d: code.Program, shape_: u32, state: u32) -> u32 {
+    if state == shape.NOT_NULL || shape_ == 0 { return shape_ << 2 }
+    shape_ << 2 | shape.fitting(w.traits(mut b, d, w.shapes.all[shape_.to_u64()].ty), state)
+}
+
+@inline
+fn Walk.plain(mut w: Walk, b: bound.Body, ty: u32) -> u32 { w.shapes.plain(b.f.types, ty) }
+
+fn Walk.can_be_null(mut w: Walk, mut b: bound.Body, d: code.Program, ty: u32) -> bool {
+    if ty == types.ERROR || ty == types.NULL { return ty == types.NULL }
+    shape.holds_null(w.traits(mut b, d, ty))
+}
+
+/// What a type as written at `id` says.
+fn Walk.written(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, ty: u32) -> u32 {
+    let at = b.at.method
+    let r = b.as_written(mut w.notes, d, id, ty, b.method_of(w.function))
+    b.at.method = at
+    w.shapes.read_all(d, b.f.types, ty, r)
+}
+
+fn same(b: bound.Body, x: u32, y: u32) -> bool { x == y || b.f.types.plain(x) == b.f.types.plain(y) }
+
+/// Is it a struct whose fields count, neither `T?` nor something built in?
+fn is_open(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    if ty == NONE || ty < types.FIXED_COUNT || !b.is_struct(d, ty) || b.is_enum(d, ty) || b.is_nullable(d, ty) { return false }
+    b.f.types.def(ty) != types.NO_DEF
+}
+
+// ---- Marks ----
+
+/// What attributes say of a method, its result, a parameter or a member.
+fn Walk.marks_of(mut w: Walk, b: bound.Body, d: code.Program, kind: u64, index: u32) -> u32 {
+    let m = kind == marks.METHOD || kind == marks.RESULT
+    if index >= world.MADE && !m { return 0 }
+    let old = match kind { marks.METHOD | marks.RESULT => index < d.source.method, marks.PARAM => true, marks.FIELD => index < d.source.field, _ => index < d.source.property }
+    if old {
+        if kind == marks.PROPERTY {
+            let p = d.w.properties[index.to_u64()]
+            let r = marks.library(d.w, marks.key_of(kind, index))
+            if p.setter != NONE { let s = d.w.method(p.setter); if s.count > 0 { r |= marks.library(d.w, marks.key_of(marks.PARAM, s.params + s.count - 1)) } }
+            if p.getter != NONE { r |= marks.library(d.w, marks.key_of(marks.RESULT, p.getter)) }
+            return r
+        }
+        return marks.library(d.w, marks.key_of(kind, index))
+    }
+    let key = marks.key_of(kind, index)
+    let r = w.marks_known.get(key)
+    if r != NONE { return r }
+    let no: Vec<u32> = []
+    r = 0
+    match kind {
+        marks.METHOD | marks.RESULT => {
+            let x = b.method(d, index)
+            if x.node != NONE && x.marks & world.SYNTHESIZED == 0 {
+                let u = d.units[x.file.to_u64()]
+                r = marks.written(d, u, x.node, if kind == marks.METHOD { "" } else { "return" }, 0, mut no)
+                if x.marks & world.ACCESSOR != 0 && index < world.MADE && kind == marks.RESULT { let p = d.w.property_of(index); if p != NONE { r |= w.marks_of(b, d, marks.PROPERTY, p) & (marks.MAYBE_NULL | marks.NOT_NULL) } }
+            }
+            if x.marks & world.ACCESSOR != 0 && index < world.MADE && kind == marks.METHOD { let p = d.w.property_of(index); if p != NONE { r |= w.marks_of(b, d, marks.PROPERTY, p) & (marks.MEMBERS | marks.MEMBERS_WHEN_TRUE | marks.MEMBERS_WHEN_FALSE) } }
+        }
+        marks.FIELD => {
+            let x = d.w.field(index)
+            if x.node != NONE {
+                let u = d.units[x.file.to_u64()]
+                let at = x.node
+                if u.kind(at) == node.VARIABLE_DECLARATOR { let path = u.path(at); for k in path { if u.kind(k) == node.FIELD_DECLARATION { at = k } } }
+                r = marks.written(d, u, at, if u.kind(at) == node.FIELD_DECLARATION { "" } else { "field" }, 0, mut no)
+            }
+        }
+        _ => {
+            let x = d.w.properties[index.to_u64()]
+            if x.node != NONE {
+                let u = d.units[x.file.to_u64()]
+                r = marks.written(d, u, x.node, if u.kind(x.node) == node.PARAMETER { "property" } else { "" }, 0, mut no)
+                let list = u.find(x.node, node.ACCESSOR_LIST)
+                if list != NONE { for a in u.kids(list) {
+                    r |= marks.written(d, u, a, "return", 0, mut no) & (marks.MAYBE_NULL | marks.NOT_NULL)
+                    r |= marks.written(d, u, a, "param", 0, mut no) & (marks.ALLOW_NULL | marks.DISALLOW_NULL)
+                } }
+            }
+        }
+    }
+    w.marks_known.set(key, r)
+    r
+}
+
+/// The syntax of parameter `i` of a method of the source, or NONE.
+fn parameter_node(d: code.Program, m: world.Method, i: u32, name: u32) -> u32 {
+    if m.node == NONE || m.file.to_u64() >= d.units.len() || m.marks & world.SYNTHESIZED != 0 { return NONE }
+    let u = d.units[m.file.to_u64()]
+    let list = if u.kind(m.node) == node.PARAMETER_LIST { m.node } else { u.find(m.node, node.PARAMETER_LIST) }
+    if list == NONE { list = u.find(m.node, node.BRACKETED_PARAMETER_LIST) }
+    if list == NONE { return NONE }
+    for q in u.kids(list) { if u.tokens.names[u.node(q).main.to_u64()] == name { return q } }
+    NONE
+}
+
+/// What attributes say of parameter `i` of a method. What depends on a result only counts if that is `bool`.
+fn Walk.param_marks(mut w: Walk, b: bound.Body, d: code.Program, method: u32, i: u32) -> u32 {
+    let m = b.method(d, method)
+    if i >= m.count { return 0 }
+    let r: u32 = 0
+    if method < d.source.method { r = marks.library(d.w, marks.key_of(marks.PARAM, m.params + i)) }
+    else {
+        let key = 5u64 << 40 | i.to_u64() << 48 | method.to_u64()
+        r = w.marks_known.get(key)
+        if r == NONE {
+            r = 0
+            let no: Vec<u32> = []
+            let q = parameter_node(d, m, i, b.param(d, m, i).name)
+            if q != NONE { r = marks.written(d, d.units[m.file.to_u64()], q, "", 0, mut no) }
+            else if m.marks & world.ACCESSOR != 0 && i == m.count - 1 && method < world.MADE {
+                let p = d.w.property_of(method)
+                if p != NONE && d.w.properties[p.to_u64()].setter == method { r = w.marks_of(b, d, marks.PROPERTY, p) & (marks.ALLOW_NULL | marks.DISALLOW_NULL) }
+                if m.node != NONE { r |= marks.written(d, d.units[m.file.to_u64()], m.node, "param", 0, mut no) }
+            }
+            w.marks_known.set(key, r)
+        }
+    }
+    if m.ret != types.BOOL {
+        let never = r & marks.NOT_NULL
+        if never != 0 && never != marks.NOT_NULL { r &= ~marks.NOT_NULL }
+        let maybe = r & marks.MAYBE_NULL
+        if maybe != 0 && maybe != marks.MAYBE_NULL { r &= ~marks.MAYBE_NULL }
+    }
+    r
+}
+
+/// The names that go with a mark on a method (`METHOD`, `RESULT`).
+fn Walk.mark_names(w: Walk, b: bound.Body, d: code.Program, kind: u64, method: u32, bits: u32) -> Vec<u32> {
+    let r: Vec<u32> = []
+    if method < d.source.method { marks.library_names(d.w, marks.key_of(kind, method), bits, mut r); return r }
+    let x = b.method(d, method)
+    if x.node == NONE || x.marks & world.SYNTHESIZED != 0 { return r }
+    let u = d.units[x.file.to_u64()]
+    let _ = marks.written(d, u, x.node, if kind == marks.METHOD { "" } else { "return" }, bits, mut r)
+    if method < world.MADE && x.marks & world.ACCESSOR != 0 && kind == marks.METHOD {
+        let p = d.w.property_of(method)
+        if p != NONE { let _ = marks.written(d, u, d.w.properties[p.to_u64()].node, "", bits, mut r) }
+    }
+    r
+}
+
+/// A place that attributes say more of.
+fn wanted(said: u32, m: u32) -> u32 {
+    if m & marks.DISALLOW_NULL != 0 { said & ~3u32 | shape.NEVER } else if m & marks.ALLOW_NULL != 0 { said & ~3u32 | shape.MAYBE } else { said }
+}
+
+/// A value that attributes say more of.
+fn Walk.given(mut w: Walk, mut b: bound.Body, d: code.Program, value: u32, m: u32) -> u32 {
+    if m & marks.NOT_NULL == marks.NOT_NULL { return value & ~3u32 }
+    if m & marks.MAYBE_NULL == marks.MAYBE_NULL { return w.fit(mut b, d, value >> 2, shape.MAYBE_DEFAULT) }
+    value
+}
+
+/// What to give for a place with marks of what comes from it.
+fn inward(m: u32) -> u32 {
+    let r: u32 = 0
+    if m & marks.MAYBE_NULL != 0 { r |= marks.ALLOW_NULL }
+    if m & marks.NOT_NULL == marks.NOT_NULL { r |= marks.DISALLOW_NULL }
+    r
+}
+
+// ---- Slots ----
+
+/// The slot of something in another, made if it is not there yet.
+fn Walk.slot(mut w: Walk, mut b: bound.Body, d: code.Program, kind: u8, of: u32, within: u32, said: u32, start: u32) -> u32 {
+    let key = within.to_u64() << 36 | kind.to_u64() << 32 | of.to_u64()
+    let r = w.index.get(key)
+    if r != NONE { return r }
+    r = w.slots.len().to_u32()
+    w.index.set(key, r)
+    let next: u32 = 0
+    if within != 0 { next = w.slots[within.to_u64()].first; w.slots[within.to_u64()].first = r }
+    w.slots.push(Slot { kind, of, within, said, start, first: 0, next })
+    r
+}
+
+fn Walk.known_slot(w: Walk, kind: u8, of: u32, within: u32) -> u32 {
+    let r = w.index.get(within.to_u64() << 36 | kind.to_u64() << 32 | of.to_u64())
+    if r == NONE { 0 } else { r }
+}
+
+/// What the type of a variable says.
+fn Walk.variable(mut w: Walk, mut b: bound.Body, d: code.Program, v: u32) -> u32 {
+    while w.types.len() <= v.to_u64() { w.types.push(NONE) }
+    if w.types[v.to_u64()] != NONE { return w.types[v.to_u64()] }
+    let x = b.vars[v.to_u64()]
+    let r = w.plain(b, x.ty) << 2
+    if x.kind == bound.PARAMETER {
+        let f = b.functions[x.function.to_u64()]
+        let method = if x.function == 0 { b.home } else { f.method }
+        let i = v - f.first
+        if (x.function == 0 || !f.is_lambda) && method != NONE && i < b.method(d, method).count {
+            r = w.shapes.of_method(mut b, d, mut w.notes, method, i + 1)
+            if w.shapes.ty(r) != x.ty { r = w.plain(b, x.ty) << 2 }
+        }
+    } else if x.syntax != NONE && x.ty != types.ERROR && x.ty != types.NULL && x.kind <= bound.CONST_LOCAL {
+        let id = type_of_local(d.units[w.file.to_u64()], x.syntax)
+        if id != NONE { r = w.written(mut b, d, id, x.ty) }
+        else if w.traits(mut b, d, x.ty) & shape.VALUE == 0 { r |= shape.MAYBE }
+    }
+    w.types[v.to_u64()] = r
+    r
+}
+
+/// The syntax of the type that a local is declared with, or NONE if that is `var`.
+fn type_of_local(u: code.Unit, id: u32) -> u32 {
+    let at = id
+    match u.kind(id) {
+        node.VARIABLE_DECLARATOR | node.SINGLE_VARIABLE_DESIGNATION => {
+            let path = u.path(id)
+            at = NONE
+            for k in path {
+                let what = u.kind(k)
+                if what == node.VARIABLE_DECLARATION { at = u.kid(k, 0) }
+                else if what == node.DECLARATION_EXPRESSION || what == node.DECLARATION_PATTERN { at = u.kid(k, 0) }
+                else if what == node.RECURSIVE_PATTERN || what == node.VAR_PATTERN || what == node.LIST_PATTERN { at = NONE }
+            }
+        }
+        node.FOR_EACH_STATEMENT => at = u.kid(id, 0)
+        node.CATCH_DECLARATION => at = u.kid(id, 0)
+        _ => return NONE
+    }
+    if at == NONE { return NONE }
+    while u.kind(at) == node.SCOPED_TYPE || u.kind(at) == node.REF_TYPE { at = u.kid(at, 0) }
+    if u.kind(at) == node.IDENTIFIER_NAME && std.slice.eq(u.token_text(u.node(at).main), "var") { NONE } else { at }
+}
+
+/// Says what the type of a variable says, now that this is known.
+fn Walk.declare(mut w: Walk, mut b: bound.Body, d: code.Program, v: u32, said: u32) {
+    while w.types.len() <= v.to_u64() { w.types.push(NONE) }
+    w.types[v.to_u64()] = said
+    let s = w.known_slot(OF_VAR, v, 0)
+    if s == 0 { return }
+    w.slots[s.to_u64()].said = said
+    let x = w.value_of(mut b, d, said)
+    w.slots[s.to_u64()].start = x & 3
+}
+
+fn Walk.var_slot(mut w: Walk, mut b: bound.Body, d: code.Program, v: u32) -> u32 {
+    let s = w.known_slot(OF_VAR, v, 0)
+    if s != 0 { return s }
+    let said = w.variable(mut b, d, v)
+    let x = b.vars[v.to_u64()]
+    let start = w.value_of(mut b, d, said) & 3
+    if x.kind == bound.PARAMETER {
+        let f = b.functions[x.function.to_u64()]
+        let method = if x.function == 0 { b.home } else { f.method }
+        if (x.function == 0 || !f.is_lambda) && method != NONE {
+            let m = w.param_marks(b, d, method, v - f.first)
+            if m & marks.ALLOW_NULL != 0 { start = w.fit(mut b, d, said >> 2, shape.MAYBE_DEFAULT) & 3 } else if m & marks.DISALLOW_NULL != 0 { start = 0 }
+        }
+    }
+    w.slot(mut b, d, OF_VAR, v, 0, said, start)
+}
+
+fn Walk.this_slot(mut w: Walk, mut b: bound.Body, d: code.Program) -> u32 {
+    let s = w.known_slot(OF_THIS, 0, 0)
+    if s != 0 { return s }
+    let said = w.this_shape(mut b, d) << 2
+    w.slot(mut b, d, OF_THIS, 0, 0, said, 0)
+}
+
+/// The type around, with its own type parameters.
+fn Walk.this_shape(mut w: Walk, mut b: bound.Body, d: code.Program) -> u32 { w.plain(b, b.def(d, b.at.def).this) }
+
+/// The property or event that a field is behind: `kind << 32 | index`, or that of the field itself.
+fn Walk.behind(mut w: Walk, d: code.Program, field: u32) -> u64 {
+    if field < d.source.field || field >= world.MADE { return OF_FIELD.to_u64() << 32 | field.to_u64() }
+    let k = w.owners.get(field.to_u64())
+    if k == NONE {
+        k = 0
+        let f = d.w.field(field)
+        for m in d.w.members_of(f.owner) {
+            let i = world.member_index(m)
+            match world.member_kind(m) {
+                world.PROPERTIES => if d.w.properties[i.to_u64()].field == field && !uses_field_word(d, i) { k = i << 1 | 1; break }
+                world.EVENTS => if d.w.events[i.to_u64()].field == field { k = i << 1; break }
+                _ => ()
+            }
+        }
+        // 0 is no answer that an event can give: it has one more.
+        if k != 0 && k & 1 == 0 { k += 2 }
+        w.owners.set(field.to_u64(), k)
+    }
+    if k == 0 { return OF_FIELD.to_u64() << 32 | field.to_u64() }
+    if k & 1 == 1 { OF_PROPERTY.to_u64() << 32 | (k >> 1).to_u64() } else { OF_EVENT.to_u64() << 32 | (k / 2 - 1).to_u64() }
+}
+
+/// Is `field` used in the accessors of a property?
+fn uses_field_word(d: code.Program, property: u32) -> bool {
+    let p = d.w.properties[property.to_u64()]
+    if p.field == NONE || p.node == NONE { return false }
+    let u = d.units[p.file.to_u64()]
+    let list = u.find(p.node, node.ACCESSOR_LIST)
+    if list == NONE { return u.find(p.node, node.ARROW_EXPRESSION_CLAUSE) != NONE }
+    for a in u.kids(list) { if u.find(a, node.BLOCK) != NONE || u.find(a, node.ARROW_EXPRESSION_CLAUSE) != NONE { return true } }
+    false
+}
+
+fn owner_of(d: code.Program, b: bound.Body, kind: u8, of: u32) -> u32 {
+    match kind {
+        OF_FIELD => b.field_row(d, of).owner
+        OF_PROPERTY => d.w.any_property(b.f.types, of).owner
+        OF_EVENT => d.w.events[of.to_u64()].owner
+        _ => NONE
+    }
+}
+
+/// What a member says for a receiver of the shape `me`, or of the type `owner` if that is 0.
+fn Walk.member_said(mut w: Walk, mut b: bound.Body, d: code.Program, kind: u8, of: u32, me: u32) -> u32 {
+    let form = match kind {
+        OF_FIELD => w.shapes.of_field(mut b, d, mut w.notes, of)
+        OF_PROPERTY => w.shapes.of_property(mut b, d, mut w.notes, of)
+        _ => w.shapes.of_event(mut b, d, mut w.notes, of)
+    }
+    if me == 0 || b.f.types.get(w.shapes.ty(form)).has & types.HAS_VAR == 0 { return form }
+    let at = w.shapes.seen_as(mut b, d, mut w.notes, me, owner_of(d, b, kind, of))
+    if at == 0 || !w.shapes.all[at.to_u64()].says && w.shapes.all[at.to_u64()].ty == b.def(d, owner_of(d, b, kind, of)).this { return form }
+    let g = w.shapes.given_by(b, d, at)
+    w.shapes.put(mut b, d, mut w.notes, form, g)
+}
+
+/// What attributes say of a member.
+fn Walk.member_marks(mut w: Walk, b: bound.Body, d: code.Program, kind: u8, of: u32) -> u32 {
+    match kind { OF_FIELD => w.marks_of(b, d, marks.FIELD, of), OF_PROPERTY => w.marks_of(b, d, marks.PROPERTY, of), _ => 0 }
+}
+
+/// The slot of a member in a slot, or without one if that is 0 and the member static. 0 if there can be none.
+fn Walk.member_slot(mut w: Walk, mut b: bound.Body, d: code.Program, within: u32, kind0: u8, of0: u32, me: u32, make: bool) -> u32 {
+    let kind = kind0
+    let of = of0
+    if kind == OF_FIELD { let k = w.behind(d, of); kind = (k >> 32).to_u8(); of = (k & 0xFFFFFFFF).to_u32() }
+    else if kind == OF_PROPERTY && of >= d.source.property && of < world.MADE && uses_field_word(d, of) && w.is_ctor { kind = OF_FIELD; of = d.w.properties[of.to_u64()].field }
+    let r = w.known_slot(kind, of, within)
+    if r != 0 || !make { return r }
+    let into = me
+    if within != 0 {
+        into = w.slots[within.to_u64()].said >> 2
+        if w.shapes.seen_as(mut b, d, mut w.notes, into, owner_of(d, b, kind, of)) == 0 { return 0 }
+    }
+    let said = w.member_said(mut b, d, kind, of, into)
+    let start = w.given(mut b, d, w.value_of(mut b, d, said), w.member_marks(b, d, kind, of))
+    w.slot(mut b, d, kind, of, within, said, start & 3)
+}
+
+/// The slot of what is in the `T?` of a slot.
+fn Walk.inner_slot(mut w: Walk, mut b: bound.Body, d: code.Program, within: u32) -> u32 {
+    if within == 0 { return 0 }
+    let me = w.slots[within.to_u64()].said >> 2
+    if me == 0 || !b.is_nullable(d, w.shapes.all[me.to_u64()].ty) || w.shapes.count(me) != 1 { return 0 }
+    let said = w.shapes.arg(me, 0)
+    w.slot(mut b, d, OF_VALUE, 0, within, said, w.value_of(mut b, d, said) & 3)
+}
+
+/// A slot for an expression that has none by itself.
+fn Walk.node_slot(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, said: u32) -> u32 {
+    let s = w.known_slot(OF_NODE, id, 0)
+    if s != 0 { w.slots[s.to_u64()].said = said; return s }
+    w.slot(mut b, d, OF_NODE, id, 0, said, 0)
+}
+
+/// The fields of a struct that count, and those behind its events.
+fn fields_in(b: bound.Body, d: code.Program, ty: u32) -> Vec<u32> {
+    let r: Vec<u32> = []
+    let def = b.f.types.def(ty)
+    if def == types.NO_DEF || def >= world.MADE { return r }
+    for m in d.w.members_of(def) { if world.member_kind(m) == world.FIELDS && d.w.field(world.member_index(m)).flags & world.STATIC == 0 { r.push(world.member_index(m)) } }
+    r
+}
+
+/// Field `i` of a tuple; 7 is `Rest`. NONE if there is none.
+fn item_of(d: code.Program, b: bound.Body, ty: u32, i: u32) -> u32 {
+    for m in d.w.named(b.f.types.def(ty), import.name_of(import.ITEM_1 + i)) { if world.member_kind(m) == world.FIELDS { return world.member_index(m) } }
+    NONE
+}
+
+// ---- Setting ----
+
+/// Sets what is in a slot to what its type says.
+fn Walk.reset_inside(mut w: Walk, slot: u32) {
+    let k = w.slots[slot.to_u64()].first
+    while k != 0 { w.put(k, w.slots[k.to_u64()].start); w.reset_inside(k); k = w.slots[k.to_u64()].next }
+}
+
+/// The value in slot `from` (0 if it has none) becomes that of `to`, where `said` is said.
+fn Walk.track(mut w: Walk, mut b: bound.Body, d: code.Program, said: u32, to: u32, value: u32, from: u32, is_default: bool) {
+    if !w.now.live || to == 0 || to == from { return }
+    w.put(to, value & 3)
+    w.reset_inside(to)
+    let ty = w.shapes.ty(said)
+    if value >> 2 == 0 || !same(b, ty, w.shapes.ty(value)) { return }
+    if w.traits(mut b, d, ty) & (shape.VALUE | shape.NULLABLE) != shape.VALUE || b.f.types.kind(ty) == types.VAR || b.f.types.kind(ty) == types.MVAR { if from != 0 { w.inherit(mut b, d, to, from, to) } }
+    else if is_open(b, d, ty) { w.inherit_struct(mut b, d, ty, to, from, is_default, to) }
+}
+
+/// What is known inside of `from` is so in `to`.
+fn Walk.inherit(mut w: Walk, mut b: bound.Body, d: code.Program, to: u32, from: u32, skip: u32) {
+    let all: Vec<u32> = []
+    let k = w.slots[from.to_u64()].first
+    while k != 0 { all.push(k); k = w.slots[k.to_u64()].next }
+    w.deep += 1
+    if w.deep < 24 { for k in all { let x = w.slots[k.to_u64()]; w.inherit_member(mut b, d, to, from, x.kind, x.of, false, skip) } }
+    w.deep -= 1
+}
+
+fn Walk.inherit_struct(mut w: Walk, mut b: bound.Body, d: code.Program, ty: u32, to: u32, from: u32, is_default: bool, skip: u32) {
+    if !is_default && from != 0 { w.inherit(mut b, d, to, from, skip); return }
+    w.deep += 1
+    if w.deep < 24 { for f in fields_in(b, d, ty) { w.inherit_member(mut b, d, to, from, OF_FIELD, f, is_default, skip) } }
+    w.deep -= 1
+}
+
+fn Walk.inherit_member(mut w: Walk, mut b: bound.Body, d: code.Program, to: u32, from: u32, kind: u8, of: u32, is_default: bool, skip: u32) {
+    if kind == OF_FIELD && of >= d.source.field && !w.is_ctor && w.behind(d, of) >> 32 == OF_PROPERTY.to_u64() { return }
+    let s = if kind == OF_VALUE { w.inner_slot(mut b, d, to) } else { w.member_slot(mut b, d, to, kind, of, 0, false) }
+    let said: u32 = 0
+    if s != 0 { said = w.slots[s.to_u64()].said }
+    else if kind == OF_VALUE { return }
+    else {
+        let me = w.slots[to.to_u64()].said >> 2
+        if w.shapes.seen_as(mut b, d, mut w.notes, me, owner_of(d, b, kind, of)) == 0 { return }
+        said = w.member_said(mut b, d, kind, of, me)
+    }
+    let ty = w.shapes.ty(said)
+    if ty == 0 { return }
+    let open = is_open(b, d, ty)
+    let t = w.traits(mut b, d, ty)
+    let holds = t & shape.VALUE == 0 || t & (shape.NULLABLE | shape.PARAM) != 0
+    if !open && !holds { return }
+    if s == 0 { s = w.member_slot(mut b, d, to, kind, of, 0, true) }
+    if s == 0 { return }
+    let other: u32 = 0
+    if from != 0 { other = if kind == OF_VALUE { w.known_slot(OF_VALUE, 0, from) } else { w.member_slot(mut b, d, from, kind, of, 0, open) } }
+    if other != 0 && other == skip { return }
+    if open { w.inherit_struct(mut b, d, ty, s, other, is_default, skip); return }
+    let x = if is_default { w.fit(mut b, d, said >> 2, shape.MAYBE_NULL) & 3 } else { w.value_of(mut b, d, said) & 3 }
+    if from != 0 { x = if other != 0 { w.get(other) } else { shape.NOT_NULL } }
+    w.put(s, x)
+    if other != 0 { w.inherit(mut b, d, s, other, skip) }
+}
+
+// ---- What a node stands for ----
+
+/// The slot of an expression, or 0.
+fn Walk.slot_of(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    if id == NONE { return 0 }
+    let n = b.old(id)
+    match n.op {
+        bound.THIS | bound.BASE => if b.at.def == NONE || b.me.is_static { 0 } else { w.this_slot(mut b, d) }
+        bound.LOCAL | bound.PARAM => {
+            if n.a.to_u64() >= b.vars.len() { return 0 }
+            let v = b.vars[n.a.to_u64()]
+            if v.ty == types.ERROR { return 0 }
+            w.var_slot(mut b, d, n.a)
+        }
+        bound.CONVERT => {
+            let own = w.known_slot(OF_NODE, id, 0)
+            if own != 0 { return own }
+            match n.mode {
+                bound.NULLABLE_EXPLICIT => {
+                    if b.old(n.a).ty == types.ERROR || !b.is_nullable(d, b.old(n.a).ty) || b.is_nullable(d, n.ty) { return 0 }
+                    let s = w.slot_of(mut b, d, n.a)
+                    w.inner_slot(mut b, d, s)
+                }
+                bound.IDENTITY | bound.REFERENCE | bound.TO_DEFAULT | bound.BOXING | bound.TUPLE_LITERAL | bound.CONDITIONAL_TARGET | bound.SWITCH_TARGET | bound.OBJECT_NEW => w.slot_of(mut b, d, n.a)
+                _ => 0
+            }
+        }
+        bound.RECEIVER => w.receiver
+        bound.FIELD => {
+            let f = b.field_row(d, n.b)
+            if f.marks & world.FIXED_BUFFER != 0 { return 0 }
+            if f.flags & world.STATIC != 0 { return w.member_slot(mut b, d, 0, OF_FIELD, n.b, w.plain(b, n.c), true) }
+            w.inside(mut b, d, n.a, OF_FIELD, n.b)
+        }
+        bound.PROPERTY => {
+            let t = b.closest(d, n)
+            let p = d.w.any_property(b.f.types, t.method)
+            if b.old_count(n.c) > 0 || p.count > 0 { return 0 }
+            if (if p.getter != NONE { d.w.any_method(b.f.types, p.getter).flags } else { p.flags | (if p.setter != NONE { d.w.any_method(b.f.types, p.setter).flags } else { 0 }) }) & world.STATIC != 0 { return w.member_slot(mut b, d, 0, OF_PROPERTY, t.method, w.plain(b, t.owner), true) }
+            if is_value_property(b, d, t.method) { let s = w.slot_of(mut b, d, n.a); return w.inner_slot(mut b, d, s) }
+            w.inside(mut b, d, n.a, OF_PROPERTY, t.method)
+        }
+        bound.EVENT => {
+            let e = b.targets[n.b.to_u64()].method
+            if n.a == NONE || b.old(n.a).op == bound.TYPE { return w.member_slot(mut b, d, 0, OF_EVENT, e, w.plain(b, b.targets[n.b.to_u64()].owner), true) }
+            w.inside(mut b, d, n.a, OF_EVENT, e)
+        }
+        bound.ASSIGN => w.slot_of(mut b, d, n.a)
+        bound.QUERY_VARIABLE => w.slot_of(mut b, d, n.a)
+        bound.PLACEHOLDER => {
+            let i = w.stands.len()
+            while i > 0 { i -= 1; if (w.stands[i] >> 32).to_u32() == n.a { return w.stand_slots[i] } }
+            0
+        }
+        _ => w.known_slot(OF_NODE, id, 0)
+    }
+}
+
+/// `Nullable<T>.Value`
+fn is_value_property(b: bound.Body, d: code.Program, p: u32) -> bool { is_nullable_property(b, d, p, import.VALUE) }
+fn is_nullable_property(b: bound.Body, d: code.Program, p: u32, name: u32) -> bool {
+    if p >= d.source.property && p < world.MADE { return false }
+    let x = d.w.any_property(b.f.types, p)
+    x.owner == d.w.known[import.NULLABLE.to_u64()] && x.name == import.name_of(name)
+}
+
+fn Walk.inside(mut w: Walk, mut b: bound.Body, d: code.Program, me: u32, kind: u8, of: u32) -> u32 {
+    if me == NONE || b.old(me).op == bound.TYPE { return 0 }
+    let s = w.slot_of(mut b, d, me)
+    if s == 0 { 0 } else { w.member_slot(mut b, d, s, kind, of, 0, true) }
+}
+
+// ---- Learning ----
+
+/// Gathers in `marked` the slots that are not null if the expression is not.
+fn Walk.mark(mut w: Walk, mut b: bound.Body, d: code.Program, id0: u32) {
+    let id = id0
+    let was = w.receiver
+    while true {
+        let n = b.old(id)
+        match n.op {
+            bound.CONVERT | bound.AS => { id = n.a; continue }
+            bound.PLACEHOLDER => { let s = w.slot_of(mut b, d, id); if s != 0 { w.marked.push(s) }; break }
+            bound.CONDITIONAL_ACCESS => {
+                w.mark(mut b, d, n.a)
+                let s = w.slot_of(mut b, d, n.a)
+                if s != 0 && b.is_nullable(d, b.old(n.a).ty) { s = w.inner_slot(mut b, d, s) }
+                if s == 0 { break }
+                w.receiver = s
+                id = n.b
+                continue
+            }
+            _ => {
+                let s = w.slot_of(mut b, d, id)
+                if s != 0 && w.can_be_null(mut b, d, n.ty) { w.marked.push(s) }
+                break
+            }
+        }
+    }
+    w.receiver = was
+}
+
+/// The expression is not null, in `now`.
+fn Walk.learn(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) {
+    if !w.now.live { return }
+    w.marked.clear()
+    w.mark(mut b, d, id)
+    for s in w.marked { w.now.set(w.slots, s, shape.NOT_NULL) }
+}
+
+/// The expression is not null where the condition is `when`.
+fn Walk.learn_when(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, when: bool) {
+    w.marked.clear()
+    w.mark(mut b, d, id)
+    if w.marked.len() == 0 { return }
+    w.fork()
+    for s in w.marked { if when { w.yes.set(w.slots, s, shape.NOT_NULL) } else { w.no.set(w.slots, s, shape.NOT_NULL) } }
+}
+
+/// The slot and type of an expression that is compared to null, without conversions.
+fn Walk.null_slot(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    if b.old(id).op == bound.LITERAL { return 0 }
+    let at = id
+    while b.old(at).op == bound.CONVERT { at = b.old(at).a }
+    let s = w.slot_of(mut b, d, at)
+    if s != 0 && w.can_be_null(mut b, d, b.old(at).ty) { s } else { 0 }
+}
+
+/// Someone thinks that this may be null.
+fn doubt(mut s: State, slots: Vec<Slot>, slot: u32) {
+    if slot == 0 || !s.live { return }
+    s.grow(slots, false)
+    if s.get(slot) == shape.NOT_NULL { s.put(slot, shape.MAYBE_NULL) }
+}
+
+/// All that is in a slot is not null, two deep.
+fn Walk.clear_inside(w: Walk, mut s: State, slot: u32, depth: u32) {
+    if depth == 0 || slot == 0 { return }
+    s.grow(w.slots, false)
+    let k = w.slots[slot.to_u64()].first
+    while k != 0 { s.put(k, shape.NOT_NULL); w.clear_inside(mut s, k, depth - 1); k = w.slots[k.to_u64()].next }
+}
+
+// ---- Telling ----
+
+@inline
+fn Walk.speaks(w: Walk) -> bool { w.hushed == 0 && w.live() }
+
+/// Are warnings about null on at a place?
+fn Walk.on_at(w: Walk, d: code.Program, at: u32) -> bool {
+    let r = false
+    for x in w.on { if x.0 > at { break }; r = x.1 }
+    r
+}
+
+fn Walk.tell(mut w: Walk, mut b: bound.Body, d: code.Program, code: u16, syntax: u32, parts: [str]) {
+    if !w.speaks() { return }
+    let at = d.span(w.file, syntax)
+    w.tell_at(mut b, d, code, at.start, at.end, parts)
+}
+
+fn Walk.tell_at(mut w: Walk, mut b: bound.Body, d: code.Program, code: u16, start: u32, end: u32, parts: [str]) {
+    if !w.speaks() || !w.on_at(d, start) { return }
+    b.f.log.add(code, w.file, start, end, parts)
+}
+
+fn Walk.tell_token(mut w: Walk, mut b: bound.Body, d: code.Program, code: u16, token: u32, parts: [str]) {
+    let t = d.units[w.file.to_u64()].tokens
+    w.tell_at(mut b, d, code, t.starts[token.to_u64()], t.ends[token.to_u64()], parts)
+}
+
+/// Without the conversions between references.
+fn bare_of(b: bound.Body, id: u32) -> u32 {
+    let at = id
+    while b.old(at).op == bound.CONVERT && (b.old(at).mode == bound.REFERENCE || b.old(at).mode == bound.REFERENCE_EXPLICIT) { at = b.old(at).a }
+    at
+}
+
+/// `null`, or `default` of something that can be null.
+fn is_null(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let n = b.old(id)
+    match n.op {
+        bound.LITERAL => n.ty == types.NULL || b.values[n.value.to_u64()].ty == types.NULL
+        bound.CONVERT => (n.mode == bound.NULL_LITERAL || n.mode == bound.TO_DEFAULT || n.mode == bound.REFERENCE || n.mode == bound.IDENTITY || n.mode == bound.REFERENCE_EXPLICIT) && !b.is_nullable(d, n.ty) && is_null(b, d, n.a) || n.mode == bound.TO_DEFAULT && b.is_reference(d, n.ty)
+        bound.DEFAULT => b.is_reference(d, n.ty)
+        bound.DEFAULT_LITERAL => n.ty == types.ERROR
+        _ => false
+    }
+}
+
+const PLAINLY: u8 = 0
+const AS_RESULT: u8 = 1
+const AS_ARGUMENT: u8 = 2
+const IN_LOOP: u8 = 3
+
+/// Who asks for a value: a parameter `i` of a target, for messages.
+@derive(Copy)
+struct Asker { how: u8, target: u32, i: u32, me: u32, args: u32 }
+const NOBODY: Asker = Asker { how: PLAINLY, target: NONE, i: 0, me: 0, args: 0 }
+const RESULT: Asker = Asker { how: AS_RESULT, target: NONE, i: 0, me: 0, args: 0 }
+
+/// Must a value that may be null not get to where `said` is said?
+fn Walk.refuses(mut w: Walk, mut b: bound.Body, d: code.Program, said: u32, state: u32) -> bool {
+    if state == shape.NOT_NULL || said >> 2 == 0 || said & 3 == shape.SILENT || said & 3 == shape.MAYBE { return false }
+    let t = w.traits(mut b, d, w.shapes.ty(said))
+    if t & shape.VALUE != 0 { return false }
+    !(state == shape.MAYBE_NULL && t & shape.OPEN != 0 && t & shape.STRICT == 0)
+}
+
+/// Tells if the value `id` (or NONE) may be null where `said` is said: at `syntax`, or at `token` if that is not NONE.
+fn Walk.assigns(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, said: u32, value: u32, legacy: bool, who: Asker, syntax: u32, token: u32) {
+    if value & 3 == shape.NOT_NULL || !w.now.live || syntax == NONE && token == NONE { return }
+    if value >> 2 != 0 && said >> 2 != 0 && !same(b, w.shapes.ty(said), w.shapes.ty(value)) { return }
+    if !w.refuses(mut b, d, said, value & 3) || id != NONE && b.old(bare_of(b, id)).flags & bound.SUPPRESSED != 0 { return }
+    let code = if !legacy && id != NONE && is_null(b, d, id) { if who.how == AS_RESULT { err.NULL_REFERENCE_RETURN } else { err.NULL_AS_NON_NULLABLE } }
+        else if who.how == AS_ARGUMENT { err.NULL_REFERENCE_ARGUMENT }
+        else if legacy { err.CONVERTING_NULLABLE_TO_NON_NULLABLE }
+        else if who.how == AS_RESULT { err.NULL_REFERENCE_RETURN } else { err.NULL_REFERENCE_ASSIGNMENT }
+    if w.speaks() {
+        if token != NONE { w.tell_token(mut b, d, code, token, []) }
+        else if code == err.NULL_REFERENCE_ARGUMENT { let what = w.parameter_text(mut b, d, who); let of = w.callee_text(mut b, d, who); w.tell(mut b, d, code, syntax, [what, of]) }
+        else { w.tell(mut b, d, code, syntax, []) }
+    }
+    if code == err.NULL_REFERENCE_ARGUMENT && id != NONE { w.learn(mut b, d, id) }
+}
+
+/// What to point at for an expression: conversions that were not written are at what they convert.
+fn syntax_of(b: bound.Body, id: u32) -> u32 {
+    let at = id
+    while b.old(at).op == bound.CONVERT && b.old(at).flags & bound.EXPLICIT == 0 { at = b.old(at).a }
+    b.old(at).syntax
+}
+
+fn Walk.parameter_text(mut w: Walk, mut b: bound.Body, d: code.Program, who: Asker) -> str {
+    if who.target == NONE { return "" }
+    let m = b.method(d, b.targets[who.target.to_u64()].method)
+    if who.i >= m.count { "" } else { b.short_name(d, b.param(d, m, who.i).name) }
+}
+
+fn Walk.callee_text(mut w: Walk, mut b: bound.Body, d: code.Program, who: Asker) -> str {
+    if who.target == NONE { return "" }
+    b.whole_method_name(mut w.shapes, mut w.notes, d, b.targets[who.target.to_u64()].method, who.me, who.args)
+}
+
+/// The name of a type with what it says inside.
+fn Walk.shape_text(w: Walk, b: bound.Body, d: code.Program, x: u32) -> str { if x == 0 { "<null>" } else { b.shape_name(d, w.shapes, x) } }
+
+/// Tells that what is inside of two types does not agree.
+fn Walk.differs(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, from: u32, to: u32, who: Asker) {
+    if !w.speaks() { return }
+    if who.how == AS_ARGUMENT { let what = w.parameter_text(mut b, d, who); let of = w.callee_text(mut b, d, who); w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_ARGUMENT, syntax, [w.shape_text(b, d, from), w.shape_text(b, d, to), what, of]) }
+    else { w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_ASSIGNMENT, syntax, [w.shape_text(b, d, from), w.shape_text(b, d, to)]) }
+}
+
+/// Tells if a value that may be null gets to where an attribute forbids it.
+fn Walk.forbids(mut w: Walk, mut b: bound.Body, d: code.Program, value: u32, m: u32, syntax: u32) -> bool {
+    if m & marks.DISALLOW_NULL == 0 || value & 3 == shape.NOT_NULL || value >> 2 == 0 { return false }
+    let t = w.traits(mut b, d, w.shapes.ty(value))
+    if t & shape.NULLABLE == 0 && (t & shape.PARAM == 0 || t & shape.REFERENCE != 0) { return false }
+    w.tell(mut b, d, err.DISALLOW_NULL_ATTRIBUTE_FORBIDS_MAYBE_NULL_ASSIGNMENT, syntax, [])
+    true
+}
+
+/// Tells if something is asked of a value that may be null. False if it surely is not.
+fn Walk.derefs(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, value: u32, values_too: bool) -> bool {
+    if id == NONE || !w.now.live { return false }
+    if value & 3 == shape.NOT_NULL { if w.is_suppressed(b, d, id) { w.learn(mut b, d, id) }; return false }
+    let code = err.NULL_REFERENCE_RECEIVER
+    if value >> 2 != 0 {
+        let ty = w.shapes.ty(value)
+        let t = w.traits(mut b, d, ty)
+        if t & shape.VALUE != 0 {
+            if !values_too || t & shape.NULLABLE == 0 { return false }
+            code = err.NULLABLE_VALUE_TYPE_MAY_BE_NULL
+        }
+    }
+    w.tell(mut b, d, code, syntax_of(b, id), [])
+    w.learn(mut b, d, id)
+    true
+}

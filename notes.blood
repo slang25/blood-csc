@@ -56,7 +56,7 @@ priv fn Notes.read(mut n: Notes, d: code.Program, file: u32) {
     }
 }
 
-priv fn is_generated(u: code.Unit) -> bool {
+fn is_generated(u: code.Unit) -> bool {
     for end in [".designer.cs", ".generated.cs", ".g.cs", ".g.i.cs"] {
         if u.path.len() >= end.len() && std.bytes.of_str(u.path).len() >= end.len() {
             let tail = std.bytes.of_str(u.path)[u.path.len() - end.len()..u.path.len()]
@@ -485,6 +485,35 @@ pub fn Notes.is_strict(mut n: Notes, d: code.Program, ts: types.Types, of: u32) 
     else { for p in d.parts_of(def).to_vec() { if n.bounds_say(d, ts, p.file, p.node, g, def, NONE) { r = true } } }
     if r { n.strict[k] = 2 }
     r
+}
+
+/// Does what declares a type parameter say anything of null, so that one without bounds is known to have none?
+pub fn Notes.speaks(mut n: Notes, d: code.Program, ts: types.Types, of: u32) -> bool {
+    let id = of
+    while id >= world.MADE && ts.made.origins[(id - world.MADE).to_u64()] != NONE { id = ts.made.origins[(id - world.MADE).to_u64()] }
+    if id >= world.MADE {
+        for m in ts.made.methods {
+            if m.node == NONE || m.arity == 0 { continue }
+            let first = m.type_params
+            if id < first || id >= first + m.arity { continue }
+            return n.enabled(d, m.file, m.node)
+        }
+        return true
+    }
+    // This makes the table of owners.
+    let _ = n.is_strict(d, ts, id)
+    let owner = n.owners[n.firsts[id.to_u64()].to_u64()]
+    if owner == NONE { return true }
+    if owner & OF_METHOD != 0 {
+        let m = d.w.method(owner & ~OF_METHOD)
+        return m.node == NONE || n.enabled(d, m.file, m.node)
+    }
+    if owner < d.first { return true }
+    for p in d.parts_of(owner).to_vec() {
+        let list = d.units[p.file.to_u64()].find(p.node, node.TYPE_PARAMETER_LIST)
+        if list != NONE && n.enabled(d, p.file, list) { return true }
+    }
+    false
 }
 
 /// The type parameter that a type is, or NONE.

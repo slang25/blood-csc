@@ -1,0 +1,123 @@
+/// What attributes such as `[NotNullWhen(true)]` say of where null goes. Those of libraries are read along with them; those of
+/// the source are looked up by their names when asked for.
+namespace marks
+
+const NONE: u32 = 0xFFFFFFFF
+
+// What has them.
+pub const METHOD: u64 = 0
+/// The return value of a method.
+pub const RESULT: u64 = 1
+pub const PARAM: u64 = 2
+pub const FIELD: u64 = 3
+pub const PROPERTY: u64 = 4
+
+pub fn key_of(kind: u64, index: u32) -> u64 { kind << 40 | index.to_u64() }
+
+pub const ALLOW_NULL: u32 = 1
+pub const DISALLOW_NULL: u32 = 2
+pub const MAYBE_WHEN_TRUE: u32 = 4
+pub const MAYBE_WHEN_FALSE: u32 = 8
+pub const MAYBE_NULL: u32 = 12
+pub const NEVER_WHEN_TRUE: u32 = 16
+pub const NEVER_WHEN_FALSE: u32 = 32
+pub const NOT_NULL: u32 = 48
+pub const ENDS_WHEN_TRUE: u32 = 64
+pub const ENDS_WHEN_FALSE: u32 = 128
+pub const DOES_NOT_RETURN: u32 = 256
+/// With names of parameters.
+pub const IF_NOT_NULL: u32 = 512
+/// With names of members.
+pub const MEMBERS: u32 = 1024
+pub const MEMBERS_WHEN_TRUE: u32 = 2048
+pub const MEMBERS_WHEN_FALSE: u32 = 4096
+
+/// `next` is another mark on the same thing, or NONE.
+@derive(Copy)
+pub struct Mark { pub bits: u32, pub name: u32, pub next: u32 }
+
+/// The attributes, without `Attribute`.
+priv const NAMES: [str; 11] = ["AllowNull", "DisallowNull", "MaybeNull", "NotNull", "MaybeNullWhen", "NotNullWhen", "NotNullIfNotNull", "DoesNotReturn", "DoesNotReturnIf", "MemberNotNull", "MemberNotNullWhen"]
+
+pub fn has_when(which: u32) -> bool { which == 4 || which == 5 || which == 8 || which == 10 }
+pub fn has_names(which: u32) -> bool { which == 6 || which == 9 || which == 10 }
+
+pub fn bits_of(which: u32, when: bool) -> u32 {
+    match which {
+        0 => ALLOW_NULL
+        1 => DISALLOW_NULL
+        2 => MAYBE_NULL
+        3 => NOT_NULL
+        4 => if when { MAYBE_WHEN_TRUE } else { MAYBE_WHEN_FALSE }
+        5 => if when { NEVER_WHEN_TRUE } else { NEVER_WHEN_FALSE }
+        6 => IF_NOT_NULL
+        7 => DOES_NOT_RETURN
+        8 => if when { ENDS_WHEN_TRUE } else { ENDS_WHEN_FALSE }
+        9 => MEMBERS
+        _ => if when { MEMBERS_WHEN_TRUE } else { MEMBERS_WHEN_FALSE }
+    }
+}
+
+pub fn add(mut w: world.World, key: u64, bits: u32, names: [u32]) {
+    let next = w.flows.get(key)
+    if names.len() == 0 { w.flow_marks.push(Mark { bits, name: NONE, next }); w.flows.set(key, w.flow_marks.len().to_u32() - 1); return }
+    for n in names { w.flow_marks.push(Mark { bits, name: n, next }); next = w.flow_marks.len().to_u32() - 1; w.flows.set(key, next) }
+}
+
+/// What libraries say of `key`.
+pub fn library(w: world.World, key: u64) -> u32 {
+    let r: u32 = 0
+    let i = w.flows.get(key)
+    while i != NONE { let m = w.flow_marks[i.to_u64()]; r |= m.bits; i = m.next }
+    r
+}
+
+/// The names that go with `bits`.
+pub fn library_names(w: world.World, key: u64, bits: u32, mut out: Vec<u32>) {
+    let i = w.flows.get(key)
+    while i != NONE { let m = w.flow_marks[i.to_u64()]; if m.bits & bits != 0 && m.name != NONE { out.push(m.name) }; i = m.next }
+}
+
+/// What the attributes on the node `id` say, those for `target`: "" is the thing itself. With `names` those that go with `wanted`.
+pub fn written(d: code.Program, u: code.Unit, id: u32, target: str, wanted: u32, mut names: Vec<u32>) -> u32 {
+    let r: u32 = 0
+    for l in u.kids(id) {
+        if u.kind(l) != node.ATTRIBUTE_LIST { break }
+        // `[return: X]`
+        let to = u.find(l, node.ATTRIBUTE_TARGET_SPECIFIER)
+        let word = if to == NONE { "" } else { u.token_text(u.node(to).first).to_str() ?? "" }
+        if word != target { continue }
+        for a in u.kids(l) {
+            if u.kind(a) != node.ATTRIBUTE { continue }
+            let name = declare.attribute_name(u, a)
+            let which: u32 = 0
+            while which < 11 && !std.slice.eq(name, std.bytes.of_str(NAMES[which.to_u64()])) { which += 1 }
+            if which == 11 { continue }
+            let args: [u32] = if u.kids(a).len() > 1 { u.kids(u.kid(a, 1)) } else { [] }
+            let when = true
+            let from: u64 = 0
+            if has_when(which) { if args.len() == 0 { continue }; when = u.kind(u.kid(args[0], u.kids(args[0]).len() - 1)) == node.TRUE_LITERAL_EXPRESSION; from = 1 }
+            let bits = bits_of(which, when)
+            r |= bits
+            if !has_names(which) || bits & wanted == 0 { continue }
+            for i in from..args.len() { names_in(d, u, args[i], mut names) }
+        }
+    }
+    r
+}
+
+/// The names that an argument has as strings or in `nameof`.
+priv fn names_in(d: code.Program, u: code.Unit, id: u32, mut out: Vec<u32>) {
+    match u.kind(id) {
+        node.STRING_LITERAL_EXPRESSION => {
+            let t = u.token_text(u.node(id).main)
+            if t.len() > 2 { let n = d.names.find(t[1..t.len() - 1]); if n != NONE { out.push(n) } }
+        }
+        node.INVOCATION_EXPRESSION => {
+            let e = u.kid(u.kid(u.kid(id, 1), 0), 0)
+            while u.kids(e).len() > 0 && u.kind(e) == node.SIMPLE_MEMBER_ACCESS_EXPRESSION { e = u.kid(e, 1) }
+            out.push(u.name(e))
+        }
+        _ => for k in u.kids(id) { names_in(d, u, k, mut out) }
+    }
+}

@@ -2,7 +2,7 @@
 namespace import
 
 /// Names with a meaning of their own, interned right after the C# words.
-priv const KNOWN: [str; 135] = [
+priv const KNOWN: [str; 146] = [
     "", "ExtensionAttribute", "ParamArrayAttribute", "ParamCollectionAttribute", "DefaultMemberAttribute", "IsReadOnlyAttribute",
     "TupleElementNamesAttribute", "DynamicAttribute", "ConditionalAttribute", "OverloadResolutionPriorityAttribute",
     "DecimalConstantAttribute", "IsByRefLikeAttribute", "CallerArgumentExpressionAttribute", "CallerMemberNameAttribute",
@@ -23,6 +23,9 @@ priv const KNOWN: [str; 135] = [
     "SetStateMachine", "DisposeAsync", "GetAsyncEnumerator", "MoveNextAsync", "AsyncMethodBuilderAttribute", "Format",
     "Complete", "Reset", "Version", "GetStatus", "OnCompleted", "Token", "CreateLinkedTokenSource",
     "NullableAttribute", "NullableContextAttribute", "CompilerLoweringPreserveAttribute", "ObsoleteAttribute", "ExperimentalAttribute",
+    // From ALLOW_NULL on: in the order of the bits in `marks`.
+    "AllowNullAttribute", "DisallowNullAttribute", "MaybeNullAttribute", "NotNullAttribute", "MaybeNullWhenAttribute", "NotNullWhenAttribute",
+    "NotNullIfNotNullAttribute", "DoesNotReturnAttribute", "DoesNotReturnIfAttribute", "MemberNotNullAttribute", "MemberNotNullWhenAttribute",
 ]
 /// The empty name.
 pub const UNNAMED: u32 = 0
@@ -124,6 +127,8 @@ pub const NULLABLE_CONTEXT: u32 = 131
 pub const PRESERVE: u32 = 132
 pub const OBSOLETE: u32 = 133
 pub const EXPERIMENTAL: u32 = 134
+pub const ALLOW_NULL: u32 = 135
+pub const MEMBER_NOT_NULL_WHEN: u32 = 145
 
 /// The name id of a `KNOWN` entry.
 @inline
@@ -658,7 +663,7 @@ priv fn Loaded.attribute_name(l: Loaded, w: world.World, d: [u8], v: u32) -> u32
     }
     if def == world.NONE { return 0 }
     let n = w.def(def).name
-    if n > kind.KNOWN && (n < kind.KNOWN + 30 || n == name_of(HANDLER_ARGUMENT) || n == name_of(COLLECTION_BUILDER) || n == name_of(METHOD_BUILDER) || n == name_of(NULLABLE_NOTE) || n == name_of(NULLABLE_CONTEXT) || n == name_of(PRESERVE) || n == name_of(OBSOLETE) || n == name_of(EXPERIMENTAL)) { n - kind.KNOWN } else { 0 }
+    if n > kind.KNOWN && (n < kind.KNOWN + 30 || n == name_of(HANDLER_ARGUMENT) || n == name_of(COLLECTION_BUILDER) || n == name_of(METHOD_BUILDER) || n == name_of(NULLABLE_NOTE) || n == name_of(NULLABLE_CONTEXT) || n == name_of(PRESERVE) || n == name_of(OBSOLETE) || n >= name_of(EXPERIMENTAL) && n <= name_of(MEMBER_NOT_NULL_WHEN)) { n - kind.KNOWN } else { 0 }
 }
 
 /// How many arguments the constructor of an attribute takes.
@@ -740,6 +745,7 @@ priv fn Loaded.attributes(l: Loaded, mut w: world.World, d: [u8], us: str, place
         // The arguments start after a two-byte prologue.
         p += 2
         if k == OBSOLETE || k == EXPERIMENTAL { l.old(mut w, d, on, k, l.arguments_of(d, t), p, len, mut names); continue }
+        if k >= ALLOW_NULL { l.flows(mut w, d, on, k - ALLOW_NULL, l.arguments_of(d, t), p, place, mut names); continue }
         if k == NULLABLE_NOTE || k == NULLABLE_CONTEXT { l.note(mut w, d, on, k, p, len, place, lists); continue }
         if on.table == metadata.METHOD {
             let m = (l.method + on.row - 1).to_u64()
@@ -855,6 +861,42 @@ priv fn Loaded.attributes(l: Loaded, mut w: world.World, d: [u8], us: str, place
         let _ = len
     }
 }
+
+/// Keeps what an attribute says of where null goes; `which` as in `marks`.
+priv fn Loaded.flows(l: Loaded, mut w: world.World, d: [u8], on: metadata.Target, which: u32, given: u32, from: u64, place: Vec<u32>, mut names: intern.Names) {
+    let row = on.row - 1
+    let key: u64 = match on.table {
+        metadata.METHOD => marks.key_of(marks.METHOD, l.method + row)
+        metadata.FIELD => marks.key_of(marks.FIELD, l.field + row)
+        metadata.PROPERTY => marks.key_of(marks.PROPERTY, l.property + row)
+        metadata.PARAM => {
+            let id = place[on.row.to_u64()]
+            if id != world.NONE { marks.key_of(marks.PARAM, id) } else { marks.key_of(marks.RESULT, l.method + l.image.seek(d, metadata.METHOD, 5, on.row + 1) - 2) }
+        }
+        _ => return
+    }
+    let p = from
+    let when = true
+    if marks.has_when(which) { when = d[p] != 0; p += 1 }
+    let all: Vec<u32> = []
+    if marks.has_names(which) && given > 0 {
+        // One name, or as an array.
+        let count: u32 = 1
+        let whole = p
+        let n = metadata.number(d, mut whole)
+        if d[p] != 0xFF && !is_list(d, p) {
+            all.push(names.intern(d, whole, n.to_u64()))
+        } else if d[p] != 0xFF {
+            count = std.bytes.load_u32_le(d, p)
+            p += 4
+            for _ in 0..count { let m = metadata.number(d, mut p); all.push(names.intern(d, p, m.to_u64())); p += m.to_u64() }
+        }
+    }
+    marks.add(mut w, key, marks.bits_of(which, when), all)
+}
+
+/// Is this the count of an array of names, not a name? A name has no zeros.
+priv fn is_list(d: [u8], p: u64) -> bool { d[p + 1] == 0 && d[p + 2] == 0 }
 
 /// By row of InterfaceImpl and GenericParamConstraint: where the type is in `Types.lists`.
 priv struct Lists { interfaces: Vec<u32>, bounds: Vec<u32> }

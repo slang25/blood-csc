@@ -1,0 +1,382 @@
+/// Where a body starts and ends: what a constructor has to give a value, what attributes promise of members and
+/// parameters, and the rounds until nothing new is found.
+namespace watch
+
+/// Goes over a body that is bound but not lowered yet, or over what a constructor does without one. `id` is what was
+/// written for it and `body` a BLOCK or ARROW_EXPRESSION_CLAUSE, or NONE.
+pub fn bound.Body.watch_null(mut b: bound.Body, d: code.Program, id: u32, body: u32) {
+    b.remember()
+    let w = b.walks.pop() catch { _ => Walk.new() }
+    w.run(mut b, d, id, body)
+    b.walks.push(w)
+}
+
+/// Is there anything to look for in these files?
+pub fn cares(d: code.Program, files: [u32]) -> bool {
+    for f in files {
+        if f.to_u64() >= d.units.len() || f == d.made.file { continue }
+        let u = d.units[f.to_u64()]
+        if d.nullable && !notes.is_generated(u) { return true }
+        for c in u.tokens.cautions { if c.1 != 0 { return true } }
+    }
+    false
+}
+
+/// Where warnings about null are on in a file.
+priv fn Walk.reads(mut w: Walk, mut b: bound.Body, d: code.Program, file: u32) {
+    w.file = file
+    b.at.file = file
+    if w.on_file == file { return }
+    w.on_file = file
+    w.on.clear()
+    let u = d.units[file.to_u64()]
+    w.on.push((0u32, d.nullable && !notes.is_generated(u)))
+    for c in u.tokens.cautions { w.on.push((c.0, if c.1 == 2 { d.nullable } else { c.1 == 1 })) }
+}
+
+priv fn Walk.run(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, body: u32) {
+    if !w.has_notes { w.notes = notes.Notes.new(d); w.has_notes = true }
+    w.on_file = NONE
+    w.reads(mut b, d, b.at.file)
+    w.shapes.elsewhere()
+    w.cues.clear()
+    for i in 0..b.past.cues.len() { w.cues.set(b.past.cues[i].key, i.to_u32()) }
+    w.vars_at.clear()
+    for v in 0..b.vars.len() { let x = b.vars[v]; if x.name != 0 && x.syntax != NONE { w.vars_at.set(x.function.to_u64() << 32 | x.syntax.to_u64(), v.to_u32()) } }
+    w.slots.clear()
+    w.slots.push(Slot { kind: 0, of: 0, within: 0, said: 0, start: 0, first: 0, next: 0 })
+    w.index.clear()
+    w.temps.clear()
+    w.met.clear()
+    w.types.clear()
+    w.marks.clear()
+    w.locals.clear()
+    w.hushed = 0
+    let m = b.method(d, b.home)
+    let is_ctor = b.me.is_ctor || b.me.is_cctor
+    w.is_ctor = is_ctor
+    let from = b.f.log.all.len()
+    let file = b.at.file
+    let method = b.at.method
+    for _ in 0..24 {
+        w.again = false
+        w.round(mut b, d, id, body, m, is_ctor, file)
+        if !w.again { break }
+        b.f.log.all.truncate(from)
+    }
+    b.at.method = method
+    b.at.file = file
+}
+
+priv fn Walk.round(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, body: u32, m: world.Method, is_ctor: bool, file: u32) {
+    let u = d.units[file.to_u64()]
+    w.function = 0
+    w.body = id
+    w.split = false
+    w.now = State.new()
+    w.ever = State.nothing()
+    w.tries = false
+    w.place = NONE
+    w.aim = NONE
+    w.skips = false
+    w.has_start = false
+    w.receiver = 0
+    w.receiver_value = 0
+    w.stands.clear()
+    w.stand_slots.clear()
+    w.jumps.clear()
+    w.window = 0
+    w.passed.clear()
+    w.passed_from = 0
+    w.names.clear()
+    w.around = NONE
+    w.loop_around = NONE
+    w.switch = NONE
+    w.gathers = false
+    w.returns.clear()
+    w.result_of(mut b, d, b.home, b.functions[0].waits)
+    w.parameters(mut b, d, 0)
+    let others = is_ctor && u.find(id, node.THIS_CONSTRUCTOR_INITIALIZER) != NONE
+    if is_ctor {
+        if !others { w.doubts_fields(mut b, d, m.owner, b.me.is_static) }
+        for i in 0..b.past.cues.len() {
+            let c = b.past.cues[i]
+            if c.key >> 56 != past.OF_FIELD { continue }
+            w.reads(mut b, d, c.extra)
+            w.initializes(mut b, d, (c.key & 0xFFFFFFFF).to_u32(), c.node)
+        }
+        w.reads(mut b, d, file)
+        for i in 0..b.past.cues.len() { if b.past.cues[i].key >> 56 == past.CHAINED { let _ = w.value(mut b, d, b.past.cues[i].node); w.merge() } }
+    } else { w.doubts_members(mut b, d, b.home) }
+    if body != NONE { if u.kind(body) == node.BLOCK { w.block(u, mut b, d, u.kids(body)) } else if u.kind(body) == node.ARROW_EXPRESSION_CLAUSE { w.arrow(mut b, d, u.kid(body, 0)) } }
+    w.exits(mut b, d)
+}
+
+/// Gives a field, or the property or event that it is behind, its first value.
+priv fn Walk.initializes(mut w: Walk, mut b: bound.Body, d: code.Program, field: u32, value: u32) {
+    let k = w.behind(d, field)
+    let kind = (k >> 32).to_u8()
+    let of = (k & 0xFFFFFFFF).to_u32()
+    let is_static = d.w.field(field).flags & world.STATIC != 0
+    let within = if is_static { 0 } else { w.this_slot(mut b, d) }
+    let said = w.member_said(mut b, d, kind, of, 0)
+    let m = w.member_marks(b, d, kind, of)
+    let v = w.into(mut b, d, value, wanted(said, m), false, NOBODY, true)
+    let _ = w.forbids(mut b, d, v, m, syntax_of(b, value))
+    let to = w.member_slot(mut b, d, within, OF_FIELD, field, w.this_shape(mut b, d), true)
+    if to == 0 { return }
+    let from = w.slot_of(mut b, d, value)
+    w.track(mut b, d, said, to, v, from, is_default(b, value))
+}
+
+// ---- Constructors ----
+
+/// A field, property or event that a constructor gives a value. `field_word`: of a property that uses `field`.
+@derive(Copy)
+priv struct Member { field: u32, kind: u8, of: u32, name: u32, file: u32, node: u32, marks: u32, word: bool, property: u32 }
+
+/// The members of a type that have a field, in order.
+priv fn Walk.stored(mut w: Walk, b: bound.Body, d: code.Program, owner: u32, is_static: bool) -> Vec<Member> {
+    let r: Vec<Member> = []
+    for x in d.w.members_of(owner) {
+        if world.member_kind(x) != world.FIELDS { continue }
+        let i = world.member_index(x)
+        let f = d.w.field(i)
+        if (f.flags & world.STATIC != 0) != is_static || f.flags & world.LITERAL != 0 || f.node == NONE || f.file == d.made.file { continue }
+        let k = w.behind(d, i)
+        let y = Member { field: i, kind: (k >> 32).to_u8(), of: (k & 0xFFFFFFFF).to_u32(), name: f.name, file: f.file, node: f.node, marks: 0, word: false, property: NONE }
+        match y.kind {
+            OF_PROPERTY => { let p = d.w.properties[y.of.to_u64()]; y.name = p.name; y.file = p.file; y.node = p.node; y.marks = p.marks; y.property = y.of }
+            OF_EVENT => { let e = d.w.events[y.of.to_u64()]; y.name = e.name; y.file = e.file; y.node = e.node }
+            _ => {
+                y.marks = f.marks
+                for q in d.w.members_of(owner) {
+                    if world.member_kind(q) != world.PROPERTIES { continue }
+                    let p = d.w.properties[world.member_index(q).to_u64()]
+                    if p.field == i { y.word = true; y.name = p.name; y.file = p.file; y.node = p.node; y.marks = p.marks; y.property = world.member_index(q) }
+                }
+            }
+        }
+        r.push(y)
+    }
+    r
+}
+
+/// At its start a constructor has given nothing a value.
+priv fn Walk.doubts_fields(mut w: Walk, mut b: bound.Body, d: code.Program, owner: u32, is_static: bool) {
+    let within = if is_static { 0 } else { w.this_slot(mut b, d) }
+    let me = w.this_shape(mut b, d)
+    for y in w.stored(b, d, owner, is_static) {
+        // A parameter of the primary constructor has its value already.
+        if y.kind == OF_FIELD && d.units[y.file.to_u64()].kind(y.node) == node.PARAMETER { continue }
+        let said = w.member_said(mut b, d, y.kind, y.of, 0)
+        let t = w.traits(mut b, d, w.shapes.ty(said))
+        if t & shape.VALUE != 0 && t & shape.NULLABLE == 0 && !is_open(b, d, w.shapes.ty(said)) { continue }
+        let m = w.member_marks(b, d, y.kind, y.of)
+        if y.kind == OF_PROPERTY && wanted(said, m) & 3 == shape.MAYBE && w.given(mut b, d, w.value_of(mut b, d, said), m) & 3 == 0 { continue }
+        let s = w.member_slot(mut b, d, within, OF_FIELD, y.field, me, true)
+        if s == 0 { continue }
+        if t & shape.VALUE != 0 && t & shape.NULLABLE == 0 { w.inherit_struct(mut b, d, w.shapes.ty(said), s, 0, true, s); continue }
+        if said & 3 == shape.SILENT && t & shape.NULLABLE == 0 { continue }
+        w.put(s, w.fit(mut b, d, said >> 2, shape.MAYBE_DEFAULT) & 3)
+    }
+}
+
+/// Is a value written for it?
+priv fn has_value(d: code.Program, y: Member) -> bool {
+    let u = d.units[y.file.to_u64()]
+    u.kind(y.node) == node.PARAMETER || u.find(y.node, node.EQUALS_VALUE_CLAUSE) != NONE
+}
+
+/// At its end it has to have done so.
+priv fn Walk.owes(mut w: Walk, mut b: bound.Body, d: code.Program) {
+    let m = b.method(d, b.home)
+    let u = d.units[w.file.to_u64()]
+    let written = m.marks & world.IMPLICIT == 0 && m.node != NONE && u.kind(m.node) != node.PARAMETER_LIST
+    let others = written && u.find(m.node, node.THIS_CONSTRUCTOR_INITIALIZER) != NONE
+    let demands = !b.me.is_static && !write.ctor_says(d, m, "SetsRequiredMembers")
+    let within = if b.me.is_static { 0 } else { w.this_slot(mut b, d) }
+    let me = w.this_shape(mut b, d)
+    for y in w.stored(b, d, m.owner, b.me.is_static) {
+        if !others && has_value(d, y) { continue }
+        if demands && y.marks & world.REQUIRED != 0 { continue }
+        let said = w.member_said(mut b, d, y.kind, y.of, 0)
+        let ty = w.shapes.ty(said)
+        let t = w.traits(mut b, d, ty)
+        if t & shape.VALUE != 0 || ty == types.ERROR { continue }
+        let am = w.member_marks(b, d, y.kind, y.of)
+        if am & marks.ALLOW_NULL != 0 { continue }
+        if am & marks.MAYBE_NULL == marks.MAYBE_NULL { said = said & ~3u32 | shape.MAYBE } else if am & marks.NOT_NULL == marks.NOT_NULL { said = said & ~3u32 | shape.NEVER }
+        if said & 3 != shape.NEVER { continue }
+        let s = w.member_slot(mut b, d, within, OF_FIELD, y.field, me, true)
+        if s == 0 { continue }
+        let x = w.get(s)
+        let bad = if t & shape.OPEN != 0 && t & shape.STRICT == 0 && am & marks.NOT_NULL == 0 { shape.MAYBE_DEFAULT } else { shape.MAYBE_NULL }
+        if x < bad { continue }
+        let code = if y.word { err.UNINITIALIZED_NON_NULLABLE_BACKING_FIELD } else if y.kind == OF_EVENT { err.UNINITIALIZED_NON_NULLABLE_EVENT } else { err.UNINITIALIZED_NON_NULLABLE_FIELD }
+        let what = if y.word || y.kind == OF_PROPERTY { "property" } else if y.kind == OF_EVENT { "event" } else { "field" }
+        let parts = [what, b.short_name(d, y.name)]
+        if written { w.tell_token(mut b, d, code, u.node(m.node).main, parts); continue }
+        let here = w.file
+        w.reads(mut b, d, y.file)
+        w.tell_token(mut b, d, code, d.units[y.file.to_u64()].node(y.node).main, parts)
+        w.reads(mut b, d, here)
+    }
+}
+
+/// What a type without a static constructor has to give its static members, which nothing can.
+pub fn bound.Body.watch_statics(mut b: bound.Body, d: code.Program, owner: u32) {
+    let w = b.walks.pop() catch { _ => Walk.new() }
+    b.at.def = owner
+    if !w.has_notes { w.notes = notes.Notes.new(d); w.has_notes = true }
+    w.on_file = NONE
+    w.slots.clear()
+    w.slots.push(Slot { kind: 0, of: 0, within: 0, said: 0, start: 0, first: 0, next: 0 })
+    w.index.clear()
+    w.shapes.elsewhere()
+    w.hushed = 0
+    w.split = false
+    w.now = State.new()
+    w.is_ctor = true
+    for y in w.stored(b, d, owner, true) {
+        if has_value(d, y) || !b.cares(d, y.file) { continue }
+        w.reads(mut b, d, y.file)
+        let said = w.member_said(mut b, d, y.kind, y.of, 0)
+        let ty = w.shapes.ty(said)
+        let t = w.traits(mut b, d, ty)
+        if t & shape.VALUE != 0 || ty == types.ERROR || said & 3 != shape.NEVER && !(said & 3 == shape.MAYBE) { continue }
+        let am = w.member_marks(b, d, y.kind, y.of)
+        if am & marks.ALLOW_NULL != 0 || am & marks.MAYBE_NULL == marks.MAYBE_NULL || said & 3 != shape.NEVER && am & marks.NOT_NULL != marks.NOT_NULL { continue }
+        let code = if y.word { err.UNINITIALIZED_NON_NULLABLE_BACKING_FIELD } else if y.kind == OF_EVENT { err.UNINITIALIZED_NON_NULLABLE_EVENT } else { err.UNINITIALIZED_NON_NULLABLE_FIELD }
+        let what = if y.word || y.kind == OF_PROPERTY { "property" } else if y.kind == OF_EVENT { "event" } else { "field" }
+        w.tell_token(mut b, d, code, d.units[y.file.to_u64()].node(y.node).main, [what, b.short_name(d, y.name)])
+    }
+    b.walks.push(w)
+}
+
+// ---- Promises ----
+
+/// The members with a name in the type around, as slots.
+priv fn Walk.slots_named(mut w: Walk, mut b: bound.Body, d: code.Program, name: u32, method: u32) -> Vec<u32> {
+    let r: Vec<u32> = []
+    let m = b.method(d, method)
+    if m.owner >= world.MADE { return r }
+    for x in d.w.named(m.owner, name) {
+        let k = world.member_kind(x)
+        let i = world.member_index(x)
+        if k != world.FIELDS && k != world.PROPERTIES { continue }
+        let own = if k == world.FIELDS { d.w.field(i).flags & world.STATIC != 0 } else { is_static_property(d, i) }
+        if !own && m.flags & world.STATIC != 0 { continue }
+        let within = if own { 0 } else { w.this_slot(mut b, d) }
+        let s = w.member_slot(mut b, d, within, if k == world.FIELDS { OF_FIELD } else { OF_PROPERTY }, i, w.this_shape(mut b, d), true)
+        if s != 0 { r.push(s) }
+    }
+    r
+}
+
+/// Members that a method says it gives a value start without one.
+fn Walk.doubts_members(mut w: Walk, mut b: bound.Body, d: code.Program, method: u32) {
+    let at = method
+    for _ in 0..16 {
+        if at == NONE { return }
+        let k = w.marks_of(b, d, marks.METHOD, at)
+        let bits = k & (marks.MEMBERS | marks.MEMBERS_WHEN_TRUE | marks.MEMBERS_WHEN_FALSE)
+        if bits != 0 { for name in w.mark_names(b, d, marks.METHOD, at, bits) { for s in w.slots_named(mut b, d, name, at) { w.put(s, shape.MAYBE_NULL) } } }
+        at = overridden(b, d, at)
+    }
+}
+
+/// The method that is gone over, or NONE for a lambda.
+priv fn Walk.current(w: Walk, b: bound.Body) -> u32 { if w.function == 0 { b.home } else if b.functions[w.function.to_u64()].is_lambda { NONE } else { b.functions[w.function.to_u64()].method } }
+
+/// Looks at one way out: at `syntax`, or at the end of the body if that is NONE.
+fn Walk.leaves_by(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32) {
+    if !w.now.live || w.hushed != 0 { return }
+    let method = w.current(b)
+    if method == NONE { return }
+    let token = if syntax == NONE { w.last_token(d) } else { NONE }
+    if w.function == 0 {
+        if b.me.is_ctor || b.me.is_cctor { w.owes(mut b, d) }
+        else {
+            let at = method
+            for _ in 0..16 {
+                if at == NONE { break }
+                if w.marks_of(b, d, marks.METHOD, at) & marks.MEMBERS != 0 {
+                    for name in w.mark_names(b, d, marks.METHOD, at, marks.MEMBERS) { for s in w.slots_named(mut b, d, name, at) { if w.get(s) != shape.NOT_NULL { w.says(mut b, d, err.MEMBER_NOT_NULL, syntax, token, [b.short_name(d, name)]) } } }
+                }
+                at = overridden(b, d, at)
+            }
+        }
+    }
+    let f = b.functions[w.function.to_u64()]
+    let m = b.method(d, method)
+    for i in 0..m.count {
+        let v = f.first + i
+        let k = w.param_marks(b, d, method, i)
+        if k & (marks.NOT_NULL | marks.IF_NOT_NULL) == 0 || v.to_u64() >= b.vars.len() { continue }
+        let s = w.var_slot(mut b, d, v)
+        if w.get(s) == shape.NOT_NULL { continue }
+        if k & marks.NOT_NULL == marks.NOT_NULL { w.says(mut b, d, err.PARAMETER_DISALLOWS_NULL, syntax, token, [b.short_name(d, b.param(d, m, i).name)]); continue }
+        if k & marks.IF_NOT_NULL == 0 { continue }
+        let names = w.names_kept(b, d, method, i)
+        for q in 0..m.count {
+            let name = b.param(d, m, q).name
+            let has = false
+            for n in names { if n == name { has = true } }
+            if !has { continue }
+            let o = w.var_slot(mut b, d, f.first + q)
+            if w.get(o) == shape.NOT_NULL { w.says(mut b, d, err.PARAMETER_NOT_NULL_IF_NOT_NULL, syntax, token, [b.short_name(d, b.param(d, m, i).name), b.short_name(d, name)]); break }
+        }
+    }
+}
+
+priv fn Walk.says(mut w: Walk, mut b: bound.Body, d: code.Program, code: u16, syntax: u32, token: u32, parts: [str]) {
+    if syntax == NONE { w.tell_token(mut b, d, code, token, parts) } else { w.tell(mut b, d, code, syntax, parts) }
+}
+
+/// Looks at a `return` for what is only promised for one result.
+fn Walk.leaves_with(mut w: Walk, mut b: bound.Body, d: code.Program, jump: u64) {
+    let method = w.current(b)
+    if method == NONE || w.hushed != 0 || w.jumps[jump].node == NONE { return }
+    let m = b.method(d, method)
+    if m.ret != types.BOOL { return }
+    let c = constant_of(b, w.jumps[jump].node)
+    let split = w.jumps[jump].split
+    if c == 0 && !split { return }
+    let yes = w.jumps[jump].state.clone()
+    let no = if split { w.jumps[jump].other.clone() } else { yes.clone() }
+    if c != 0 && split { if c == 1 { no = yes.clone() } else { yes = no.clone() } }
+    if c == 0 && (!yes.live || !no.live) { return }
+    if !yes.live && !no.live { return }
+    let syntax = w.jumps[jump].syntax
+    yes.grow(w.slots, false)
+    no.grow(w.slots, false)
+    let kept = w.now.clone()
+    for when in [true, false] {
+        if c == 1 && !when || c == 2 && when { continue }
+        let word = if when { "true" } else { "false" }
+        w.now = if when { yes.clone() } else { no.clone() }
+        let bit = if when { marks.MEMBERS_WHEN_TRUE } else { marks.MEMBERS_WHEN_FALSE }
+        if w.function == 0 && w.marks_of(b, d, marks.METHOD, method) & bit != 0 {
+            for name in w.mark_names(b, d, marks.METHOD, method, bit) { for s in w.slots_named(mut b, d, name, method) {
+                let p = if when { yes.get(s) } else { no.get(s) }
+                let q = if when { no.get(s) } else { yes.get(s) }
+                if p != 0 && (c != 0 || q == 0) { w.tell(mut b, d, err.MEMBER_NOT_NULL_WHEN, syntax, [b.short_name(d, name), word.clone()]) }
+            } }
+        }
+        for i in 0..m.count {
+            let x = b.param(d, m, i)
+            if x.ref_kind != world.OUT && x.ref_kind != world.REF { continue }
+            let k = w.param_marks(b, d, method, i)
+            if k == 0 { continue }
+            let s = w.var_slot(mut b, d, b.functions[w.function.to_u64()].first + i)
+            let p = if when { yes.get(s) } else { no.get(s) }
+            let q = if when { no.get(s) } else { yes.get(s) }
+            if c == 0 && p == q { continue }
+            let must = k & marks.NOT_NULL == (if when { marks.NEVER_WHEN_TRUE } else { marks.NEVER_WHEN_FALSE })
+            let may = k & marks.MAYBE_NULL == (if when { marks.MAYBE_WHEN_FALSE } else { marks.MAYBE_WHEN_TRUE })
+            if must && p != 0 || may && w.refuses(mut b, d, w.slots[s.to_u64()].said, p) { w.tell(mut b, d, err.PARAMETER_CONDITIONALLY_DISALLOWS_NULL, syntax, [b.short_name(d, x.name), word.clone()]) }
+        }
+    }
+    w.now = kept
+}

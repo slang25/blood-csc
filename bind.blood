@@ -426,6 +426,7 @@ priv fn bound.Body.statement_of(mut b: bound.Body, d: code.Program, id: u32, mut
             let e = NONE
             if kids.len() > 0 {
                 let x = b.thrown(d, kids[0])
+                b.cue(past.WHOLE, kids[0], x, 0)
                 e = b.lower(d, x, true)
             }
             let s = b.add(bound.THROW, 0, e, 0, 0, id)
@@ -467,6 +468,7 @@ priv fn bound.Body.statement_of(mut b: bound.Body, d: code.Program, id: u32, mut
                 let item = if b.functions[b.s.function.to_u64()].waits { b.iterated_later(d, b.me.ret) } else { b.iterated(d, b.me.ret) }
                 if item == 0 { let _ = b.give_up("iterator of this type", id); return }
                 let x = b.expr_as(d, u.kid(id, 0), item)
+                b.cue(past.WHOLE, u.kid(id, 0), x, item)
                 e = b.lower(d, x, true)
             }
             let s = b.add(bound.YIELD, 0, e, 0, 0, id)
@@ -520,7 +522,12 @@ priv fn bound.Body.effect_at(mut b: bound.Body, d: code.Program, id: u32, mut ou
         if (k == node.OBJECT_CREATION_EXPRESSION || k == node.IMPLICIT_OBJECT_CREATION_EXPRESSION) && b.is_delegate(d, b.ty(e)) || k == node.INVOCATION_EXPRESSION && b.op(e) == bound.LITERAL { let _ = b.err(d, err.ILLEGAL_STATEMENT, id, []); return }
     }
     b.tell_unawaited(d, e, id)
-    if b.op(e) == bound.NOTHING { out.push(b.idle(1, id)); return }
+    if b.op(e) == bound.NOTHING {
+        if b.node(e).c != 0 { b.remember(); b.cue(past.WHOLE, id, e, 0) }
+        out.push(b.idle(1, id))
+        return
+    }
+    b.cue(past.WHOLE, id, e, 0)
     let x = if b.s.tree { e } else { b.lower(d, e, false) }
     if b.stop { return }
     let s = if x != NONE { b.effect(x, id) } else { b.idle(1, id) }
@@ -547,6 +554,7 @@ priv fn bound.Body.result(mut b: bound.Body, d: code.Program, e: u32, id: u32) -
         let x = b.expr(d, u.kid(e, 0))
         if b.stop || !b.settable(d, x, if b.me.ret_ref == world.REF { settable.GIVE } else { settable.PASS_ANY }, u.kid(e, 0)) { return b.bad(id) }
         if b.f.types.plain(b.ty(x)) != b.f.types.plain(b.me.ret) { return b.err(d, err.REF_RETURN_MUST_HAVE_IDENTITY_CONVERSION, u.kid(e, 0), [b.type_name(d, b.me.ret)]) }
+        b.cue(past.WHOLE, e, x, 0)
         return b.add_as(bound.RETURN, b.me.ret_ref, 0, 0, b.lower(d, x, true), 0, 0, id)
     }
     let x = b.expr(d, e)
@@ -557,6 +565,7 @@ priv fn bound.Body.result(mut b: bound.Body, d: code.Program, e: u32, id: u32) -
         if f.waits && f.ret != 0 { return b.err(d, err.CANT_CONV_ASYNC_ANON_FUNC_RETURNS, e, [asks.word_for(u.kind(f.syntax)), b.type_name(d, f.ret)]) }
         if u.kind(f.syntax) == node.PARENTHESIZED_LAMBDA_EXPRESSION || u.kind(f.syntax) == node.SIMPLE_LAMBDA_EXPRESSION || u.kind(f.syntax) == node.ANONYMOUS_METHOD_EXPRESSION { return b.err(d, err.CANT_CONV_ANON_METH_RETURNS, e, [asks.word_for(u.kind(f.syntax))]) }
     }
+    if !b.stop { b.cue(past.WHOLE, e, x, 0) }
     b.add(bound.RETURN, 0, if b.s.tree { x } else { b.lower(d, x, true) }, 0, 0, id)
 }
 
@@ -582,6 +591,7 @@ pub fn bound.Body.returned_value(mut b: bound.Body, d: code.Program, e: u32, id:
     }
     if b.me.ret == types.VOID { return b.wrong("value returned for nothing", id) }
     let x = b.to(d, e, b.me.ret, id)
+    if !b.stop { b.cue(past.WHOLE, id, x, 0) }
     b.add(bound.RETURN, 0, if b.s.tree { x } else { b.lower(d, x, true) }, 0, 0, id)
 }
 
@@ -644,11 +654,13 @@ priv fn bound.Body.declarations(mut b: bound.Body, d: code.Program, id: u32) -> 
             if b.op(x) != bound.LITERAL { let _ = b.err(d, err.NOT_CONSTANT_EXPRESSION, e, [b.short_name(d, u.name(k))]); continue }
             b.vars[v.to_u64()].kind = bound.CONST_LOCAL
             b.vars[v.to_u64()].value = b.node(x).value
+            b.cue(past.WHOLE, k, x, v)
             b.s.locals.pop() catch { _ => 0 }
             continue
         }
         b.vars[v.to_u64()].ref_kind = how
         if how != 0 && !b.settable(d, x, if how == world.REF { settable.PASS } else { settable.PASS_ANY }, e) { continue }
+        b.cue(past.WHOLE, k, x, v)
         let y = b.lower(d, x, true)
         if b.stop { continue }
         let s = b.set(v, y, k)
@@ -696,6 +708,7 @@ pub const GOING_OUT: u32 = 2
 /// A condition, lowered.
 pub fn bound.Body.check(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     let e = b.condition(d, id)
+    b.cue(past.WHOLE, id, e, 0)
     b.lower(d, e, true)
 }
 
@@ -1027,6 +1040,7 @@ pub fn bound.Body.walk(mut b: bound.Body, d: code.Program, x: u32, plainly: bool
     if t.kind == types.SZ_ARRAY || !plainly && (from == types.STRING || is_span) {
         r.v = b.long_temp(from, id)
         r.position = b.long_temp(types.INT, id)
+        b.cue(past.WALKED, id, x, 0)
         let whole = b.lower(d, x, true)
         if b.stop { return r }
         r.first = b.set(r.v, whole, id)
@@ -1052,6 +1066,7 @@ pub fn bound.Body.walk(mut b: bound.Body, d: code.Program, x: u32, plainly: bool
     }
     if t.kind == types.MD_ARRAY {
         r.v = b.long_temp(from, id)
+        b.cue(past.WALKED, id, x, 0)
         let whole = b.lower(d, x, true)
         if b.stop { return r }
         r.first = b.set(r.v, whole, id)
@@ -1076,6 +1091,7 @@ pub fn bound.Body.walk(mut b: bound.Body, d: code.Program, x: u32, plainly: bool
         let c = if b.stop { f } else { b.call_made(d, f, [], id) }
         b.s.trying -= 1
         if !b.stop {
+            b.cue(past.STARTED, id, c, 0)
             let start = b.lower(d, c, true)
             if b.stop { return r }
             let ty = b.ty(c)
@@ -1100,8 +1116,10 @@ pub fn bound.Body.walk(mut b: bound.Body, d: code.Program, x: u32, plainly: bool
     }
     let me = if e.through != 0 && b.is_reference(d, from) { b.to(d, x, e.through, id) } else { x }
     if b.stop { return r }
+    b.cue(past.WALKED, id, me, 0)
     let receiver = b.lower(d, me, true)
     let start = b.call_target(d, e.get, receiver, NONE, id)
+    b.cue(past.STARTED, id, start, 0)
     r.v = b.long_temp(b.ty(start), id)
     r.first = b.set(r.v, start, id)
     r.item = b.call_target(d, e.current, b.local(r.v, id), NONE, id)
@@ -1183,6 +1201,7 @@ priv fn bound.Body.walk_later(mut b: bound.Body, d: code.Program, x: u32, id: u3
     }
     if b.stop { return r }
     if start == NONE { let _ = b.give_up("no async enumerator", id); return r }
+    b.cue(past.STARTED, id, start, 0)
     let made = b.lower(d, start, true)
     if b.stop { return r }
     let ty = b.ty(made)
@@ -1194,6 +1213,7 @@ priv fn bound.Body.walk_later(mut b: bound.Body, d: code.Program, x: u32, id: u3
     if current.method == NONE || next == NONE { let _ = b.wrong("no async enumerator", id); return r }
     r.item = b.call_target(d, current, b.local(r.v, id), NONE, id)
     let check = b.await_on(d, next, id)
+    b.cue(past.NEXT, id, check, 0)
     r.check = b.lower(d, check, true)
     r
 }
@@ -1283,6 +1303,7 @@ priv fn bound.Body.with_item(mut b: bound.Body, d: code.Program, v: u32, how: u8
         if b.stop { return all }
         b.s.holders[b.node(h).a.to_u64() - 1] = item
         b.past.stands.push(h.to_u64() << 32 | item.to_u64())
+        b.cue(past.ITEM, id, e, item)
         let x = b.lower(d, e, false)
         if b.stop { return all }
         if x != NONE { let s = b.effect(x, id); all.push(b.point(s)) }
@@ -1303,8 +1324,10 @@ priv fn bound.Body.with_item(mut b: bound.Body, d: code.Program, v: u32, how: u8
             b.looped(d, body, on_break, on_continue, mut all)
             return all
         }
-        e = b.lower(d, b.convert(d, item, c, ty, false, id), true)
-    }
+        e = b.convert(d, item, c, ty, false, id)
+        b.cue(past.ITEM, id, e, item)
+        e = b.lower(d, e, true)
+    } else { b.cue(past.ITEM, id, e, item) }
     if b.stop { return all }
     let load = b.set(v, e, id)
     all.push(b.point(load))
@@ -1461,6 +1484,7 @@ priv fn bound.Body.using(mut b: bound.Body, d: code.Program, id: u32, mut out: V
     let e = b.value(d, kids[0])
     if !b.stop && b.ty(e) == types.DYNAMIC { let _ = b.give_up("dynamic", id) }
     if b.careful && !b.stop && b.ty(e) != types.NULL { b.may_dispose(d, b.ty(e), e, waits, b.node(e).syntax) }
+    if !b.stop { b.cue(past.WHOLE, kids[0], e, 0) }
     let x = if b.stop { e } else { b.lower(d, e, true) }
     if b.over() { return }
     let body: Vec<u32> = []
@@ -1484,6 +1508,7 @@ priv fn bound.Body.lock(mut b: bound.Body, d: code.Program, id: u32, mut out: Ve
     if b.stop { if !b.over() { b.embedded(d, kids[1], mut []) }; return }
     let def = b.f.types.def(b.ty(e))
     let special = def != types.NO_DEF && std.slice.eq(d.names.text(b.def(d, def).name), "Lock") && std.slice.eq(d.names.text(d.w.spaces[b.def(d, def).space.to_u64()].name), "Threading")
+    b.cue(past.WHOLE, kids[0], e, 0)
     let x = b.lower(d, e, true)
     let body: Vec<u32> = []
     b.embedded(d, kids[1], mut body)
