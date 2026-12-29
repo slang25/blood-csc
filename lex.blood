@@ -11,6 +11,10 @@ pub struct Tokens {
     pub ends: Vec<u32>
     /// Interned id for identifiers and keywords, else 0.
     pub names: Vec<u32>
+    /// Where the `#line` directives are that count.
+    pub marks: Vec<u32>
+    /// Has it directives for debuggers that `write.Pdb` does not know: `#line (1, 2) - (3, 4) "file"` or `#pragma checksum`?
+    pub odd: bool
     /// Where `#nullable` says something about annotations: the position, then 1 for `enable`, 0 for `disable` and 2 for `restore`.
     pub nullable: Vec<(u32, u8)>
     /// The same about warnings.
@@ -33,6 +37,8 @@ pub fn Tokens.clear(mut t: Tokens) {
     t.starts.clear()
     t.ends.clear()
     t.names.clear()
+    t.marks.clear()
+    t.odd = false
     t.nullable.clear()
     t.cautions.clear()
     t.pragmas.clear()
@@ -43,7 +49,7 @@ pub fn Tokens.clear(mut t: Tokens) {
 pub fn Tokens.count(t: Tokens) -> u64 { t.starts.len() }
 
 pub fn Tokens.new(cap: u64) -> Tokens {
-    Tokens { kinds: Vec.with_capacity(cap), starts: Vec.with_capacity(cap), ends: Vec.with_capacity(cap), names: Vec.with_capacity(cap), nullable: [], cautions: [], pragmas: [], flaws: [] }
+    Tokens { kinds: Vec.with_capacity(cap), starts: Vec.with_capacity(cap), ends: Vec.with_capacity(cap), names: Vec.with_capacity(cap), nullable: [], cautions: [], pragmas: [], flaws: [], marks: [], odd: false }
 }
 
 @inline
@@ -390,6 +396,8 @@ priv struct Pre {
     taken: Vec<bool>
     live: bool
     symbols: Vec<str>
+    marks: Vec<u32>
+    odd: bool
 }
 
 @derive(Copy)
@@ -533,6 +541,9 @@ priv fn directive(d: [u8], i: u64, n: u64, mut p: Pre, mut out: Tokens) -> u64 {
         } else {
             p.symbols.retain { x => !std.slice.eq(w, x) }
         }
+    } else if p.live && is_word(d, a, b, "line") {
+        p.marks.push(i.to_u32())
+        if d[skip_spaces(d, b)] == '(' { p.odd = true }
     } else if p.live && is_word(d, a, b, "nullable") {
         let s = skip_spaces(d, b)
         let e = word_end(d, s)
@@ -546,6 +557,7 @@ priv fn directive(d: [u8], i: u64, n: u64, mut p: Pre, mut out: Tokens) -> u64 {
         let t = skip_spaces(d, e)
         let end = word_end(d, t)
         let off = is_word(d, t, end, "disable")
+        if is_word(d, s, e, "checksum") { p.odd = true }
         if !is_word(d, s, e, "warning") || !off && !is_word(d, t, end, "restore") { return line_end(d, a, n) }
         let at = skip_spaces(d, end)
         let any = false
@@ -578,9 +590,11 @@ priv fn next_directive(d: [u8], from: u64, n: u64) -> u64 {
 
 /// Lexes `d[..n]`, appending to `out`. `d` must have `PADDING` zero bytes after `n`.
 pub fn lex(d: [u8], n: u64, symbols: Vec<str>, mut names: intern.Names, mut out: Tokens) {
-    let p = Pre { open: [], parent_live: [], taken: [], live: true, symbols: symbols.clone() }
+    let p = Pre { open: [], parent_live: [], taken: [], live: true, symbols: symbols.clone(), marks: [], odd: false }
     let from = if n >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF { 3 } else { 0 }
     scan(d, from, n, true, mut p, mut names, mut out)
+    out.marks = std.mem.replace(mut p.marks, [])
+    out.odd = p.odd
     if p.open.len() > 0 { out.flaw(if p.open[p.open.len() - 1] == 1 { err.ENDIF_DIRECTIVE_EXPECTED } else { err.END_REGION_DIRECTIVE_EXPECTED }, n, n, n, n) }
     out.add(kind.END_OF_FILE, n, n, 0)
     for _ in 0..LOOKAHEAD { out.kinds.push(kind.END_OF_FILE) }

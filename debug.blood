@@ -1,0 +1,258 @@
+/// What a debugger is told about the instructions of one method: where statements start, and which names
+/// there are where. Gathered while they are emitted, and given places once those are known.
+namespace debug
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// Kinds of what is named in a scope.
+pub const VARIABLE: u8 = 0
+pub const CONSTANT: u8 = 1
+/// A field of a state machine that a local became; `slot` is its number.
+pub const HOISTED: u8 = 2
+
+/// `mark` is an index into the marks of the builder, `span` one into the points of the body.
+@derive(Copy)
+pub struct Raw { pub mark: u32, pub span: u32 }
+
+@derive(Copy)
+pub struct Named { pub scope: u32, pub kind: u8, pub slot: u32, pub var: u32 }
+
+/// A place where debugging goes on after an `await`: marks of where it stops and where it resumes.
+@derive(Copy)
+pub struct Wait { pub stop: u32, pub resume: u32 }
+
+/// Where a statement starts.
+@derive(Copy)
+pub struct Point { pub at: u32, pub span: u32 }
+
+/// Where names are there; `scope` is that of the builder, NONE for the whole body without any names.
+@derive(Copy)
+pub struct Scope { pub from: u32, pub to: u32, pub scope: u32 }
+
+// ---- Sorting as .NET does: what is equal may change places ----
+
+@inline
+priv fn before(x: Scope, y: Scope) -> bool { x.from < y.from || x.from == y.from && x.to > y.to }
+
+priv fn exchange(mut s: Vec<Scope>, i: u64, j: u64) {
+    let x = s[i]
+    s[i] = s[j]
+    s[j] = x
+}
+
+priv fn order(mut s: Vec<Scope>, i: u64, j: u64) { if before(s[j], s[i]) { exchange(mut s, i, j) } }
+
+pub fn sort(mut s: Vec<Scope>) {
+    let depth: u32 = 1
+    let n = s.len()
+    while n > 1 { n = n >> 1; depth += 1 }
+    sort_part(mut s, 0, s.len(), 2 * depth)
+}
+
+priv fn sort_part(mut s: Vec<Scope>, from: u64, to: u64, depth: u32) {
+    let end = to
+    let left = depth
+    while end - from > 1 {
+        let n = end - from
+        if n == 2 { return order(mut s, from, from + 1) }
+        if n == 3 {
+            order(mut s, from, from + 1)
+            order(mut s, from, from + 2)
+            return order(mut s, from + 1, from + 2)
+        }
+        if n <= 16 {
+            for i in from + 1..end {
+                let x = s[i]
+                let k = i
+                while k > from && before(x, s[k - 1]) { s[k] = s[k - 1]; k -= 1 }
+                s[k] = x
+            }
+            return
+        }
+        if left == 0 { return heap_sort(mut s, from, n) }
+        left -= 1
+        let p = partition(mut s, from, end)
+        sort_part(mut s, p + 1, end, left)
+        end = p
+    }
+}
+
+priv fn partition(mut s: Vec<Scope>, from: u64, to: u64) -> u64 {
+    let hi = to - 1
+    let middle = from + (hi - from >> 1)
+    order(mut s, from, middle)
+    order(mut s, from, hi)
+    order(mut s, middle, hi)
+    let pivot = s[middle]
+    exchange(mut s, middle, hi - 1)
+    let left = from
+    let right = hi - 1
+    while left < right {
+        left += 1
+        while before(s[left], pivot) { left += 1 }
+        right -= 1
+        while before(pivot, s[right]) { right -= 1 }
+        if left >= right { break }
+        exchange(mut s, left, right)
+    }
+    if left != hi - 1 { exchange(mut s, left, hi - 1) }
+    left
+}
+
+priv fn heap_sort(mut s: Vec<Scope>, from: u64, n: u64) {
+    let i = n >> 1
+    while i >= 1 { sift(mut s, i, n, from); i -= 1 }
+    i = n
+    while i > 1 {
+        exchange(mut s, from, from + i - 1)
+        sift(mut s, 1, i - 1, from)
+        i -= 1
+    }
+}
+
+priv fn sift(mut s: Vec<Scope>, first: u64, n: u64, from: u64) {
+    let i = first
+    let x = s[from + i - 1]
+    while i <= n >> 1 {
+        let child = 2 * i
+        if child < n && before(s[from + child - 1], s[from + child]) { child += 1 }
+        if !before(x, s[from + child - 1]) { break }
+        s[from + i - 1] = s[from + child - 1]
+        i = child
+    }
+    s[from + i - 1] = x
+}
+
+test "scopes sort by start, the longest first" {
+    let s: Vec<Scope> = []
+    for i in 0u32..40 { s.push(Scope { from: i * 7 % 13, to: 100 + i * 5 % 11, scope: i }) }
+    sort(mut s)
+    for i in 1..s.len() { assert !before(s[i], s[i - 1]) }
+}
+
+// ---- What is kept of all methods until the PDB is written ----
+
+/// A debug point: bytes `from`..`to` of a file, or nothing at all if it is hidden.
+@derive(Copy)
+pub struct Spot { pub at: u32, pub hidden: bool, pub file: u32, pub from: u32, pub to: u32 }
+
+/// Where the names from `names` up to `names_to` are there.
+@derive(Copy)
+pub struct Place { pub from: u32, pub to: u32, pub names: u32, pub names_to: u32 }
+
+/// A name: `name` is NONE for an object with captured variables, which is then number `slot >> 16` of them.
+@derive(Copy)
+pub struct Name { pub kind: u8, pub slot: u32, pub name: u32, pub ty: u32, pub value: world.Const }
+
+@derive(Copy)
+pub struct Info {
+    pub told: bound.Told
+    pub points: u32
+    pub points_to: u32
+    pub places: u32
+    pub places_to: u32
+    /// Where the fields of a state machine are there, by number.
+    pub shown: u32
+    pub shown_to: u32
+    pub waits: u32
+    pub waits_to: u32
+    /// Where an `async void` method catches what is thrown, or NONE.
+    pub caught: u32
+}
+
+/// `waits` has the places themselves rather than marks.
+pub struct Book { pub all: Vec<Info>, pub points: Vec<Spot>, pub places: Vec<Place>, pub names: Vec<Name>, pub shown: Vec<Scope>, pub waits: Vec<Wait> }
+
+pub fn Book.new() -> Book { Book { all: [], points: [], places: [], names: [], shown: [], waits: [] } }
+
+/// Notes the method that has just been laid out.
+pub fn Book.keep(mut k: Book, b: bound.Body) {
+    let points = k.points.len().to_u32()
+    let places = k.places.len().to_u32()
+    let shown = k.shown.len().to_u32()
+    let waits = k.waits.len().to_u32()
+    let caught = NONE
+    if b.il.noting {
+        k.keep_points(b)
+        k.keep_places(b)
+        if b.told.moves != 0 { k.keep_shown(b) }
+        for w in b.il.waits {
+            let stop = b.il.place_of(w.stop)
+            // Nobody waits where nothing gets to.
+            if stop != NONE && stop != 0 { k.waits.push(Wait { stop, resume: b.il.place_of(w.resume) }) }
+        }
+        if b.told.moves == bound.WAITS_VOID && b.il.caught != NONE { caught = b.il.place_of(b.il.caught) }
+    }
+    k.all.push(Info {
+        told: b.told, points, points_to: k.points.len().to_u32(), places, places_to: k.places.len().to_u32(), shown, shown_to: k.shown.len().to_u32(), waits, waits_to: k.waits.len().to_u32(), caught,
+    })
+}
+
+priv fn Book.keep_points(mut k: Book, b: bound.Body) {
+    let all: Vec<Point> = []
+    b.il.points(mut all)
+    // Without anything of the source there is nothing to tell.
+    let any = false
+    for p in all { if p.span != bound.HIDDEN { any = true } }
+    if !any { return }
+    for p in all {
+        let s = b.points[p.span.to_u64()]
+        k.points.push(Spot { at: p.at, hidden: p.span == bound.HIDDEN, file: s.file, from: s.from, to: s.to })
+    }
+}
+
+/// The scopes of variables and constants, and that of the whole method, as they are written.
+priv fn places(b: bound.Body) -> Vec<Scope> {
+    let all: Vec<Scope> = []
+    let whole = b.il.scopes_with(VARIABLE, mut all)
+    if all.len() == 0 { return all }
+    let last = all[all.len() - 1]
+    if last.to - last.from != whole.to - whole.from { all.push(Scope { from: 0, to: whole.to - whole.from, scope: NONE }) }
+    sort(mut all)
+    all
+}
+
+/// The types of the constants that are declared where something gets to.
+pub fn constant_types(b: bound.Body, mut out: Vec<u32>) {
+    let any = false
+    for x in b.il.named { if x.kind == CONSTANT { any = true } }
+    if !any { return }
+    for s in places(b) { for x in b.il.named { if x.scope == s.scope && x.kind == CONSTANT { out.push(b.vars[x.var.to_u64()].ty) } } }
+}
+
+priv fn Book.keep_places(mut k: Book, b: bound.Body) {
+    let all = places(b)
+    if all.len() == 0 { return }
+    // Objects with captured variables are numbered as they are met.
+    let numbers: Vec<u32> = []
+    let count: u32 = 0
+    for x in b.il.named {
+        let frame = x.kind == VARIABLE && b.vars[x.var.to_u64()].kind == bound.FRAME
+        numbers.push(count)
+        if frame { count += 1 }
+    }
+    for s in all {
+        let names = k.names.len().to_u32()
+        for i in 0..b.il.named.len() {
+            let x = b.il.named[i]
+            if x.scope != s.scope || x.kind == HOISTED { continue }
+            let v = b.vars[x.var.to_u64()]
+            if v.kind == bound.FRAME { k.names.push(Name { kind: x.kind, slot: x.slot | numbers[i] << 16, name: NONE, ty: v.ty, value: world.Const { ty: 0, bits: 0 } }) }
+            else { k.names.push(Name { kind: x.kind, slot: x.slot, name: v.name, ty: v.ty, value: if x.kind == CONSTANT { b.values[v.value.to_u64()] } else { world.Const { ty: 0, bits: 0 } } }) }
+        }
+        k.places.push(Place { from: s.from, to: s.to, names, names_to: k.names.len().to_u32() })
+    }
+}
+
+priv fn Book.keep_shown(mut k: Book, b: bound.Body) {
+    let all: Vec<Scope> = []
+    let _ = b.il.scopes_with(HOISTED, mut all)
+    let first = k.shown.len()
+    for s in all {
+        for x in b.il.named {
+            if x.scope != s.scope || x.kind != HOISTED { continue }
+            while k.shown.len() - first <= x.slot.to_u64() { k.shown.push(Scope { from: 0, to: 0, scope: NONE }) }
+            k.shown[first + x.slot.to_u64()] = s
+        }
+    }
+}

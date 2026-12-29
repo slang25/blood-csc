@@ -77,6 +77,11 @@ priv fn State.reset(mut s: State) {
 pub fn bound.Body.emit(mut b: bound.Body, d: code.Program, body: u32) {
     b.e.reset()
     b.il.reset()
+    b.il.noting = d.pdb && b.told.says && b.at.file != d.made.file
+    if b.il.noting {
+        if b.told.written || b.told.moves != 0 { b.il.starts_source() }
+        if b.told.hides { b.il.starts_hidden() }
+    }
     b.e.body = body
     // The tree's labels have the same numbers here.
     for _ in 0..b.labels { let _ = b.il.label() }
@@ -147,6 +152,7 @@ priv fn bound.Body.var_address(mut b: bound.Body, v: u32) {
 /// Gives a local its slot, unless it stays on the stack.
 priv fn bound.Body.define(mut b: bound.Body, d: code.Program, v: u32) {
     let x = b.vars[v.to_u64()]
+    if x.kind == bound.CONST_LOCAL { b.il.name(debug.CONSTANT, 0, v) }
     if x.kind == bound.CONST_LOCAL || x.slot == ON_STACK { return }
     // Names of tuple elements and `dynamic` keep slots apart.
     let ty = x.ty
@@ -162,6 +168,7 @@ priv fn bound.Body.define(mut b: bound.Body, d: code.Program, v: u32) {
     let slot = b.e.take(ty, how, x.kind != bound.USER_LOCAL && x.kind != bound.FRAME)
     b.vars[v.to_u64()].slot = slot
     b.e.slots[slot.to_u64()].inside = if x.kind == bound.TEMP { NONE } else { b.e.try_id }
+    if (x.kind == bound.USER_LOCAL && !x.in_section) || x.kind == bound.FRAME { b.il.name(debug.VARIABLE, slot, v) }
 }
 
 priv fn bound.Body.undefine(mut b: bound.Body, v: u32) {
@@ -358,6 +365,7 @@ priv fn bound.Body.expression(mut b: bound.Body, d: code.Program, id: u32, used:
             }
         }
         bound.BY_COPY => {
+            b.il.point(n.point)
             if !used && (n.flags & bound.ALIVE != 0 || b.is_ref(d, n.a)) {
                 b.expression(d, n.a, true)
                 b.il.op(op.POP)
@@ -1128,6 +1136,7 @@ priv fn bound.Body.emit_assignment(mut b: bound.Body, d: code.Program, id: u32, 
     let n = b.node(id)
     let by_ref = n.flags & bound.BY_REF != 0
     let on_stack = b.prepare_target(d, n.a, by_ref)
+    b.il.point(n.point)
     if !by_ref { b.expression(d, n.b, true) }
     else {
         let before = b.e.temps.len()
@@ -2210,14 +2219,22 @@ priv fn bound.Body.passes_to_branch(b: bound.Body, d: code.Program, ty: u32) -> 
 pub fn bound.Body.statement(mut b: bound.Body, d: code.Program, id: u32) {
     if id == NONE { return }
     let n = b.node(id)
+    if n.point != bound.NO_POINT && n.op != bound.BLOCK { b.il.point(n.point) }
     match n.op {
         bound.BLOCK => b.block(d, id)
         bound.SCOPE => {
             b.il.open(il.VARIABLES, 0)
+            for i in 0..b.count(n.a) {
+                let v = b.item(n.a, i)
+                if b.vars[v.to_u64()].kind == bound.USER_LOCAL && !b.on_stack(v) { b.il.name(debug.VARIABLE, b.vars[v.to_u64()].slot, v) }
+            }
             for i in 0..b.count(n.b) { b.statement(d, b.item(n.b, i)) }
             b.il.close()
         }
-        bound.EXPRESSION => b.expression(d, n.a, false)
+        bound.EXPRESSION => {
+            if n.mode != 0 && b.il.noting { b.il.waits_here(n.mode == bound.RESUMES) }
+            b.expression(d, n.a, false)
+        }
         bound.RETURN => b.return_(d, n)
         bound.GOTO => b.il.branch(op.BR, n.a)
         bound.LABEL => b.il.mark(n.a)
@@ -2238,16 +2255,31 @@ pub fn bound.Body.statement(mut b: bound.Body, d: code.Program, id: u32) {
 
 priv fn bound.Body.block(mut b: bound.Body, d: code.Program, id: u32) {
     let n = b.node(id)
+    if n.point != bound.NO_POINT && n.mode != bound.BRACES { b.il.point(n.point) }
+    if n.mode != bound.SHOWN { return b.plain_block(d, id) }
+    b.il.open(il.VARIABLES, 0)
+    for slot in b.items(n.ty).to_vec() { b.il.name(debug.HOISTED, slot, NONE) }
+    b.plain_block(d, id)
+    b.il.close()
+}
+
+priv fn bound.Body.plain_block(mut b: bound.Body, d: code.Program, id: u32) {
+    let n = b.node(id)
     let locals = b.count(n.a)
     if locals > 0 {
         b.il.open(il.VARIABLES, 0)
         for i in 0..locals { b.define(d, b.item(n.a, i)) }
     }
     let count = b.count(n.b)
+    if n.mode == bound.BRACES { b.il.point(n.point) }
     for i in 0..count { b.statement(d, b.item(n.b, i)) }
+    if n.mode == bound.BRACES && b.points[n.point.to_u64() + 1].to != 0 { b.il.point(n.point + 1) }
     if b.e.indirect == 1 {
         let body = b.node(b.e.body)
-        if id == b.e.body || b.count(body.b) > 0 && b.item(body.b, b.count(body.b) - 1) == id { b.handle_return(d) }
+        // The point of a `}` comes after the last statement then.
+        let ends = body.mode == bound.BRACES && b.points[body.point.to_u64() + 1].to != 0
+        // That the last of its statements counts too shows with methods that Roslyn makes, and with initializers of fields.
+        if id == b.e.body || (b.at.method != b.home && !ends || n.flags & bound.REST != 0) && b.count(body.b) > 0 && b.item(body.b, b.count(body.b) - 1) == id { b.handle_return(d) }
     }
     if locals > 0 {
         for i in 0..locals { b.undefine(b.item(n.a, i)) }
@@ -2266,6 +2298,7 @@ priv fn bound.Body.throw(mut b: bound.Body, d: code.Program, id: u32) {
 
 priv fn bound.Body.handle_return(mut b: bound.Body, d: code.Program) {
     b.il.mark(b.e.return_label)
+    b.il.point(b.told.end)
     if b.e.return_temp != NONE { b.il.load_local(b.e.return_temp) }
     b.il.ret(b.e.return_temp == NONE)
     b.e.indirect = 2
@@ -2349,6 +2382,8 @@ priv fn bound.Body.catch_(mut b: bound.Body, d: code.Program, n: bound.Node) {
         }
         b.il.mark(passed)
     }
+    if n.mode == bound.CATCH_ALL && b.il.noting { b.il.caught = b.il.mark_here() }
+    if x.filter == NONE { b.il.point(n.point) }
     for i in 0..b.count(n.a) { b.define(d, b.item(n.a, i)) }
     if n.b != NONE {
         let ty = b.ty(n.b)
@@ -2370,6 +2405,7 @@ priv fn bound.Body.catch_(mut b: bound.Body, d: code.Program, n: bound.Node) {
     } else { b.il.op(op.POP) }
     if x.prologue != NONE { for i in 0..b.count(x.prologue) { b.statement(d, b.item(x.prologue, i)) } }
     if x.filter != NONE {
+        b.il.point(x.point)
         b.emit_condition(d, x.filter, true)
         b.il.constant(0)
         b.il.op(op.CGT_UN)

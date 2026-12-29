@@ -122,6 +122,7 @@ priv fn references_from(mut w: world.World, files: Vec<Vec<u8>>, paths: Vec<str>
     for i in 0..files.len() {
         let l = import.open(mut w, files[i], mut names) catch { metadata.BadImage { why } => { bad.push("${paths[i]}: $why"); continue } }
         images.push(l.name)
+        w.assemblies[w.assemblies.len() - 1].file = file_name(paths[i])
         loaded.push(move l)
     }
     import.fix_types(mut w, mut names)
@@ -207,6 +208,7 @@ priv fn compile_all(mut d: code.Program, mut b: bound.Body, threads: u64, trace:
     for i in d.source.field.to_u64()..d.w.fields.len() { if d.w.fields[i].flags & world.LITERAL != 0 && d.w.fields[i].value == 0 { unknown += 1 } }
     for i in 0..d.lib.len() { if d.lib[i] == 0xFFFFFFFF { std.sys.Stdio.eprintln("missing: ${lib.WANTED[i]}") } }
     let kept = write.Bodies.new()
+    kept.booked = d.pdb
     let fields = compile.fields_of(d)
     let plan = compile.Plan.new(d)
     let tally = compile.Tally.new()
@@ -257,7 +259,7 @@ priv fn bodies(references: Vec<str>, list: str, defines: str, to: str, trace: bo
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
-    if args[0].starts_with("/") || args[0].starts_with("@") || args[0].starts_with("-") { return provide { std.tasks.PoolTasks } { compile_to_file(args)? } }
+    if args[0].starts_with("/") || args[0].starts_with("@") || args[0].starts_with("-") { return provide { std.tasks.PoolTasks, std.os.Libc } { compile_to_file(args)? } }
     if args[0] == "diagnose" { return diagnose(args[1], args[2], args[3], args[4])? }
     if args[0] == "snippets" { return snippets(args[1], args[2])? }
     let paths = std.sys.Fs.read_text(args[1])?.lines()

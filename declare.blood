@@ -100,7 +100,7 @@ priv fn code.Program.file(mut d: code.Program, mut f: find.Finder, file: u32, mu
 }
 
 priv fn code.Program.scope(mut d: code.Program, parent: u32, space: u32, file: u32, id: u32) -> u32 {
-    d.scopes.push(code.Scope { parent, space, file, node: id, spaces: [], statics: [], aliases: [] })
+    d.scopes.push(code.Scope { parent, space, file, node: id, spaces: [], statics: [], aliases: [], uses: [] })
     d.scopes.len().to_u32() - 1
 }
 
@@ -320,6 +320,7 @@ priv fn code.Program.usings(mut d: code.Program, mut f: find.Finder) {
     let global_spaces: Vec<u32> = []
     let global_statics: Vec<u32> = []
     let global_aliases: Vec<code.Alias> = []
+    let global_uses: Vec<code.Use> = []
     for round in 0..2 {
         for s in 0..d.scopes.len() {
             let file = d.scopes[s].file
@@ -341,9 +342,11 @@ priv fn code.Program.usings(mut d: code.Program, mut f: find.Finder) {
                     if found.ty != 0 { let what = f.type_name(d, context, found.ty); f.tell(d, context, err.BAD_USING_NAMESPACE, last, [what]); continue }
                     if found.space == world.NONE { f.unknown(d, context, last); f.need = world.NONE; continue }
                     if everywhere { global_spaces.push(found.space) } else { d.scopes[s].spaces.push(found.space) }
+                    if everywhere { use_once(mut global_uses, code.Use { at: file.to_u64() << 32 | k.to_u64(), ty: 0, space: found.space }) } else { use_once(mut d.scopes[s].uses, code.Use { at: file.to_u64() << 32 | k.to_u64(), ty: 0, space: found.space }) }
                 } else if is_static {
                     let ty = d.ty(mut f, context, last)
                     if everywhere { global_statics.push(ty) } else { d.scopes[s].statics.push(ty) }
+                    if everywhere { use_once(mut global_uses, code.Use { at: file.to_u64() << 32 | k.to_u64(), ty, space: 0 }) } else { use_once(mut d.scopes[s].uses, code.Use { at: file.to_u64() << 32 | k.to_u64(), ty, space: 0 }) }
                 } else {
                     let name = u.name(u.kid(u.kid(k, 0), 0))
                     let what = u.kind(last)
@@ -358,6 +361,25 @@ priv fn code.Program.usings(mut d: code.Program, mut f: find.Finder) {
         if round == 0 { for s in mut d.scopes { if s.parent == world.NONE { for g in global_spaces { s.spaces.push(g) } } } }
     }
     for s in mut d.scopes { if s.parent == world.NONE { for t in global_statics { s.statics.push(t) }; for a in global_aliases { s.aliases.push(a) } } }
+    if global_uses.len() == 0 { return }
+    for s in mut d.scopes {
+        if s.parent != world.NONE { continue }
+        let own = std.mem.replace(mut s.uses, global_uses.clone())
+        for x in own { if !uses(global_uses, x) { s.uses.push(x) } }
+    }
+}
+
+priv fn uses(all: Vec<code.Use>, x: code.Use) -> bool {
+    for y in all { if y.ty == x.ty && y.space == x.space { return true } }
+    false
+}
+
+/// Adds it in its place, unless it is there already.
+priv fn use_once(mut all: Vec<code.Use>, x: code.Use) {
+    if uses(all, x) { return }
+    let i = all.len()
+    all.push(x)
+    while i > 0 && all[i - 1].at > x.at { all.swap(i, i - 1); i -= 1 }
 }
 
 // ---- Bases and bounds ----

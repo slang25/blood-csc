@@ -2,7 +2,7 @@
 
 A C# compiler written in [Blood](https://blood-lang.org/), designed to run natively with no runtime under it.
 It is a new design, not a port of Roslyn, but its output has to be Roslyn's: for 16 real assemblies, Roslyn's
-own two among them, it writes the same file byte for byte.
+own two among them, it writes the same file byte for byte, and with `/debug:portable` the same PDB.
 
 - [DESIGN.md](DESIGN.md): how it works, what is proven, timings, and what is missing.
 - [tools/README.md](tools/README.md): how it is checked against Roslyn.

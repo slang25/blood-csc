@@ -137,6 +137,7 @@ pub struct Image {
     pub strings: u64
     pub blobs: u64
     pub user_strings: u64
+    guids: u64
     /// The section table, for turning addresses into offsets.
     sections: u64
     section_count: u64
@@ -171,6 +172,7 @@ pub fn Image.open(d: [u8]) -> Image fails { BadImage } {
     let strings: u64 = 0
     let blobs: u64 = 0
     let user_strings: u64 = 0
+    let guids: u64 = 0
     for _ in 0..streams {
         let off = root + u32_at(d, p)
         let name = p + 8
@@ -180,6 +182,7 @@ pub fn Image.open(d: [u8]) -> Image fails { BadImage } {
         else if std.slice.eq(s, "#Strings") { strings = off }
         else if std.slice.eq(s, "#Blob") { blobs = off }
         else if std.slice.eq(s, "#US") { user_strings = off }
+        else if std.slice.eq(s, "#GUID") { guids = off }
         p = name + (end - name + 4) / 4 * 4
     }
     if tables == 0 || strings == 0 { fail BadImage { why: "missing stream" } }
@@ -211,7 +214,18 @@ pub fn Image.open(d: [u8]) -> Image fails { BadImage } {
         size[t] = sum
         p += sum * rows[t].to_u64()
     }
-    Image { strings, blobs, user_strings, sections, section_count, rows, at, size, offset, width }
+    Image { strings, blobs, user_strings, guids, sections, section_count, rows, at, size, offset, width }
+}
+
+/// What tells the file from others: its time, its size in memory and the id of its module.
+pub fn Image.stamp(im: Image, d: [u8]) -> Vec<u8> {
+    let pe = u32_at(d, 0x3C)
+    let id = im.guids + (im.get(d, 0, 1, 2).to_u64() - 1) * 16
+    let r: Vec<u8> = []
+    for i in 0..4u64 { r.push(d[pe + 8 + i]) }
+    for i in 0..4u64 { r.push(d[pe + 80 + i]) }
+    for i in 0..16u64 { r.push(d[id + i]) }
+    r
 }
 
 pub fn column_width(c: u8, heaps: u8, rows: [u32; 64]) -> u64 {

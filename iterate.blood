@@ -315,6 +315,8 @@ struct Frame {
 }
 
 struct Machine {
+    /// The method that makes one.
+    kickoff: u32
     def: u32
     ty: u32
     item: u32
@@ -354,6 +356,8 @@ struct Machine {
     /// Labels to go on at in the innermost `try`, and the states for each.
     stops: Vec<Stop>
     awaiters: Vec<u32>
+    /// The numbers of fields that have names in the source: `field << 32 | number`.
+    numbers: Vec<u64>
     /// Fields of the scope that was finished last.
     shown: Vec<u32>
     /// Fields that stand for references.
@@ -453,6 +457,7 @@ pub fn bound.Body.iterate_all(mut b: bound.Body, d: code.Program, body: u32) -> 
         b.me = bound.Function { ty: b.def(d, b.at.def).this, is_static: o.is_static, ..bound.NO_FUNCTION }
         let x = if b.functions[o.function.to_u64()].waits { b.wait_all(d, o.method, o.function, o.is_static, o.body) } else { b.iterate(d, o.method, o.function, o.is_static, o.body) }
         b.outputs[i].body = x
+        b.outputs[i].told = bound.Told { starts: true, bare: b.functions[o.function.to_u64()].waits, ..bound.UNTOLD }
         b.at = at
         b.me = me
     }
@@ -624,8 +629,27 @@ fn bound.Body.field_for(mut b: bound.Body, d: code.Program, mut m: Machine, v: u
     let name = if named { b.name_around(d, "<", b.vars[v.to_u64()].name, ">5__${m.count + 1}") } else { b.made_name("<>7__wrap${m.count}") }
     let f = b.new_field(d, m.def, name, ty, 1)
     if v != NONE { let said = b.said_of_var(d, v); b.says(f, said) }
+    if named { m.numbers.push(f.to_u64() << 32 | m.count.to_u64()) }
     m.fields.push(f)
     f
+}
+
+/// The statement in the scope of some fields.
+fn bound.Body.showing(mut b: bound.Body, m: Machine, fields: Vec<u32>, s: u32, id: u32) -> u32 {
+    let slots: Vec<u32> = []
+    for f in fields { for x in m.numbers { if x >> 32 == f.to_u64() { slots.push((x & 0xFFFFFFFF).to_u32()) } } }
+    let list = b.list(slots)
+    let r = b.block_of(NONE, [s], id)
+    b.nodes[r.to_u64()].ty = list
+    b.nodes[r.to_u64()].mode = bound.SHOWN
+    b.nodes[r.to_u64()].value = 1
+    r
+}
+
+/// Gives `r`, which stands in for `from`, its debug point and what it counts for.
+fn bound.Body.stands_for(mut b: bound.Body, r: u32, from: bound.Node) {
+    b.nodes[r.to_u64()].value += from.value
+    if from.point != bound.NO_POINT { b.nodes[r.to_u64()].point = from.point }
 }
 
 /// Rewrites a statement and all inside it; gives the one to use in its place.
@@ -676,26 +700,19 @@ fn bound.Body.step(mut b: bound.Body, d: code.Program, mut m: Machine, mut w: Wo
             }
             let r = id
             if clean.len() > 0 { r = b.block_of(NONE, [r, b.block_of(NONE, clean, n.syntax)], n.syntax) }
-            if shown.len() > 0 {
-                r = b.block_of(NONE, [r], n.syntax)
-                b.nodes[r.to_u64()].value = 1
-            }
+            if shown.len() > 0 { r = b.showing(m, shown, r, n.syntax) }
             m.shown = move shown
             return r
         }
         bound.SCOPE => {
-            let any = false
-            for v in b.items(n.a) { if is_kept(w, v) { any = true } }
+            let shown: Vec<u32> = []
+            for v in b.items(n.a) { if is_kept(w, v) { shown.push((w.proxies[v.to_u64()] & 0xFFFFFFFF).to_u32()) } }
             let rest: Vec<u32> = []
             b.relocal(w, n.a, mut rest)
             let list = if rest.len() == 0 { NONE } else { b.list(rest) }
             b.nodes[i].a = list
             b.step_list(d, mut m, mut w, n.b)
-            if any {
-                let r = b.block_of(NONE, [id], n.syntax)
-                b.nodes[r.to_u64()].value = 1
-                return r
-            }
+            if shown.len() > 0 { return b.showing(m, shown, id, n.syntax) }
         }
         bound.EXPRESSION | bound.THROW | bound.THROW_SWITCH | bound.SWITCH | bound.BRANCH => { let x = b.close_over(d, mut w, n.a); b.nodes[i].a = x }
         bound.LABEL | bound.NOTHING => {}
@@ -703,7 +720,7 @@ fn bound.Body.step(mut b: bound.Body, d: code.Program, mut m: Machine, mut w: Wo
         bound.YIELD => {
             if n.a == NONE {
                 let r = b.leave_with(mut m, true, n.syntax)
-                b.nodes[r.to_u64()].value += n.value
+                b.stands_for(r, n)
                 return r
             }
             let state = m.resume.len()
@@ -718,7 +735,7 @@ fn bound.Body.step(mut b: bound.Body, d: code.Program, mut m: Machine, mut w: Wo
                 b.store_field(d, m, m.current, x), b.set_state(d, m, number), b.leave_with(mut m, false, n.syntax),
                 b.mark(on, n.syntax), b.idle(2, n.syntax), b.set_state(d, m, own),
             ], n.syntax)
-            b.nodes[r.to_u64()].value = n.value
+            b.stands_for(r, n)
             return r
         }
         bound.TRY => {
@@ -776,7 +793,7 @@ fn bound.Body.step_try(mut b: bound.Body, d: code.Program, mut m: Machine, mut w
     let up = m.frames[parent.to_u64()].state
     let locals = if was == NONE { NONE } else { b.list([w.this_var]) }
     let all: Vec<u32> = [b.set_state(d, m, up), b.fetch_this(d, m, w.this_var), last, b.add(bound.RETURN, 0, NONE, 0, 0, n.syntax)]
-    b.outputs.push(Output { method: handler, body: b.block_of(locals, all, n.syntax), is_static: false, function: NONE })
+    b.outputs.push(Output { method: handler, body: b.block_of(locals, all, n.syntax), is_static: false, function: NONE, told: bound.FROM_SOURCE })
     w.this_var = was
     let out: Vec<u32> = [b.set_state(d, m, state), body, b.call_own(d, m, handler)]
     if m.frames[number].leaves.len() > 0 {
@@ -791,7 +808,7 @@ fn bound.Body.step_try(mut b: bound.Body, d: code.Program, mut m: Machine, mut w
         out.push(b.mark(after, n.syntax))
     }
     let r = b.block_of(NONE, out, n.syntax)
-    b.nodes[r.to_u64()].value = n.value
+    b.stands_for(r, n)
     r
 }
 
@@ -816,7 +833,7 @@ fn bound.Body.new_machine(mut b: bound.Body, m: Machine, ty: u32, state: i32) ->
 fn bound.Body.add_method(mut b: bound.Body, m: Machine, name: u32, ret: u32, body: u32) -> u32 {
     let r = b.new_method(m.def, name, 0x1E1)
     b.f.types.made.methods[(r - world.MADE).to_u64()].ret = ret
-    if body != NONE { b.outputs.push(Output { method: r, body, is_static: false, function: NONE }) }
+    if body != NONE { b.outputs.push(Output { method: r, body, is_static: false, function: NONE, told: bound.UNTOLD }) }
     r
 }
 
@@ -834,7 +851,7 @@ fn bound.Body.machine_ctor(mut b: bound.Body, d: code.Program, m: Machine) {
     if m.promise != NONE { all.push(all[1]); all[1] = b.store_builder(d, m) }
     if m.thread != NONE { all.push(b.store_field(d, m, m.thread, b.known_method(d, lib.THREAD_ID, NONE, m.syntax))) }
     all.push(b.add(bound.RETURN, 0, NONE, 0, 0, m.syntax))
-    b.outputs.push(Output { method: m.ctor, body: b.block_of(NONE, all, m.syntax), is_static: false, function: NONE })
+    b.outputs.push(Output { method: m.ctor, body: b.block_of(NONE, all, m.syntax), is_static: false, function: NONE, told: bound.UNTOLD })
 }
 
 /// What `Dispose` does for the states inside a frame.
@@ -876,7 +893,7 @@ fn bound.Body.machine_dispose(mut b: bound.Body, d: code.Program, m: Machine) {
     all.push(b.block_of(NONE, clean, m.syntax))
     all.push(b.set_state(d, m, FINISHED))
     all.push(b.add(bound.RETURN, 0, NONE, 0, 0, m.syntax))
-    b.outputs.push(Output { method: m.dispose, body: b.block_of(locals, all, m.syntax), is_static: false, function: NONE })
+    b.outputs.push(Output { method: m.dispose, body: b.block_of(locals, all, m.syntax), is_static: false, function: NONE, told: bound.UNTOLD })
 }
 
 /// A parameter that is a field: where `MoveNext` finds it, and what `GetEnumerator` sets it from (or NONE).
@@ -921,11 +938,11 @@ fn bound.Body.machine_name(mut b: bound.Body, d: code.Program, row: world.Method
     b.f.types.made.name(name)
 }
 
-fn machine_of(def: u32, ty: u32, item: u32, syntax: u32, move kept: Vec<bool>, vars: u64) -> Machine {
+fn machine_of(kickoff: u32, def: u32, ty: u32, item: u32, syntax: u32, move kept: Vec<bool>, vars: u64) -> Machine {
     Machine {
-        def, ty, item, is_sequence: false, syntax, state: NONE, current: NONE, thread: NONE, this: NONE, first_this: NONE, ctor: NONE, dispose: NONE, entered: NONE, resume: [],
+        kickoff, def, ty, item, is_sequence: false, syntax, state: NONE, current: NONE, thread: NONE, this: NONE, first_this: NONE, ctor: NONE, dispose: NONE, entered: NONE, resume: [],
         kept: move kept, in_section: Vec.filled(vars, false), fields: [], free: [], count: 0, nesting: 0, exit: NONE, result: NONE, frames: [], frame: 0, trys: [],
-        waits: false, builder: NONE, done: NONE, stops: [], awaiters: [], shown: [], parts: [], promise: NONE, disposes: NONE, tokens: NONE, yielded: NONE, disposal: NONE, turn: FIRST_YIELD,
+        waits: false, builder: NONE, done: NONE, stops: [], awaiters: [], numbers: [], shown: [], parts: [], promise: NONE, disposes: NONE, tokens: NONE, yielded: NONE, disposal: NONE, turn: FIRST_YIELD,
     }
 }
 
@@ -974,6 +991,7 @@ fn bound.Body.keep_all(mut b: bound.Body, d: code.Program, mut m: Machine, mut w
         frames += 1
         let f = b.new_field(d, m.def, b.made_name("<>8__$frames"), b.mapped(x.ty, w.map), 1)
         m.fields.push(f)
+        m.numbers.push(f.to_u64() << 32 | (frames - 1).to_u64())
         w.proxies[v.to_u64()] = f.to_u64()
     }
     params
@@ -1061,7 +1079,7 @@ fn bound.Body.iterate(mut b: bound.Body, d: code.Program, method: u32, function:
     if original == 0 { return b.give_up("iterator of this type", id) }
     let item = b.mapped(original, map)
     let is_sequence = row.ret == types.ENUMERABLE || b.f.types.def(row.ret) == d.w.known[(if later { import.ASYNC_ENUMERABLE_T } else { import.ENUMERABLE_T }).to_u64()]
-    let m = machine_of(def, ty, item, id, s.kept.clone(), b.vars.len())
+    let m = machine_of(method, def, ty, item, id, s.kept.clone(), b.vars.len())
     m.is_sequence = is_sequence
     m.state = b.new_field(d, def, b.made_name("<>1__state"), types.INT, if later { 6 } else { 1 })
     if later { b.later_fields(d, mut m, method) } else { m.current = b.new_field(d, def, b.made_name("<>2__current"), item, 1) }
@@ -1138,8 +1156,9 @@ fn bound.Body.move_next(mut b: bound.Body, d: code.Program, mut m: Machine, mut 
         all = b.block_of(b.list([m.result]), [all, b.set(m.result, b.bool(true, id), id), b.mark(m.exit, id), b.add(bound.RETURN, 0, b.local(m.result, id), 0, 0, id)], id)
     }
     b.nodes[all.to_u64()].value += 1
+    b.nodes[all.to_u64()].point = bound.HIDDEN
     b.f.types.made.methods[(move_next - world.MADE).to_u64()].ret = types.BOOL
-    b.outputs.push(Output { method: move_next, body: all, is_static: false, function: NONE })
+    b.outputs.push(Output { method: move_next, body: all, is_static: false, function: NONE, told: bound.Told { moves: bound.MOVES, kickoff: m.kickoff, ..bound.FROM_SOURCE } })
 }
 
 /// The getters of `Current`, `Reset` and `GetEnumerator`.

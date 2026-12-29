@@ -1,0 +1,677 @@
+/// The portable PDB: what a debugger is told of the methods, the files they come from and how it was all built.
+/// The rows and the order in which heaps grow are those of Roslyn's `MetadataWriter.PortablePdb`.
+namespace write
+
+/// What the command line says of the PDB. Without a path there is none.
+pub struct Debug {
+    /// The full path of the PDB, as the assembly mentions it.
+    pub path: Vec<u8>
+    /// Where the compiler was started: paths in the PDB are full ones.
+    pub folder: str
+    /// The preprocessor symbols of the command line.
+    pub symbols: Vec<str>
+}
+
+pub fn Debug.new() -> Debug { Debug { path: [], folder: "/", symbols: [] } }
+
+/// The compiler whose work this is byte for byte, and the .NET that it runs on: a PDB names both.
+priv const COMPILER: str = "5.16.0-1.26618.5+73470d978c7389401c92365a7161ebe6efef58ba"
+priv const RUNTIME: str = "11.0.1-servicing.26569.104+d203efbcc95e6e682202de9bfe890a1bfd20a3f9"
+
+// ---- What it is built from ----
+
+const DOCUMENT: u64 = 0
+const METHOD_INFO: u64 = 1
+const LOCAL_SCOPE: u64 = 2
+const VARIABLE_ROW: u64 = 3
+const CONSTANT_ROW: u64 = 4
+const IMPORT_SCOPE: u64 = 5
+const STATE_MACHINE: u64 = 6
+const INFO: u64 = 7
+
+/// What each column holds: a small or large number, an index into a heap, a method, a table here (0x40 | n) or a parent.
+priv const P_U2: u8 = 1
+priv const P_U4: u8 = 2
+priv const P_STR: u8 = 3
+priv const P_GUID: u8 = 4
+priv const P_BLOB: u8 = 5
+priv const P_METHOD: u8 = 6
+priv const P_PARENT: u8 = 7
+priv const P_TABLE: u8 = 0x40
+
+priv const COLUMNS: [[u8; 6]; 8] = [
+    [P_BLOB, P_GUID, P_BLOB, P_GUID, 0, 0],
+    [P_TABLE, P_BLOB, 0, 0, 0, 0],
+    [P_METHOD, P_TABLE | 5, P_TABLE | 3, P_TABLE | 4, P_U4, P_U4],
+    [P_U2, P_U2, P_STR, 0, 0, 0],
+    [P_STR, P_BLOB, 0, 0, 0, 0],
+    [P_TABLE | 5, P_BLOB, 0, 0, 0, 0],
+    [P_METHOD, P_METHOD, 0, 0, 0, 0],
+    [P_PARENT, P_GUID, P_BLOB, 0, 0, 0],
+]
+priv const WIDTH: [u64; 8] = [4, 2, 6, 3, 2, 2, 2, 3]
+
+// Kinds of parents, for a coded index.
+priv const FOR_METHOD: u32 = 0
+priv const FOR_TYPE: u32 = 3
+priv const FOR_MODULE: u32 = 7
+priv const FOR_VARIABLE: u32 = 24
+priv const FOR_CONSTANT: u32 = 25
+
+priv const SHA_256: [u8; 16] = [0x0F, 0xD0, 0x29, 0x88, 0xB8, 0x11, 0x13, 0x42, 0x87, 0x8B, 0x77, 0x0E, 0x85, 0x97, 0xAC, 0x16]
+priv const C_SHARP: [u8; 16] = [0xF8, 0x62, 0x51, 0x3F, 0xC6, 0x07, 0xD3, 0x11, 0x90, 0x53, 0x00, 0xC0, 0x4F, 0xA3, 0x02, 0xA1]
+priv const STEPPING: [u8; 16] = [0xC5, 0x2A, 0xFD, 0x54, 0x25, 0xE9, 0x1A, 0x40, 0x9C, 0x2A, 0xF9, 0x4F, 0x17, 0x10, 0x72, 0xF8]
+priv const HOISTED_SCOPES: [u8; 16] = [0x1E, 0xA6, 0xA9, 0x6D, 0xC7, 0xF8, 0x74, 0x48, 0xBE, 0x62, 0x68, 0xBC, 0x56, 0x30, 0xDF, 0x71]
+priv const DYNAMIC_LOCALS: [u8; 16] = [0xC4, 0x63, 0xC5, 0x83, 0xF3, 0xB4, 0xD5, 0x47, 0xB8, 0x24, 0xBA, 0x54, 0x41, 0x47, 0x7E, 0xA8]
+priv const TUPLE_LOCALS: [u8; 16] = [0x71, 0xDF, 0x9F, 0xED, 0x79, 0x88, 0x47, 0x47, 0x8E, 0xD3, 0xFE, 0x5E, 0xDE, 0x3C, 0xE7, 0x10]
+priv const REFERENCES: [u8; 16] = [0x08, 0x47, 0x4D, 0x7E, 0x6E, 0x09, 0x5C, 0x4C, 0xAE, 0xDA, 0xCB, 0x10, 0xBA, 0x6A, 0x74, 0x0D]
+priv const OPTIONS: [u8; 16] = [0x05, 0xEC, 0xFE, 0xB5, 0xD0, 0x8C, 0x83, 0x4A, 0x96, 0xDA, 0x46, 0x62, 0x84, 0xBB, 0x4B, 0xD8]
+priv const TYPE_DOCUMENTS: [u8; 16] = [0xBC, 0x74, 0x2E, 0x93, 0xA9, 0xDB, 0x78, 0x44, 0x8D, 0x46, 0x0F, 0x32, 0xA7, 0xBA, 0xB3, 0xD3]
+priv const PRIMARY: [u8; 16] = [0xE1, 0xAC, 0x40, 0x9D, 0x03, 0xC7, 0x0E, 0x4D, 0xBF, 0x41, 0x72, 0x43, 0x06, 0x0A, 0x8F, 0xB5]
+
+pub struct Pdb {
+    cells: Vec<Vec<u32>>
+    strings: tables.Pool
+    blobs: tables.Pool
+    guids: Vec<u8>
+    files: Vec<Lined>
+    /// The path of each source, and the row for each path that has one.
+    paths: Vec<str>
+    documents: std.Map<str, u32>
+    /// The files that `#line` speaks of.
+    mapped: Vec<str>
+    /// By scope of the program: its row, or 0.
+    scopes: Vec<u32>
+    /// (parent, blob) -> row.
+    imports: world.Table
+}
+
+fn Pdb.count(p: Pdb, table: u64) -> u32 { (p.cells[table].len() / WIDTH[table]).to_u32() }
+
+priv fn Pdb.add(mut p: Pdb, table: u64, row: [u32]) -> u32 {
+    for x in row { p.cells[table].push(x) }
+    p.count(table)
+}
+
+/// The number of a GUID, from 1.
+priv fn Pdb.guid(mut p: Pdb, g: [u8; 16]) -> u32 {
+    let n = p.guids.len() / 16
+    for i in 0..n { if std.slice.eq(p.guids[i * 16..i * 16 + 16], g) { return i.to_u32() + 1 } }
+    for x in g { p.guids.push(x) }
+    n.to_u32() + 1
+}
+
+priv fn Pdb.inform(mut p: Pdb, parent: u32, kind: [u8; 16], value: [u8]) {
+    let guid = p.guid(kind)
+    let blob = p.blobs.add(value)
+    let _ = p.add(INFO, [parent, guid, blob])
+}
+
+/// Where a blob will be in its heap.
+priv fn Pdb.place(mut p: Pdb, s: [u8]) -> u64 { let i = p.blobs.add(s); p.blobs.offsets[i.to_u64()].to_u64() }
+
+// ---- Lines and columns ----
+
+/// What `#line` says of the lines from `line` on: they are `to` and following of file `mapped` of `Pdb.mapped`,
+/// from 1, or 0 for the one they are in. Lines count from 0.
+@derive(Copy)
+priv struct Shift { line: u32, to: i64, mapped: u32, hidden: bool }
+
+/// The lines of a file, looked at when something in it needs them.
+priv struct Lined { done: bool, starts: Vec<u32>, shifts: Vec<Shift>, document: u32 }
+
+priv struct At { line: u32, column: u32 }
+
+priv fn starts_of(d: [u8], n: u64) -> Vec<u32> {
+    let r: Vec<u32> = [if n >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF { 3u32 } else { 0 }]
+    let i: u64 = 0
+    while i < n {
+        let c = d[i]
+        i += 1
+        if c > '\r' && c < 0xC2 { continue }
+        if c == '\n' { r.push(i.to_u32()) }
+        else if c == '\r' { if d[i] == '\n' { i += 1 }; r.push(i.to_u32()) }
+        else if c == 0xC2 && d[i] == 0x85 { i += 1; r.push(i.to_u32()) }
+        else if c == 0xE2 && d[i] == 0x80 && (d[i + 1] == 0xA8 || d[i + 1] == 0xA9) { i += 2; r.push(i.to_u32()) }
+    }
+    r
+}
+
+/// The line and column of a byte, both from 0; columns count UTF-16 units.
+priv fn Lined.at(f: Lined, d: [u8], at: u32) -> At {
+    let lo: u64 = 0
+    let hi = f.starts.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if f.starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    let column: u32 = 0
+    for i in f.starts[lo].to_u64()..at.to_u64() {
+        let c = d[i]
+        if c & 0xC0 != 0x80 { column += if c >= 0xF0 { 2 } else { 1 } }
+    }
+    At { line: lo.to_u32(), column }
+}
+
+priv fn Lined.shift(f: Lined, line: u32) -> Shift {
+    let r = Shift { line: 0, to: 0, mapped: 0, hidden: false }
+    for s in f.shifts { if s.line <= line { r = s } }
+    r
+}
+
+/// A path in full, from the folder it is relative to.
+pub fn full_path(folder: str, path: str) -> str { std.path.normalize(if path.starts_with("/") { path.clone() } else { "$folder/$path" }) }
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// Reads the `#line` directives of a file, which `Tokens.marks` has the places of.
+priv fn Pdb.shifts(mut p: Pdb, d: code.Program, file: u64) -> Vec<Shift> {
+    let text = d.units[file].text
+    let r: Vec<Shift> = []
+    let last = Shift { line: 0, to: 0, mapped: 0, hidden: false }
+    for at in d.units[file].tokens.marks {
+        let line = p.files[file].at(text, at).line + 1
+        let next = Shift { line, to: last.to + line.to_i64() - last.line.to_i64(), mapped: last.mapped, hidden: false }
+        let i = at.to_u64() + 1
+        while blank(text[i]) { i += 1 }
+        i += 4
+        while blank(text[i]) { i += 1 }
+        if text[i] == 'h' { next.hidden = true }
+        else if text[i] == 'd' { next.to = line.to_i64(); next.mapped = 0 }
+        else if text[i] >= '0' && text[i] <= '9' {
+            let n: i64 = 0
+            while text[i] >= '0' && text[i] <= '9' || text[i] == '_' { if text[i] != '_' { n = n * 10 + (text[i] - '0').to_i64() }; i += 1 }
+            next.to = n - 1
+            while blank(text[i]) { i += 1 }
+            if text[i] == '"' {
+                let end = i + 1
+                while text[end] != '"' && text[end] != '\n' && text[end] != 0 { end += 1 }
+                let name = std.text.from_utf8_lossy(text[i + 1..end])
+                let folder = std.path.parent(p.paths[file]) catch { _ => "/" }
+                p.mapped.push(full_path(folder, name))
+                next.mapped = p.mapped.len().to_u32()
+            }
+        }
+        r.push(next)
+        last = next
+    }
+    r
+}
+
+/// The row of a document; `text` is what is in it, if it is a source rather than one that only `#line` mentions.
+priv fn Pdb.document(mut p: Pdb, path: str, text: [u8], is_source: bool) -> u32 {
+    if p.documents.contains(path) { return p.documents.get(path) catch { _ => 0 } }
+    let name: Vec<u8> = ['/']
+    for part in path.split("/") { let at = p.place(std.bytes.of_str(part)); tables.push_number(mut name, at) }
+    let blob = p.blobs.add(name)
+    let how: u32 = 0
+    let hash: u32 = 0
+    if is_source { how = p.guid(SHA_256); hash = p.blobs.add(std.crypto.sha256(text)) }
+    let language = p.guid(C_SHARP)
+    let row = p.add(DOCUMENT, [blob, how, hash, language])
+    p.documents.insert(path.clone(), row)
+    row
+}
+
+// ---- Points ----
+
+/// A debug point with its place in a document; `line` 0 if it is hidden.
+@derive(Copy)
+priv struct Seen { at: u32, document: u32, line: u32, column: u32, end_line: u32, end_column: u32 }
+
+/// Columns go up to here, and the end comes after the start.
+priv const LAST_COLUMN: u32 = 0xFFFE
+
+/// The points of a method as a debugger sees them. A document is only made for the ones that are written if `make`.
+priv fn Pdb.seen(mut p: Pdb, d: code.Program, points: [debug.Spot], make: bool, mut out: Vec<Seen>) {
+    out.clear()
+    for x in points {
+        if x.hidden { out.push(Seen { at: x.at, document: 0, line: 0, column: 0, end_line: 0, end_column: 0 }); continue }
+        let file = x.file.to_u64()
+        if !p.files[file].done {
+            p.files[file].done = true
+            p.files[file].starts = starts_of(d.units[file].text, d.units[file].text.len() - lex.PADDING)
+            if d.units[file].tokens.marks.len() > 0 { let all = p.shifts(d, file); p.files[file].shifts = move all }
+        }
+        let a = p.files[file].at(d.units[file].text, x.from)
+        let z = p.files[file].at(d.units[file].text, x.to)
+        let y = Seen { at: x.at, document: p.files[file].document, line: a.line + 1, column: a.column + 1, end_line: z.line + 1, end_column: z.column + 1 }
+        if p.files[file].shifts.len() > 0 {
+            let s = p.files[file].shift(a.line)
+            if s.hidden { out.push(Seen { at: x.at, document: 0, line: 0, column: 0, end_line: 0, end_column: 0 }); continue }
+            y.line = (s.to + (a.line - s.line).to_i64() + 1).to_u32()
+            y.end_line = (s.to + (z.line - s.line).to_i64() + 1).to_u32()
+            if s.mapped != 0 { y.document = if make { let path = p.mapped[s.mapped.to_u64() - 1].clone(); p.document(path, [], false) } else { 0 } }
+        }
+        if y.column > LAST_COLUMN { y.column = if y.line == y.end_line { LAST_COLUMN - 1 } else { LAST_COLUMN } }
+        if y.end_column > LAST_COLUMN { y.end_column = LAST_COLUMN }
+        out.push(y)
+    }
+    // Hidden ones are in the document of the one before, those at the start in the first.
+    let last: u32 = 0
+    let any = false
+    for x in out { if x.line != 0 { last = x.document; any = true; break } }
+    if !any { out.clear(); return }
+    for i in 0..out.len() { if out[i].line == 0 { out[i].document = last } else { last = out[i].document } }
+}
+
+priv fn push_signed(mut out: Vec<u8>, v: i64) {
+    // The sign goes to the end.
+    let sign: i64 = if v < 0 { 1 } else { 0 }
+    if v >= -0x40 && v < 0x40 { out.push(((v & 0x3F) << 1 | sign).to_u8()) }
+    else if v >= -0x2000 && v < 0x2000 { let x = (v & 0x1FFF) << 1 | sign | 0x8000; out.push((x >> 8).to_u8()); out.push((x & 0xFF).to_u8()) }
+    else { let x = (v & 0xFFFFFFF) << 1 | sign | 0xC0000000; for k in 0..4i64 { out.push((x >> (24 - k * 8) & 0xFF).to_u8()) } }
+}
+
+priv fn Pdb.points(mut p: Pdb, all: Vec<Seen>, locals: u32) {
+    if all.len() == 0 { let _ = p.add(METHOD_INFO, [0, 0]); return }
+    let s: Vec<u8> = []
+    tables.push_number(mut s, locals.to_u64())
+    let one = all[0].document
+    for x in all { if x.document != one { one = 0; break } }
+    let document = one
+    let at: u32 = 0
+    let line: i64 = -1
+    let column: i64 = 0
+    for x in all {
+        if x.document != document {
+            if document != 0 { s.push(0) }
+            tables.push_number(mut s, x.document.to_u64())
+            document = x.document
+        }
+        tables.push_number(mut s, (x.at - at).to_u64())
+        at = x.at
+        if x.line == 0 { s.push(0); s.push(0); continue }
+        let across = x.end_column.to_i64() - x.column.to_i64()
+        tables.push_number(mut s, (x.end_line - x.line).to_u64())
+        if x.line == x.end_line { tables.push_number(mut s, across.to_u64()) } else { push_signed(mut s, across) }
+        if line < 0 { tables.push_number(mut s, x.line.to_u64()); tables.push_number(mut s, x.column.to_u64()) }
+        else { push_signed(mut s, x.line.to_i64() - line); push_signed(mut s, x.column.to_i64() - column) }
+        line = x.line.to_i64()
+        column = x.column.to_i64()
+    }
+    let blob = p.blobs.add(s)
+    let _ = p.add(METHOD_INFO, [one, blob])
+}
+
+// ---- Imports ----
+
+/// Another scope for imports, unless there is the same one already.
+priv fn Pdb.import(mut p: Pdb, parent: u32, what: [u8]) -> u32 {
+    let blob = p.blobs.add(what)
+    let key = parent.to_u64() << 32 | blob.to_u64()
+    let row = p.imports.get(key)
+    if row != NONE { return row }
+    row = p.add(IMPORT_SCOPE, [parent, blob])
+    p.imports.set(key, row)
+    row
+}
+
+priv fn Refs.import_row(mut r: Refs, mut p: Pdb, ts: types.Types, d: code.Program, m: Module, scope: u32) -> u32 {
+    let i = scope.to_u64()
+    if p.scopes[i] != 0 { return p.scopes[i] }
+    let x = d.scopes[i]
+    let up: u32 = if x.parent == NONE { 1 } else { r.import_row(mut p, ts, d, m, x.parent) }
+    if x.parent != NONE {
+        // `A.B` is as if one was in the other.
+        let u = d.units[x.file.to_u64()]
+        let name = u.kid(x.node, 0)
+        while u.kind(name) == node.QUALIFIED_NAME { up = p.import(up, []); name = u.kid(name, 0) }
+    }
+    let s: Vec<u8> = []
+    for y in x.uses {
+        if y.ty != 0 { s.push(3); tables.push_number(mut s, r.type_token(d, ts, m, y.ty).to_u64()); continue }
+        let name = std.bytes.Bytes.new()
+        space_name(d, y.space, mut name)
+        s.push(1)
+        let at = p.place(name.view_of())
+        tables.push_number(mut s, at)
+    }
+    let order: Vec<u64> = []
+    for k in 0..x.aliases.len() {
+        let at = k
+        order.push(k)
+        while at > 0 && std.slice.cmp(d.names.text(x.aliases[order[at]].name), d.names.text(x.aliases[order[at - 1]].name)) == .Less { order.swap(at, at - 1); at -= 1 }
+    }
+    for k in order {
+        let y = x.aliases[k]
+        s.push(if y.ty != 0 { 9u8 } else { 7u8 })
+        let at = p.place(d.names.text(y.name))
+        tables.push_number(mut s, at)
+        if y.ty != 0 { tables.push_number(mut s, r.type_token(d, ts, m, y.ty).to_u64()); continue }
+        let name = std.bytes.Bytes.new()
+        space_name(d, y.space, mut name)
+        let to = p.place(name.view_of())
+        tables.push_number(mut s, to)
+    }
+    let row = p.import(up, s)
+    p.scopes[i] = row
+    row
+}
+
+// ---- What has a name ----
+
+/// What a signature leaves out of the type of a local.
+priv fn Refs.local_info(mut r: Refs, mut p: Pdb, ts: types.Types, d: code.Program, ty: u32, parent: u32) {
+    let flags: Vec<u8> = []
+    if dynamics(ts, ty, mut flags) {
+        let bits: Vec<u8> = Vec.filled((flags.len() + 7) / 8, 0u8)
+        for i in 0..flags.len() { if flags[i] != 0 { bits[i / 8] |= 1u8 << (i % 8).to_u8() } }
+        while bits[bits.len() - 1] == 0 { bits.truncate(bits.len() - 1) }
+        p.inform(parent, DYNAMIC_LOCALS, bits)
+    }
+    let names: Vec<u32> = []
+    if tuple_names(d, ts, ty, mut names) {
+        let s: Vec<u8> = []
+        for x in names { if x != 0 { for c in world.any_name(d.names, ts, x) { s.push(c) } }; s.push(0) }
+        p.inform(parent, TUPLE_LOCALS, s)
+    }
+}
+
+priv fn Refs.constant_sig(mut r: Refs, b: bound.Body, d: code.Program, m: Module, ty: u32, c: world.Const) -> Vec<u8> {
+    let ts = b.f.types
+    let s: Vec<u8> = []
+    if c.ty == types.DECIMAL {
+        let x = b.decimals[c.bits]
+        s.push(0x11)
+        tables.push_number(mut s, r.type_token(d, ts, m, types.DECIMAL).to_u64())
+        s.push(x.scale | (if x.negative { 0x80u8 } else { 0 }))
+        for v in [(x.lo & 0xFFFFFFFF).to_u32(), (x.lo >> 32).to_u32(), x.hi] { put_u32(mut s, v) }
+        return s
+    }
+    if ty == types.STRING {
+        s.push(14)
+        if c.ty != types.STRING { s.push(0xFF) } else { for x in b.string_of(c) { put_u16(mut s, x.to_u32()) } }
+        return s
+    }
+    if c.ty == types.NULL {
+        if ty == types.OBJECT || ty == types.DYNAMIC { s.push(0x1C); return s }
+        s.push(if b.is_reference(d, ty) { 0x12u8 } else { 0x11u8 })
+        tables.push_number(mut s, r.type_token(d, ts, m, ty).to_u64())
+        return s
+    }
+    let kind = match c.ty { types.NINT => types.INT, types.NUINT => types.UINT, _ => c.ty }
+    s.push(primitive(kind))
+    let size: u32 = match kind { types.BOOL | types.SBYTE | types.BYTE => 1, types.CHAR | types.SHORT | types.USHORT => 2, types.INT | types.UINT | types.FLOAT => 4, _ => 8 }
+    let bits = if kind == types.FLOAT { std.f32.to_bits(std.f64.from_bits(c.bits).to_f32()).to_u64() } else { c.bits }
+    for i in 0..size { s.push((bits >> (i * 8) & 0xFF).to_u8()) }
+    let of = ts.def(ty)
+    if of != types.NO_DEF && d.w.any_def(ts, of).kind == world.ENUM { tables.push_number(mut s, r.type_token(d, ts, m, ty).to_u64()) }
+    s
+}
+
+// ---- The module ----
+
+/// The documents of types that no method of theirs has a point in.
+priv fn Pdb.type_documents(mut p: Pdb, d: code.Program, ts: types.Types, m: Module, kept: Bodies) {
+    let all = spaces(d)
+    for i in d.first..d.w.defs.len().to_u32() {
+        let x = d.w.def(i)
+        if x.outer == NONE && !d.is_anonymous(i) && d.parts_of(i).len() > 0 && d.parts_of(i)[0].file != d.made.file { all.types[x.space.to_u64()].push(i) }
+    }
+    // By document the last type that has it.
+    let met: Vec<u32> = Vec.filled(p.count(DOCUMENT).to_u64() + 1, 0u32)
+    let seen: Vec<Seen> = []
+    let stack: Vec<u32> = [0]
+    let _ = ts
+    while stack.len() > 0 {
+        let s = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if s & 0x80000000 == 0 {
+            // Types and namespaces, as the source has them.
+            let items: Vec<u32> = []
+            let keys: Vec<u64> = []
+            for t in all.types[s.to_u64()] { items.push(t | 0x80000000); keys.push(type_place(d, t)) }
+            for k in all.kids[s.to_u64()] { items.push(k); keys.push(all.place[k.to_u64()]) }
+            let order: Vec<u64> = []
+            for i in 0..keys.len() { order.push(keys[i]) }
+            for x in sorted(items, order) { stack.push(x) }
+            continue
+        }
+        let def = s & 0x7FFFFFFF
+        let row = m.type_rows.at(def)
+        let within: Vec<u32> = [row]
+        while within.len() > 0 {
+            let t = within[within.len() - 1]
+            within.truncate(within.len() - 1)
+            for k in m.methods.from[t.to_u64() - 1].to_u64()..m.methods.from[t.to_u64()].to_u64() {
+                if m.body[k] == 0 { continue }
+                let x = kept.book.all[m.body[k].to_u64() - 1]
+                p.seen(d, kept.book.points[x.points.to_u64()..x.points_to.to_u64()], false, mut seen)
+                for y in seen { met[y.document.to_u64()] = row }
+            }
+            for i in m.types_in(t) { within.push(m.type_rows.at(i)) }
+        }
+        let value: Vec<u8> = []
+        for part in d.parts_of(def) { let y = p.files[part.file.to_u64()].document; if met[y.to_u64()] != row { tables.push_number(mut value, y.to_u64()) } }
+        if value.len() > 0 { p.inform(row << 5 | FOR_TYPE, TYPE_DOCUMENTS, value) }
+    }
+}
+
+priv fn put_pair(mut out: Vec<u8>, key: str, value: str) {
+    put_text(mut out, key)
+    out.push(0)
+    put_text(mut out, value)
+    out.push(0)
+}
+
+/// How it was built, so that it can be built again.
+priv fn Pdb.build(mut p: Pdb, d: code.Program, o: Options) {
+    let s: Vec<u8> = []
+    // Our own file is none of the sources.
+    let count = d.units.len() - 1
+    for (key, value) in [("version", "2"), ("compiler-version", COMPILER), ("language", "C#"), ("source-file-count", "$count"), ("output-kind", "DynamicallyLinkedLibrary"), ("optimization", "release"), ("platform", "AnyCpu"), ("runtime-version", RUNTIME), ("language-version", "preview")] { put_pair(mut s, key, value) }
+    if d.nullable { put_pair(mut s, "nullable", "Enable") }
+    if o.allow_unsafe { put_pair(mut s, "unsafe", "True") }
+    if o.debug.symbols.len() > 0 { put_pair(mut s, "define", std.text.join(o.debug.symbols, ",")) }
+    p.inform(1 << 5 | FOR_MODULE, OPTIONS, s)
+    s.clear()
+    for i in 0..d.image.to_u64() {
+        let x = d.w.assemblies[i]
+        put_text(mut s, x.file)
+        s.push(0)
+        s.push(0)
+        s.push(1)
+        for c in x.stamp { s.push(c) }
+    }
+    p.inform(1 << 5 | FOR_MODULE, REFERENCES, s)
+}
+
+/// Gathers the PDB, before the tables of the assembly are full: like them it may need new rows for types.
+fn Refs.pdb(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, kept: Bodies, o: Options) -> Pdb {
+    let p = Pdb { cells: [], strings: tables.Pool.new(), blobs: tables.Pool.new(), guids: [], files: [], paths: [], documents: std.Map.new(), mapped: [], scopes: Vec.filled(d.scopes.len(), 0u32), imports: world.Table.new(1 << 10) }
+    for _ in 0..8 { p.cells.push([]) }
+    for i in 0..d.units.len() - 1 {
+        let u = d.units[i]
+        let path = full_path(o.debug.folder, u.path)
+        let document = p.document(path, u.text[0..u.text.len() - lex.PADDING], true)
+        p.paths.push(path)
+        p.files.push(Lined { done: false, starts: [], shifts: [], document })
+    }
+    let _ = p.import(0, [])
+    p.type_documents(d, b.f.types, m, kept)
+    p.build(d, o)
+    let seen: Vec<Seen> = []
+    for at in 0..m.body.len() {
+        let row = at.to_u32() + 1
+        if m.body[at] == 0 { let _ = p.add(METHOD_INFO, [0, 0]); continue }
+        let i = m.body[at].to_u64() - 1
+        r.within = d.w.any_method(b.f.types, m.methods.items[at]).owner
+        r.method_info(mut p, b, d, m, kept, i, row, mut seen)
+    }
+    p
+}
+
+priv fn Refs.method_info(mut r: Refs, mut p: Pdb, b: bound.Body, d: code.Program, m: Module, kept: Bodies, i: u64, row: u32, mut seen: Vec<Seen>) {
+    let k = kept.book
+    let x = k.all[i]
+    p.seen(d, k.points[x.points.to_u64()..x.points_to.to_u64()], true, mut seen)
+    p.points(seen, r.local_rows[row.to_u64() - 1])
+    if seen.len() == 0 && !x.told.starts { return }
+    let from = kept.all[i].from
+    // A lambda that only starts a state machine has none.
+    let scope = if from < world.MADE && !x.told.bare { compile.imports_of(d, r.source_fields, from) } else { NONE }
+    let imports: u32 = if scope == NONE { 0 } else { r.import_row(mut p, b.f.types, d, m, scope) }
+    if x.places == x.places_to { let _ = p.add(LOCAL_SCOPE, [row, imports, p.count(VARIABLE_ROW) + 1, p.count(CONSTANT_ROW) + 1, 0, kept.all[i].code_to - kept.all[i].code]) }
+    for s in k.places[x.places.to_u64()..x.places_to.to_u64()] {
+        let _ = p.add(LOCAL_SCOPE, [row, imports, p.count(VARIABLE_ROW) + 1, p.count(CONSTANT_ROW) + 1, s.from, s.to - s.from])
+        for v in k.names[s.names.to_u64()..s.names_to.to_u64()] {
+            if v.kind == debug.CONSTANT { continue }
+            let name = if v.name == NONE { p.strings.add(std.bytes.of_str("CS$<>8__locals${v.slot >> 16}")) } else { p.strings.add(world.any_name(d.names, b.f.types, v.name)) }
+            let at = p.add(VARIABLE_ROW, [0, v.slot & 0xFFFF, name])
+            if v.name != NONE { r.local_info(mut p, b.f.types, d, v.ty, at << 5 | FOR_VARIABLE) }
+        }
+        for v in k.names[s.names.to_u64()..s.names_to.to_u64()] {
+            if v.kind != debug.CONSTANT { continue }
+            let name = p.strings.add(world.any_name(d.names, b.f.types, v.name))
+            let value = p.blobs.add(r.constant_sig(b, d, m, v.ty, v.value))
+            let at = p.add(CONSTANT_ROW, [name, value])
+            r.local_info(mut p, b.f.types, d, v.ty, at << 5 | FOR_CONSTANT)
+        }
+    }
+    if x.told.moves != 0 {
+        let _ = p.add(STATE_MACHINE, [row, m.method_rows.at(x.told.kickoff)])
+        if x.told.moves != bound.MOVES {
+            let s: Vec<u8> = []
+            put_u32(mut s, if x.caught == NONE { 0 } else { x.caught + 1 })
+            for w in k.waits[x.waits.to_u64()..x.waits_to.to_u64()] {
+                put_u32(mut s, w.stop)
+                put_u32(mut s, w.resume)
+                tables.push_number(mut s, row.to_u64())
+            }
+            p.inform(row << 5 | FOR_METHOD, STEPPING, s)
+        }
+    }
+    if x.told.primary { p.inform(row << 5 | FOR_METHOD, PRIMARY, []) }
+    if x.shown < x.shown_to {
+        let s: Vec<u8> = []
+        for w in k.shown[x.shown.to_u64()..x.shown_to.to_u64()] { put_u32(mut s, w.from); put_u32(mut s, w.to - w.from) }
+        p.inform(row << 5 | FOR_METHOD, HOISTED_SCOPES, s)
+    }
+}
+
+// ---- Bytes ----
+
+/// Rows by the column `one`, and by `two`; equal ones stay in order.
+priv fn Pdb.sort(mut p: Pdb, table: u64, one: u64, two: u64) {
+    let w = WIDTH[table]
+    let keys: Vec<u64> = []
+    for r in 0..p.count(table).to_u64() { keys.push(p.cells[table][r * w + one].to_u64() << 29 | (if two != one { p.cells[table][r * w + two].to_u64() } else { 0 }) << 24 | r) }
+    std.slice.sort_u64(mut keys)
+    let out: Vec<u32> = Vec.with_capacity(p.cells[table].len())
+    for k in keys { for c in 0..w { out.push(p.cells[table][(k & 0xFFFFFF) * w + c]) } }
+    p.cells[table] = move out
+}
+
+/// The file, and the hash of it that is its id. `rows` are those of the assembly.
+fn Pdb.write(mut p: Pdb, rows: [u32; 64], mut hash: [u8; 32]) -> Vec<u8> {
+    p.sort(STATE_MACHINE, 0, 0)
+    p.sort(INFO, 0, 1)
+    let strings: Vec<u8> = []
+    let places = p.strings.strings(mut strings)
+    let blobs: Vec<u8> = []
+    p.blobs.heap(mut blobs)
+    let wide_strings = strings.len() > 0xFFFF
+    let wide_blobs = blobs.len() > 0xFFFF
+    let there: u64 = 0
+    let most: u32 = 0
+    let head: Vec<u8> = Vec.filled(24, 0u8)
+    for i in 0..45u64 { if rows[i] > 0 { there |= 1u64 << i.to_u32() } }
+    for x in [(there & 0xFFFFFFFF).to_u32(), (there >> 32).to_u32()] { put_u32(mut head, x) }
+    for i in 0..45u64 { if rows[i] > 0 { put_u32(mut head, rows[i]); if rows[i] > most { most = rows[i] } } }
+    // Parents can be in any of these.
+    let parents: u32 = 0
+    for i in [0u64, 1, 2, 4, 6, 8, 9, 10, 14, 17, 20, 23, 26, 27, 0x20, 0x23, 0x26, 0x27, 0x28, 0x2A, 0x2B, 0x2C] { if rows[i] > parents { parents = rows[i] } }
+    for t in [DOCUMENT, LOCAL_SCOPE, VARIABLE_ROW, CONSTANT_ROW, IMPORT_SCOPE] { if p.count(t) > parents { parents = p.count(t) } }
+
+    let s: Vec<u8> = []
+    put_u32(mut s, 0)
+    s.push(2)
+    s.push(0)
+    s.push((if wide_strings { 1u8 } else { 0 }) | (if wide_blobs { 4u8 } else { 0 }))
+    s.push(1)
+    let valid: u32 = 0
+    for t in 0..8u64 { if p.count(t) > 0 { valid |= 0x10000 << t.to_u32() } }
+    for v in [0u32, valid, 0, 0xC40000 & valid] { put_u32(mut s, v) }
+    for t in 0..8u64 { if p.count(t) > 0 { put_u32(mut s, p.count(t)) } }
+    for t in 0..8u64 {
+        let w = WIDTH[t]
+        let big: [bool; 6] = [false; 6]
+        for c in 0..w {
+            let kind = COLUMNS[t][c]
+            big[c] = match kind {
+                P_U2 | P_GUID => false
+                P_U4 => true
+                P_STR => wide_strings
+                P_BLOB => wide_blobs
+                P_METHOD => rows[6] > 0xFFFF
+                P_PARENT => parents >= 0x800
+                _ => p.count((kind - P_TABLE).to_u64()) > 0xFFFF
+            }
+        }
+        let c: u64 = 0
+        for x in p.cells[t] {
+            let v = match COLUMNS[t][c] { P_STR => places[x.to_u64()], P_BLOB => p.blobs.offsets[x.to_u64()], _ => x }
+            if big[c] { put_u32(mut s, v) } else { put_u16(mut s, v) }
+            c += 1
+            if c == w { c = 0 }
+        }
+    }
+    s.push(0)
+    pad(mut s, 4)
+    pad(mut strings, 4)
+    pad(mut blobs, 4)
+
+    let out: Vec<u8> = Vec.with_capacity(s.len() + blobs.len() + strings.len() + 0x200)
+    for v in [0x424A5342u32, 0x10001, 0, 12] { put_u32(mut out, v) }
+    put_text(mut out, "PDB v1.0")
+    put_u32(mut out, 0)
+    put_u32(mut out, 6 << 16)
+    let sizes = [head.len(), s.len(), strings.len(), 4, p.guids.len(), blobs.len()]
+    let names = ["#Pdb", "#~", "#Strings", "#US", "#GUID", "#Blob"]
+    let at: u64 = 124
+    for k in 0..6u64 {
+        put_u32(mut out, at.to_u32())
+        put_u32(mut out, sizes[k].to_u32())
+        put_text(mut out, names[k])
+        out.push(0)
+        pad(mut out, 4)
+        at += sizes[k]
+    }
+    for c in head { out.push(c) }
+    for c in s { out.push(c) }
+    for c in strings { out.push(c) }
+    put_u32(mut out, 0)
+    for c in p.guids { out.push(c) }
+    for c in blobs { out.push(c) }
+    hash = std.crypto.sha256(out)
+    let id = content_id(hash)
+    for i in 0..20u64 { out[124 + i] = id[i] }
+    out
+}
+
+/// A GUID and a time out of a hash.
+fn content_id(hash: [u8; 32]) -> [u8; 20] {
+    let r: [u8; 20] = [0u8; 20]
+    for i in 0..20u64 { r[i] = hash[i] }
+    r[7] = hash[7] & 0x0F | 0x40
+    r[8] = hash[8] & 0x3F | 0x80
+    r[19] |= 0x80
+    r
+}
+
+test "lines end where C# says" {
+    let d: Vec<u8> = std.bytes.of_str("a\r\nb\rc\u{2028}d\u{85}é😀x\n")
+    let n = d.len()
+    for _ in 0..4 { d.push(0) }
+    let f = Lined { done: true, starts: starts_of(d, n), shifts: [], document: 1 }
+    assert f.starts.len() == 6
+    let x = f.at(d, n.to_u32() - 2)
+    assert x.line == 4 && x.column == 3
+}
+
+test "signed numbers" {
+    let s: Vec<u8> = []
+    for v in [3i64, -3, 64, -64, 8192, -8192, 268435455, -268435456] { push_signed(mut s, v) }
+    assert s == [0x06u8, 0x7B, 0x80, 0x80, 0x01, 0xC0, 0x00, 0x40, 0x00, 0x80, 0x01, 0xDF, 0xFF, 0xFF, 0xFE, 0xC0, 0x00, 0x00, 0x01].to_vec()
+}

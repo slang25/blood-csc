@@ -146,6 +146,7 @@ pub fn Part.new(start: types.Types) -> Part { Part { b: bound.Body.new(find.Find
 /// Begins with a type: the methods that stand for others come first. Returns its own in the order that Roslyn compiles them.
 pub fn Part.begin(mut p: Part, d: code.Program, fields: Fields, plan: Plan, unit: u64, mut pass: optimize.Pass) -> Vec<u32> {
     let x = plan.units[unit]
+    p.kept.booked = d.pdb
     p.units.push(unit.to_u32())
     p.marks.push(marks(p.b, p.kept, p.tally))
     p.b.forwarders(d, x.def)
@@ -370,17 +371,60 @@ priv fn take_over(mut b: bound.Body, mut kept: write.Bodies, mut t: Tally, p: Pa
         let code = kept.code.len().to_u32()
         let slots = kept.slots.len().to_u32()
         let regions = kept.regions.len().to_u32()
+        let constants = kept.constants.len().to_u32()
         kept.code.append_copy(p.kept.code[first.code.to_u64()..last.code_to.to_u64()].to_vec())
         for i in first.slots..last.slots_to { let s = p.kept.slots[i.to_u64()]; s.ty = n.ty(s.ty); kept.slots.push(s) }
         for i in first.regions..last.regions_to { let r = p.kept.regions[i.to_u64()]; if r.kind == il.CATCH { r.ty = kept.symbols[part.to_u64()][r.ty.to_u64()] }; kept.regions.push(r) }
+        for i in first.constants..last.constants_to { kept.constants.push(n.ty(p.kept.constants[i.to_u64()])) }
+        if kept.booked { for i in from.kept..to.kept { take_told(mut b, mut kept.book, p, p.kept.book.all[i.to_u64()], n) } }
         for i in from.kept..to.kept {
             let x = p.kept.all[i.to_u64()]
             kept.all.push(write.Kept {
                 method: n.method(x.method), from: n.method(x.from), code: x.code - first.code + code, code_to: x.code_to - first.code + code, slots: x.slots - first.slots + slots, slots_to: x.slots_to - first.slots + slots,
-                regions: x.regions - first.regions + regions, regions_to: x.regions_to - first.regions + regions, part, ..x
+                regions: x.regions - first.regions + regions, regions_to: x.regions_to - first.regions + regions,
+                constants: x.constants - first.constants + constants, constants_to: x.constants_to - first.constants + constants, part, ..x
             })
         }
     }
     for i in from.bare..to.bare { kept.bare.push(n.method(p.kept.bare[i.to_u64()])) }
     if from.why < to.why { t.why.push_bytes(p.tally.why.view_of()[from.why.to_u64()..to.why.to_u64()]) }
+}
+
+/// Takes over what a debugger is told of a method.
+priv fn take_told(mut b: bound.Body, mut k: debug.Book, p: Part, x: debug.Info, n: Names) {
+    let there = p.kept.book
+    let points = k.points.len().to_u32()
+    let places = k.places.len().to_u32()
+    let shown = k.shown.len().to_u32()
+    let waits = k.waits.len().to_u32()
+    for i in x.points..x.points_to { k.points.push(there.points[i.to_u64()]) }
+    for i in x.places..x.places_to {
+        let s = there.places[i.to_u64()]
+        let names = k.names.len().to_u32()
+        for j in s.names..s.names_to {
+            let v = there.names[j.to_u64()]
+            k.names.push(debug.Name { name: n.name(v.name), ty: n.ty(v.ty), value: if v.kind == debug.CONSTANT { taken(mut b, p, v.value, n) } else { v.value }, ..v })
+        }
+        k.places.push(debug.Place { names, names_to: k.names.len().to_u32(), ..s })
+    }
+    for i in x.shown..x.shown_to { k.shown.push(there.shown[i.to_u64()]) }
+    for i in x.waits..x.waits_to { k.waits.push(there.waits[i.to_u64()]) }
+    k.all.push(debug.Info {
+        told: bound.Told { kickoff: n.method(x.told.kickoff), ..x.told }, points, points_to: k.points.len().to_u32(), places, places_to: k.places.len().to_u32(),
+        shown, shown_to: k.shown.len().to_u32(), waits, waits_to: k.waits.len().to_u32(), ..x
+    })
+}
+
+/// A constant of a worker, with its text or number put here.
+priv fn taken(mut b: bound.Body, p: Part, c: world.Const, n: Names) -> world.Const {
+    if c.ty == types.STRING {
+        let at = b.text.len()
+        b.text.append_copy(p.b.string_of(c).to_vec())
+        return world.Const { ty: c.ty, bits: at << 32 | c.bits & 0xFFFFFFFF }
+    }
+    if c.ty == types.DECIMAL {
+        b.decimals.push(p.b.decimals[c.bits])
+        return world.Const { ty: c.ty, bits: b.decimals.len() - 1 }
+    }
+    world.Const { ty: n.ty(c.ty), bits: c.bits }
 }

@@ -82,7 +82,7 @@ fn bound.Body.step_waiting(mut b: bound.Body, d: code.Program, mut m: Machine, m
             let x = b.close_over(d, mut w, n.a)
             r = b.block_of(NONE, [b.set(m.result, x, n.syntax), r], n.syntax)
         }
-        b.nodes[r.to_u64()].value = n.value
+        b.stands_for(r, n)
         return r
     }
     let e = b.node(n.a)
@@ -98,7 +98,7 @@ fn bound.Body.step_waiting(mut b: bound.Body, d: code.Program, mut m: Machine, m
         b.nodes[id.to_u64()].a = x
         return id
     }
-    b.nodes[r.to_u64()].value += n.value
+    b.stands_for(r, n)
     r
 }
 
@@ -152,9 +152,13 @@ fn bound.Body.step_await(mut b: bound.Body, d: code.Program, mut m: Machine, mut
     }
     if b.stop { return id }
     let nothing = b.nothing_of(d, shape, at)
+    let stop = b.store_field(d, m, field, kept)
+    b.nodes[stop.to_u64()].mode = bound.STOPS
+    let resume = b.set(v, back, at)
+    b.nodes[resume.to_u64()].mode = bound.RESUMES
     let later = b.block_of(NONE, [
-        b.set_both(d, m, state), b.store_field(d, m, field, kept), call, b.jump(m.exit, at),
-        b.mark(on, at), b.set(v, back, at), b.store_field(d, m, field, nothing), b.set_both(d, m, RUNNING),
+        b.set_both(d, m, state), stop, call, b.jump(m.exit, at),
+        b.mark(on, at), resume, b.store_field(d, m, field, nothing), b.set_both(d, m, RUNNING),
     ], at)
     let none = b.list([])
     let is_done = b.add(bound.CALL, types.BOOL, b.local(v, at), completed, none, at)
@@ -199,13 +203,14 @@ fn bound.Body.step_waiting_try(mut b: bound.Body, d: code.Program, mut m: Machin
     m.disposal = disposal
     if start == NONE && after == NONE { return id }
     b.nodes[i].value = 0
+    b.nodes[i].point = bound.NO_POINT
     let r = id
     if start != NONE { r = b.block_of(NONE, [b.idle(2, at), b.mark(start, at), r], at) }
     if after != NONE {
         r = b.block_of(NONE, [r, b.mark(after, at)], at)
         if disposal != NONE { r = b.block_of(NONE, [r, b.go_dispose(d, m)], at) }
     }
-    b.nodes[r.to_u64()].value = n.value
+    b.stands_for(r, n)
     r
 }
 
@@ -309,7 +314,7 @@ fn bound.Body.wait_all(mut b: bound.Body, d: code.Program, method: u32, function
     let maker = b.builder_type(d, b.mapped(row.ret, map), own)
     if maker == types.ERROR { return b.give_up("async method without a builder", id) }
     let item = b.mapped(b.awaited_type(d, row.ret), map)
-    let m = machine_of(def, ty, item, id, s.kept.clone(), b.vars.len())
+    let m = machine_of(method, def, ty, item, id, s.kept.clone(), b.vars.len())
     m.waits = true
     m.state = b.new_field(d, def, b.made_name("<>1__state"), types.INT, 6)
     m.builder = b.new_field(d, def, b.made_name("<>t__builder"), maker, 6)
@@ -393,8 +398,9 @@ fn bound.Body.go_on(mut b: bound.Body, d: code.Program, mut m: Machine, mut w: W
     let failed = b.block_of(NONE, [
         b.set_state(d, m, FINISHED), b.block_of(NONE, clean, id), fail, b.jump(m.exit, id),
     ], id)
-    b.catches.push(bound.Catch { ty: types.EXCEPTION, prologue: NONE, filter: NONE, body: failed })
+    b.catches.push(bound.Catch { ty: types.EXCEPTION, prologue: NONE, filter: NONE, body: failed, point: bound.NO_POINT })
     let caught = b.add(bound.CATCH, 0, b.list([error]), b.local(error, id), b.catches.len().to_u32() - 1, id)
+    b.nodes[caught.to_u64()].mode = bound.CATCH_ALL
     let start = b.dispatch_stops(m, m.stops, id)
     let tried = b.add(bound.TRY, 0, b.block_of(NONE, [b.idle(2, id), start, inside], id), b.list([caught]), NONE, id)
     let again: Vec<u32> = []
@@ -403,15 +409,24 @@ fn bound.Body.go_on(mut b: bound.Body, d: code.Program, mut m: Machine, mut w: W
     if m.result != NONE { results.push(b.local(m.result, id)) }
     me = b.machine_itself(m)
     let end = if later { b.later_ended(d, m) } else { b.on_builder(d, m, me, import.SET_RESULT, [], results, 0) }
+    let finished = b.set_state(d, m, FINISHED)
+    let hidden = b.idle(2, id)
+    // The end of a body that is only an expression has no debug point.
+    let close = b.end_of(d, b.node(body).syntax)
+    b.nodes[finished.to_u64()].point = close
+    if close == bound.NO_POINT { b.nodes[hidden.to_u64()].point = bound.NO_POINT }
     let all = b.block_of(b.list(locals), [
         b.idle(2, id), b.set(m.entered, b.on_this(d, m, m.state), id), b.fetch_this(d, m, w.this_var), tried, b.mark(m.done, id),
-        b.set_state(d, m, FINISHED), b.idle(2, id), b.block_of(NONE, again, id), end,
+        finished, hidden, b.block_of(NONE, again, id), end,
         b.mark(m.exit, id), b.add(bound.RETURN, 0, NONE, 0, 0, id),
     ], id)
-    if root.len() > 0 { all = b.block_of(NONE, [all], id); b.nodes[all.to_u64()].value += 1 }
+    b.nodes[all.to_u64()].point = bound.HIDDEN
+    if root.len() > 0 { all = b.showing(m, root, all, id) }
     b.nodes[all.to_u64()].value += 1
     if b.stop { return }
     let r = b.add_method(m, import.name_of(import.MOVE_NEXT), types.VOID, all)
+    let gives_nothing = b.method(d, m.kickoff).ret == types.VOID
+    b.outputs[b.outputs.len() - 1].told = bound.Told { moves: if gives_nothing { bound.WAITS_VOID } else { bound.WAITS }, kickoff: m.kickoff, ..bound.FROM_SOURCE }
     let on = b.def(d, d.w.known[import.STATE_MACHINE.to_u64()]).this
     b.implements(d, r, on, import.MOVE_NEXT)
     if m.promise == NONE { b.has_interfaces(d, m.def, [on]) }

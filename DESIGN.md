@@ -1,6 +1,6 @@
 # A C# compiler designed for Blood
 
-Status: 29 December 2026. It compiles 16 real assemblies, Roslyn's own two among them, to files that are **byte for byte what Roslyn writes**, on all cores. It reports the everyday errors and warnings, **nullable warnings included**, with Roslyn's codes, positions and texts, but **not yet ref safety errors**, and it still accepts some wrong programs (see [Errors](#errors)). When it meets a feature it does not know, it says so. It writes libraries, without PDB or resources.
+Status: 29 December 2026. It compiles 16 real assemblies, Roslyn's own two among them, to files that are **byte for byte what Roslyn writes**, on all cores. It reports the everyday errors and warnings, **nullable warnings included**, with Roslyn's codes, positions and texts, but **not yet ref safety errors**, and it still accepts some wrong programs (see [Errors](#errors)). When it meets a feature it does not know, it says so. It writes libraries, with a portable PDB if asked, without resources.
 
 ## The idea in one paragraph
 
@@ -53,6 +53,16 @@ Same source, same options, same references, `cmp` on the two files. Reference co
 
 One of the fourteen files, MediatR, was identical at first contact. A new project should be expected to compile nearly all its bodies and still need something fixed.
 
+## Byte-identical PDBs
+
+With `/debug:portable` all 16 assemblies and their PDBs are byte for byte Roslyn's as well: 110,827 methods, 94,210 of them with sequence points.
+
+- **A debug point is a field of a bound node** (`Node.point`: none, hidden, or an index into spans). The lowering carries it along where Roslyn wraps a node in a `BoundSequencePoint`. The emitter turns points and scopes into marks (`debug.blood`), which get their places once the method is laid out. Each worker keeps its own, and they are merged with the bodies, so a PDB too is the same at any thread count.
+- **The same instructions with and without.** `/debug` changes nothing in the assembly but the debug directory, and what hangs on the hash. Rows for types that only the PDB mentions go into the assembly's tables, as Roslyn's do, so the PDB is gathered (`pdb.blood`) before those are full.
+- **A PDB names its compiler.** Roslyn writes its own version and that of the .NET it runs on into it. Both are constants in `pdb.blood`, those of the reference compiler here; with another .NET under Roslyn the files differ in that string.
+- **Paths are full ones,** so two PDBs can only be the same if they were built from the same place.
+- **Forms:** `/debug`, `/debug:portable`, `full` and `pdbonly` (portable too, as Roslyn does outside Windows), `/debug-`, `/pdb:`. Refused: `/debug+`, for which Roslyn emits other instructions, and what is listed below.
+
 ## Time and memory
 
 Whole process, from start to written file. Ryzen 7 8845HS, 16 threads. Medians of 9 runs (ours) and 3 runs (Roslyn, cold start, no analyzers).
@@ -98,7 +108,8 @@ Whole process, from start to written file. Ryzen 7 8845HS, 16 threads. Medians o
 
 - **Diagnostics:** ref safety errors, and a long tail of rarer codes. See [Errors](#errors).
 - **Four known differences in the output** for small test files, none of them in the 16 assemblies: the order of custom attributes on some fields (`ci`), five method rows (`cl`), two custom attributes (`cr`), and a lambda with default parameters (`co`), which is refused. An earlier note that all test files matched was wrong.
-- **Output:** executables, PDB, resources, real signing, `/debug` and unoptimised code.
+- **Output:** executables, resources, real signing, `/debug+` and unoptimised code.
+- **PDB:** `/debug:embedded`, `/embed`, `/sourcelink`, `/pathmap`; `#line` with a span and `#pragma checksum`, which are refused only with `/debug`.
 - **Options:** `extern alias`, older language versions.
 - **Features refused:** calls with `dynamic` arguments (they gave wrong IL until 29 December), `dynamic` or 8-element tuple equality, user-defined `&&`, fixed buffers, some function pointer forms, extension operators, unions and closed classes, `with(...)` collection arguments, `with` on a type parameter, arguments out of order in expression trees, and a few rarer ones.
 - **Lexer:** checks on directives, raw-string indentation and escapes; Unicode letter categories; non-UTF-8 files.
@@ -239,6 +250,6 @@ Phases have explicit inputs, so a body's IL can be cached by its tokens plus the
 | 6 | Compile Roslyn's C# project | **Done**: 0.76 s on one thread |
 | 7 | Bodies on all cores | **Done**: still byte-identical at any thread count, 0.42 s; gate was 0.5 s |
 | 8 | Flow analysis and diagnostics | **Partly done**: see Errors and Nullable analysis. Left: ref safety, the long tail |
-| 9 | Executables, PDB, resources; run in a real `dotnet build` | |
+| 9 | Executables, resources, PDB (**done** for optimised code); run in a real `dotnet build` | |
 
 Ref safety is the largest piece left of the language; executables, PDB and resources are the largest left of the output.
