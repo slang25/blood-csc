@@ -1,0 +1,27 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.Build.Framework;
+using Microsoft.Build.Logging.StructuredLogger;
+// binlog -> plan.json: compiles, copies, evaluation inputs, environment variables read
+var compiles = new List<object>(); var copies = new List<string[]>(); var imports = new SortedSet<string>(); var env = new SortedDictionary<string,string>();
+var tasks = new Dictionary<string,int>(); var evals = 0; var execs = new List<string>();
+var projOf = new Dictionary<int,string>();
+var src = new BinLogReader();
+src.AnyEventRaised += (_, e) => {
+  switch (e) {
+    case ProjectStartedEventArgs p: projOf[p.BuildEventContext!.ProjectContextId] = p.ProjectFile!; break;
+    case ProjectEvaluationFinishedEventArgs: evals++; break;
+    case ProjectImportedEventArgs i when i.ImportedProjectFile != null: imports.Add(i.ImportedProjectFile); break;
+    case EnvironmentVariableReadEventArgs v: env[v.EnvironmentVariableName] = v.Message ?? ""; break;
+    case TaskStartedEventArgs t: tasks[t.TaskName] = tasks.GetValueOrDefault(t.TaskName) + 1; break;
+    case TaskCommandLineEventArgs c when c.TaskName == "Csc": compiles.Add(new { project = projOf[c.BuildEventContext!.ProjectContextId], cmd = c.CommandLine }); break;
+    case TaskCommandLineEventArgs c: execs.Add(c.TaskName + ": " + c.CommandLine); break;
+    case BuildMessageEventArgs m when m.Message != null:
+      var k = Regex.Match(m.Message, "^(?:Copying file from|Did not copy from file|Creating hard link to copy) \"(.*?)\" to (?:file )?\"(.*?)\"");
+      if (k.Success) { var d = Path.GetDirectoryName(projOf.GetValueOrDefault(m.BuildEventContext?.ProjectContextId ?? -1)) ?? ""; copies.Add([Path.GetFullPath(k.Groups[1].Value, d), Path.GetFullPath(k.Groups[2].Value, d)]); }
+      break;
+  }
+};
+src.Replay(args[0]);
+File.WriteAllText(args[1], JsonSerializer.Serialize(new { compiles, copies, imports, env, tasks, evals, execs }, new JsonSerializerOptions { WriteIndented = true }));
+Console.WriteLine($"{evals} evaluations, {imports.Count} imports, {tasks.Values.Sum()} tasks of {tasks.Count} kinds, {compiles.Count} compiles, {copies.Count} copies, {execs.Count} other tools, {env.Count} env vars");

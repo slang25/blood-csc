@@ -1,0 +1,81 @@
+/// The kinds of task that we have studied, and what a file given to each means for a recording.
+/// A build that runs any other kind is not replayed: we do not know what it reads or writes.
+namespace accel
+
+@derive(Copy, Eq)
+priv enum Studied {
+    /// Never looked at, or known to do more than its parameters say.
+    No
+    /// Uses the names of its files, or only what is watched anyway. New contents change nothing.
+    Names
+    /// What it makes depends on the contents of its files, so a change means recording again.
+    Contents
+    /// As `Contents`, but of a compiled assembly it takes only what stays the same when code
+    /// changes, or what `replay` checks: its identity, and what it refers to.
+    Assemblies
+    /// Compiling and copying: what a replay does itself.
+    Ours
+}
+
+priv fn studied(task: str) -> Studied {
+    let dot = task.len()
+    while dot > 0 && task.byte(dot - 1) != '.' { dot -= 1 }
+    match task[dot..].clone() {
+        "Csc" | "Copy" | "CopyRefAssembly" => .Ours
+        // MSBuild itself
+        "AssignCulture" | "AssignProjectConfiguration" | "AssignTargetPath" | "CallTarget" | "CombineTargetFrameworkInfoProperties" | "CombineXmlElements" | "ConvertToAbsolutePath" => .Names
+        "Delete" | "Error" | "FindAppConfigFile" | "FindInList" | "FindInvalidProjectReferences" | "FindUnderPath" | "GetFrameworkPath" | "GetReferenceAssemblyPaths" | "Hash" | "MSBuild" | "MSBuildInternalMessage" => .Names
+        "MakeDir" | "Message" | "RemoveDir" | "RemoveDuplicates" | "ResolveCodeAnalysisRuleSet" | "SetRidAgnosticValueForProjects" | "Touch" | "Warning" | "WriteCodeFragment" | "WriteLinesToFile" => .Names
+        "CreateCSharpManifestResourceName" | "GenerateBindingRedirects" | "GenerateResource" | "GetFileHash" | "ReadLinesFromFile" | "ResolveKeySource" | "XmlPeek" => .Contents
+        "ResolveAssemblyReference" => .Assemblies
+        // the compiler's own helpers
+        "GenerateMSBuildEditorConfig" | "MapSourceRoots" | "ShowMessageForImplicitlySkipAnalyzers" => .Names
+        // the .NET SDK
+        "AllowEmptyTelemetry" | "ApplyImplicitVersions" | "CheckForDuplicateFrameworkReferences" | "CheckForDuplicateItems" | "CheckForImplicitPackageReferenceOverrides" | "CheckForUnsupportedWinMDReferences" => .Names
+        "CheckIfPackageReferenceShouldBeFrameworkReference" | "CheckSdkVulnerabilities" | "GenerateGlobalUsings" | "GetAssemblyVersion" | "GetPackageDirectory" | "GetPackagesToPrune" | "JoinItems" | "NETSdkError" | "NETSdkInformation" => .Names
+        "NETSdkWarning" | "ValidateExecutableReferences" => .Names
+        "PickBestRid" | "ProcessFrameworkReferences" | "ResolveAppHosts" | "ResolveFrameworkReferences" | "ResolvePackageAssets" | "ResolvePackageDependencies" | "ResolveRuntimePackAssets" | "ResolveTargetingPackAssets" => .Contents
+        "AddFacadesToReferences" | "CreateAppHost" | "FindAssembliesWithReferencesTo" | "GenerateDepsFile" | "GenerateRuntimeConfigurationFiles" | "GetAssemblyIdentity" | "GetDependsOnNETStandard" | "ResolvePackageFileConflicts" => .Assemblies
+        // NuGet: what it reads is the projects, which are watched, and the assets file, which others are given
+        "CheckForDuplicateNuGetItemsTask" | "GetCentralPackageVersionsTask" | "GetGlobalPropertyValueTask" | "GetProjectTargetFrameworksTask" | "GetReferenceNearestTargetFrameworkTask" => .Names
+        "GetRestoreDotnetCliToolsTask" | "GetRestoreFrameworkReferencesTask" | "GetRestoreNuGetAuditSuppressionsTask" | "GetRestorePackageDownloadsTask" | "GetRestorePackageReferencesTask" => .Names
+        "GetRestoreProjectReferencesTask" | "GetRestoreProjectStyleTask" | "GetRestorePrunePackageReferencesTask" | "GetRestoreSolutionProjectsTask" | "NuGetMessageTask" => .Names
+        "RestoreTask" | "WarnForInvalidProjectsTask" => .Names
+        "GetRestoreSettingsTask" => .Contents
+        // Source Link: the commit and the address of the repository are watched
+        "GetSourceLinkUrl" | "GetUntrackedFiles" | "LocateRepository" | "SourceLinkHasSingleProvider" | "TranslateRepositoryUrls" | "GenerateSourceLinkFile" => .Names
+        // Razor and static web assets
+        "EncodeRazorInputItem" | "EnsureHotReloadBrowserToolsKey" | "MergeConfigurationProperties" => .Names
+        "ApplyCompressionNegotiation" | "ApplyCssScopes" | "ApplyJsModules" | "CollectStaticWebAssetsToCopy" | "ComputeCssScope" | "ComputeReferenceStaticWebAssetItems" | "ConcatenateCssFiles" => .Contents
+        "DefineStaticWebAssetEndpoints" | "DefineStaticWebAssets" | "DiscoverDefaultScopedCssItems" | "DiscoverPrecompressedAssets" | "FilterStaticWebAssetEndpoints" | "FilterStaticWebAssetGroups" => .Contents
+        "GZipCompress" | "BrotliCompress" | "GenerateJsModuleManifest" | "GenerateStaticWebAssetEndpointsManifest" | "GenerateStaticWebAssetsDevelopmentManifest" | "GenerateStaticWebAssetsManifest" => .Contents
+        "ReadStaticWebAssetsManifestFile" | "ResolveAllScopedCssAssets" | "ResolveCompressedAssets" | "ResolveFingerprintedStaticWebAssetEndpointsForAssets" | "ResolveStaticWebAssetEndpointRoutes" => .Contents
+        "ResolveStaticWebAssetsEffectiveTargetFramework" | "ResolveStaticWebAssetsEmbeddedProjectConfiguration" | "RewriteCss" | "UpdateExternallyDefinedStaticWebAssets" | "UpdatePackageStaticWebAssets" | "UpdateStaticWebAssetEndpoints" => .Contents
+        // packages: test entry points made from the project's own properties, and where Aspire's tools are
+        "TestingPlatformAutoRegisteredExtensions" | "TestingPlatformSelfRegisteredExtensions" | "TestingPlatformEntryPointTask" | "GetNonExecutableReferences" | "ResolveAspireCliBundle" | "ResolveAspireCliInvocation" | "XunitGenerateEntryPoint" | "ValidateGlobalJsonSdkVersion" => .Names
+        "ConfigurationFileTask" | "PublicizeInternals" => .Contents
+        _ => .No
+    }
+}
+
+/// Targets with a list of inputs that may be left out of a build because nothing changed. Of the
+/// SDK's, only those whose inputs reach us in some other way; of packages, those we have read.
+priv fn may_be_skipped(target: str) -> bool {
+    match target {
+        // from properties and items, which only change with the project files
+        "CoreGenerateAssemblyInfo" | "GenerateTargetFrameworkMonikerAttribute" | "_DiscoverMvcApplicationParts" | "GenerateBuildDependencyFile" | "GenerateBuildRuntimeConfigurationFiles" => true
+        "_GenerateSelfRegisteredExtensions" | "_GenerateTestingPlatformEntryPoint" | "_XunitGenerateEntryPoint" => true
+        "WriteVerifyAttributes" | "WriteVerifyXunitAttributes" | "CopyEmptyFilesIncremental" => true
+        // from files that are also given to `AssignTargetPath` or `AssignCulture`
+        "_CopyOutOfDateSourceItemsToOutputDirectory" | "CoreResGen" | "_CreateAppHost" => true
+        // from app.config, which is found among the files given to `FindAppConfigFile`, and from what assemblies refer to
+        "GenerateBindingRedirects" | "_CopyAppConfigFile" => true
+        _ => false
+    }
+}
+
+test "tasks are known with and without their namespace" {
+    assert studied("Microsoft.Build.Tasks.Git.LocateRepository") == Studied.Names
+    assert studied("Csc") == Studied.Ours
+    assert studied("Exec") == Studied.No
+}

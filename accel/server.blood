@@ -1,0 +1,169 @@
+/// Roslyn's compiler server, which MSBuild keeps running: we ask the same one, in the same way.
+/// The protocol is its own business and may change with any SDK, so whatever it answers that we do
+/// not understand sends the build back to MSBuild.
+namespace accel
+
+/// What came of one compilation.
+/// `declined`: the server is well, but will not do this one.
+pub struct Reply { ok: bool, declined: bool, code: i32, text: str }
+
+@overflow(wrap)
+priv fn push_text(mut b: std.bytes.Bytes, s: str) -> u64 {
+    let units: u64 = 0
+    for c in s.chars() {
+        if c < 0x10000 { b.push_u16_le(c.to_u16()); units += 1; continue }
+        b.push_u16_le((0xD800 + ((c - 0x10000) >> 10)).to_u16())
+        b.push_u16_le((0xDC00 + ((c - 0x10000) & 0x3FF)).to_u16())
+        units += 2
+    }
+    units
+}
+
+/// Text with its length in bytes before it, seven bits at a time.
+priv fn push_short(mut b: std.bytes.Bytes, s: str) {
+    let t = std.bytes.Bytes.new()
+    let n = push_text(mut t, s) * 2
+    while n > 127 { b.push_byte((n & 127 | 128).to_u8()); n = n >> 7 }
+    b.push_byte(n.to_u8())
+    b.push_bytes(t.view_of())
+}
+
+/// One argument: what it is, its place, and its text with the length before it.
+priv fn push_argument(mut b: std.bytes.Bytes, id: u32, place: u64, s: str) {
+    b.push_u32_le(id)
+    b.push_u32_le(place.to_u32())
+    let at = b.len()
+    b.push_u32_le(0)
+    let n = push_text(mut b, s)
+    b.put_u32_le(at, n.to_u32())
+}
+
+/// A request to compile C#, whole. `hash` is the commit that the server was built from.
+priv fn request(args: Vec<str>, folder: str, temporary: str, hash: str, id: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(args.len() * 200 + 400)
+    b.push_u32_le(0)
+    push_short(mut b, id)
+    b.push_u32_le(0x44532521)
+    push_short(mut b, hash)
+    b.push_u32_le((args.len() + 2).to_u32())
+    push_argument(mut b, 0x51147221, 0, folder)
+    push_argument(mut b, 0x51147226, 0, temporary)
+    for i in 0..args.len() { push_argument(mut b, 0x51147222, i, args[i]) }
+    let n = b.len() - 4
+    b.put_u32_le(0, n.to_u32())
+    b
+}
+
+/// Reads an answer without the length before it. The first number says whether it was carried out.
+priv fn reply(b: [u8]) -> Reply {
+    let bad = Reply { ok: false, declined: false, code: -1, text: "the compiler server gave an answer we do not know" }
+    let r = std.bytes.Reader.new(b)
+    let .Some(kind) = r.u32_le() else { return bad }
+    // it has loaded another version of an analyzer or generator, or has some other reason; its own
+    // client then runs the compiler by itself
+    if kind != 1 { return Reply { ok: false, declined: true, code: -1, text: "the compiler server declined" } }
+    let .Some(code) = r.u32_le() else { return bad }
+    let .Some(_) = r.u8() else { return bad }
+    let .Some(n) = r.u32_le() else { return bad }
+    let .Some(text) = r.take(n.to_u64() * 2) else { return bad }
+    let units: Vec<u16> = Vec.with_capacity<u16>(n.to_u64())
+    for i in 0..n.to_u64() { units.push(std.bytes.load_u16_le(text, i * 2)) }
+    let said = std.sys.utf16_to_utf8(units) ?? "the compiler's messages could not be read"
+    Reply { ok: true, declined: false, code: code.to_i32(), text: move said }
+}
+
+/// The name that the SDK's own client gives the server in the folder `bincore`.
+priv fn pipe_name(user: str, bincore: str) -> str {
+    std.enc.base64_str(std.crypto.sha256(std.bytes.of_str("$user.False.${bincore.lower()}")), .StandardNoPad).replace("/", "_")
+}
+
+/// The commit in a compiler server's own attributes.
+priv fn compiler_hash(server: [u8]) -> str {
+    let mark: [u8; 3] = [1, 0, 40]
+    let i = std.bytes.find(server, 0, server.len(), mark)
+    while i < server.len() {
+        let end = i + 43
+        if end + 1 < server.len() && server[end] == 0 && server[end + 1] == 0 {
+            let hex = true
+            for c in server[i + 3..end] { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { hex = false; break } }
+            if hex { return std.text.from_utf8_lossy(server[i + 3..end]) }
+        }
+        i = std.bytes.find(server, i + 1, server.len(), mark)
+    }
+    ""
+}
+
+/// Starts the server in `bincore`, to live on after us.
+priv fn start_server(bincore: str, name: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("$bincore/VBCSCompiler")
+    std.sys.arg(mut c, "-pipename:$name")
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: false, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(c, options)?
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child, error } = move e; std.sys.IoChild.abort(move child); fail error }
+    }
+}
+
+/// The command that runs the compiler in `bincore` as a process of its own, in `folder`.
+priv fn alone(bincore: str, args: Vec<str>, folder: str) -> std.sys.Command {
+    // <root>/sdk/<version>/Roslyn/bincore
+    let root = bincore.clone()
+    for _ in 0..4 { root = std.path.parent(root) ?? "/" }
+    let c = std.sys.command("/bin/sh")
+    let first: Vec<str> = ["-c", r#"cd "$1" && export DOTNET_ROOT="$2" && shift 2 && exec "$@""#, "sh", folder.clone(), root, "$bincore/csc"].to_vec()
+    for a in first { std.sys.arg(mut c, a) }
+    for a in args { std.sys.arg(mut c, a) }
+    c
+}
+
+/// A connection to the server at `path`, started if need be.
+priv fn connect(path: str, bincore: str, name: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let tries: u64 = 0
+    while true {
+        match try std.sys.Unix.connect(path) {
+            .Ok(fd) => return move fd
+            .Err(e) => { if tries == 1000 { fail e } }
+        }
+        if tries == 0 { start_server(bincore, name)? }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        tries += 1
+    }
+    fail std.sys.io(std.sys.IoKind.TimedOut, path)
+}
+
+test "a request" {
+    let b = request(["/a", "é"].to_vec(), "/w", "/tmp/", "abc", "i")
+    let v = b.view_of()
+    assert std.bytes.load_u32_le(v, 0).to_u64() == v.len() - 4
+    assert v[4] == 2 && v[5] == 'i'
+    assert std.bytes.load_u32_le(v, 7) == 0x44532521
+    assert std.bytes.load_u32_le(v, 18) == 4
+    assert v[v.len() - 2] == 0xE9
+}
+
+test "what a compiler of its own says is heard" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let d = std.r#test.TempDir.new_in("/tmp", "accel")?
+        defer { let _ = try std.r#test.TempDir.close(move d) }
+        let at = d.path().clone()
+        std.sys.write_text("$at/csc", "#!/bin/sh\npwd\necho \"$$1: warning\"\nexit 1\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        for a in ["+x", "$at/csc"] { std.sys.arg(mut chmod, a) }
+        let _ = std.sys.run_batch([chmod].to_vec(), 1)?
+        let all = std.sys.run_batch([alone(at, ["/a b"].to_vec(), at)].to_vec(), 1)?
+        assert all[0].stdout == "$at\n/a b: warning\n"
+    }
+}
+
+test "an answer" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(1)
+    b.push_u32_le(1)
+    b.push_byte(0)
+    b.push_u32_le(2)
+    let _ = push_text(mut b, "ok")
+    let r = reply(b.view_of())
+    assert r.ok && r.code == 1 && r.text == "ok"
+    assert (reply([2, 0, 0, 0])).declined
+}

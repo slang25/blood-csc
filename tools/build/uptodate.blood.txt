@@ -1,0 +1,31 @@
+/// Is a recorded build up to date? Reads `D dir` and `F mtime size path` lines; walks the source
+/// directories and stats every file.
+namespace bcheck
+
+priv fn walk(dir: str, mut found: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        if e.kind == std.sys.FileKind.Dir {
+            if e.name == "bin" || e.name == "obj" || e.name.starts_with(".") { continue }
+            walk("$dir/${e.name}", mut found)?
+        } else if e.name.ends_with(".cs") || e.name.ends_with(".cshtml") || e.name.ends_with(".razor") || e.name.ends_with(".resx") || e.name.ends_with(".json") { found += 1 }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let t0 = std.perf.now_ns()
+    let args = std.os.args()
+    let changed: u64 = 0
+    let files: u64 = 0
+    let found: u64 = 0
+    for line in std.sys.Fs.read_text(args[0])?.lines() {
+        if line.starts_with("D ") { walk(line[2..].clone(), mut found)?; continue }
+        let a = line.find(" ") ?? 0
+        let b = line.find_from(" ", a + 1) ?? 0
+        let c = line.find_from(" ", b + 1) ?? 0
+        let s = std.sys.Fs.stat(line[c + 1..].clone())?
+        files += 1
+        if s.modified.ns != std.num.parse_i64(line[a + 1..b].clone())? || s.len != std.num.parse_u64(line[b + 1..c].clone())? { changed += 1 }
+    }
+    std.sys.Stdio.write_out("$files files, $changed changed, $found sources found, ${(std.perf.now_ns() - t0) / 1000} us\n")?
+    0
+}

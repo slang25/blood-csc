@@ -1,0 +1,219 @@
+/// Doing what a plan says: compile what is out of date, in order, and copy what has changed.
+namespace accel
+
+/// How a replay ended.
+priv enum Ended {
+    Built
+    /// The compiler found errors.
+    Failed
+    /// We could not go on. Nothing is broken: MSBuild can take over from here.
+    Lost { why: str }
+}
+
+/// Compilers at work at the same time. Each uses several cores itself.
+priv const AT_ONCE: u64 = 8
+
+priv struct Work {
+    /// For each step, how many it still waits for, and which wait for it.
+    waits: Vec<u64>
+    then: Vec<Vec<u32>>
+    /// The copies of each step's output.
+    moves: Vec<Vec<u64>>
+    ready: Vec<u32>
+}
+
+priv fn work_of(p: Plan) -> Work {
+    let w = Work { waits: [], then: [], moves: [], ready: [] }
+    let maker = Map.new<u32, u32>()
+    for i in 0..p.steps.len() {
+        w.waits.push(0)
+        w.then.push([])
+        w.moves.push([])
+        for x in p.steps[i].writes { maker.insert(x, i.to_u32()) }
+    }
+    for i in 0..p.moves.len() { let v = p.moves[i]; if v.step != NONE { maker.insert(v.to, v.step); w.moves[v.step.to_u64()].push(i) } }
+    for i in 0..p.steps.len() {
+        let before = Set.new<u32>()
+        for x in p.steps[i].reads { if maker.lookup(x) is .Some(m) && m != i.to_u32() { before.insert(m) } }
+        w.waits[i] = before.len()
+        for b in before.items_view() { w.then[b.to_u64()].push(i.to_u32()) }
+        if before.len() == 0 { w.ready.push(i.to_u32()) }
+    }
+    w
+}
+
+/// Makes the target of a copy the same as its source, if either has changed.
+priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = v.from.to_u64()
+    let t = v.to.to_u64()
+    if !changed[f] && !changed[t] && !s.seen[t].is_gone() { return }
+    let from = p.files[f].clone()
+    let to = p.files[t].clone()
+    let want = if s.seen[f].digest == UNREAD { read_digest(from) } else { s.seen[f].digest }
+    let have = if s.seen[t].digest == UNREAD { read_digest(to) } else { s.seen[t].digest }
+    if want != have {
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+        let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
+        let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: s.seen[f].modified } }
+        std.sys.Fs.set_times(to, time, time)?
+        changed[t] = true
+    }
+    let now = look(to)
+    now.digest = want
+    s.seen[t] = now
+}
+
+priv fn label(x: Step) -> str { if x.framework == "" { x.project.clone() } else { "${x.project}::TargetFramework=${x.framework}" } }
+
+/// Carries out `p`. `changed` says which files are not as they were at the last time.
+priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console) -> Ended needs { std.sys.Fs, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let w = work_of(p)
+    for v in p.moves { if v.step == NONE { follow(v, p, mut s, mut changed)? } }
+    let said: Vec<bool> = []
+    for i in 0..p.said.len() { said.push(false) }
+
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let calls = Vec.new_linear<std.os.Fd>()
+    let steps: Vec<u32> = []
+    let digests: Vec<Digest> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let lost = ""
+    // a server may leave at any time, for lack of work or because it was told to; one more try for each
+    let again = Set.new<u32>()
+    let temporary = temporary_folder()
+    let servers = Map.new<str, str>()
+
+    // those that the server will not do, for compilers of their own
+    let alone_steps: Vec<u32> = []
+    let alone_digests: Vec<Digest> = []
+
+    while lost == "" && (w.ready.len() > 0 || steps.len() > 0 || alone_steps.len() > 0) {
+        // start what can be started; what is up to date is done at once
+        while w.ready.len() > 0 && steps.len() < AT_ONCE && lost == "" {
+            let i = w.ready.pop() ?? 0
+            if !again.contains(i) { out.warn(p, i) }
+            let x = p.steps[i.to_u64()].clone()
+            let d = inputs_digest(x, s.seen)
+            let stale = d != s.done[i.to_u64()]
+            for o in x.writes { if changed[o.to_u64()] || s.seen[o.to_u64()].is_gone() { stale = true } }
+            if !stale { lost = w.finished(i, p, mut s, mut changed); out.after(p, i, mut said); continue }
+            let bincore = std.path.parent(x.csc) ?? "/"
+            if !servers.contains(bincore) { servers.insert(bincore.clone(), compiler_hash(std.sys.Fs.read("$bincore/VBCSCompiler.dll") ?? Vec.new<u8>())) }
+            let name = pipe_name(p.user, bincore)
+            let ask = request(x.args, std.path.parent(x.project) ?? "/", temporary, servers.lookup(bincore) ?? "", "accel-${std.sys.Process.pid()}-$i-${std.perf.now_ns()}")
+            // always there, so that the path does not get too long for a socket
+            match try connect("/tmp/$name", bincore, name) {
+                .Ok(fd) => {
+                    match try std.sys.Fs.write_all(fd, ask) { .Ok(_) => {}, .Err(_) => {} }
+                    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: i.to_u64() }, std.sys.Interest.of(.Readable)) ?? ()
+                    Vec.push_linear(mut calls, move fd)
+                    steps.push(i)
+                    digests.push(d)
+                }
+                .Err(e) => { lost = "the compiler server did not start (${e.path})" }
+            }
+        }
+        if lost != "" { continue }
+        if steps.len() == 0 {
+            if alone_steps.len() == 0 { continue }
+            let commands: Vec<std.sys.Command> = []
+            for i in alone_steps { let x = p.steps[i.to_u64()].clone(); commands.push(alone(std.path.parent(x.csc) ?? "/", x.args, std.path.parent(x.project) ?? "/")) }
+            let all = try std.sys.run_batch(commands, AT_ONCE)
+            match all {
+                .Err(_) => { lost = "the compiler did not start" }
+                .Ok(outputs) => for k in 0..outputs.len() {
+                    let code = match outputs[k].status { .Code { code } => code.to_i32(), _ => -1 }
+                    if code != 0 && code != 1 { lost = "the compiler crashed"; break }
+                    let i = alone_steps[k]
+                    lost = w.compiled(i, alone_digests[k], Reply { ok: true, declined: false, code, text: outputs[k].stdout.clone() }, p, mut s, mut changed, mut said, mut out)
+                    if lost != "" { break }
+                }
+            }
+            alone_steps.clear()
+            alone_digests.clear()
+            continue
+        }
+        match try std.sys.Poll.wait(mut poll, mut events, .None) { .Ok(_) => {}, .Err(_) => { lost = "waiting for the compiler server failed"; continue } }
+        for e in events {
+            let k = steps.find_index { x => x.to_u64() == e.token.raw } ?? steps.len()
+            if k == steps.len() { continue }
+            let i = steps[k]
+            let d = digests[k]
+            let fd = calls.swap_remove(k) ?? { continue }
+            let _ = steps.swap_remove(k) ?? 0
+            let _ = digests.swap_remove(k) ?? GONE
+            let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+            let answer = answer_on(fd)
+            std.sys.Fs.close_quiet(move fd)
+            if answer.declined { alone_steps.push(i); alone_digests.push(d); continue }
+            if !answer.ok && !again.contains(i) { again.insert(i); w.ready.push(i); continue }
+            lost = if answer.ok { w.compiled(i, d, answer, p, mut s, mut changed, mut said, mut out) } else { answer.text.clone() }
+            if lost != "" { break }
+        }
+    }
+    Vec.drain_with(move calls) { move fd => std.sys.Fs.close_quiet(move fd) }
+    if lost != "" { return .Lost { why: lost } }
+    if out.errors.len() > 0 { return .Failed }
+    for i in 0..p.said.len() { if !said[i] { out.said(p.said[i], .None) } }
+    .Built
+}
+
+/// Says what the project of step `i` says when it is done.
+pub fn Console.after(mut c: Console, p: Plan, i: u32, mut said: Vec<bool>) needs { std.sys.Stdio } {
+    for k in 0..p.said.len() { if p.said_after[k] == i && !said[k] { said[k] = true; c.said(p.said[k], .Some(p.steps[i.to_u64()].clone())) } }
+}
+
+/// Takes in what the compiler answered for step `i`, which had read `d`. Says what went wrong, if
+/// anything, which an error in the code is not.
+fn Work.compiled(mut w: Work, i: u32, d: Digest, answer: Reply, p: Plan, mut s: State, mut changed: Vec<bool>, mut said: Vec<bool>, mut out: Console) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let x = p.steps[i.to_u64()].clone()
+    let errors = out.errors.len()
+    out.flush()
+    out.compiled(answer.text, x)
+    if answer.code != 0 { return if out.errors.len() == errors { "the compiler failed without an error" } else { "" } }
+    for o in x.writes {
+        let k = o.to_u64()
+        let now = look(p.files[k])
+        if now.is_gone() { return "${p.files[k]} was not made" }
+        now.digest = read_digest(p.files[k])
+        changed[k] = changed[k] || now.digest != s.seen[k].digest
+        s.seen[k] = now
+    }
+    s.done[i.to_u64()] = d
+    let main = p.files[x.writes[0].to_u64()].clone()
+    if outline_digest(main) != s.outlines[i.to_u64()] { return "$main has another version, or refers to other assemblies" }
+    let why = w.finished(i, p, mut s, mut changed)
+    if why == "" { out.after(p, i, mut said) }
+    why
+}
+
+/// Copies what step `i` made, and lets go those that wait for it. Says what went wrong, if anything.
+fn Work.finished(mut w: Work, i: u32, p: Plan, mut s: State, mut changed: Vec<bool>) -> str needs { std.sys.Fs } {
+    for m in w.moves[i.to_u64()] {
+        match try follow(p.moves[m], p, mut s, mut changed) { .Ok(_) => {}, .Err(e) => return "${e.path} could not be copied" }
+    }
+    for n in w.then[i.to_u64()].clone() {
+        w.waits[n.to_u64()] -= 1
+        if w.waits[n.to_u64()] == 0 { w.ready.push(n) }
+    }
+    ""
+}
+
+/// The whole answer that comes in on `fd`.
+priv fn answer_on(fd: std.os.Fd) -> Reply needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < 4 || b.len() < 4 + std.bytes.load_u32_le(b.view_of(), 0).to_u64() {
+        match try std.sys.Fs.read_some(fd, mut b) {
+            .Ok(n) => if n == 0 { return Reply { ok: false, declined: false, code: -1, text: "the compiler server hung up" } }
+            .Err(_) => return Reply { ok: false, declined: false, code: -1, text: "the compiler server could not be read" }
+        }
+    }
+    reply(b.view_of()[4..])
+}
+
+/// Where the compiler may put its own files, with a slash at the end.
+priv fn temporary_folder() -> str needs { std.sys.Env } {
+    let t = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    if t == "" { "/tmp/" } else if t.ends_with("/") { t } else { "$t/" }
+}

@@ -1,0 +1,141 @@
+"""Builds the same edits with the stand-in and with `dotnet`, and compares all that they leave.
+
+    accel/verify.py SHIM_FOLDER REPOSITORY FILE.cs [build arguments]
+
+For every step the edit is made, and both build from exactly the same tree at the same path: first
+`dotnet`, then, with the tree put back as it was, the stand-in. The next step goes on from the tree
+that the stand-in left, so that a mistake of it would be built upon. Compared are all files outside
+.git, what is printed, and the exit code. When a file differs `dotnet` builds the step once more, and
+if its own two results differ in that file too, it does not count. REPOSITORY is changed: give it a clone. FILE is a source file
+in it that others depend on.
+"""
+import hashlib, json, os, re, subprocess, sys, tempfile, time
+
+shim, repo, file, args = os.path.abspath(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3], sys.argv[4:]
+only = [s for s in os.environ.get("STEPS", "").split(",") if s]
+temp = tempfile.mkdtemp(prefix="verify", dir=os.environ.get("WORK"))
+kept, cache = temp + "/tree/", temp + "/cache"
+file = os.path.join(repo, file)
+where = os.path.dirname(file)
+while not [f for f in os.listdir(where) if f.endswith("proj")]: where = os.path.dirname(where)
+project = os.path.join(where, [f for f in os.listdir(where) if f.endswith("proj")][0])
+is_git = os.path.exists(repo + "/.git")
+environment = {k: v for k, v in os.environ.items() if k not in ("BLOOD_DOTNET", "STEPS")}
+
+
+def sync(a, b): subprocess.run(["rsync", "-a", "--modify-window=-1", "--delete", "--exclude=/.git", a, b], check=True)
+
+
+def tree():
+    r = {}
+    for d, ds, fs in os.walk(repo):
+        if d == repo and ".git" in ds: ds.remove(".git")
+        for f in fs:
+            # these hold the times of files, and so are never the same twice
+            if f.endswith((".dswa.cache.json", ".AssemblyReference.cache")): continue
+            p = os.path.join(d, f)
+            r[p[len(repo) + 1:]] = os.readlink(p) if os.path.islink(p) else hashlib.sha1(open(p, "rb").read()).hexdigest()
+    return r
+
+
+def build(ours):
+    e = dict(environment, **({"PATH": shim + ":" + environment["PATH"], "XDG_CACHE_HOME": cache, "BLOOD_DOTNET": "explain"} if ours else {}))
+    t = time.time()
+    p = subprocess.run(["dotnet", "build", *args], cwd=repo, env=e, capture_output=True, text=True)
+    return time.time() - t, p.returncode, p.stdout, p.stderr
+
+
+def told(s):
+    """What was printed, less times, and in no order: projects are built at the same time."""
+    s = re.sub(r"Time Elapsed [\d:.]+", "Time Elapsed", s)
+    s = re.sub(r"\(in [\d.,]+ (ms|sec|min)\)", "", s)
+    return sorted(s.split("\n"))
+
+
+def git(*a): subprocess.run(["git", "-C", repo, "-c", "user.name=v", "-c", "user.email=v@localhost", *a], check=True, capture_output=True)
+
+
+source = open(file, encoding="utf-8-sig").read()
+bom = open(file, "rb").read(3) == b"\xef\xbb\xbf"
+extra = os.path.join(where, "BloodProbeExtra.cs")
+
+
+def write(text): open(file, "w", encoding="utf-8-sig" if bom else "utf-8", newline="").write(text)
+def body(n): return source + "\ninternal static class BloodProbe { internal static int P() => %d; }\n" % n
+def public(n): return source + "\n/// <summary>P</summary>\npublic static class BloodProbe2 {\n/// <summary>P</summary>\npublic static int P%d() => 42; }\n" % n
+
+
+def drop_output():
+    """Loses one assembly that was copied to where a program can find it."""
+    name = os.path.splitext(os.path.basename(project))[0] + ".dll"
+    found = [os.path.join(d, f) for d, _, fs in os.walk(repo) for f in fs if f == name and "/ref" not in d and "/obj/" not in d]
+    if found: os.remove(sorted(found)[-1])
+
+
+def edit_project():
+    s = open(project, encoding="utf-8-sig").read()
+    open(project, "w").write(s.replace("</Project>", "  <PropertyGroup><Product>Probe</Product></PropertyGroup>\n</Project>"))
+
+
+def settings():
+    for d, ds, fs in os.walk(repo):
+        ds[:] = [x for x in ds if x not in (".git", "obj", "bin", "artifacts")]
+        if "appsettings.json" in fs:
+            open(d + "/appsettings.json", "a").write("\n")
+            return
+
+
+def commit(): git("commit", "-qam", "probe", "--allow-empty")
+def branch(): git("checkout", "-q", "-b", "probe-%d" % time.time()); write(body(9)); git("commit", "-qam", "on a branch")
+
+
+steps = [
+    ("first build", lambda: None), ("nothing", lambda: None), ("body", lambda: write(body(1))), ("body again", lambda: write(body(2))),
+    ("public", lambda: write(public(1))), ("touch", lambda: os.utime(file)), ("error", lambda: write(source + "\nclass BloodProbe { int P() => nothing; }\n")),
+    ("error, again", lambda: None), ("mended", lambda: write(body(3))), ("lost output", drop_output), ("new file", lambda: open(extra, "w").write("internal static class BloodProbeExtra { }\n")),
+    ("edit new file", lambda: open(extra, "w").write("internal static class BloodProbeExtra { internal const int A = 1; }\n")), ("file gone", lambda: os.remove(extra)),
+    ("settings", settings), ("project", edit_project), ("after project", lambda: write(body(4))),
+    ("environment", lambda: environment.update(Product="Other")), ("environment back", lambda: environment.pop("Product")),
+    *([("commit", commit), ("body after commit", lambda: write(body(5))), ("branch", branch), ("switch back", lambda: git("checkout", "-q", "-"))] if is_git else []),
+    ("as it was", lambda: write(source)),
+]
+wrong = 0
+unsteady = set()
+times = []
+print(f"{repo} {' '.join(args)}\n{'step':18} {'dotnet':>8} {'ours':>8}  how", flush=True)
+for name, do in steps:
+    do()
+    if only and name not in only and name != "first build": continue
+    sync(repo + "/", kept)
+    t0, c0, o0, _ = build(False)
+    a = tree()
+    sync(kept, repo + "/")
+    t1, c1, o1, said = build(True)
+    b = tree()
+    how = "; ".join(l[7:] for l in said.split("\n") if l.startswith("accel: ")).replace(repo, "")
+    how = re.sub(r"/\S*/(?=[^/\s]+\.(dll|props|targets))", "", how)
+    differ = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k) and k not in unsteady)
+    print(f"{name:18} {t0:7.2f}s {t1:7.3f}s  {how[:200]}", flush=True)
+    times.append((name, t0, t1, how))
+    if differ:
+        # is it us, or does `dotnet` not make the same twice either?
+        sync(repo + "/", temp + "/ours/"); sync(kept, repo + "/"); build(False); again = tree()
+        unsteady |= {k for k in differ if a.get(k) != again.get(k)}
+        sync(temp + "/ours/", repo + "/")
+        differ = [k for k in differ if k not in unsteady]
+    if differ: print(f"    {len(differ)} of {len(a)} files differ: {differ[:5]}")
+    if c0 != c1: print(f"    exit codes differ: {c0}, {c1}")
+    lost = [l for l in told(o0) if l not in told(o1)]; more = [l for l in told(o1) if l not in told(o0)]
+    # expected: when a file is touched but the same, we do not compile it again and so do not repeat its
+    # warnings; and the first time we compile everything, also what `dotnet` finds up to date
+    if name == "touch" and all("Warning(s)" in l for l in more) or name == "first build" and all("Warning(s)" in l for l in lost): o1 = o0
+    # when a project fails, MSBuild leaves out others that name it only to be built after it; we do not
+    if c0 and c1 and not lost and all(" -> " in l for l in more): o1 = o0
+    if told(o0) != told(o1): print("    printed differently:", *[f"\n      - {l[:300]}" for l in lost[:6]], *[f"\n      + {l[:300]}" for l in more[:6]], "" if lost or more else "(a line more or less often)")
+    wrong += bool(differ) + (c0 != c1) + (told(o0) != told(o1))
+    if name == "first build" and c0: sys.exit("does not build:\n" + o0[-2000:])
+if unsteady: print("never the same twice, with `dotnet` alone:", *sorted(unsteady))
+if "TIMES" in os.environ: json.dump(times, open(os.environ["TIMES"], "w"))
+print("the same" if not wrong else f"{wrong} differences", "in", temp)
+if not wrong: subprocess.run(["rm", "-rf", temp])
+sys.exit(bool(wrong))
