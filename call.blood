@@ -117,7 +117,7 @@ priv fn bound.Body.may_take(b: bound.Body, d: code.Program, m: world.Method, bas
             world.BY_VALUE => a.ref_kind == 0
             world.REF => a.ref_kind == world.REF || a.ref_kind == 0 && b.is_handled(d, a, b.param(d, m, p).ty)
             world.OUT => a.ref_kind == world.OUT
-            world.IN => a.ref_kind == 0 || a.ref_kind == world.IN
+            world.IN => a.ref_kind != world.OUT
             _ => a.ref_kind != world.OUT
         }
         if !ok { return false }
@@ -213,6 +213,8 @@ pub fn bound.Body.choose(mut b: bound.Body, d: code.Program, from: u32, to: u32,
     let all: Vec<Pick> = []
     let limit = b.s.limit
     b.s.limit = 0
+    let exact = b.s.exact
+    b.s.exact = false
     for i in from..to {
         let c = b.found[i.to_u64()]
         // A type nearer to the receiver hides those it derives from once something there fits.
@@ -221,8 +223,9 @@ pub fn bound.Body.choose(mut b: bound.Body, d: code.Program, from: u32, to: u32,
             for x in all { if x.owner != c.owner && (c.owner == types.OBJECT || b.up(d, b.f.types.plain(x.owner), b.f.types.plain(c.owner))) { far = true } }
             if far { continue }
         }
+        if exact && b.method(d, c.method).count.to_u64() != b.s.args.len() - base { continue }
         let p = b.attempt(d, c, args, base, false)
-        if p.method == NONE && has_params(b, d, c.method) { p = b.attempt(d, c, args, base, true) }
+        if p.method == NONE && !exact && has_params(b, d, c.method) { p = b.attempt(d, c, args, base, true) }
         if p.method != NONE { all.push(p) }
         if b.stop { return NO_PICK }
     }
@@ -268,6 +271,8 @@ pub fn bound.Body.parameter_for(mut b: bound.Body, d: code.Program, p: Pick, i: 
 /// 1 if `x` is the better one, 2 if `y` is, 0 if neither.
 priv fn bound.Body.better(mut b: bound.Body, d: code.Program, x: Pick, y: Pick, base: u64) -> u32 {
     let n = (b.s.args.len() - base).to_u32()
+    let natural = b.uses_function_type(d, x, base)
+    if natural != b.uses_function_type(d, y, base) { return if natural { 2 } else { 1 } }
     let one = false
     let two = false
     let same = true
@@ -372,6 +377,21 @@ priv fn bound.Body.specific(b: bound.Body, t: u32, u: u32) -> u32 {
     if x.kind >= types.SZ_ARRAY && x.kind <= types.BYREF { b.specific(x.of, y.of) } else { 0 }
 }
 
+/// Does a lambda or method group among the arguments become the delegate it is by itself?
+priv fn bound.Body.uses_function_type(mut b: bound.Body, d: code.Program, x: Pick, base: u64) -> bool {
+    for i in 0..(b.s.args.len() - base).to_u32() {
+        let a = b.s.args[base + i.to_u64()]
+        let op = b.op(a.node)
+        if op != bound.LAMBDA && op != bound.GROUP { continue }
+        if b.takes_functions(d, b.parameter_for(d, x, i, a), op == bound.LAMBDA) { return true }
+        let m = b.method(d, x.method)
+        let ty = b.param(d, m, b.slot(d, m, i, a, x.expanded)).ty
+        if x.expanded && b.f.types.kind(ty) == types.SZ_ARRAY { ty = b.f.types.get(ty).of }
+        if b.f.types.kind(ty) == types.MVAR { return true }
+    }
+    false
+}
+
 /// Which of two types does the expression rather convert to? 1, 2 or 0.
 pub fn bound.Body.better_conversion(mut b: bound.Body, d: code.Program, e: u32, t: u32, u: u32) -> u32 {
     let n = b.node(e)
@@ -384,6 +404,10 @@ pub fn bound.Body.better_conversion(mut b: bound.Body, d: code.Program, e: u32, 
         if x != y { return if x { 1 } else { 2 } }
     }
     if n.op == bound.COLLECTION { return b.better_collection(d, e, t, u) }
+    if n.op == bound.LAMBDA || n.op == bound.GROUP {
+        let x = b.takes_functions(d, t, n.op == bound.LAMBDA)
+        if x != b.takes_functions(d, u, n.op == bound.LAMBDA) { return if x { 2 } else { 1 } }
+    }
     let x = b.matches(d, e, t)
     let y = b.matches(d, e, u)
     if x && !y { return 1 }
@@ -392,7 +416,7 @@ pub fn bound.Body.better_conversion(mut b: bound.Body, d: code.Program, e: u32, 
         let is_span = b.standard(d, e, t).kind == bound.SPAN
         if is_span != (b.standard(d, e, u).kind == bound.SPAN) { return if is_span { 1 } else { 2 } }
     }
-    b.better_target(d, p, q, n.op == bound.LAMBDA)
+    b.better_target(d, p, q)
 }
 
 /// Is the type exactly what the expression has or returns?
@@ -403,7 +427,7 @@ pub fn bound.Body.matches(mut b: bound.Body, d: code.Program, e: u32, t: u32) ->
     false
 }
 
-priv fn bound.Body.better_target(mut b: bound.Body, d: code.Program, p: u32, q: u32, lambda: bool) -> u32 {
+priv fn bound.Body.better_target(mut b: bound.Body, d: code.Program, p: u32, q: u32) -> u32 {
     if p == q { return 0 }
     // Spans are ordered the other way around from how they convert.
     let k = d.w.known
@@ -423,12 +447,12 @@ priv fn bound.Body.better_target(mut b: bound.Body, d: code.Program, p: u32, q: 
     let t = b.strip_nullable(d, q)
     if is_signed(s) && is_unsigned(t) { return 1 }
     if is_signed(t) && is_unsigned(s) { return 2 }
-    if b.is_delegate(d, p) && b.is_delegate(d, q) && lambda {
+    if b.is_delegate(d, p) && b.is_delegate(d, q) {
         // By what they return.
         let v = b.returned(d, p)
         let w = b.returned(d, q)
         if v == types.VOID || w == types.VOID { return if v == w { 0 } else if w == types.VOID { 1 } else { 2 } }
-        return b.better_target(d, b.f.types.plain(v), b.f.types.plain(w), false)
+        return b.better_target(d, b.f.types.plain(v), b.f.types.plain(w))
     }
     0
 }
@@ -493,6 +517,7 @@ pub fn bound.Body.finish_call(mut b: bound.Body, d: code.Program, p: Pick, op: u
                 b.nodes[e.to_u64()].flags |= if quiet { bound.INFERRED } else { bound.TOLD }
             }
         }
+        else if b.careful && a.ref_kind == world.REF && q.ref_kind == world.IN { b.note(d, err.WRN_BAD_ARG_REF, a.syntax, ["${i + 1}"]) }
         if k != map.len().to_u32() { in_order = false }
         given[k.to_u64()] = true
         items.push(e)
@@ -603,7 +628,12 @@ priv fn bound.Body.default_argument(mut b: bound.Body, d: code.Program, m: world
     }
     if q.value == 0 { return b.default_of(d, ty, id) }
     // Of a local function only the expression is known.
-    if q.value >= world.MADE { return b.expr_as(d, q.value - world.MADE, ty) }
+    if q.value >= world.MADE {
+        let k = d.units[b.at.file.to_u64()].kind(q.value - world.MADE)
+        // Its own type parameters mean nothing here.
+        if k == node.DEFAULT_EXPRESSION || k == node.DEFAULT_LITERAL_EXPRESSION || k == node.NULL_LITERAL_EXPRESSION { return b.default_of(d, ty, id) }
+        return b.expr_as(d, q.value - world.MADE, ty)
+    }
     let c = d.w.consts[q.value.to_u64()]
     if c.ty == types.NULL { return b.default_of(d, ty, id) }
     // The value has the type it is stored with; an enum its own, `T?` its inner one.
@@ -801,7 +831,7 @@ pub fn bound.Body.call_with(mut b: bound.Body, d: code.Program, f: u32, base: u6
     let receiver = n.a
     b.limit(d, g, receiver)
     let p = b.choose(d, g.from, g.to, g.args, base)
-    if g.color != 0 && p.method != NONE && b.method(d, p.method).flags & world.STATIC != 0 { b.forget_use(b.node(receiver).syntax) }
+    if g.color != 0 && p.method != NONE && b.method(d, p.method).flags & world.STATIC != 0 { b.forget_use(b.node(receiver).syntax); b.facts.push(flow.Fact { syntax: b.node(receiver).syntax, what: flow.TYPE_NAME, value: 0 }) }
     // The methods to say something about if nothing fits.
     let from = g.from
     let to = g.to
@@ -956,6 +986,8 @@ pub fn bound.Body.create(mut b: bound.Body, d: code.Program, ty: u32, list: u32,
         let own = false
         for i in from.to_u64()..b.found.len() { if b.method(d, b.found[i].method).count == 0 { own = true } }
         if !own {
+            let under = b.under(d, ty)
+            if init == NONE && !b.s.tree && (under >= types.BOOL && under <= types.DOUBLE || ty == types.DECIMAL) { return b.default_of(d, ty, id) }
             b.targets.push(bound.Target { method: NONE, owner: ty, args: 0, ret: ty, ret_ref: 0 })
             let r = b.add(bound.NEW, ty, NONE, b.targets.len().to_u32() - 1, b.list([]), id)
             return b.initialized(d, r, init, id)
@@ -1332,6 +1364,7 @@ pub fn bound.Body.extension_pick(mut b: bound.Body, d: code.Program, group: u32,
     b.s.args[base] = me
     let was = b.s.extended
     b.s.extended = true
+    let exact = b.s.exact
     let scope = b.at.scope
     let space = d.scopes[scope.to_u64()].space
     let p = NO_PICK
@@ -1339,6 +1372,7 @@ pub fn bound.Body.extension_pick(mut b: bound.Body, d: code.Program, group: u32,
         let from = b.found.len().to_u32()
         if !b.extensions(d, extend.METHODS, g.name, mut scope, mut space, g.arity) { break }
         b.by_ref_receiver(d, from, base)
+        b.s.exact = exact
         p = b.choose(d, from, b.found.len().to_u32(), g.args, base)
         if b.stop { break }
     }
@@ -1360,10 +1394,12 @@ priv fn bound.Body.group_pick(mut b: bound.Body, d: code.Program, id: u32, to: u
         b.s.args.push(Arg { node: e, ref_kind: if q.ref_kind == world.IN || q.ref_kind == world.REF_READONLY { 0 } else { q.ref_kind }, name: 0, syntax: id })
     }
     b.limit(d, g, b.node(id).a)
+    // Neither `params` nor default values bridge a difference.
+    b.s.exact = true
     let p = b.choose(d, g.from, g.to, g.args, base)
-    if p.method == NONE { p = b.extension_pick(d, id, base) }
+    if p.method == NONE { b.s.exact = true; p = b.extension_pick(d, id, base); b.s.exact = false }
     b.s.args.truncate(base)
-    if p.method == NONE { return p }
+    if p.method == NONE || (b.method(d, p.method).ret_ref != 0) != (x.ret_ref != 0) { return NO_PICK }
     let ret = b.f.types.subst(b.method(d, p.method).ret, subst_for(b.f.types, p.owner, p.args))
     let want = b.f.types.subst(x.ret, s)
     if want == types.VOID || ret == types.VOID { return if want == ret { p } else { NO_PICK } }
@@ -1372,7 +1408,7 @@ priv fn bound.Body.group_pick(mut b: bound.Body, d: code.Program, id: u32, to: u
 }
 
 pub fn bound.Body.group_conversion(mut b: bound.Body, d: code.Program, id: u32, to: u32) -> conv.Conv {
-    if to == types.DELEGATE || to == types.MULTICAST || to == types.OBJECT { return conv.NONE }
+    if b.takes_functions(d, to, false) { return conv.plain(if b.has_function_type(d, id) { bound.FUNCTION_TYPE } else { bound.NO_CONVERSION }) }
     if b.f.types.kind(to) == types.FN_POINTER { return conv.plain(if b.pointer_pick(d, id, to).method != NONE { bound.METHOD_GROUP } else { bound.NO_CONVERSION }) }
     conv.plain(if b.group_pick(d, id, to).method != NONE { bound.METHOD_GROUP } else { bound.NO_CONVERSION })
 }

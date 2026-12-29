@@ -573,7 +573,7 @@ pub struct Case { pub pat: u32, pub when: u32, pub label: u32, pub section: u32,
 pub struct Section { pub labels: Vec<u32>, pub statements: Vec<u32>, pub locals: Vec<u32> }
 
 /// A `switch` whose sections are being bound, with the labels that `goto case` may name.
-pub struct Open { ty: u32, values: Vec<world.Const>, labels: Vec<u32>, otherwise: u32 }
+pub struct Open { ty: u32, values: Vec<world.Const>, tys: Vec<u32>, labels: Vec<u32>, otherwise: u32 }
 
 /// The type a `switch` goes by; may convert `e` to it.
 priv fn bound.Body.governing(mut b: bound.Body, d: code.Program, mut e: u32) -> u32 {
@@ -584,28 +584,40 @@ priv fn bound.Body.governing(mut b: bound.Body, d: code.Program, mut e: u32) -> 
     // A user-defined conversion to one of those types, if there is just one.
     let found: u32 = 0
     for t in [types.SBYTE, types.BYTE, types.SHORT, types.USHORT, types.INT, types.UINT, types.LONG, types.ULONG, types.CHAR, types.STRING] {
-        let c = b.classify(d, e, t)
-        if c.kind != bound.USER || c.to != t { continue }
+        let to = t
+        let c = b.classify(d, e, to)
+        if (c.kind != bound.USER || c.to != to) && t != types.STRING { to = b.f.types.of_one(d.w.known[import.NULLABLE.to_u64()], t); c = b.classify(d, e, to) }
+        if c.kind != bound.USER || c.to != to { continue }
         if found != 0 { return ty }
-        found = t
+        found = to
     }
     if found == 0 { return ty }
     e = b.to(d, e, found, b.node(e).syntax)
     found
 }
 
-pub fn bound.Body.case_label(mut b: bound.Body, value: world.Const) -> u32 {
+/// The label of `case` with the constant that a node is. An enum's value is another one than its number.
+pub fn bound.Body.case_label(mut b: bound.Body, e: u32) -> u32 {
+    let value = b.constant_of(e)
+    let ty = b.f.types.plain(b.ty(e))
     let i = b.s.switches.len() - 1
-    for k in 0..b.s.switches[i].values.len() { if b.same_value(b.s.switches[i].values[k], value) { return b.s.switches[i].labels[k] } }
+    for k in 0..b.s.switches[i].values.len() { if b.s.switches[i].tys[k] == ty && b.same_value(b.s.switches[i].values[k], value) { return b.s.switches[i].labels[k] } }
     let label = b.label()
     b.s.switches[i].values.push(value)
+    b.s.switches[i].tys.push(ty)
     b.s.switches[i].labels.push(label)
     label
 }
 
 pub fn bound.Body.same_value(b: bound.Body, x: world.Const, y: world.Const) -> bool {
     if x.ty == types.STRING && y.ty == types.STRING { return std.slice.eq(b.string_of(x), b.string_of(y)) }
-    if x.ty == types.NULL || y.ty == types.NULL { return x.ty == y.ty }
+    if x.ty != y.ty { return false }
+    if x.ty == types.DECIMAL { return decimal.compare(b.decimals[x.bits], b.decimals[y.bits]) == 0 }
+    if x.ty == types.DOUBLE || x.ty == types.FLOAT {
+        let v = std.f64.from_bits(x.bits)
+        let w = std.f64.from_bits(y.bits)
+        return v == w || v != v && w != w
+    }
     x.bits == y.bits
 }
 
@@ -630,7 +642,7 @@ pub fn bound.Body.goto_case(mut b: bound.Body, d: code.Program, id: u32) -> u32 
     let e = b.expr(d, u.kid(id, 0))
     let p = b.constant_pattern(d, e, ty, u.kid(id, 0))
     if b.stop { return b.bad(id) }
-    let l = b.case_label(b.constant_of(b.pat_at(p).a))
+    let l = b.case_label(b.pat_at(p).a)
     b.jump(l, id)
 }
 
@@ -649,7 +661,7 @@ pub fn bound.Body.switch_statement(mut b: bound.Body, d: code.Program, id: u32, 
     let end = b.label()
     let was = b.s.on_break
     b.s.on_break = end
-    b.s.switches.push(Open { ty, values: [], labels: [], otherwise: NONE })
+    b.s.switches.push(Open { ty, values: [], tys: [], labels: [], otherwise: NONE })
     let all = b.open()
     let cases: Vec<Case> = []
     let sections: Vec<Section> = []
@@ -671,7 +683,7 @@ pub fn bound.Body.switch_statement(mut b: bound.Body, d: code.Program, id: u32, 
                     p = b.or_broken(p, ty, u.kid(k, 0))
                     if b.stop { break }
                     let x = b.pat_at(p)
-                    let label = if x.kind == CONSTANT { b.case_label(b.constant_of(x.a)) } else { b.label() }
+                    let label = if x.kind == CONSTANT { b.case_label(x.a) } else { b.label() }
                     s.labels.push(label)
                     cases.push(Case { pat: p, when: NONE, label, section: (i - 1).to_u32(), changes: false, syntax: k })
                 }

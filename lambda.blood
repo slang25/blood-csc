@@ -333,11 +333,12 @@ pub fn bound.Body.lambda_matches(mut b: bound.Body, d: code.Program, id: u32, to
 /// Types written for the parameters say what the delegate's are.
 pub fn bound.Body.lambda_inputs(mut b: bound.Body, d: code.Program, mut w: infer.Work, e: u32, ty: u32) {
     let x = b.lambdas[b.node(e).a.to_u64()]
-    if x.form != TYPES { return }
     let t = b.delegate_of(d, ty)
     let m = d.invoke_of(b.f.types.def(t))
-    if m == NONE || b.method(d, m).count != x.count { return }
+    if m == NONE { return }
     let s = b.f.types.subst_of(t)
+    if x.ret != 0 { b.bound_by(d, mut w, x.ret, b.f.types.subst(b.method(d, m).ret, s), infer.EXACT) }
+    if x.form != TYPES || b.method(d, m).count != x.count { return }
     for i in 0..x.count {
         let q = b.param(d, b.method(d, m), i)
         b.bound_by(d, mut w, b.lambda_params[(x.params + i).to_u64()].ty, b.f.types.subst(q.ty, s), infer.EXACT)
@@ -360,6 +361,38 @@ pub fn bound.Body.lambda_returns(mut b: bound.Body, d: code.Program, e: u32, par
     let r = b.tries[t.to_u64()].inferred
     if !x.is_async || ret == 0 || r == types.ERROR || wait.task_builder(d, b.f.types.def(ret)) == NONE { return r }
     b.task_of(d, b.awaited_type(d, r), ret)
+}
+
+/// Can a lambda or method group become a `ty` as the delegate that it is by itself?
+pub fn bound.Body.takes_functions(mut b: bound.Body, d: code.Program, ty: u32, lambda: bool) -> bool {
+    if ty == types.OBJECT || ty == types.DELEGATE || ty == types.MULTICAST { return true }
+    if lambda && b.is_tree_type(d, ty) { return true }
+    let def = b.f.types.def(ty)
+    def != types.NO_DEF && b.def(d, def).kind == world.INTERFACE && b.implicit(d, types.MULTICAST, ty) != bound.NO_CONVERSION
+}
+
+/// `Expression` or `LambdaExpression`
+pub fn bound.Body.is_tree_type(mut b: bound.Body, d: code.Program, ty: u32) -> bool {
+    let def = b.f.types.def(ty)
+    if def == types.NO_DEF || def >= world.MADE || b.def(d, def).kind != world.CLASS { return false }
+    let name = d.names.text(b.def(d, def).name)
+    std.slice.eq(name, "Expression") && ty == b.def_of_name(d, "System.Linq.Expressions.Expression") || std.slice.eq(name, "LambdaExpression") && ty == b.def_of_name(d, "System.Linq.Expressions.LambdaExpression")
+}
+
+/// Is there a delegate that a lambda or method group is by itself? One that would have to be made counts.
+pub fn bound.Body.has_function_type(mut b: bound.Body, d: code.Program, e: u32) -> bool {
+    let n = b.node(e)
+    if n.op == bound.LAMBDA {
+        let x = b.lambdas[n.a.to_u64()]
+        if x.form != TYPES { return false }
+        for i in 0..x.count { if b.lambda_params[(x.params + i).to_u64()].ref_kind != 0 { return true } }
+    } else {
+        let g = b.groups[n.b.to_u64()]
+        if g.to != g.from + 1 { return false }
+        let m = b.method(d, b.found[g.from.to_u64()].method)
+        for i in 0..m.count { if b.param(d, m, i).ref_kind != 0 { return true } }
+    }
+    b.function_type(d, e) != types.ERROR
 }
 
 /// The `Func` or `Action` that a lambda or method group is by itself; ERROR if it has none.

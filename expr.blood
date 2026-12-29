@@ -249,8 +249,8 @@ pub fn bound.Body.to(mut b: bound.Body, d: code.Program, e: u32, to: u32, syntax
 pub fn bound.Body.type_at(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     let said = b.f.log.all.len()
     let ty = b.f.ty(d, b.at, id)
-    if ty != types.ERROR && b.f.log.all.len() == said { return ty }
-    let _ = if b.f.log.all.len() == said { b.wrong("unknown type", id) } else { b.hush(id) }
+    if ty != types.ERROR && !b.f.log.failed_since(said) { return ty }
+    let _ = if !b.f.log.failed_since(said) { b.wrong("unknown type", id) } else { b.hush(id) }
     types.ERROR
 }
 
@@ -274,7 +274,7 @@ pub fn bound.Body.default_of(mut b: bound.Body, d: code.Program, ty: u32, id: u3
         return b.constant(ty, ty, b.decimals.len() - 1, id)
     }
     let u = b.under(d, ty)
-    if u >= types.BOOL && u <= types.DOUBLE && !(u == types.NINT || u == types.NUINT) { return b.constant(ty, u, 0, id) }
+    if u >= types.BOOL && u <= types.DOUBLE { return b.constant(ty, u, 0, id) }
     if b.is_reference(d, ty) { return b.null(ty, id) }
     b.add(bound.DEFAULT, ty, 0, 0, 0, id)
 }
@@ -648,7 +648,7 @@ pub fn bound.Body.member_of(mut b: bound.Body, d: code.Program, left: u32, left_
         b.groups.push(bound.Group { name, from: 0, to: 0, ty: n.ty, args, arity, color, statically: false })
         return b.add(bound.GROUP, types.ERROR, left, b.groups.len().to_u32() - 1, 0, id)
     }
-    if color != 0 && (h.kind == world.TYPES || h.kind != world.METHODS && b.is_static_hit(d, h)) { b.forget_use(left_syntax); return b.hit(d, h, NONE, name, args, arity, 0, color, id) }
+    if color != 0 && (h.kind == world.TYPES || h.kind != world.METHODS && b.is_static_hit(d, h)) { b.forget_use(left_syntax); b.facts.push(flow.Fact { syntax: left_syntax, what: flow.TYPE_NAME, value: 0 }); return b.hit(d, h, NONE, name, args, arity, 0, color, id) }
     if h.kind != world.METHODS && (n.op == bound.FIELD || n.op == bound.PROPERTY) && n.a == NONE && b.lacks_object(d, left) { return b.bad(id) }
     if h.kind == world.METHODS || !b.is_static_hit(d, h) { return b.hit(d, h, left, name, args, arity, color, n.ty, id) }
     if b.tells() { b.err(d, err.OBJECT_PROHIBITED, id, [b.hit_name(d, h)]) } else { b.wrong("static member through a value", id) }
@@ -712,7 +712,10 @@ pub fn bound.Body.convert(mut b: bound.Body, d: code.Program, e: u32, c: conv.Co
     if c.kind == bound.USER || c.kind == bound.USER_EXPLICIT { b.uses_method(d, c.method, c.owner, syntax) }
     match c.kind {
         bound.IDENTITY => {
-            if n.op == bound.LITERAL && !cast { b.nodes[e.to_u64()].ty = to; return e }
+            if n.op == bound.LITERAL {
+                if !cast { b.nodes[e.to_u64()].ty = to; return e }
+                if !b.s.tree { b.nodes.push(bound.Node { ty: to, syntax, ..n }); return b.nodes.len().to_u32() - 1 }
+            }
             if n.op == bound.TUPLE {
                 let r = b.convert_tuple(d, e, to, cast, syntax)
                 if b.stop || b.same_labels(n.ty, to) { return r }
@@ -727,6 +730,15 @@ pub fn bound.Body.convert(mut b: bound.Body, d: code.Program, e: u32, c: conv.Co
         bound.THROWING => { b.nodes[e.to_u64()].ty = to; return e }
         bound.OBJECT_NEW => return b.nameless(d, e, to, syntax)
         bound.METHOD_GROUP => return b.group_to(d, e, to, syntax)
+        bound.FUNCTION_TYPE => {
+            let ty = b.function_type(d, e)
+            if b.stop || ty == types.ERROR { return b.wrong("no delegate for this", syntax) }
+            if n.op == bound.LAMBDA && b.is_tree_type(d, to) { ty = b.f.types.of_one(d.w.known[import.EXPRESSION_T.to_u64()], ty) }
+            if n.op == bound.GROUP && to == types.OBJECT && !cast { b.note(d, err.WRN_METH_GRP_TO_NON_DEL, syntax, [b.short_name(d, b.groups[n.b.to_u64()].name), b.type_name(d, to)]) }
+            let r = b.to(d, e, ty, syntax)
+            if b.stop { return r }
+            return b.convert(d, r, b.classify(d, r, to), to, cast, syntax)
+        }
         bound.ANONYMOUS => {
             let r = b.lambda_to(d, e, to, syntax)
             return if b.s.tree && cast && !b.stop { b.add_as(bound.CONVERT, bound.ANONYMOUS, kept, to, r, 0, 0, syntax) } else { r }

@@ -95,6 +95,7 @@ pub fn bound.Body.operate(mut b: bound.Body, d: code.Program, o: u8, left: u32, 
         let one = if b.is_null(y) { x } else { y }
         if b.always_there(d, one) { b.note(d, err.NUB_EXPR_IS_CONST_BOOL, id, [if o == bound.NE { "true" } else { "false" }, b.type_name(d, b.strip_nullable(d, b.ty(one))), b.type_name(d, b.ty(one))]) }
     }
+    if c.kind == bound.ON_NULL && b.op(x) == bound.LITERAL && b.op(y) == bound.LITERAL { return b.bool(b.is_null_constant(x) == b.is_null_constant(y) == (o == bound.EQ), id) }
     if c.kind == bound.ON_NULL { return b.add_as(bound.BINARY, o, 0, types.BOOL, x, y, c.kind, id) }
     let p = b.to(d, x, c.left, b.node(x).syntax)
     let q = b.to(d, y, c.right, b.node(y).syntax)
@@ -103,6 +104,12 @@ pub fn bound.Body.operate(mut b: bound.Body, d: code.Program, o: u8, left: u32, 
         let r = b.fold_binary(d, o, c, p, q, id)
         if r != NONE { return r }
     }
+    // `1 == null` is constant too.
+    if c.lifted && is_equality(o) && c.method == NONE && !b.s.tree && b.op(x) == bound.LITERAL && b.op(y) == bound.LITERAL && b.is_null_constant(x) != b.is_null_constant(y) {
+        if b.careful && b.home != NONE { b.with_nothing(d, o, c, p, q, id) }
+        return b.bool(o == bound.NE, id)
+    }
+    if c.kind == bound.ON_OBJECT && is_equality(o) && b.is_null_constant(p) && b.is_null_constant(q) { return b.bool(o == bound.EQ, id) }
     b.operation(d, o, c, p, q, id)
 }
 
@@ -262,7 +269,7 @@ priv fn bound.Body.built_in(mut b: bound.Body, d: code.Program, o: u8, p: u32, q
     }
     if is_shift(o) {
         if !b.takes_number(d, y, q, types.INT) { return NOTHING }
-        for t in [types.INT, types.UINT, types.LONG, types.ULONG, types.NINT, types.NUINT] {
+        for t in [types.NINT, types.NUINT, types.INT, types.UINT, types.LONG, types.ULONG] {
             if (t == types.NINT || t == types.NUINT) && p != t { continue }
             if !b.takes_number(d, x, p, t) { continue }
             let l = lifted_type(mut b, d, t, lifted)
@@ -284,6 +291,14 @@ priv fn bound.Body.built_in(mut b: bound.Body, d: code.Program, o: u8, p: u32, q
     }
     if equality && b.classify(d, x, types.STRING).exists() && b.classify(d, y, types.STRING).exists() {
         return Choice { found: true, kind: bound.ON_STRING, left: types.STRING, right: types.STRING, ret: types.BOOL, ..NOTHING }
+    }
+    if o == bound.ADD && !(null_x && null_y) && p != types.VOID && q != types.VOID {
+        // What becomes a string.
+        let sx = b.classify(d, x, types.STRING).exists()
+        let sy = b.classify(d, y, types.STRING).exists()
+        if sx && sy { return Choice { found: true, kind: bound.ON_STRING, left: types.STRING, right: types.STRING, ret: types.STRING, ..NOTHING } }
+        if sx && b.classify(d, y, types.OBJECT).exists() { return Choice { found: true, kind: bound.ON_STRING_OBJECT, left: types.STRING, right: types.OBJECT, ret: types.STRING, ..NOTHING } }
+        if sy && b.classify(d, x, types.OBJECT).exists() { return Choice { found: true, kind: bound.ON_OBJECT_STRING, left: types.OBJECT, right: types.STRING, ret: types.STRING, ..NOTHING } }
     }
     NOTHING
 }
