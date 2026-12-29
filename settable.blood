@@ -20,6 +20,9 @@ pub const REFER: u8 = 6
 /// `return ref x`
 pub const GIVE: u8 = 7
 
+/// The right side of `x = ref y` if `x` can be written through
+pub const FROM: u8 = 8
+
 /// Can this be written to? If not, says so, and what is around it goes on without it.
 pub fn bound.Body.settable(mut b: bound.Body, d: code.Program, x: u32, how: u8, id: u32) -> bool { b.writable(d, x, how, false, id) }
 
@@ -30,7 +33,7 @@ priv fn bound.Body.refused(mut b: bound.Body, d: code.Program, code: u16, id: u3
 
 /// The error for what is no variable at all.
 priv fn no_variable(how: u8) -> u16 {
-    match how { COUNT => err.INCREMENT_LVALUE_EXPECTED, PASS => err.REF_LVALUE_EXPECTED, PASS_ANY | GIVE => err.REF_RETURN_LVALUE_EXPECTED, REFER => err.REF_LOCAL_OR_PARAM_EXPECTED, _ => err.ASSG_LVALUE_EXPECTED }
+    match how { COUNT => err.INCREMENT_LVALUE_EXPECTED, PASS | FROM => err.REF_LVALUE_EXPECTED, PASS_ANY | GIVE => err.REF_RETURN_LVALUE_EXPECTED, REFER => err.REF_LOCAL_OR_PARAM_EXPECTED, _ => err.ASSG_LVALUE_EXPECTED }
 }
 
 /// `inner` if `x` is a struct of which a part is to change; `id` is then still the whole.
@@ -65,15 +68,16 @@ priv fn bound.Body.writable(mut b: bound.Body, d: code.Program, x: u32, how: u8,
         bound.GROUP => {
             if how == PASS_ANY || how == GIVE { return b.refused(d, no_variable(how), id, []) }
             let name = b.short_name(d, b.groups[n.b.to_u64()].name)
-            return b.refused(d, if how == PASS { err.REF_READONLY_LOCAL_CAUSE } else { err.ASSG_READONLY_LOCAL_CAUSE }, id, [name, "method group"])
+            return b.refused(d, if how == PASS || how == FROM { err.REF_READONLY_LOCAL_CAUSE } else { err.ASSG_READONLY_LOCAL_CAUSE }, id, [name, "method group"])
         }
-        bound.QUERY_VARIABLE => return b.refused(d, if how == PASS { err.QUERY_OUT_REF_RANGE_VARIABLE } else { err.QUERY_RANGE_VARIABLE_READ_ONLY }, id, [b.text_at(d, n.syntax)])
+        bound.QUERY_VARIABLE => return b.refused(d, if how == PASS || how == FROM { err.QUERY_OUT_REF_RANGE_VARIABLE } else if how == GIVE || how == PASS_ANY { err.REF_RETURN_RANGE_VARIABLE } else { err.QUERY_RANGE_VARIABLE_READ_ONLY }, id, [b.text_at(d, n.syntax)])
         bound.CONVERT => { if n.mode == bound.UNBOXING { return b.refused(d, err.UNBOX_NOT_L_VALUE, id, []) } }
         bound.THIS => {
             let value = b.is_value(d, n.ty)
             if how == PASS_ANY { return value || b.refused(d, err.REF_RETURN_THIS, id, []) }
             if value && !(b.me.is_readonly && b.s.function == 0) { return true }
             if how == GIVE { return b.refused(d, err.REF_RETURN_THIS, id, []) }
+            if how == FROM { return b.refused(d, err.REF_LVALUE_EXPECTED, id, []) }
             if how == COUNT && !value { return b.refused(d, err.INCREMENT_LVALUE_EXPECTED, id, []) }
             return b.refused(d, if how == PASS { err.REF_READONLY_LOCAL } else { err.ASSG_READONLY_LOCAL }, id, [b.text_at(d, id)])
         }
@@ -106,7 +110,7 @@ priv fn bound.Body.writable(mut b: bound.Body, d: code.Program, x: u32, how: u8,
 
 /// The variable of a `foreach`, `using` or `fixed`.
 priv fn bound.Body.held_down(mut b: bound.Body, d: code.Program, v: bound.Var, how: u8, inner: bool, id: u32) -> bool {
-    let code = if inner { if how == PASS || how == GIVE { err.REF_READONLY_LOCAL2_CAUSE } else { err.ASSG_READONLY_LOCAL2_CAUSE } } else if how == PASS || how == GIVE { err.REF_READONLY_LOCAL_CAUSE } else { err.ASSG_READONLY_LOCAL_CAUSE }
+    let code = if inner { if how == PASS || how == GIVE || how == FROM { err.REF_READONLY_LOCAL2_CAUSE } else { err.ASSG_READONLY_LOCAL2_CAUSE } } else if how == PASS || how == GIVE || how == FROM { err.REF_READONLY_LOCAL_CAUSE } else { err.ASSG_READONLY_LOCAL_CAUSE }
     b.refused(d, code, id, [b.short_name(d, v.name), match v.held { bound.BY_FOREACH => "foreach iteration variable", bound.BY_USING => "using variable", _ => "fixed variable" }])
 }
 
@@ -116,7 +120,7 @@ priv fn bound.Body.name_in(b: bound.Body, d: code.Program, id: u32) -> u32 {
     if u.kind(id) == node.SIMPLE_MEMBER_ACCESS_EXPRESSION { u.kid(id, 1) } else { id }
 }
 
-priv fn bound.Body.text_at(b: bound.Body, d: code.Program, id: u32) -> str { std.bytes.Bytes.into_str_lossy(move text_bytes(d.units[b.at.file.to_u64()], id)) }
+fn bound.Body.text_at(b: bound.Body, d: code.Program, id: u32) -> str { std.bytes.Bytes.into_str_lossy(move text_bytes(d.units[b.at.file.to_u64()], id)) }
 
 priv fn text_bytes(u: code.Unit, id: u32) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
@@ -134,13 +138,13 @@ priv fn bound.Body.field_writable(mut b: bound.Body, d: code.Program, x: u32, ho
     let n = b.node(x)
     let f = b.field_row(d, n.b)
     let is_static = f.flags & world.STATIC != 0
-    let by = b.field_gives(d, f, n.b)
+    let by = b.field_ref(d, n.b)
     if (if how == REFER { by != 0 } else { by == 0 && how != PASS_ANY }) && f.flags & world.INIT_ONLY != 0 && !b.starts_field(d, n, is_static) {
         let name = b.field_name(d, n.b, n.c)
         for k in d.captured {
             if k.field != n.b { continue }
             let code = if how == GIVE { if inner { err.REF_RETURN_READONLY_PRIMARY_CONSTRUCTOR_PARAMETER2 } else { err.REF_RETURN_READONLY_PRIMARY_CONSTRUCTOR_PARAMETER } } else if inner { if how == PASS { err.REF_READONLY_PRIMARY_CONSTRUCTOR_PARAMETER2 } else { err.ASSG_READONLY_PRIMARY_CONSTRUCTOR_PARAMETER2 } } else if how == PASS { err.REF_READONLY_PRIMARY_CONSTRUCTOR_PARAMETER } else { err.ASSG_READONLY_PRIMARY_CONSTRUCTOR_PARAMETER }
-            return b.refused(d, code, id, [b.short_name(d, k.name)])
+            return b.refused(d, code, id, [if inner { "${b.type_name(d, f.ty)} ${b.escaped_name(d, k.name)}" } else { b.short_name(d, k.name) }])
         }
         if inner {
             let code = if how == GIVE { if is_static { err.REF_RETURN_READONLY_STATIC2 } else { err.REF_RETURN_READONLY2 } } else if is_static { if how == PASS { err.REF_READONLY_STATIC2 } else { err.ASSG_READONLY_STATIC2 } } else if how == PASS { err.REF_READONLY2 } else { err.ASSG_READONLY2 }
@@ -156,23 +160,22 @@ priv fn bound.Body.field_writable(mut b: bound.Body, d: code.Program, x: u32, ho
     if by == world.REF || by != 0 && how == PASS_ANY { return true }
     if by != 0 { return b.given_readonly(d, "field", b.short_name(d, f.name), how, inner, id) }
     if n.a == NONE || !b.is_value(d, n.c) { return true }
+    if (how == GIVE || how == FROM) && b.me.is_readonly && b.s.function == 0 && b.op(n.a) == bound.THIS {
+        for k in d.captured { if k.field == n.b { return b.refused(d, if how == FROM { err.REF_LVALUE_EXPECTED } else { err.REF_RETURN_PRIMARY_CONSTRUCTOR_PARAMETER }, id, [b.short_name(d, k.name)]) } }
+    }
     b.writable(d, n.a, how, true, id)
+}
+
+/// Is `y`, at `id`, of the very type that a reference to it must have?
+pub fn bound.Body.is_exactly(mut b: bound.Body, d: code.Program, y: u32, ty: u32, id: u32) -> bool {
+    if b.stop || b.ty(y) == types.ERROR || b.f.types.plain(b.ty(y)) == b.f.types.plain(ty) { return !b.stop }
+    b.refused(d, err.REF_ASSIGNMENT_MUST_HAVE_IDENTITY_CONVERSION, id, [b.type_name(d, ty)])
 }
 
 /// What `x` must be given with `x = ref y`.
 pub fn bound.Body.taken_as(b: bound.Body, d: code.Program, x: u32) -> u8 {
-    let n = b.node(x)
-    let by = if n.op == bound.FIELD { b.field_gives(d, b.field_row(d, n.b), n.b) } else { b.ref_kind_of(d, x) }
-    if by == world.REF || by == world.OUT { PASS } else { PASS_ANY }
-}
-
-/// How a field refers to something; `ref readonly` is only known for those of the source.
-priv fn bound.Body.field_gives(b: bound.Body, d: code.Program, f: world.Field, index: u32) -> u8 {
-    let by = b.field_ref(d, index)
-    if by == 0 || f.file == NONE || f.file.to_u64() >= d.units.len() || f.node == NONE { return by }
-    let u = d.units[f.file.to_u64()]
-    for k in u.path(f.node) { if u.kind(k) == node.VARIABLE_DECLARATION { return declare.ref_kind_of(u, u.kid(k, 0)) } }
-    by
+    let by = b.ref_kind_of(d, x)
+    if by == world.REF || by == world.OUT { FROM } else { PASS_ANY }
 }
 
 /// Is this where a readonly field gets its value?
@@ -201,7 +204,7 @@ priv fn bound.Body.property_writable(mut b: bound.Body, d: code.Program, x: u32,
     let p = d.w.properties[t.method.to_u64()]
     if t.ret_ref == 0 {
         if inner { return b.refused(d, err.RETURN_NOT_L_VALUE, n.syntax, [b.property_name(d, t.method, t.owner)]) }
-        if how == PASS || how == PASS_ANY || how == GIVE { return b.refused(d, if how == PASS { err.REF_PROPERTY } else { no_variable(how) }, id, []) }
+        if how == PASS || how == PASS_ANY || how == GIVE || how == FROM { return b.refused(d, if how == PASS || how == FROM { err.REF_PROPERTY } else { no_variable(how) }, id, []) }
     } else if t.ret_ref != world.REF && how != PASS_ANY {
         let name = if p.count == 0 { b.short_name(d, p.name) } else { "this" }
         return b.given_readonly(d, "property", name, how, inner, id)

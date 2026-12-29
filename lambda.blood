@@ -408,7 +408,8 @@ pub fn bound.Body.function_type(mut b: bound.Body, d: code.Program, e: u32) -> u
         if x.form != TYPES { return types.ERROR }
         let u = d.units[b.at.file.to_u64()]
         let list = u.find(x.syntax, node.PARAMETER_LIST)
-        if list != NONE { for k in u.kids(list) { if u.find(k, node.EQUALS_VALUE_CLAUSE) != NONE || u.token(u.after_attributes(k)) == kind.PARAMS_KW { let _ = b.give_up("delegate made for a lambda", n.syntax); return types.ERROR } } }
+        if list != NONE { for k in u.kids(list) { if u.find(k, node.EQUALS_VALUE_CLAUSE) != NONE || u.token(u.after_attributes(k)) == kind.PARAMS_KW || declare.says_scoped(u, k) { let _ = b.give_up("delegate made for a lambda", n.syntax); return types.ERROR } } }
+        if returns_ref(u, x.body) { let _ = b.give_up("delegate made for a lambda", n.syntax); return types.ERROR }
         let refs: Vec<u8> = []
         for i in 0..x.count {
             let p = b.lambda_params[(x.params + i).to_u64()]
@@ -440,6 +441,19 @@ pub fn bound.Body.function_type(mut b: bound.Body, d: code.Program, e: u32) -> u
     if def == NONE { return types.ERROR }
     for p in params { b.f.types.stack.push(p) }
     b.f.types.make(types.NAMED, 0, def, params.len().to_u32(), 0)
+}
+
+/// Does the body of a lambda give a reference?
+priv fn returns_ref(u: code.Unit, id: u32) -> bool {
+    match u.kind(id) {
+        node.REF_EXPRESSION => return true
+        node.RETURN_STATEMENT => return u.kids(id).len() > 0 && u.kind(u.kid(id, 0)) == node.REF_EXPRESSION
+        node.LOCAL_FUNCTION_STATEMENT => return false
+        _ => {}
+    }
+    if u.kind(id) < node.BLOCK { return false }
+    for k in u.kids(id) { if u.kind(k) != node.VARIABLE_DECLARATION && u.kind(k) != node.LOCAL_DECLARATION_STATEMENT && returns_ref(u, k) { return true } }
+    false
 }
 
 pub fn bound.Body.def_of_name(mut b: bound.Body, d: code.Program, name: str) -> u32 {
@@ -613,6 +627,7 @@ priv fn bound.Body.local_signature(mut b: bound.Body, d: code.Program, id: u32) 
         let at = v.after_attributes(k)
         let q = world.Param { name: v.name(k), ty: 0, ref_kind: ref_word(v, at, v.node(k).main), marks: 0, value: 0, takes: 0 }
         if v.token(at) == kind.PARAMS_KW { q.marks |= world.PARAMS }
+        if declare.says_scoped(v, k) { q.marks |= world.SCOPED }
         let init = v.find(k, node.EQUALS_VALUE_CLAUSE)
         if init != NONE { q.marks |= world.OPTIONAL; q.value = world.MADE | v.kid(init, 0) }
         for a in v.kids(k) {
