@@ -598,6 +598,41 @@ priv fn find.Finder.put_shape_def(f: find.Finder, d: code.Program, s: shape.Shap
     out.push_byte('>')
 }
 
+/// What has a type parameter whose constraints are spoken of: a type.
+pub fn bound.Body.limited_type(b: bound.Body, d: code.Program, def: u32) -> str { b.type_name(d, b.def(d, def).this) }
+
+/// `C<int>.M<T>(T, ref string?)`: a method.
+pub fn bound.Body.limited_method(mut b: bound.Body, mut s: shape.Shapes, mut n: notes.Notes, d: code.Program, method: u32, me: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let m = b.method(d, method)
+    let def = b.def(d, m.owner)
+    let x = Inside { def: m.owner, method, ..b.around() }
+    let own = me == 0 || s.all[me.to_u64()].ty == def.this && !s.all[me.to_u64()].says
+    if method < world.MADE {
+        if me == 0 { b.f.put_type(d, def.this, x, mut out) } else { b.f.put_shape(d, s, me << 2, x, false, mut out) }
+        out.push_byte('.')
+    }
+    let name = world.any_name(d.names, b.f.types, m.name).to_vec()
+    if m.flags & world.SPECIAL_NAME != 0 && std.bytes.starts_with(name, "op_") { out.push_str("operator "); out.push_str(sign_of(name)) } else { b.f.put_name(d, m.name, mut out) }
+    out.push_byte('<')
+    for i in m.outer_arity..m.arity {
+        if i > m.outer_arity { out.push_str(", ") }
+        b.f.put_name(d, b.type_param_row(d, m.type_params + i).name, mut out)
+    }
+    out.push_str(">(")
+    for i in 0..m.count {
+        let q = b.param(d, m, i)
+        if i > 0 { out.push_str(", ") }
+        if q.marks & world.PARAMS != 0 { out.push_str("params ") }
+        out.push_str(how_passed(q.ref_kind))
+        let said = s.of_method(mut b, d, mut n, method, i + 1)
+        if !own { said = s.put(mut b, d, mut n, said, shape.Given { owner: me, args: 0, class: def.type_params, own: m.type_params }) }
+        b.f.put_shape(d, s, said, x, false, mut out)
+    }
+    out.push_byte(')')
+    text_of(move out)
+}
+
 /// `string? C<int>.M<T>(T x, ref string? y)`: a method that is looked at in the shape `me`, with the list of type
 /// arguments `args`.
 pub fn bound.Body.whole_method_name(mut b: bound.Body, mut s: shape.Shapes, mut n: notes.Notes, d: code.Program, method: u32, me: u32, args: u32) -> str { b.method_in_full(mut s, mut n, d, method, me, args, false) }
