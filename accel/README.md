@@ -38,6 +38,40 @@ A build is recorded again after
 A build is left to MSBuild altogether if it runs a task that is not in `tasks.blood`, another program,
 or a target with inputs of its own. `explain` names the reason.
 
+## Taking over the build of another checkout
+
+After a build has been recorded, what it made goes on a shelf in the cache, in one file. When `dotnet build`
+is asked for in a checkout of the same repository that was never built, such as a new `git worktree`, the
+stand-in takes the newest build that fits from the shelf, writes MSBuild's own files as they would be there,
+copies, and moves the assemblies to the new path, byte for byte as Roslyn would have written them. What cannot
+be moved is compiled. The other checkout is not needed any more by then: it can have been changed or deleted.
+
+It has to be the same `dotnet`, arguments, environment and build files. Sources can be different, and so can
+the commit; what depends on them is compiled.
+
+**Nothing goes on the shelf that we could not make ourselves.** Each file is made again from what we think it
+is made of, moved to a place that does not exist and back, and has to be the same. If one of MSBuild's files
+is not, or is of a kind we do not know, the build stays off the shelf. If an assembly is not, it is compiled in
+the other checkout. `explain` gives the reasons.
+
+**Generators have to be seen first.** A source generator can use the path in ways that do not show. The first
+time that a build is taken over, projects with an unknown generator are compiled, and the result is compared
+with what moving would have given. If it is the same, that generator is trusted for that project until either
+the generator or the compiler changes.
+
+Not taken over:
+
+- a build of another commit, if versions are made from git tags, as MinVer does, or if a short form of the
+  commit is written somewhere
+- a build that writes outside its checkout, or reads files next to it
+- a checkout with unusual letters in its path, or where a project file looks for something in paths that is
+  only in one of the two
+- a checkout where `bin` or `obj` hold something already
+
+Assemblies that are always compiled: those with `<Deterministic>false`, those with a source that names the
+checkout, and, rarely, those where the name of a folder above the checkout is also something else in the debug
+information. That happened with folders of one letter.
+
 ## Files
 
 | | |
@@ -53,6 +87,15 @@ or a target with inputs of its own. `explain` names the reason.
 | `replay.blood` | carries out a plan |
 | `server.blood` | talks to the compiler server |
 | `console.blood` | prints what `dotnet build` prints |
+| `adopt.blood` | the shelf, and taking over a build from it |
+| `caches.blood` | MSBuild's and NuGet's files under `obj`, in another place |
+| `relocate.blood` | moves an assembly and its debug file |
+| `heaps.blood` | the texts inside an assembly that knows its path |
+| `points.blood` | columns of statements that come after a path |
+| `compress.blood`, `deflate.c` | .NET's own compressor |
+| `sign.blood` | strong names |
+| `movecheck.blood`, `movecheck.sh` | moves every assembly of one real build, and compares with another |
+| `verify_adopt.py` | takes over a build, and compares all that is there with a real one |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
 
 ## Checking it
@@ -64,14 +107,20 @@ files that come and go, settings, project files, the environment, commits and br
 builds the same tree with `dotnet` and with the stand-in, and compares every file, the text printed
 and the exit code.
 
+    accel/verify_adopt.py ~/some/folder CLONE WORK [build arguments]
+
+builds a worktree with the stand-in, has another one take that over, and compares every file, its
+permissions, the text and the exit code with a real build in the same place. Then `dotnet build` has to find
+nothing to compile. `EDIT=file` puts the second worktree one commit further.
+
 ## Good to know
 
 - A file that was only touched is not compiled again, so its warnings are not repeated either.
   MSBuild compiles it.
 - When a project has errors, MSBuild leaves out others that name it only to be built after it. The
   stand-in still builds those.
-- Two caches of MSBuild's own under `obj` are not kept up: `*.AssemblyReference.cache` and
-  `*.dswa.cache.json`. They hold the times of files, and MSBuild makes them again when it next runs.
+- A few caches of MSBuild's own under `obj` are not kept up, and not taken over: `*.AssemblyReference.cache`,
+  `*.dswa.cache.json` and `*.GenerateResource.cache`. They hold the times of files, and MSBuild makes them again when it next runs.
 - The first recording of a build compiles everything, to see every command. So it takes about as
   long as a build after `dotnet clean`.
 - A few tools look for the SDK in the folder of the first `dotnet` on the PATH. They need `DOTNET_ROOT`

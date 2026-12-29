@@ -1,6 +1,6 @@
 # A fast `dotnet build`
 
-Status: 29 December 2026. **Milestone 1 is built**: a stand-in for `dotnet` in [accel](accel/README.md) that records and replays `dotnet build`. The rest is a proposal, backed by throwaway experiments in [tools/build](tools/build/README.md). **What comes next was decided again on 29 December**: see [Next](#next-builds-that-are-not-edits).
+Status: 29 December 2026. **Milestones 1 and 2 are built**: a stand-in for `dotnet` in [accel](accel/README.md) that records and replays `dotnet build`, and lets a fresh worktree take over the build of another. The rest is a proposal, backed by throwaway experiments in [tools/build](tools/build/README.md). **What comes next was decided again on 29 December**: see [Next](#next-builds-that-are-not-edits).
 
 ## Milestone 1: the gate is met
 
@@ -30,6 +30,61 @@ Medians on a shared machine with other work going on, so trust the ratios more t
 
 **What is refused:** of 23 repositories tried, 10 are the ones above, 2 did not restore and 11 are left to MSBuild. Their reasons: running other programs, F#, packing during the build, rewriting their own sources, and packages with tasks we do not know (MarkdownSnippets, Grpc.Tools, BenchmarkDotNet, IgnoresAccessChecksToGenerator).
 
+## Milestone 2: a fresh worktree takes over a build
+
+**The trees are right on all ten repositories. The speed gate is met, except the first time in two repositories that build with their own source generator.**
+
+[verify_adopt.py](accel/verify_adopt.py) builds one worktree with the stand-in, lets another take that over, and compares with a real `dotnet build` in the same place: every file, its permissions, the text and the exit code. Then `dotnet build` runs once more. **No differences, and nothing was compiled again.** It leaves out three kinds of cache that hold file times, and assemblies with `<Deterministic>false`.
+
+| | `dotnet build` | Taken over, first time | | Compiled | Once generators are known | | Compiled |
+|---|---|---|---|---|---|---|---|
+| NodaMoney | 18.76 s | 0.86 s | 22x | 0 of 25 | 0.71 s | 26x | 0 |
+| Polly | 31.14 s | 0.69 s | 45x | 0 of 45 | 0.42 s | 74x | 0 |
+| JustSaying | 3.21 s | 0.69 s | 4.6x | 7 of 28 | 0.19 s | 17x | 1 |
+| FusionCache | 4.06 s | 0.37 s | 11x | 1 of 33 | 0.24 s | 17x | 0 |
+| Spectre.Console | 3.49 s | 2.26 s | **1.5x** | 10 of 19 | 0.62 s | 5.6x | 2 |
+| MinVer | 2.94 s | 0.07 s | 45x | 0 of 22 | 0.06 s | 51x | 0 |
+| dotnet-outdated | 1.13 s | 0.19 s | 5.8x | 2 of 8 | 0.05 s | 21x | 0 |
+| EfficientDynamoDb | 1.36 s | 0.06 s | 21x | 0 of 8 | 0.06 s | 21x | 0 |
+| Buildalyzer, one test project | 1.96 s | 0.04 s | 50x | 0 of 5 | 0.03 s | 66x | 0 |
+| DynamoDB.SourceGenerator | 3.02 s | 1.60 s | **1.9x** | 6 of 8 | 0.16 s | 19x | 0 |
+
+Medians of 3, **on a machine short of memory and with a load of 31 to 63 on 16 cores**. An earlier run at a load of 15 to 28 gave the same picture: 5x or more the first time but for the same two (1.4x each), and 4.5x to 48x after that. The times of NodaMoney and Polly are far above what they take on a quiet machine (NodaMoney about 3 s), so do not trust their ratios. Now and then a build of either kind took over a minute. The kernel was killing compiler servers for want of memory in that hour, which is the likely reason.
+
+**The allowances:** Buildalyzer as a whole is refused, as one of its projects builds into `/tmp`. NodaMoney's lock files are out of date and restoring rewrites them, so they were brought up to date first; otherwise the first build is not recorded.
+
+Also tried, on one or two repositories each, and right:
+
+- the donor's worktree deleted, a worktree inside the donor's, and two worktrees at once
+- another file system, without reflinks, at a path that sorts elsewhere
+- an edit after taking over
+- killed after 5 to 300 ms, then built again. This left unfinished copies behind, which are now removed
+
+**Another commit** works where only the commit id is written into what is built. It was right on dotnet-outdated, DynamoDB.SourceGenerator and FusionCache; there, an edit to the core library leaves 23 of 33 to compile and gives 2.9x. **Five of the ten repositories use MinVer,** whose versions count the commits since a tag, so most of them need a recording at every commit still.
+
+### How it can be trusted
+
+- **Make it before you move it.** Whatever goes on the shelf is first made again from what we think it is made of, and moved to an imaginary place and back. That caught three mistakes in our own code during development.
+- **It is not enough.** A mistake that is made the same way in both directions does not show. Four did not, and only real builds in a third place found them: the column of a statement after a path, where 32-bit files say their data starts, line breaks in a file of Verify's, and a string of exactly 81 characters. **Keep comparing with real builds, at paths of several lengths.**
+- **All 203 assemblies that can be compared are byte for byte Roslyn's,** with a path a little longer and about 160 characters longer, and both ways back. So are their reference assemblies. 3 others are never built the same twice. The experiment in Python refused 11 of 86.
+- **Generators are believed only after they have been seen** to make the same in two checkouts, per project, version and compiler. This is evidence and not proof: one that uses the path only for some sources could still fool us.
+
+### What we learned
+
+- **The order of files on the command line comes from sorting,** not from the file system, on the three SDKs tried. That was the open question about new files, below.
+- MSBuild's hashes can be made: `Hash` is SHA-256 over the items with U+2028 after each, `*.assets.cache` starts with one over the parameters, and NuGet's is FNV-1a over pieces of 4096 bytes.
+- `WriteCodeFragment` breaks a string after 81 characters and then after every 80, up to a length of 255.
+- `file`-local types are named after the SHA-256 of their file's path, and xUnit v3's entry point after that of the project's.
+- Sources from generators are compressed 1024 characters at a time with a flush at the end, other embedded sources in one piece.
+
+### Recommendation: go on
+
+Keep this, and use it every day behind `BLOOD_DOTNET=explain` before anything is built on it. Next, in this order:
+
+1. **Put builds on the shelf in a process of its own.** It now happens at the end of the first build, and costs 30 ms to 1 s, 2.3 s at worst. A crash there would also fail a build that went well, as one did during development.
+2. **Versions from tags** (MinVer), or a new commit gains nothing in half of these repositories.
+3. A plan over 16 MiB is silently never used again. Say so, or read it.
+
 ## Next: builds that are not edits
 
 Measured on 29 December with the machine to itself, warm servers, one run each unless it says otherwise. NuGet's audit is off, because it now fails FusionCache.
@@ -46,6 +101,8 @@ Measured on 29 December with the machine to itself, warm servers, one run each u
 **The last four rows are the gap.** They are also what coding agents do all day.
 
 ### 1. A fresh worktree takes over what another one built
+
+**Built since, see [milestone 2](#milestone-2-a-fresh-worktree-takes-over-a-build).** This is the experiment that came before it.
 
 The same commit built by `dotnet` in two folders gives nearly the same tree: of NodaMoney's 4,202 files, 3,984 are identical. The others hold the folder's path, or a hash of something that does. So: clone the other worktree's output (reflinks), rewrite what holds the path, and compile only what cannot be rewritten. [adopt.py](tools/build/adopt.py) does this in Python:
 
@@ -84,8 +141,8 @@ Analyzers are not the cost here: without them the same edits took 1.10 s instead
 ### 4. Record less often
 
 - **Keep several plans,** chosen by the contents of the project files, so that switching back to a branch does not record again.
-- **A new file:** predict its place on the command line, but only where our rule gives the order that was recorded. That is the general idea: **a shortcut must first reproduce what MSBuild did in this repository.** Whether the order comes from sorting or from the file system is still open.
-- **A commit:** 22 of 38 reference assemblies came out exact when only the commit was replaced. No whole assembly has yet.
+- **A new file:** predict its place on the command line, but only where our rule gives the order that was recorded. That is the general idea: **a shortcut must first reproduce what MSBuild did in this repository.** The order comes from sorting, as we now know.
+- **A commit:** 22 of 38 reference assemblies came out exact when only the commit was replaced. Since milestone 2 whole assemblies can be given another commit too, but only when a worktree takes over a build.
 - **Refuse a project, not a build.** 11 of 23 repositories are left to MSBuild altogether. Speed does nothing for them.
 
 ### What Microsoft is doing
@@ -226,7 +283,7 @@ The 71 compiles in the three builds, all Debug:
 | | Build | Continue only if |
 |---|---|---|
 | 1, built | Recorder and native driver, Roslyn's server for every compile, full validity checks | identical trees on 10 real repositories over a script of edits, commits and branch switches; no-op under 20 ms |
-| 2 | A fresh worktree adopts the output of another, natively, MSBuild's caches included | on the 10 repositories: the same tree as `dotnet build`, and a real `dotnet build` afterwards compiles nothing; at least 3x faster |
+| 2, built | A fresh worktree adopts the output of another, natively, MSBuild's caches included | on the 10 repositories: the same tree as `dotnet build`, and a real `dotnet build` afterwards compiles nothing; at least 3x faster |
 | 3 | `dotnet run` and `dotnet test` | same output and exit codes; 50 ms or less on top of the program |
 | 4 | Do not compile dependents whose references changed only inside | FusionCache's body edit at least 2x faster, trees identical |
 | 5 | Several plans; new files, project edits that change no step, commits; refuse projects rather than builds | recording only for real project and package changes; 18 of 23 repositories taken on |
