@@ -32,6 +32,8 @@ pub const BROKEN: u8 = 11
 pub const IS_VAR: u8 = 1
 /// Asks for nothing but that there is a value.
 pub const EXPLICIT: u8 = 2
+/// The mode of a list that is really a tuple.
+pub const TUPLE: u8 = 1
 
 /// `ty` is the type asked for, or 0; `input` the type of what is matched and `narrowed` what is known
 /// of it after a match. `var` is the local it declares or NONE.
@@ -205,14 +207,14 @@ priv fn bound.Body.var_pattern(mut b: bound.Body, d: code.Program, id: u32, inpu
         _ => {
             let of = b.strip_nullable(d, input)
             let p = Pat { narrowed: of, ..blank(RECURSIVE, input, id) }
-            b.positional(d, u.kids(id).to_vec(), of, true, id, mut p)
+            b.positional(d, u.kids(id).to_vec(), of, true, true, id, mut p)
             b.pat(p)
         }
     }
 }
 
-/// The patterns in `( )`, for the elements of a tuple or what `Deconstruct` gives.
-pub fn bound.Body.positional(mut b: bound.Body, d: code.Program, kids: Vec<u32>, of: u32, names: bool, at: u32, mut p: Pat) {
+/// The patterns in `( )`, for the elements of a tuple or what `Deconstruct` gives; if `loose`, also of what turns out to be a tuple.
+pub fn bound.Body.positional(mut b: bound.Body, d: code.Program, kids: Vec<u32>, of: u32, names: bool, loose: bool, at: u32, mut p: Pat) {
     let u = d.units[b.at.file.to_u64()]
     let tys: Vec<u32> = []
     if of == types.ERROR { p.kind = BROKEN }
@@ -221,6 +223,11 @@ pub fn bound.Body.positional(mut b: bound.Body, d: code.Program, kids: Vec<u32>,
         if count == 8 || kids.len() > 7 && !b.careful { let _ = b.give_up("tuple pattern of another size", p.syntax); return }
         if count.to_u64() != kids.len() { let _ = b.err(d, err.WRONG_NUMBER_OF_SUBPATTERNS, at, [b.type_name(d, of), "$count", "${kids.len()}"]); if b.over() { return }; p.kind = BROKEN }
         for i in 0..std.num.min(count, kids.len().to_u32()) { tys.push(b.f.types.arg(of, i)) }
+    } else if loose && b.any_tuple(d, of, kids.len().to_u32(), at, mut p) {
+        for i in 0..kids.len() {
+            tys.push(types.OBJECT)
+            if !names && u.kids(kids[i]).len() > 1 { let _ = b.spoils(d, err.ARGUMENT_NAME_IN_I_TUPLE_PATTERN, u.kid(kids[i], 0), []); if b.over() { return }; p.kind = BROKEN }
+        }
     } else {
         p.c = b.deconstructor(d, of, kids.len().to_u32(), at)
         if b.stop { if b.over() { return }; p.kind = BROKEN } else { tys = b.outs(d, p.c) }
@@ -235,6 +242,30 @@ pub fn bound.Body.positional(mut b: bound.Body, d: code.Program, kids: Vec<u32>,
         }
     }
     p.a = b.list(items)
+}
+
+/// Is it an object that has to be asked if it is a tuple, through `ITuple`? Then the pattern is one of a list.
+priv fn bound.Body.any_tuple(mut b: bound.Body, d: code.Program, of: u32, count: u32, id: u32, mut p: Pat) -> bool {
+    let def = lib.find_type(d, std.bytes.of_str("System.Runtime.CompilerServices.ITuple"))
+    if def == NONE { return false }
+    let t = b.def(d, def).this
+    if of != types.OBJECT && of != t {
+        if b.implicit(d, of, t) == bound.NO_CONVERSION { return false }
+    }
+    b.s.trying += 1
+    let _ = b.deconstructor(d, of, count, id)
+    b.s.trying -= 1
+    if !b.stop { return false }
+    b.stop = false
+    b.bail = ""
+    let hold = b.add(bound.PLACEHOLDER, t, NONE, 0, 0, id)
+    if b.length_of(d, t).method == NONE { return false }
+    p.c = b.index_by(d, hold, b.int(0, id), id)
+    if b.stop { return true }
+    p.kind = LIST
+    p.mode = TUPLE
+    p.narrowed = t
+    true
 }
 
 /// The method that takes a value of this type apart into `count` parts, as a target.
@@ -330,7 +361,7 @@ priv fn bound.Body.recursive(mut b: bound.Body, d: code.Program, id: u32, input:
         let k = kids[i]
         if u.kind(k) == node.POSITIONAL_PATTERN_CLAUSE {
             asks = true
-            b.positional(d, u.kids(k).to_vec(), of, false, k, mut p)
+            b.positional(d, u.kids(k).to_vec(), of, false, at == 0 && !has_name && u.find(id, node.PROPERTY_PATTERN_CLAUSE) == NONE, k, mut p)
         } else if u.kind(k) == node.PROPERTY_PATTERN_CLAUSE {
             let items: Vec<u32> = []
             for s in u.kids(k) {

@@ -1040,6 +1040,16 @@ priv fn Dag.member(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, i
 priv fn Dag.list(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, p: pattern.Pat) -> u32 {
     let at = g.convert(mut b, d, input, p.narrowed, false, p.syntax)
     let n = b.count(p.a)
+    let loose = p.mode == pattern.TUPLE
+    if loose {
+        // From before the cast, if that is an `ITuple` already.
+        let s = g.temp(at).source
+        if s != NONE && g.eval(s).kind == CAST {
+            let before = g.eval(s).input
+            let k = b.implicit(d, g.temp(before).ty, p.narrowed)
+            if k == bound.IDENTITY || k == bound.REFERENCE { at = before }
+        }
+    }
     let sliced = false
     for i in 0..n { if b.pat_at(b.item(p.a, i)).kind == pattern.SLICE { sliced = true } }
     if !(sliced && n == 1) {
@@ -1062,10 +1072,10 @@ priv fn Dag.list(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, p: 
             let q = b.item(p.a, i)
             let kind = b.pat_at(q).kind
             if kind == pattern.SLICE { after = true; continue }
-            if kind == pattern.DISCARD { continue }
+            if kind == pattern.DISCARD && !loose { continue }
             let x = if after { i.cast_signed() - n.cast_signed() } else { i.cast_signed() }
             let symbol = g.pairs.id(g.pairs.id(C_ITEM, x.cast_unsigned()), b.f.types.plain(p.narrowed))
-            let e = g.add_eval(b, Eval { kind: ITEM, ty: 0, member: p.c, input: at, x, length, target: NONE, out: 0, count: 0, canon: 0, symbol, syntax: p.syntax }, [b.ty(p.c)])
+            let e = g.add_eval(b, Eval { kind: ITEM, ty: if loose { p.narrowed } else { 0 }, member: p.c, input: at, x, length, target: NONE, out: 0, count: 0, canon: 0, symbol, syntax: p.syntax }, [b.ty(p.c)])
             let a = g.act(b, e)
             g.stack.push(a)
             let r = g.make(mut b, d, g.eval(e).out, q)

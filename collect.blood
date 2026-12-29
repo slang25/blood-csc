@@ -142,7 +142,15 @@ pub fn bound.Body.collection_to(mut b: bound.Body, d: code.Program, e: u32, to: 
     let made = NONE
     let is_list = b.f.types.def(ty) == d.w.known[import.LIST_T.to_u64()]
     if k.kind == FILLED {
+        // Its constructor may ask for another one, and that for the next.
+        if b.depth > 60 {
+            let from = b.constructors(d, ty)
+            let m = if b.found.len() > from.to_u64() { b.found[from.to_u64()].method } else { NONE }
+            return if m == NONE { b.give_up("endless collection", id) } else { b.err(d, err.PARAMS_COLLECTION_INFINITE_CHAIN_OF_CONSTRUCTOR_CALLS, n.syntax, [b.type_name(d, ty), b.method_name(d, m, ty, 0)]) }
+        }
+        b.depth += 1
         made = b.create(d, ty, NONE, NONE, n.syntax)
+        b.depth -= 1
         if b.stop { return b.bad(id) }
     }
     for i in 0..b.count(n.a) {
@@ -164,7 +172,10 @@ priv fn bound.Body.add_call(mut b: bound.Body, d: code.Program, ty: u32, item: u
     if b.stop || b.op(f) != bound.GROUP { return b.wrong("no Add", id) }
     let base = b.s.args.len()
     b.s.args.push(call.Arg { node: item, ref_kind: 0, name: 0, syntax: id })
+    if b.depth > 60 { b.s.args.truncate(base); return b.give_up("endless collection", id) }
+    b.depth += 1
     let c = b.call_with(d, f, base, id)
+    b.depth -= 1
     b.s.args.truncate(base)
     c
 }
