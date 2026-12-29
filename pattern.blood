@@ -252,17 +252,55 @@ pub fn bound.Body.deconstructor(mut b: bound.Body, d: code.Program, ty: u32, cou
             return b.targets.len().to_u32() - 1
         }
     }
-    let _ = b.give_up("Deconstruct method", id)
+    // Any other call would find it as well: a generic one, or an extension method.
+    let me = b.add(bound.PLACEHOLDER, ty, 0, 0, 0, id)
+    let f = b.member_of(d, me, id, import.name_of(import.DECONSTRUCT), 0, 0, true, id)
+    if !b.stop && b.op(f) == bound.GROUP {
+        let base = b.s.args.len()
+        for _ in 0..count { let v = b.add(bound.DISCARD, types.ERROR, 0, 0, 0, id); b.s.args.push(call.Arg { node: v, ref_kind: world.OUT, name: 0, syntax: id }) }
+        let r = b.call_with(d, f, base, id)
+        b.s.args.truncate(base)
+        if !b.stop && b.op(r) == bound.CALL {
+            let t = b.targets[b.node(r).b.to_u64()]
+            let m = b.method(d, t.method)
+            let from: u32 = if m.flags & world.STATIC != 0 { 1 } else { 0 }
+            let fine = m.ret == types.VOID && m.count == count + from
+            for k in from..m.count { if b.param(d, m, k).ref_kind != world.OUT { fine = false } }
+            if fine { return b.node(r).b }
+        }
+    }
+    if !b.tells() { let _ = b.wrong("no Deconstruct", id); return NONE }
+    b.stop = false
+    let _ = b.err(d, err.MISSING_DECONSTRUCT, id, [b.type_name(d, ty), "$count"])
     NONE
+}
+
+/// Calls the `Deconstruct` that `target` is for the lowered `me`, with these variables for what it gives.
+pub fn bound.Body.call_deconstruct(mut b: bound.Body, d: code.Program, target: u32, me: u32, outs: [u32], syntax: u32) -> u32 {
+    let t = b.targets[target.to_u64()]
+    let m = b.method(d, t.method)
+    let items: Vec<u32> = []
+    let refs: Vec<u8> = []
+    let on = me
+    if m.flags & world.STATIC != 0 {
+        let q = b.param(d, m, 0)
+        let ty = b.f.types.subst(q.ty, call.subst_for(b.f.types, t.owner, t.args))
+        items.push(if q.ref_kind == 0 { b.lower(d, b.to(d, me, ty, syntax), true) } else { me })
+        refs.push(q.ref_kind)
+        on = NONE
+    }
+    for v in outs { items.push(v); refs.push(world.OUT) }
+    let list = b.arg_list(items, refs)
+    b.add(bound.CALL, types.VOID, on, target, list, syntax)
 }
 
 /// The types of what a `Deconstruct` gives.
 pub fn bound.Body.outs(mut b: bound.Body, d: code.Program, target: u32) -> Vec<u32> {
     let t = b.targets[target.to_u64()]
     let m = b.method(d, t.method)
-    let s = b.f.types.subst_of(t.owner)
+    let s = call.subst_for(b.f.types, t.owner, t.args)
     let tys: Vec<u32> = []
-    for k in 0..m.count { tys.push(b.f.types.subst(b.param(d, m, k).ty, s)) }
+    for k in (if m.flags & world.STATIC != 0 { 1u32 } else { 0u32 })..m.count { tys.push(b.f.types.subst(b.param(d, m, k).ty, s)) }
     tys
 }
 

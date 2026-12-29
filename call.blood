@@ -452,7 +452,11 @@ priv fn bound.Body.better_target(mut b: bound.Body, d: code.Program, p: u32, q: 
         let v = b.returned(d, p)
         let w = b.returned(d, q)
         if v == types.VOID || w == types.VOID { return if v == w { 0 } else if w == types.VOID { 1 } else { 2 } }
-        return b.better_target(d, b.f.types.plain(v), b.f.types.plain(w))
+        if b.depth > 60 { return 0 }
+        b.depth += 1
+        let r = b.better_target(d, b.f.types.plain(v), b.f.types.plain(w))
+        b.depth -= 1
+        return r
     }
     0
 }
@@ -632,7 +636,12 @@ priv fn bound.Body.default_argument(mut b: bound.Body, d: code.Program, m: world
         let k = d.units[b.at.file.to_u64()].kind(q.value - world.MADE)
         // Its own type parameters mean nothing here.
         if k == node.DEFAULT_EXPRESSION || k == node.DEFAULT_LITERAL_EXPRESSION || k == node.NULL_LITERAL_EXPRESSION { return b.default_of(d, ty, id) }
-        return b.expr_as(d, q.value - world.MADE, ty)
+        // A default that asks for itself.
+        if b.depth > 60 { return b.give_up("default value of a local function", id) }
+        b.depth += 1
+        let r = b.expr_as(d, q.value - world.MADE, ty)
+        b.depth -= 1
+        return r
     }
     let c = d.w.consts[q.value.to_u64()]
     if c.ty == types.NULL { return b.default_of(d, ty, id) }
@@ -781,10 +790,60 @@ priv fn bound.Body.pick_one(mut b: bound.Body, d: code.Program, m: bound.Method,
     if p.method == NONE && has_params(b, d, m.method) { b.attempt(d, m, 0, base, true) } else { p }
 }
 
+/// Is the argument of `nameof` a name? Says so if not.
+priv fn bound.Body.has_name(mut b: bound.Body, d: code.Program, e: u32, top: bool) -> bool {
+    let u = d.units[b.at.file.to_u64()]
+    match u.kind(e) {
+        node.IDENTIFIER_NAME | node.GENERIC_NAME => return true
+        node.SIMPLE_MEMBER_ACCESS_EXPRESSION => return b.has_name(d, u.kid(e, 0), false)
+        node.ALIAS_QUALIFIED_NAME => { if !top { return true }; let _ = b.err(d, err.ALIAS_QUALIFIED_NAME_NOT_AN_EXPRESSION, e, []); return false }
+        node.THIS_EXPRESSION | node.BASE_EXPRESSION | node.PREDEFINED_TYPE => if !top { return true }
+        _ => {}
+    }
+    let _ = b.err(d, if top { err.EXPRESSION_HAS_NO_NAME } else { err.SUBEXPRESSION_NOT_IN_NAMEOF }, e, [])
+    false
+}
+
+/// Looks up what `nameof` names, only to say if there is no such thing. Nothing is used by it, and what cannot be
+/// used there, such as a member without its object, can still be named.
+@cold
+priv fn bound.Body.look_at_name(mut b: bound.Body, d: code.Program, e: u32) {
+    let u = d.units[b.at.file.to_u64()]
+    let failed = b.failed
+    let said = b.f.log.all.len()
+    let facts = b.facts.len()
+    let taken: Vec<bool> = []
+    for v in b.vars { taken.push(v.captured) }
+    let x = if u.kind(e) == node.SIMPLE_MEMBER_ACCESS_EXPRESSION { b.member_access(d, e, false) } else if u.kind(e) == node.IDENTIFIER_NAME || u.kind(e) == node.GENERIC_NAME { b.simple_name(d, e, false) } else { b.expr(d, e) }
+    for i in 0..taken.len() { b.vars[i].captured = taken[i] }
+    b.facts.truncate(facts)
+    // The value of a constant is not needed to name it.
+    if b.need != NONE { b.need = NONE; b.stop = true }
+    if !b.stop {
+        if !b.has_name(d, e, true) { let _ = b.over(); return }
+        // What is named counts as read.
+        let y = x
+        while b.op(y) == bound.FIELD { b.use_field(d, b.node(y).b, unused.READ); if b.node(y).a == NONE { break }; y = b.node(y).a }
+        if b.op(x) == bound.GROUP && b.groups[b.node(x).b.to_u64()].arity > 0 { let _ = b.err(d, err.NAMEOF_METHOD_GROUP_WITH_TYPE_PARAMETERS, e, []); let _ = b.over() }
+        return
+    }
+    if b.f.log.all.len() > said {
+        match b.f.log.all[b.f.log.all.len() - 1].code {
+            err.NAME_NOT_IN_CONTEXT | err.NO_SUCH_MEMBER | err.NO_SUCH_MEMBER_OR_EXTENSION | err.DOTTED_TYPE_NAME_NOT_FOUND_IN_NS | err.HAS_NO_TYPE_VARS | err.BAD_S_KKNOWN | err.BAD_S_KUNKNOWN | err.BAD_UNARY_OP => { let _ = b.over(); return }
+            _ => {}
+        }
+    }
+    b.f.log.all.truncate(said)
+    b.failed = failed
+    b.stop = false
+    b.bail = ""
+}
+
 /// `nameof(a.b.c)`
 priv fn bound.Body.name_of(mut b: bound.Body, d: code.Program, arg: u32, id: u32) -> u32 {
     let u = d.units[b.at.file.to_u64()]
     let e = u.kid(arg, 0)
+    if b.tells() { b.look_at_name(d, e) }
     while u.kind(e) == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION || u.kind(e) == node.PARENTHESIZED_EXPRESSION { e = u.kid(e, 0) }
     let kids = u.kids(e)
     if u.kind(e) == node.SIMPLE_MEMBER_ACCESS_EXPRESSION || u.kind(e) == node.QUALIFIED_NAME || u.kind(e) == node.ALIAS_QUALIFIED_NAME { e = kids[1] }
@@ -956,6 +1015,9 @@ pub fn bound.Body.constructors(mut b: bound.Body, d: code.Program, ty: u32) -> u
     from
 }
 
+/// Is the argument given with `ref`, `out` or `in`?
+priv fn how_given(u: code.Unit, id: u32) -> bool { let t = u.token(u.node(id).main); t == kind.REF_KW || t == kind.OUT_KW || t == kind.IN_KW }
+
 pub fn bound.Body.create(mut b: bound.Body, d: code.Program, ty: u32, list: u32, init: u32, id: u32) -> u32 {
     if b.stop { return b.bad(id) }
     if b.is_type_param(ty) {
@@ -966,10 +1028,36 @@ pub fn bound.Body.create(mut b: bound.Body, d: code.Program, ty: u32, list: u32,
     if b.f.types.kind(ty) != types.NAMED { return b.give_up("creation of an odd type", id) }
     if b.is_delegate(d, ty) {
         let u = d.units[b.at.file.to_u64()]
-        let e = b.expr(d, u.kid(u.kid(list, 0), 0))
+        let given: Vec<u32> = []
+        if list != NONE { for k in u.kids(list) { given.push(k) } }
+        if given.len() == 0 {
+            let _ = b.err(d, err.BAD_CTOR_ARG_COUNT, id, [b.type_name(d, ty), "0"])
+            if init != NONE && b.tells() { b.note(d, err.OBJECT_OR_COLLECTION_INITIALIZER_WITH_DELEGATE_CREATION, id, []) }
+            return b.bad(id)
+        }
+        if given.len() > 1 || u.kids(given[0]).len() > 1 || how_given(u, given[0]) {
+            let base = b.arguments(d, list)
+            b.s.args.truncate(base)
+            if b.stop { return b.bad(id) }
+            return b.err(d, err.METHOD_NAME_EXPECTED, u.kids(given[0])[u.kids(given[0]).len() - 1], [])
+        }
+        let e = b.expr(d, u.kid(given[0], 0))
         if b.stop { return b.bad(id) }
-        if b.op(e) != bound.GROUP && b.op(e) != bound.LAMBDA { return b.give_up("delegate of a delegate", id) }
-        return b.to(d, e, ty, id)
+        if init != NONE { return b.err(d, err.OBJECT_OR_COLLECTION_INITIALIZER_WITH_DELEGATE_CREATION, id, []) }
+        if b.op(e) == bound.GROUP || b.op(e) == bound.LAMBDA { return b.to(d, e, ty, id) }
+        if b.op(e) == bound.TYPE || b.op(e) == bound.SPACE { return b.not_a_value(d, e) }
+        if b.is_broken(b.ty(e)) && b.ty(e) != types.ERROR { return b.hush(id) }
+        if b.is_delegate(d, b.ty(e)) {
+            // The new one calls `Invoke` of the old one.
+            let was = b.ty(e)
+            let from = b.found.len().to_u32()
+            b.found.push(bound.Method { method: d.invoke_of(b.f.types.def(was)), owner: was })
+            b.groups.push(bound.Group { name: import.name_of(import.INVOKE), from, to: from + 1, ty: was, args: 0, arity: 0, color: 0, statically: false })
+            let g = b.add(bound.GROUP, types.ERROR, e, b.groups.len().to_u32() - 1, 0, b.node(e).syntax)
+            return b.to(d, g, ty, id)
+        }
+        if b.ty(e) == types.DYNAMIC { return b.give_up("dynamic", id) }
+        return b.err(d, err.METHOD_NAME_EXPECTED, b.node(e).syntax, [])
     }
     let base = b.arguments(d, list)
     if b.stop { b.s.args.truncate(base); return b.bad(id) }

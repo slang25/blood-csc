@@ -603,7 +603,7 @@ pub fn bound.Body.member_of(mut b: bound.Body, d: code.Program, left: u32, left_
         let g = b.f.inside(d, b.at, find.Found { ty: 0, space: n.a }, name, if args == 0 { [] } else { b.f.types.listed(args) })
         if g.ty != 0 { b.f.eclipse(d, b.at, g.ty, name, d.units[b.at.file.to_u64()].last_name(id)); b.f.uses_type(d, g.ty, b.at.file, id); return b.add(bound.TYPE, types.ERROR, g.ty, 0, 0, id) }
         if g.space != NONE { return b.add(bound.SPACE, types.ERROR, g.space, 0, 0, id) }
-        return if b.tells() { b.err(d, err.DOTTED_TYPE_NAME_NOT_FOUND_IN_NS, d.units[b.at.file.to_u64()].last_name(id), [b.short_name(d, name), b.space_name(d, n.a)]) } else { b.wrong("unknown name in namespace", id) }
+        return if b.tells() { b.err(d, err.DOTTED_TYPE_NAME_NOT_FOUND_IN_NS, id, [b.short_name(d, name), b.space_name(d, n.a)]) } else { b.wrong("unknown name in namespace", id) }
     }
     if n.op == bound.TYPE {
         let h = b.member(d, n.a, name, arity, invoked)
@@ -619,7 +619,7 @@ pub fn bound.Body.member_of(mut b: bound.Body, d: code.Program, left: u32, left_
         if h.kind == look.NOTHING { return b.no_member_named(d, NONE, n.a, name, arity, invoked, id) }
         return b.hit(d, h, NONE, name, args, arity, 0, n.a, id)
     }
-    if n.op == bound.GROUP || n.op == bound.LAMBDA || n.ty == types.ERROR || n.ty == types.NULL || n.ty == types.VOID { return if n.op == bound.BAD { b.hush(id) } else { b.err(d, err.BAD_UNARY_OP, id, [".", b.shown(d, left)]) } }
+    if n.op == bound.GROUP || n.op == bound.LAMBDA || n.ty == types.ERROR || n.ty == types.NULL || n.ty == types.VOID { return if n.op == bound.BAD { b.hush(id) } else if n.op == bound.TUPLE && b.tells() { let u = d.units[b.at.file.to_u64()]; b.err(d, err.NO_SUCH_MEMBER, u.last_name(id), [b.shown(d, left), b.short_name(d, name)]) } else if n.op == bound.GROUP && b.tells() { b.not_a_receiver(d, left, id) } else if n.ty == types.VOID && b.tells() && d.units[b.at.file.to_u64()].kind(id) == node.SIMPLE_MEMBER_ACCESS_EXPRESSION { b.err_at(d, err.BAD_UNARY_OP, d.units[b.at.file.to_u64()].node(id).main, id, [".", b.shown(d, left)]) } else if n.op == bound.DEFAULT_LITERAL { b.err(d, err.DEFAULT_LITERAL_NO_TARGET_TYPE, n.syntax, []) } else { b.err(d, err.BAD_UNARY_OP, id, [".", b.shown(d, left)]) } }
     if n.ty == types.DYNAMIC { return b.give_up("dynamic", id) }
     // `Color Color`: the name of the receiver may as well mean its type.
     let color: u32 = 0
@@ -652,6 +652,16 @@ pub fn bound.Body.member_of(mut b: bound.Body, d: code.Program, left: u32, left_
     if h.kind != world.METHODS && (n.op == bound.FIELD || n.op == bound.PROPERTY) && n.a == NONE && b.lacks_object(d, left) { return b.bad(id) }
     if h.kind == world.METHODS || !b.is_static_hit(d, h) { return b.hit(d, h, left, name, args, arity, color, n.ty, id) }
     if b.tells() { b.err(d, err.OBJECT_PROHIBITED, id, [b.hit_name(d, h)]) } else { b.wrong("static member through a value", id) }
+}
+
+/// A method cannot have members.
+@cold
+priv fn bound.Body.not_a_receiver(mut b: bound.Body, d: code.Program, e: u32, id: u32) -> u32 {
+    let n = b.node(e)
+    let g = b.groups[n.b.to_u64()]
+    if g.from == g.to { return b.err(d, err.BAD_UNARY_OP, id, [".", b.shown(d, e)]) }
+    let m = b.found[g.from.to_u64()]
+    b.err(d, err.BAD_S_KUNKNOWN, d.units[b.at.file.to_u64()].last_name(n.syntax), [b.method_name(d, m.method, m.owner, 0), "method"])
 }
 
 /// A field or property that was named without the object it needs: says so.

@@ -184,7 +184,7 @@ priv fn bound.Body.inner_clash(mut b: bound.Body, n: Name) {
 pub fn bound.Body.tell_clashes(mut b: bound.Body, d: code.Program) {
     for c in b.clashes.clone() {
         let u = d.units[c.file.to_u64()]
-        let t = u.node(c.syntax).main
+        let t = u.node(if u.kind(c.syntax) == node.DECLARATION_EXPRESSION { u.kid(c.syntax, 1) } else { c.syntax }).main
         if u.tokens.names[t.to_u64()] != c.name { continue }
         b.f.log.add(c.code, c.file, u.tokens.starts[t.to_u64()], u.tokens.ends[t.to_u64()], [b.short_name(d, c.name)])
         b.failed = true
@@ -209,8 +209,11 @@ pub fn bound.Body.declare(mut b: bound.Body, name: u32, ty: u32, syntax: u32) ->
     b.vars[v.to_u64()].name = name
     b.vars[v.to_u64()].kind = bound.USER_LOCAL
     b.vars[v.to_u64()].function = b.s.function
+    let clashes = b.clashes.len()
     if name != 0 { b.check_name(name, syntax) }
-    b.s.names.push(Name { name, kind: VARIABLE, index: v })
+    // Of two in one scope the first is meant.
+    let twice = b.clashes.len() > clashes && b.clashes[clashes].code == err.LOCAL_DUPLICATE
+    b.s.names.push(Name { name: if twice { 0 } else { name }, kind: VARIABLE, index: v })
     b.s.locals.push(v)
     v
 }
@@ -473,6 +476,11 @@ priv fn bound.Body.effect_at(mut b: bound.Body, d: code.Program, id: u32, mut ou
     let e = b.expr(d, id)
     if b.stop { return }
     if b.careful && !lambda.is_statement(d.units[b.at.file.to_u64()], id) { let _ = b.err(d, err.ILLEGAL_STATEMENT, id, []); return }
+    // A delegate may be made for its own sake no more than a name.
+    if b.careful {
+        let k = d.units[b.at.file.to_u64()].kind(id)
+        if (k == node.OBJECT_CREATION_EXPRESSION || k == node.IMPLICIT_OBJECT_CREATION_EXPRESSION) && b.is_delegate(d, b.ty(e)) || k == node.INVOCATION_EXPRESSION && b.op(e) == bound.LITERAL { let _ = b.err(d, err.ILLEGAL_STATEMENT, id, []); return }
+    }
     b.tell_unawaited(d, e, id)
     if b.op(e) == bound.NOTHING { out.push(b.idle(1, id)); return }
     let x = if b.s.tree { e } else { b.lower(d, e, false) }

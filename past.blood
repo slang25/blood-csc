@@ -621,6 +621,7 @@ priv fn bound.Body.best_of(mut b: bound.Body, mut n: notes.Notes, d: code.Progra
 priv fn bound.Body.fits_in(b: bound.Body, d: code.Program, id: u32) -> bool {
     let x = b.old(id)
     if x.op == bound.CLOSURE { return true }
+    if x.op == bound.CONDITIONAL { return b.fits_in(d, b.bare(x.b)) && b.fits_in(d, b.bare(x.c)) }
     if x.op != bound.NEW_DELEGATE { return false }
     let k = d.units[b.at.file.to_u64()].kind(x.syntax)
     k != node.OBJECT_CREATION_EXPRESSION && k != node.IMPLICIT_OBJECT_CREATION_EXPRESSION
@@ -736,6 +737,15 @@ priv fn bound.Body.notes_of_local(mut b: bound.Body, mut n: notes.Notes, d: code
                 return if s.b.to_u64() < all.len() { all[s.b.to_u64()].clone() } else { [] }
             }
             let t = b.targets[s.c.to_u64()]
+            let y = b.method(d, t.method)
+            if y.flags & world.STATIC != 0 {
+                // An extension method: its type arguments are those of what is taken apart, if it is as plain as that.
+                let form = b.form_of(mut n, d, t.method, s.b + 2)
+                let first = b.param(d, y, 0).ty
+                let plain = b.f.types.kind(first) == types.NAMED && b.f.types.get(first).count == y.arity && b.f.types.def(first) == b.f.types.def(ty)
+                if plain { for i in 0..y.arity { let a = b.f.types.get(b.f.types.arg(first, i)); if a.kind != types.MVAR || a.of != i { plain = false } } }
+                return b.placed(mut n, d, form, notes.given(d, b.f.types, y.owner, t.method, [], if plain { notes.args_of(d, b.f.types, ty, from) } else { [] }))
+            }
             let form = b.form_of(mut n, d, t.method, s.b + 1)
             let k = b.seen_as(mut n, d, Known { ty: b.strip_nullable(d, ty), notes: move from }, b.f.types.def(t.owner))
             if k.ty == types.ERROR { return [] }

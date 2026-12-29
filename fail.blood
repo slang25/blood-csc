@@ -450,6 +450,22 @@ fn bound.Body.judge(mut b: bound.Body, d: code.Program, c: bound.Method, args: u
     let p = call.Pick { method: c.method, owner: c.owner, args, expanded }
     if m.arity > 0 && args == 0 {
         p.args = b.infer(d, p, base)
+        if p.args == NONE {
+            // What does not depend on the type arguments may be wrong too, and that is the better reason.
+            for i in 0..m.arity { let v = b.f.types.wrap(types.INFER, i); b.f.types.stack.push(v) }
+            let open = call.Pick { args: b.f.types.make(types.LIST, 0, 0, m.arity, 0), ..p }
+            let bad: u64 = 0
+            let first: u32 = NONE
+            for i in 0..n {
+                let a = b.s.args[base + i.to_u64()]
+                let q = b.param(d, m, b.slot(d, m, i, a, expanded))
+                let ty = b.parameter_for(d, open, i, a)
+                if b.f.types.get(ty).has & types.HAS_INFER != 0 || how_fits(q.ref_kind, a.ref_kind) && b.fits_one(d, a, i == 0, ty) || i == 0 && b.s.extended && b.fits_one(d, call.Arg { ref_kind: 0, ..a }, true, ty) { continue }
+                if first == NONE { first = i }
+                if i < 64 { bad |= 1u64 << i.to_u64() }
+            }
+            if first != NONE { return Fault { kind: BAD_ARGUMENT, arg: first, bad, ..none } }
+        }
         if p.args == NONE { return Fault { kind: if b.s.extended && !b.receiver_says(d, p, base) { RECEIVER } else { INFERENCE }, ..none } }
     }
     let bad: u64 = 0
@@ -530,7 +546,13 @@ priv fn bound.Body.no_call_here(mut b: bound.Body, d: code.Program, x: Failed, b
         return b.hush(x.at)
     }
     for i in 0..all.len() { if faults[i].kind == INFERENCE { return b.err(d, err.CANT_INFER_METH_TYPE_ARGS, x.at, [b.method_name(d, all[i].method, all[i].owner, 0)]) } }
-    for i in 0..all.len() { if faults[i].kind == RECEIVER { return b.err(d, err.NO_SUCH_MEMBER_OR_EXTENSION, x.at, [b.shown(d, b.s.args[base].node), b.short_name(d, x.name)]) } }
+    for i in 0..all.len() { if faults[i].kind == RECEIVER {
+        // A query asks for what it calls by itself.
+        match d.units[b.at.file.to_u64()].kind(x.at) {
+            node.FROM_CLAUSE | node.LET_CLAUSE | node.JOIN_CLAUSE | node.JOIN_INTO_CLAUSE | node.WHERE_CLAUSE | node.ASCENDING_ORDERING | node.DESCENDING_ORDERING | node.SELECT_CLAUSE | node.GROUP_CLAUSE | node.QUERY_CONTINUATION | node.QUERY_EXPRESSION => {}
+            _ => return b.err(d, err.CANT_INFER_METH_TYPE_ARGS, x.at, [b.method_name(d, all[i].method, all[i].owner, 0)])
+        }
+        return b.err(d, err.NO_SUCH_MEMBER_OR_EXTENSION, x.at, [b.shown(d, b.s.args[base].node), b.short_name(d, x.name)]) } }
     // Counts and names, the most telling first.
     let best = NONE
     for kind in [DUPLICATE, MISSING, POSITIONAL, NO_NAMED, NO_PARAMETER, NOT_TRAILING] {

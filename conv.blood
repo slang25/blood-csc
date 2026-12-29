@@ -95,7 +95,16 @@ pub fn bound.Body.varies(mut b: bound.Body, d: code.Program, from: u32, to: u32)
     if x.kind != types.NAMED || y.kind != types.NAMED || x.of != y.of || x.count == 0 { return false }
     let def = b.def(d, x.of)
     if def.kind != world.INTERFACE && def.kind != world.DELEGATE { return false }
-    for i in 0..x.count {
+    // Interfaces can be declared so that this never ends.
+    if b.depth > 60 { return false }
+    b.depth += 1
+    let ok = b.varies_by(d, p, q, def)
+    b.depth -= 1
+    ok
+}
+
+priv fn bound.Body.varies_by(mut b: bound.Body, d: code.Program, p: u32, q: u32, def: world.Def) -> bool {
+    for i in 0..b.f.types.get(p).count {
         let a = b.f.types.arg(p, i)
         let c = b.f.types.arg(q, i)
         if a == c { continue }
@@ -366,7 +375,8 @@ priv fn bound.Body.gather_here(mut b: bound.Body, d: code.Program, at: u32, name
 /// Can one of the types become the other by a standard implicit conversion?
 priv fn bound.Body.encompassed(mut b: bound.Body, d: code.Program, inner: u32, outer: u32) -> bool {
     if b.is_interface(d, inner) || b.is_interface(d, outer) { return b.f.types.plain(inner) == b.f.types.plain(outer) || b.implicit(d, inner, outer) != bound.NO_CONVERSION }
-    b.implicit(d, inner, outer) != bound.NO_CONVERSION
+    let k = b.implicit(d, inner, outer)
+    k != bound.NO_CONVERSION && k != bound.SPAN
 }
 
 /// The conversion operator to use from `from`, or from the expression `node` if that is not NONE.
