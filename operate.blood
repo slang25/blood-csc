@@ -90,7 +90,7 @@ pub fn bound.Body.operate(mut b: bound.Body, d: code.Program, o: u8, left: u32, 
     let c = b.select(d, o, x, y)
     if b.stop { return b.bad(id) }
     if !c.found { return b.no_operator(d, o, x, y, id) }
-    if c.kind == bound.ON_NULL && b.tells() {
+    if c.kind == bound.ON_NULL && b.careful {
         // `x == null`, where `x` was made from something that is not.
         let one = if b.is_null(y) { x } else { y }
         if b.always_there(d, one) { b.note(d, err.NUB_EXPR_IS_CONST_BOOL, id, [if o == bound.NE { "true" } else { "false" }, b.type_name(d, b.strip_nullable(d, b.ty(one))), b.type_name(d, b.ty(one))]) }
@@ -138,7 +138,7 @@ priv fn bound.Body.with_nothing(mut b: bound.Body, d: code.Program, o: u8, c: Ch
 
 /// The node for an operator whose operands are converted.
 priv fn bound.Body.operation(mut b: bound.Body, d: code.Program, o: u8, c: Choice, x: u32, y: u32, id: u32) -> u32 {
-    if c.lifted && b.tells() { b.with_nothing(d, o, c, x, y, id) }
+    if c.lifted && b.careful { b.with_nothing(d, o, c, x, y, id) }
     let flags = b.checks(o, c.kind)
     if c.method != NONE {
         let m = b.method(d, c.method)
@@ -501,28 +501,60 @@ priv fn bound.Body.fold_binary(mut b: bound.Body, d: code.Program, o: u8, c: Cho
         }
         bound.ON_ENUM | bound.ON_ENUM_UNDER | bound.ON_UNDER_ENUM => {
             let u = b.under(d, c.left)
-            let r = fold.binary(o, u, v.bits, w.bits)
+            // Small ones are added as `int`.
+            let wide = if u < types.INT { types.INT } else { u }
+            if b.constant_fails(d, o, wide, v.bits, w.bits, id) { return b.failed_constant(c.ret, u, id) }
+            let r = fold.binary(o, wide, v.bits, w.bits)
             if !r.known { return NONE }
             if is_comparison(o) { return b.bool(r.bits != 0, id) }
-            return b.constant(c.ret, u, r.bits, id)
+            if !b.s.loose && !conv.fits(wide, r.bits, u) && b.spoils(d, err.CONST_OUT_OF_RANGE_CHECKED, id, [fail.integer(world.Const { ty: wide, bits: r.bits }), b.type_name(d, c.ret)]) {
+                return b.failed_constant(c.ret, u, id)
+            }
+            return b.constant(c.ret, u, fold.wrap(u, r.bits), id)
         }
         _ => {}
     }
-    if c.kind == types.DECIMAL { return b.fold_decimal(o, v, w, id) }
+    if c.kind == types.DECIMAL { return b.fold_decimal(d, o, v, w, id) }
     if c.kind > types.DOUBLE { return NONE }
+    if c.kind == types.NINT || c.kind == types.NUINT {
+        // Whether the machine has room for more is not known here.
+        if o != bound.DIV && o != bound.REM || w.bits != 0 {
+            if fold.overflows(o, c.kind, v.bits, w.bits) {
+                if !b.s.loose && o != bound.SHL { b.note(d, err.COMPILE_TIME_CHECKED_OVERFLOW, id, [b.type_name(d, c.ret)]) }
+                return NONE
+            }
+        }
+    }
+    if b.constant_fails(d, o, c.kind, v.bits, w.bits, id) { return b.failed_constant(c.ret, c.ret, id) }
     let r = fold.binary(o, c.kind, v.bits, w.bits)
     if !r.known { return NONE }
     if is_comparison(o) { return b.bool(r.bits != 0, id) }
     b.constant(c.ret, c.ret, r.bits, id)
 }
 
-priv fn bound.Body.fold_decimal(mut b: bound.Body, o: u8, v: world.Const, w: world.Const, id: u32) -> u32 {
+/// Says so if there is no result for constant operands: division by zero, or an overflow where that is looked for.
+priv fn bound.Body.constant_fails(mut b: bound.Body, d: code.Program, o: u8, ty: u32, x: u64, y: u64, id: u32) -> bool {
+    let code = if (o == bound.DIV || o == bound.REM) && y == 0 && types.is_integral(ty) { err.INT_DIV_BY_ZERO }
+        else if !b.s.loose && fold.overflows(o, ty, x, y) { err.CHECKED_OVERFLOW }
+        else { return false }
+    b.spoils(d, code, id, [])
+}
+
+/// Stands for a constant that is wrong, as was said.
+pub fn bound.Body.failed_constant(mut b: bound.Body, ty: u32, under: u32, id: u32) -> u32 {
+    let of = if types.is_integral(under) || under == types.BOOL || under == types.FLOAT || under == types.DOUBLE { under } else { types.INT }
+    b.constant(ty, of, 0, id)
+}
+
+priv fn bound.Body.fold_decimal(mut b: bound.Body, d: code.Program, o: u8, v: world.Const, w: world.Const, id: u32) -> u32 {
     let x = b.decimals[v.bits]
     let y = b.decimals[w.bits]
     if is_comparison(o) {
         let k = decimal.compare(x, y)
         return b.bool(match o { bound.EQ => k == 0, bound.NE => k != 0, bound.LT => k < 0, bound.LE => k <= 0, bound.GT => k > 0, _ => k >= 0 }, id)
     }
+    let none = (o == bound.DIV || o == bound.REM) && decimal.compare(y, world.Decimal { lo: 0, hi: 0, scale: 0, negative: false }) == 0
+    if none && b.spoils(d, err.INT_DIV_BY_ZERO, id, []) { return x_as_is(mut b, x, id) }
     let r: Option<world.Decimal> = match o {
         bound.ADD => decimal.add(x, y)
         bound.SUB => decimal.add(x, decimal.negated(y))
@@ -531,10 +563,12 @@ priv fn bound.Body.fold_decimal(mut b: bound.Body, o: u8, v: world.Const, w: wor
         bound.REM => decimal.remainder(x, y)
         _ => .None
     }
-    let .Some(z) = r else { return b.wrong("decimal constant that is too large", id) }
+    let .Some(z) = r else { return if b.spoils(d, err.DEC_CONST_ERROR, id, []) { x_as_is(mut b, x, id) } else { b.wrong("decimal constant that is too large", id) } }
     b.decimals.push(z)
     b.constant(types.DECIMAL, types.DECIMAL, b.decimals.len() - 1, id)
 }
+
+priv fn x_as_is(mut b: bound.Body, x: world.Decimal, id: u32) -> u32 { b.decimals.push(x); b.constant(types.DECIMAL, types.DECIMAL, b.decimals.len() - 1, id) }
 
 // ---- Unary operators ----
 
@@ -579,8 +613,14 @@ pub fn bound.Body.unary(mut b: bound.Body, d: code.Program, o: u8, kid: u32, id:
             b.decimals.push(v)
             return b.constant(to, to, b.decimals.len() - 1, id)
         }
+        let native = kind == types.NINT || kind == types.NUINT
+        if o == bound.NEGATE && fold.overflows(bound.SUB, kind, 0, b.constant_of(x).bits) && !b.s.loose {
+            if native { b.note(d, err.COMPILE_TIME_CHECKED_OVERFLOW, id, [b.type_name(d, kind)]) }
+            else if b.spoils(d, err.CHECKED_OVERFLOW, id, []) { return b.failed_constant(to, to, id) }
+        }
+        let unknown = native && (o == bound.COMPLEMENT || o == bound.NEGATE && fold.overflows(bound.SUB, kind, 0, b.constant_of(x).bits))
         let r = fold.unary(o, kind, b.constant_of(x).bits)
-        if r.known { return b.constant(to, to, r.bits, id) }
+        if r.known && !unknown { return b.constant(to, to, r.bits, id) }
     }
     let flags = if o == bound.NEGATE && b.s.checked && types.is_integral(kind) { bound.CHECKED } else { 0 }
     b.add_as(if lifted { bound.LIFTED_UNARY } else { bound.UNARY }, o, flags, to, x, 0, kind, id)
@@ -652,6 +692,7 @@ pub fn bound.Body.assignment(mut b: bound.Body, d: code.Program, id: u32) -> u32
     let by_ref = u.kind(right) == node.REF_EXPRESSION
     let y = b.expr_as(d, right, b.ty(x))
     if by_ref && !b.stop && !b.settable(d, y, b.taken_as(d, x), u.kid(right, 0)) { return b.bad(id) }
+    if !by_ref { b.tell_same(d, x, y, id) }
     b.add_as(bound.ASSIGN, 0, if by_ref { bound.BY_REF } else { 0 }, b.ty(x), x, y, 0, id)
 }
 
@@ -746,6 +787,7 @@ pub fn bound.Body.increment(mut b: bound.Body, d: code.Program, o: u8, id: u32) 
     let target = NONE
     if !types.is_numeric(p) && !b.is_enum(d, p) && b.f.types.kind(p) != types.POINTER {
         let c = b.user_unary_choice(d, o, x)
+        if !c.found && b.tells() { return b.err(d, err.BAD_UNARY_OP, id, [b.sign_at(d, id), b.shown(d, x)]) }
         if !c.found || b.f.types.plain(c.left) != b.f.types.plain(ty) || b.f.types.plain(c.ret) != b.f.types.plain(ty) || c.lifted { return b.give_up("odd increment", id) }
         b.uses_method(d, c.method, c.owner, id)
         b.targets.push(bound.Target { method: c.method, owner: c.owner, args: 0, ret: c.ret, ret_ref: 0 })

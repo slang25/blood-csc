@@ -201,10 +201,7 @@ priv fn declarations(references: Vec<str>, list: str, defines: str, to: str) -> 
 }
 
 /// Compiles every method body; `why` tells why others were given up.
-priv fn compile_all(mut d: code.Program, mut b: bound.Body, defines: Vec<str>, threads: u64, trace: bool, times: bool, mut why: std.bytes.Bytes) -> write.Bodies needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let t0 = std.perf.now_ns()
-    compile.prepare(mut d, mut b, defines)
-    d.explicit = b.all_explicit(d)
+priv fn compile_all(mut d: code.Program, mut b: bound.Body, threads: u64, trace: bool, times: bool, mut why: std.bytes.Bytes) -> write.Bodies needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let t1 = std.perf.now_ns()
     let unknown: u64 = 0
     for i in d.source.field.to_u64()..d.w.fields.len() { if d.w.fields[i].flags & world.LITERAL != 0 && d.w.fields[i].value == 0 { unknown += 1 } }
@@ -235,7 +232,7 @@ priv fn compile_all(mut d: code.Program, mut b: bound.Body, defines: Vec<str>, t
     }
     let t3 = std.perf.now_ns()
     why.push_bytes(tally.why.view_of())
-    if times { std.sys.Stdio.write_out("constants ${(t1 - t0) / 1000} us, $unknown unknown; ${kept.all.len()} bodies, ${tally.given_up} given up; binding ${tally.binding / 1000} us, emitting ${tally.emitting / 1000} us, on ${parts.len()} threads ${(t2 - t1) / 1000} us, merging ${(t3 - t2) / 1000} us\n")? }
+    if times { std.sys.Stdio.write_out("$unknown constants unknown; ${kept.all.len()} bodies, ${tally.given_up} given up; binding ${tally.binding / 1000} us, emitting ${tally.emitting / 1000} us, on ${parts.len()} threads ${(t2 - t1) / 1000} us, merging ${(t3 - t2) / 1000} us\n")? }
     kept
 }
 
@@ -248,7 +245,9 @@ priv fn bodies(references: Vec<str>, list: str, defines: str, to: str, trace: bo
     let d = declared(references, std.sys.Fs.read_text(list)?.lines(), defines.split(";"), US, true, mut f)?
     let b = bound.Body.new(move f)
     let why = std.bytes.Bytes.with_capacity(1 << 20)
-    let kept = compile_all(mut d, mut b, defines.split(";"), std.tasks.Tasks.width(), trace, true, mut why)?
+    compile.prepare(mut d, mut b, defines.split(";"))
+    d.explicit = b.all_explicit(d)
+    let kept = compile_all(mut d, mut b, std.tasks.Tasks.width(), trace, true, mut why)?
     let out = std.bytes.Bytes.with_capacity(1 << 26)
     for i in 0..kept.all.len() { dis.body(b, d, kept, i, mut out) }
     std.sys.Fs.write(to, std.bytes.Bytes.into_vec(move out))?

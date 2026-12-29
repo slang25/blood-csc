@@ -470,10 +470,16 @@ priv fn Flow.is_null(p: Flow, u: code.Unit, b: bound.Body, id: u32) -> bool {
 }
 
 priv fn Flow.is_wrong(p: Flow, u: code.Unit, b: bound.Body, id: u32) -> bool {
+    let k = u.kind(id)
+    if k == node.PARENTHESIZED_EXPRESSION || k == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION || k == node.CHECKED_EXPRESSION || k == node.UNCHECKED_EXPRESSION { return p.is_wrong(u, b, u.kid(id, 0)) }
     let n = u.node(id)
     let from = u.tokens.starts[n.first.to_u64()]
     let to = u.tokens.ends[std.num.max(n.end, n.first + 1).to_u64() - 1]
-    for x in b.f.log.all { if x.file == p.file && x.start >= from && x.end <= to && diag.level(x.code) == 0 { return true } }
+    for x in b.f.log.all { if x.file == p.file && diag.level(x.code) == 0 {
+        // A constant that has to be another type is still one, and nothing else is wrong with it.
+        if x.start == from && x.end == to && (x.code == err.CONST_OUT_OF_RANGE || x.code == err.CONST_OUT_OF_RANGE_CHECKED || x.code == err.LITERAL_DOUBLE_CAST || x.code == err.NO_IMPLICIT_CONV_CAST && p.constant(b, id) != 0) { continue }
+        if x.start >= from && x.end <= to || x.code == err.IMPLICITLY_TYPED_VARIABLE_ASSIGNED_BAD_VALUE && x.start <= from && x.end >= to { return true }
+    } }
     for x in b.untold { if x.file == p.file && u.node(x.syntax).first >= n.first && u.node(x.syntax).end <= n.end { return true } }
     false
 }
@@ -1402,8 +1408,8 @@ priv fn Flow.statement(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Pro
         }
         node.YIELD_RETURN_STATEMENT => p.value(u, mut b, d, u.kid(id, 0))
         node.YIELD_BREAK_STATEMENT => p.jump(RETURN, id, true)
-        node.BREAK_STATEMENT => if p.around == NONE { p.now = p.now.dead() } else { p.jump(BREAK | p.around.to_u64(), id, false) }
-        node.CONTINUE_STATEMENT => if p.loop_around == NONE { p.now = p.now.dead() } else { p.jump(CONTINUE | p.loop_around.to_u64(), id, false) }
+        node.BREAK_STATEMENT => if p.around == NONE {} else { p.jump(BREAK | p.around.to_u64(), id, false) }
+        node.CONTINUE_STATEMENT => if p.loop_around == NONE {} else { p.jump(CONTINUE | p.loop_around.to_u64(), id, false) }
         node.GOTO_STATEMENT => {
             let name = u.name(u.kid(id, 0))
             let to = NONE

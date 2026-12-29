@@ -52,16 +52,20 @@ priv fn bound.Body.expr_here(mut b: bound.Body, d: code.Program, id: u32) -> u32
             b.nodes[e.to_u64()].flags |= bound.IN_PARENTHESES
             e
         }
-        node.SUPPRESS_NULLABLE_WARNING_EXPRESSION | node.UNCHECKED_EXPRESSION => b.expr(d, u.kid(id, 0))
-        node.CHECKED_EXPRESSION => {
+        node.SUPPRESS_NULLABLE_WARNING_EXPRESSION => b.expr(d, u.kid(id, 0))
+        node.CHECKED_EXPRESSION | node.UNCHECKED_EXPRESSION => {
             let was = b.s.checked
-            b.s.checked = true
+            let loose = b.s.loose
+            b.s.checked = u.kind(id) == node.CHECKED_EXPRESSION
+            b.s.loose = !b.s.checked
             let e = b.expr(d, u.kid(id, 0))
             b.s.checked = was
+            b.s.loose = loose
             e
         }
-        node.THIS_EXPRESSION => b.this(id)
+        node.THIS_EXPRESSION => if b.me.is_static { b.err(d, err.THIS_IN_STATIC_METH, id, []) } else { b.this(id) }
         node.BASE_EXPRESSION => {
+            if b.me.is_static { return b.err(d, err.BASE_IN_STATIC_METH, id, []) }
             let ty = b.base_of(d, b.me.ty)
             b.add(bound.BASE, if ty == 0 { types.OBJECT } else { ty }, 0, 0, 0, id)
         }
@@ -108,6 +112,7 @@ priv fn bound.Body.expr_here(mut b: bound.Body, d: code.Program, id: u32) -> u32
         node.AS_EXPRESSION => {
             let e = b.value(d, u.kid(id, 0))
             let ty = b.type_at(d, u.kid(id, 1))
+            if !b.tell_as(d, e, ty, id) { return b.bad(id) }
             b.add(bound.AS, ty, e, ty, 0, id)
         }
         node.TYPE_OF_EXPRESSION => {
@@ -136,6 +141,7 @@ priv fn bound.Body.expr_here(mut b: bound.Body, d: code.Program, id: u32) -> u32
         node.QUERY_EXPRESSION => b.query(d, id)
         node.AWAIT_EXPRESSION => {
             let e = b.value(d, u.kid(id, 0))
+            if !b.stop && b.no_await(d, id) { let _ = b.over() }
             b.await_on(d, e, id)
         }
         node.COLLECTION_EXPRESSION => b.collection(d, id)
@@ -479,6 +485,7 @@ priv fn bound.Body.hit(mut b: bound.Body, d: code.Program, h: look.Hit, me: u32,
             if f.flags & world.LITERAL != 0 || f.value != 0 || f.marks & world.CONST_DECIMAL != 0 { return b.constant_field(d, h.index, h.owner, id) }
             if f.flags & world.STATIC != 0 { return b.field_of(d, NONE, h.index, h.owner, id) }
             // Fine if the name turns out to mean its type; lowering complains otherwise.
+            if me == NONE && id != b.s.left && h.index >= d.source.field && h.index < world.MADE { b.facts.push(flow.Fact { syntax: id, what: flow.FIELD, value: h.index }) }
             if me == NONE && id != b.s.left { return b.no_object(d, b.field_name(d, h.index, h.owner), id) }
             b.field_of(d, me, h.index, h.owner, id)
         }
@@ -805,14 +812,23 @@ pub fn bound.Body.fold_conversion(mut b: bound.Body, d: code.Program, e: u32, ki
                     if x.negative { r = 0.0 - r }
                     return b.constant(to, target, fold.convert(types.DOUBLE, std.f64.to_bits(r), target), syntax)
                 }
-                let .Some(n) = decimal.truncated(x) else { return NONE }
+                let whole = decimal.truncated(x)
+                let fits = if whole is .Some(n) { conv.fits_whole(x.negative, n, target) } else { false }
+                if types.is_integral(target) && !fits {
+                    return if b.spoils(d, err.CONST_OUT_OF_RANGE, syntax, ["${decimal.text(x)}M", b.type_name(d, to)]) { b.failed_constant(to, target, syntax) } else { NONE }
+                }
+                let .Some(n) = whole else { return NONE }
                 if types.is_integral(target) { return b.constant(to, target, fold.wrap(target, if x.negative { fold.negated(n) } else { n }), syntax) }
                 return NONE
             }
             if target == types.DECIMAL {
                 if v.ty == types.DECIMAL { return b.constant(to, target, v.bits, syntax) }
                 if from == types.FLOAT || from == types.DOUBLE {
-                    let .Some(x) = decimal.from_real(v.bits) else { return NONE }
+                    let .Some(x) = decimal.from_real(v.bits) else {
+                        if !b.spoils(d, err.CONST_OUT_OF_RANGE, syntax, [say.real_text(v.bits, from), b.type_name(d, to)]) { return NONE }
+                        b.decimals.push(world.Decimal { lo: 0, hi: 0, scale: 0, negative: false })
+                        return b.constant(to, target, b.decimals.len() - 1, syntax)
+                    }
                     b.decimals.push(x)
                     return b.constant(to, target, b.decimals.len() - 1, syntax)
                 }
@@ -821,8 +837,18 @@ pub fn bound.Body.fold_conversion(mut b: bound.Body, d: code.Program, e: u32, ki
                 return b.constant(to, target, b.decimals.len() - 1, syntax)
             }
             if from == types.DYNAMIC || target == types.ERROR { return NONE }
-            // Whether a native integer holds it is only known when the program runs.
-            if (target == types.NINT || target == types.NUINT) && !conv.fits(from, v.bits, target) { return NONE }
+            let real = from == types.FLOAT || from == types.DOUBLE
+            if types.is_integral(target) && (!b.s.loose || target == types.NINT || target == types.NUINT) && !(if real { conv.fits_real(std.f64.from_bits(v.bits), target) } else { conv.fits(from, v.bits, target) }) {
+                // Whether a native integer holds it is only known when the program runs.
+                let wide = if target == types.NINT { types.LONG } else { types.ULONG }
+                let later = (target == types.NINT || target == types.NUINT) && (b.s.loose || (if real { conv.fits_real(std.f64.from_bits(v.bits), wide) } else { conv.fits(from, v.bits, wide) }))
+                let parts: [str; 2] = [if real { say.real_text(v.bits, from) } else { fail.integer(v) }, b.type_name(d, to)]
+                if later {
+                    if !b.s.loose { b.note(d, err.WRN_CONST_OUT_OF_RANGE_CHECKED, syntax, parts) }
+                    return NONE
+                }
+                if b.spoils(d, err.CONST_OUT_OF_RANGE_CHECKED, syntax, parts) { return b.failed_constant(to, target, syntax) }
+            }
             b.constant(to, target, fold.convert(from, v.bits, target), syntax)
         }
         bound.REFERENCE | bound.REFERENCE_EXPLICIT => if v.ty == types.NULL { b.null(to, syntax) } else { NONE }
@@ -1081,6 +1107,7 @@ priv fn bound.Body.is_type(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     }
     if b.stop { return b.bad(id) }
     if b.op(t) != bound.TYPE { return b.is_constant(d, e, t, id) }
+    b.tell_is(d, e, b.node(t).a, id)
     b.add(bound.IS, types.BOOL, e, b.node(t).a, 0, id)
 }
 

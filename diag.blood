@@ -27,11 +27,46 @@ priv fn index_of(code: u16) -> u64 {
 /// 0 for an error, else the level of the warning.
 pub fn level(code: u16) -> u8 { if code == 0 { 0 } else { err.LEVELS[index_of(code)] } }
 
+/// Around the namespace of a type in a part of a message.
+pub const SPACE: u8 = 1
+pub const END: u8 = 2
+
+/// Which parts of a message name types with their namespaces, a bit for each: those that Roslyn has two types told apart in.
+priv fn in_full(code: u16) -> u32 {
+    match code {
+        err.NO_IMPLICIT_CONV | err.NO_IMPLICIT_CONV_CAST | err.NO_EXPLICIT_CONV | err.NO_EXPLICIT_BUILTIN_CONV | err.AMBIG_CALL | err.INVALID_QM => 3
+        err.GENERIC_CONSTRAINT_NOT_SATISFIED_REF_TYPE | err.GENERIC_CONSTRAINT_NOT_SATISFIED_NULLABLE_ENUM | err.GENERIC_CONSTRAINT_NOT_SATISFIED_NULLABLE_INTERFACE | err.GENERIC_CONSTRAINT_NOT_SATISFIED_TY_VAR | err.GENERIC_CONSTRAINT_NOT_SATISFIED_VAL_TYPE => 0b1010
+        err.AMBIG_CONTEXT | err.BAD_ARG_TYPE => 0b110
+        err.BAD_INSTANCE_ARG_TYPE => 0b1001
+        err.BAD_PARAM_TYPE => 0b10100
+        err.ATTR_ARG_WITH_TYPE_VARS | err.EXPLICIT_RESERVED_ATTR | err.EXPERIMENTAL | err.EXPERIMENTAL_WITH_MESSAGE => 1
+        err.DEPRECATED_SYMBOL | err.DEPRECATED_SYMBOL_STR | err.ERR_DEPRECATED_SYMBOL_STR | err.DEPRECATED_COLLECTION_INIT_ADD | err.DEPRECATED_COLLECTION_INIT_ADD_STR | err.ERR_DEPRECATED_COLLECTION_INIT_ADD_STR => 1
+        _ => 0
+    }
+}
+
+priv fn put_part(part: str, full: bool, mut out: std.bytes.Bytes) {
+    let skip = false
+    for c in std.bytes.of_str(part) {
+        if c == SPACE { skip = !full }
+        else if c == END { skip = false }
+        else if !skip { out.push_byte(c) }
+    }
+}
+
+/// The part of a message by itself.
+pub fn shown(part: str, full: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    put_part(part, full, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 /// The text for a code with its parts put in.
 pub fn message(code: u16, parts: [str]) -> str {
     if code == 0 { return parts[0].clone() }
     let text = std.bytes.of_str(err.TEXTS[index_of(code)])
     let out = std.bytes.Bytes.new()
+    let full = in_full(code)
     let i: u64 = 0
     while i < text.len() {
         let c = text[i]
@@ -40,7 +75,7 @@ pub fn message(code: u16, parts: [str]) -> str {
             // What follows a colon is a format, which only numbers in few texts have.
             let end = i + 2
             while end < text.len() && text[end] != '}' { end += 1 }
-            if n < parts.len() { out.push_str(parts[n]) }
+            if n < parts.len() { put_part(parts[n], full >> n.to_u32() & 1 != 0, mut out) }
             i = end + 1
             continue
         }

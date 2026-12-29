@@ -447,6 +447,8 @@ pub struct Body {
     pub careful: bool
     /// Constants whose values are being worked out.
     pub working: Vec<u32>
+    put_off: Vec<PutOff>
+    pub uses_off: Vec<UsePutOff>
     /// Something was wrong, so there will be no instructions.
     pub failed: bool
     /// The constant field whose value must be worked out before this can go on, or NONE.
@@ -533,7 +535,7 @@ pub const NO_FUNCTION: Function = Function { ty: 0, is_static: true, is_ctor: fa
 pub fn Body.new(move f: find.Finder) -> Body {
     Body {
         f: move f, converts: world.Table.new(1 << 12), nodes: [], lists: [], vars: [], targets: [], accesses: [], catches: [], awaits: [], compounds: [], steps: [], compares: [], implicit_accesses: [], values: [world.Const { ty: 0, bits: 0 }], text: [], decimals: [],
-        symbols: [], symbol_index: world.Table.new(1 << 10), data: [], data_symbols: [], labels: 0, at: code.Context { file: 0, scope: 0, def: NONE, method: NONE }, home: NONE, bail: "", stop: false, careful: false, working: [], failed: false, need: NONE, bail_node: NONE, untold: [], clashes: [], nothing: false,
+        symbols: [], symbol_index: world.Table.new(1 << 10), data: [], data_symbols: [], labels: 0, at: code.Context { file: 0, scope: 0, def: NONE, method: NONE }, home: NONE, bail: "", stop: false, careful: false, working: [], failed: false, need: NONE, bail_node: NONE, untold: [], put_off: [], uses_off: [], clashes: [], nothing: false,
         me: NO_FUNCTION, il: il.Builder.new(), e: emit.State.new(), found: [], groups: [], s: bind.State.new(), pats: [], dags: [], functions: [], lambdas: [], lambda_params: [], tries: [], seen: [], hidden: [], results: [], failure: "", failure_node: NONE, caching: false, used: 0, embedded: 0, outputs: [], numbered: 0, frames: 0, generic_caches: [], per_type: closure.PerType.new(), past: past.Past.new(), facts: [], uses: [], flow: flow.Flow.new(),
     }
 }
@@ -579,6 +581,8 @@ pub fn Body.reset(mut b: Body) {
     b.need = NONE
     b.bail_node = NONE
     b.untold.clear()
+    b.put_off.clear()
+    b.uses_off.clear()
     b.clashes.clear()
     b.nothing = false
 }
@@ -642,14 +646,56 @@ pub fn Body.err_at(mut b: Body, d: code.Program, code: u16, token: u32, syntax: 
     b.hush(syntax)
 }
 
+/// Says that something is wrong that has a stand-in; while trying things out it ends the attempt. False if it does not matter here.
+@cold
+pub fn Body.spoils(mut b: Body, d: code.Program, code: u16, syntax: u32, parts: [str]) -> bool {
+    if b.tells() { b.note(d, code, syntax, parts); return true }
+    if b.careful { let _ = b.wrong("CS$code", syntax) }
+    b.careful
+}
+
 /// Something that may be wrong, or that is wrong without spoiling what is around it.
 @cold
 pub fn Body.note(mut b: Body, d: code.Program, code: u16, syntax: u32, parts: [str]) {
-    if !b.tells() { return }
+    if !b.careful { return }
     let at = d.span(b.at.file, syntax)
+    if b.s.trying > 0 { b.put_off.push(PutOff { function: b.s.function.to_u32(), code, file: b.at.file, start: at.start, end: at.end, text: diag.message(code, parts) }); return }
     b.f.log.add(code, b.at.file, at.start, at.end, parts)
     if diag.level(code) == 0 { b.failed = true }
 }
+
+/// Something to say about a lambda that is only tried, if this is how it is wanted.
+pub struct PutOff { function: u32, code: u16, file: u32, start: u32, end: u32, text: str }
+
+@derive(Copy)
+pub struct UsePutOff { pub function: u32, pub use_: obsolete.Use }
+
+/// The lambda tried as `function` is the one: says what was put off, or leaves it to the function around it if that is only tried too.
+pub fn Body.say_put_off(mut b: Body, function: u32) {
+    let me = b.s.function.to_u32()
+    for i in 0..b.put_off.len() {
+        if b.put_off[i].function != function { continue }
+        if b.s.trying > 0 { b.put_off[i].function = me; continue }
+        b.put_off[i].function = NONE
+        let x = b.put_off[i].text.clone()
+        let y = b.put_off[i].code
+        b.f.log.add(0, b.put_off[i].file, b.put_off[i].start, b.put_off[i].end, [x])
+        let last = b.f.log.all.len() - 1
+        b.f.log.all[last].code = y
+        if diag.level(y) == 0 { b.failed = true }
+    }
+    for i in 0..b.uses_off.len() {
+        if b.uses_off[i].function != function { continue }
+        if b.s.trying > 0 { b.uses_off[i].function = me } else { b.f.olds.push(b.uses_off[i].use_); b.uses_off[i].function = NONE }
+    }
+}
+
+/// How much is put off; what comes after that can be forgotten.
+pub fn Body.said_later(b: Body) -> (u64, u64) { (b.put_off.len(), b.uses_off.len()) }
+pub fn Body.forget_later(mut b: Body, x: (u64, u64)) { b.put_off.truncate(x.0); b.uses_off.truncate(x.1) }
+
+/// Notes the use of something obsolete.
+pub fn Body.used_old(mut b: Body, x: obsolete.Use) { if b.s.trying > 0 { b.uses_off.push(UsePutOff { function: b.s.function.to_u32(), use_: x }) } else { b.f.olds.push(x) } }
 
 /// After a part of the source that stands on its own: goes on if it was wrong, now that it has been said. True if it must end here.
 @inline

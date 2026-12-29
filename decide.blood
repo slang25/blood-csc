@@ -951,6 +951,7 @@ pub fn bound.Body.decide_switch(mut b: bound.Body, d: code.Program, value: u32, 
     p.g.build(mut b, d, otherwise, id)
     if b.stop { return }
     if !p.g.reaches(otherwise) { b.facts.push(flow.Fact { syntax: id, what: flow.FULL, value: 0 }) }
+    if b.careful { b.tell_subsumed(d, p.g, cases) }
     p.points = true
     for i in 0..sections.len() {
         p.sections.push([b.idle(2, id)])
@@ -990,6 +991,22 @@ pub fn bound.Body.decide_switch(mut b: bound.Body, d: code.Program, value: u32, 
     let r = b.block_of(if locals.len() == 0 { NONE } else { b.list(locals) }, all, id)
     out.push(b.point(r))
     b.dags.push(p.g)
+}
+
+/// Says which cases never match, as others before them do.
+priv fn bound.Body.tell_subsumed(mut b: bound.Body, d: code.Program, g: dag.Dag, cases: Vec<pattern.Case>) {
+    let u = d.units[b.at.file.to_u64()]
+    let most: u32 = 0
+    for i in 0..cases.len() {
+        let c = cases[i]
+        let plain = u.kind(c.syntax) == node.CASE_SWITCH_LABEL
+        let again = false
+        if plain && c.label <= most { for k in 0..i { if cases[k].label == c.label { again = true; break } } }
+        most = std.num.max(most, c.label)
+        let x = b.pat_at(c.pat)
+        if again && x.a != NONE && b.op(x.a) == bound.LITERAL { b.note(d, err.DUPLICATE_CASE_LABEL, c.syntax, [b.value_text(b.constant_of(x.a))]) }
+        else if !g.reaches(c.label) { b.note(d, err.SWITCH_CASE_SUBSUMED, u.kid(c.syntax, 0), []) }
+    }
 }
 
 /// Lowers a SWITCH_VALUE.
@@ -1034,6 +1051,9 @@ pub fn bound.Body.decide_value(mut b: bound.Body, d: code.Program, id: u32) -> u
     let otherwise = b.label()
     p.g.build(mut b, d, otherwise, n.syntax)
     if b.stop { return id }
+    if b.careful {
+        for i in 0..arms { if !p.g.reaches(labels[i.to_u64()]) { b.note(d, err.SWITCH_ARM_SUBSUMED, b.pat_at(b.item(n.b, i * pattern.ARM)).syntax, []) } }
+    }
     let misses = false
     for x in p.g.nodes { if x.kind == dag.LEAF && x.label == otherwise { for i in p.g.order { if p.g.nodes[i.to_u64()].kind == dag.LEAF && p.g.nodes[i.to_u64()].label == otherwise { misses = true } } } }
     let first: Vec<u32> = []

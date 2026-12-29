@@ -161,15 +161,16 @@ priv fn compile_to_file(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio,
     let d = declared(c.references, c.sources, c.symbols, us, c.times, mut f)?
     let b = bound.Body.new(move f)
     let start = std.perf.now_ns()
-    if !b.f.log.has_errors() {
-        for i in 0..d.units.len().to_u32() { if i != d.made.file { b.f.log.plain(d.units[i.to_u64()], i) } }
-        d.explicit = b.all_explicit(d)
-        b.check_declarations(d)
-    }
+    // Nothing is left to look at in a program that could not be read.
+    for i in 0..d.units.len().to_u32() { if i != d.made.file { b.f.log.plain(d.units[i.to_u64()], i) } }
+    d.explicit = b.all_explicit(d)
+    b.check_declarations(d)
+    compile.prepare(mut d, mut b, c.symbols)
+    d.explicit = b.all_explicit(d)
     if c.times { std.sys.Stdio.write_out("checking declarations ${(std.perf.now_ns() - start) / 1000} us\n")? }
     if b.f.log.has_errors() { let _ = c.print(mut b.f.log, d)?; return 1 }
     let why = std.bytes.Bytes.with_capacity(1 << 16)
-    let kept = compile_all(mut d, mut b, c.symbols, if c.parallel { std.tasks.Tasks.width() } else { 1 }, false, c.times, mut why)?
+    let kept = compile_all(mut d, mut b, if c.parallel { std.tasks.Tasks.width() } else { 1 }, false, c.times, mut why)?
     b.tell_unused(d)
     if c.print(mut b.f.log, d)? { return 1 }
     if why.len() > 0 { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(why.view_of())); return 1 }

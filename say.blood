@@ -16,7 +16,7 @@ priv fn bound.Body.around(b: bound.Body) -> Inside { around(b.at) }
 
 priv fn text_of(move out: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str_lossy(move out) }
 
-/// `int`, `System.Collections.Generic.List<string>`, `(int a, T)?`
+/// `int`, `System.Collections.Generic.List<string>`, `(int a, T)?`: the namespaces are marked, as only some messages show them.
 pub fn bound.Body.type_name(b: bound.Body, d: code.Program, ty: u32) -> str {
     let out = std.bytes.Bytes.new()
     b.f.put_type(d, ty, b.around(), mut out)
@@ -61,6 +61,70 @@ priv fn word(ty: u32) -> str {
 priv const WORDS: [str; 77] = ["abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event", "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is", "lock", "long", "namespace", "new", "null", "object", "operator", "out", "override", "params", "private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual", "void", "volatile", "while"]
 
 priv fn is_word(t: [u8]) -> bool { for w in WORDS { if std.slice.eq(t, std.bytes.of_str(w)) { return true } }; false }
+
+/// A constant as it is shown: text without quotes.
+pub fn bound.Body.value_text(b: bound.Body, v: world.Const) -> str {
+    match v.ty {
+        types.NULL => ""
+        types.STRING => { let out = std.bytes.Bytes.new(); literal.to_utf8(b.string_of(v), mut out); text_of(move out) }
+        types.BOOL => if v.bits != 0 { "True" } else { "False" }
+        types.CHAR => { let out = std.bytes.Bytes.new(); literal.to_utf8([v.bits.to_u16()], mut out); text_of(move out) }
+        types.DECIMAL => decimal.text(b.decimals[v.bits])
+        types.FLOAT | types.DOUBLE => real_text(v.bits, v.ty)
+        _ => fail.integer(v)
+    }
+}
+
+/// A real number as .NET writes it: `1E+20`, `0.5`.
+pub fn real_text(bits: u64, ty: u32) -> str {
+    let x = std.f64.from_bits(bits)
+    if x != x { return "NaN" }
+    let written = if ty == types.FLOAT { "${x.to_f32()}" } else { "$x" }
+    let digits: Vec<u8> = []
+    // Where the point is among the digits.
+    let point: i32 = 0
+    let seen = false
+    let t = std.bytes.of_str(written)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    if t.len() > 0 && t[0] == '-' { out.push_byte('-'); i = 1 }
+    if i < t.len() && t[i] == 'i' { out.push_str("\u{221E}"); return text_of(move out) }
+    while i < t.len() && t[i] != 'e' && t[i] != 'E' {
+        if t[i] == '.' { seen = true }
+        else {
+            if t[i] != '0' || digits.len() > 0 { digits.push(t[i]); if !seen { point += 1 } } else if seen { point -= 1 }
+        }
+        i += 1
+    }
+    if i < t.len() {
+        i += 1
+        let down = t[i] == '-'
+        if t[i] == '-' || t[i] == '+' { i += 1 }
+        let e: i32 = 0
+        while i < t.len() { e = e * 10 + (t[i] - '0').to_i32(); i += 1 }
+        point += if down { 0 - e } else { e }
+    }
+    while digits.len() > 0 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    if digits.len() == 0 { out.push_byte('0'); return text_of(move out) }
+    let count = digits.len().to_i32()
+    let most = std.num.max(count, if ty == types.FLOAT { 7 } else { 15 })
+    if point > most || point < -3 {
+        out.push_byte(digits[0])
+        if count > 1 { out.push_byte('.'); out.push_bytes(digits[1..]) }
+        let e = point - 1
+        out.push_str(if e < 0 { "E-" } else { "E+" })
+        if e < 0 { e = 0 - e }
+        if e < 10 { out.push_byte('0') }
+        out.push_str("$e")
+        return text_of(move out)
+    }
+    if point <= 0 { out.push_str("0."); for _ in point..0 { out.push_byte('0') } }
+    for k in 0..std.num.max(count, point) {
+        if k == point && k > 0 { out.push_byte('.') }
+        out.push_byte(if k < count { digits[k.to_u64()] } else { '0' })
+    }
+    text_of(move out)
+}
 
 fn find.Finder.put_name(f: find.Finder, d: code.Program, name: u32, mut out: std.bytes.Bytes) {
     let t = world.any_name(d.names, f.types, name)
@@ -157,7 +221,7 @@ priv fn find.Finder.put_anonymous(f: find.Finder, d: code.Program, ty: u32, x: I
 priv fn find.Finder.put_def(f: find.Finder, d: code.Program, ty: u32, def: u32, x: Inside, mut out: std.bytes.Bytes) {
     let k = d.w.any_def(f.types, def)
     if k.outer != NONE { f.put_def(d, ty, k.outer, x, mut out); out.push_byte('.') }
-    else if k.space != 0 { d.w.show_space(d.names, k.space, mut out); out.push_byte('.') }
+    else if k.space != 0 { out.push_byte(diag.SPACE); d.w.show_space(d.names, k.space, mut out); out.push_byte('.'); out.push_byte(diag.END) }
     f.put_name(d, k.name, mut out)
     if k.arity == k.outer_arity { return }
     let count = f.types.get(ty).count

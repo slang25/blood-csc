@@ -903,8 +903,6 @@ pub fn bound.Body.no_constructor(mut b: bound.Body, d: code.Program, ty: u32, fr
     if b.is_broken(ty) { return b.hush(at) }
     let def = b.def(d, b.f.types.def(ty))
     let to = b.found.len().to_u32()
-    if def.kind == world.INTERFACE { return b.err(d, err.NO_NEW_ABSTRACT, at, [b.type_name(d, ty)]) }
-    if def.kind == world.CLASS && def.flags & (world.TYPE_ABSTRACT | world.TYPE_SEALED) == world.TYPE_ABSTRACT | world.TYPE_SEALED { return b.err(d, err.INSTANTIATING_STATIC_CLASS, at, [b.type_name(d, ty)]) }
     if from == to {
         b.s.any_access = true
         let _ = b.constructors(d, ty)
@@ -945,6 +943,12 @@ pub fn bound.Body.create(mut b: bound.Body, d: code.Program, ty: u32, list: u32,
     }
     let base = b.arguments(d, list)
     if b.stop { b.s.args.truncate(base); return b.bad(id) }
+    let made = b.def(d, b.f.types.def(ty))
+    if (made.kind == world.INTERFACE || made.flags & world.TYPE_ABSTRACT != 0) && !b.is_broken(ty) {
+        b.s.args.truncate(base)
+        let fixed = made.kind == world.CLASS && made.flags & world.TYPE_SEALED != 0
+        return b.err(d, if fixed { err.INSTANTIATING_STATIC_CLASS } else { err.NO_NEW_ABSTRACT }, id, [b.type_name(d, ty)])
+    }
     let from = b.constructors(d, ty)
     let value = b.is_value(d, ty)
     if value && base == b.s.args.len() {

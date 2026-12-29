@@ -1,0 +1,138 @@
+/// What is said about `is` and `as` beyond that they do something: that the answer is known, or that there is none.
+namespace asks
+
+const NONE: u32 = 0xFFFFFFFF
+
+priv const OPEN: u8 = 0
+priv const ALWAYS: u8 = 1
+priv const NEVER: u8 = 2
+
+priv fn bound.Body.has_parameters(b: bound.Body, ty: u32) -> bool { b.f.types.get(ty).has & (types.HAS_VAR | types.HAS_MVAR) != 0 }
+
+/// Whether something of type `from` is a `to`, as far as types tell.
+priv fn bound.Body.answer(mut b: bound.Body, d: code.Program, e: u32, to: u32) -> u8 {
+    let from = b.ty(e)
+    if b.is_null(e) || b.op(e) == bound.LITERAL && b.constant_of(e).ty == types.NULL { return NEVER }
+    let could = if b.op(e) != bound.LITERAL && b.may_be_null(d, from) { OPEN } else { ALWAYS }
+    match b.explicit(d, from, to) {
+        bound.NO_CONVERSION | bound.SPAN => {
+            if !b.has_parameters(from) && !b.has_parameters(to) { return NEVER }
+            let enums = types.ENUM
+            if b.is_value(d, from) && b.def_kind(d, to) == world.CLASS && to != enums || b.is_value(d, to) && b.def_kind(d, from) == world.CLASS && from != enums { NEVER } else { OPEN }
+        }
+        bound.NUMERIC | bound.NUMERIC_EXPLICIT | bound.ENUMERATION | bound.ENUMERATION_EXPLICIT | bound.CONSTANT | bound.USER | bound.USER_EXPLICIT | bound.TUPLE_CONVERSION => NEVER
+        bound.NULLABLE_EXPLICIT => if b.is_nullable(d, to) { NEVER } else if b.f.types.plain(b.strip_nullable(d, from)) == b.f.types.plain(to) { could } else { NEVER }
+        bound.REFERENCE | bound.IDENTITY | bound.BOXING => could
+        bound.NULLABLE => if b.f.types.plain(from) == b.f.types.plain(b.strip_nullable(d, to)) { ALWAYS } else { NEVER }
+        _ => OPEN
+    }
+}
+
+/// Lambdas and methods have no type to ask for. True if that was said.
+priv fn bound.Body.asks_nothing(mut b: bound.Body, d: code.Program, e: u32, to: u32, id: u32) -> bool {
+    if b.op(e) == bound.LAMBDA || b.op(e) == bound.GROUP { let _ = b.err(d, err.LAMBDA_IN_IS_AS, id, []); return true }
+    for t in [b.ty(e), to] {
+        let k = b.f.types.kind(t)
+        if k == types.POINTER || k == types.FN_POINTER { let _ = b.err(d, err.POINTER_IN_AS_OR_IS, id, []); return true }
+    }
+    false
+}
+
+/// `e is T`
+pub fn bound.Body.tell_is(mut b: bound.Body, d: code.Program, e: u32, to: u32, id: u32) {
+    if !b.careful || b.stop || b.op(e) == bound.BAD || b.is_broken(to) || b.asks_nothing(d, e, to, id) || b.ty(e) == types.ERROR || b.ty(e) == types.DYNAMIC || b.is_broken(b.ty(e)) { return }
+    match b.answer(d, e, to) {
+        ALWAYS => b.note(d, err.IS_ALWAYS_TRUE, id, [b.type_name(d, to)])
+        NEVER => b.note(d, err.IS_ALWAYS_FALSE, id, [b.type_name(d, to)])
+        _ => {}
+    }
+}
+
+/// `e as T`: false if it cannot be.
+pub fn bound.Body.tell_as(mut b: bound.Body, d: code.Program, e: u32, to: u32, id: u32) -> bool {
+    if !b.careful || b.stop || b.op(e) == bound.BAD || b.is_broken(to) { return true }
+    if b.op(e) == bound.LAMBDA || b.op(e) == bound.GROUP { let _ = b.err(d, err.LAMBDA_IN_IS_AS, id, []); return false }
+    if b.op(e) == bound.TUPLE && b.ty(e) == types.ERROR { let _ = b.err(d, err.TYPELESS_TUPLE_IN_AS, id, []); return false }
+    if b.is_broken(b.ty(e)) && !b.is_null(e) { return true }
+    if !b.is_reference(d, to) && !b.is_nullable(d, to) {
+        let k = b.f.types.kind(to)
+        if b.is_type_param(to) { let _ = b.err(d, err.AS_WITH_TYPE_VAR, id, [b.type_name(d, to)]) }
+        else if k == types.POINTER || k == types.FN_POINTER { let _ = b.err(d, err.POINTER_IN_AS_OR_IS, id, []) }
+        else { let _ = b.err(d, err.AS_MUST_HAVE_REFERENCE_TYPE, id, [b.type_name(d, to)]) }
+        return false
+    }
+    if b.is_null(e) || b.ty(e) == types.DYNAMIC || to == types.DYNAMIC { return true }
+    if b.asks_nothing(d, e, to, id) { return false }
+    let from = b.ty(e)
+    match b.explicit(d, from, to) {
+        bound.REFERENCE | bound.BOXING | bound.NULLABLE | bound.IDENTITY | bound.NULLABLE_EXPLICIT | bound.REFERENCE_EXPLICIT | bound.UNBOXING => {}
+        _ => if !b.has_parameters(from) && !b.has_parameters(to) || from == types.VOID { let _ = b.err(d, err.NO_EXPLICIT_BUILTIN_CONV, id, [b.type_name(d, from), b.type_name(d, to)]); return false }
+    }
+    if b.answer(d, e, to) == NEVER { b.note(d, err.ALWAYS_NULL, id, [b.type_name(d, to)]) }
+    true
+}
+
+// ---- Statements that do nothing, or not what they seem to ----
+
+/// Are both the same variable or field?
+priv fn bound.Body.same_place(b: bound.Body, x: u32, y: u32) -> bool {
+    let p = b.node(x)
+    let q = b.node(y)
+    if p.op != q.op { return false }
+    match p.op {
+        bound.LOCAL | bound.PARAM => p.a == q.a
+        bound.THIS => true
+        bound.FIELD => p.b == q.b && (if p.a == NONE || q.a == NONE { p.a == q.a } else { b.same_place(p.a, q.a) })
+        _ => false
+    }
+}
+
+pub fn bound.Body.tell_same(mut b: bound.Body, d: code.Program, x: u32, y: u32, id: u32) { if b.careful && !b.stop && b.same_place(x, y) { b.note(d, err.ASSIGNMENT_TO_SELF, id, []) } }
+
+/// A call as a statement whose task nobody waits for.
+pub fn bound.Body.tell_unawaited(mut b: bound.Body, d: code.Program, e: u32, id: u32) {
+    if !b.careful || b.stop || b.op(e) != bound.CALL || b.ty(e) == types.VOID || b.ty(e) == types.DYNAMIC || b.ty(e) == types.ERROR { return }
+    let t = b.targets[b.node(e).b.to_u64()]
+    let known = false
+    if t.method < world.MADE { known = d.w.method(t.method).marks & world.ASYNC != 0 }
+    else { for g in b.functions { if g.method == t.method && g.waits { known = true } } }
+    if !known {
+        if !b.functions[b.s.function.to_u64()].waits { return }
+        let u = d.units[b.at.file.to_u64()]
+        for x in u.path(id) { if u.kind(x) == node.LOCK_STATEMENT || u.kind(x) == node.CATCH_FILTER_CLAUSE { return } }
+        let bail = b.bail.clone()
+        let at = b.bail_node
+        let one = b.said_later()
+        b.s.trying += 1
+        let _ = b.await_on(d, e, id)
+        b.s.trying -= 1
+        b.forget_later(one)
+        known = !b.stop
+        b.stop = false
+        b.bail = bail
+        b.bail_node = at
+    }
+    if known { b.note(d, err.UNOBSERVED_AWAITABLE_EXPRESSION, id, []) }
+}
+
+/// `await` where nothing waits. True if it may not be there.
+pub fn bound.Body.no_await(mut b: bound.Body, d: code.Program, id: u32) -> bool {
+    if !b.careful || b.functions.len() == 0 { return false }
+    let f = b.functions[b.s.function.to_u64()]
+    if f.waits { return false }
+    if f.is_lambda {
+        let u = d.units[b.at.file.to_u64()]
+        let k = u.kind(f.syntax)
+        let is_query = k != node.PARENTHESIZED_LAMBDA_EXPRESSION && k != node.SIMPLE_LAMBDA_EXPRESSION && k != node.ANONYMOUS_METHOD_EXPRESSION
+        return if is_query { b.spoils(d, err.BAD_AWAIT_IN_QUERY, id, []) } else { b.spoils(d, err.BAD_AWAIT_WITHOUT_ASYNC_LAMBDA, id, [word_for(k)]) }
+    }
+    let method = if b.s.function == 0 { b.home } else { f.method }
+    if method == NONE { return false }
+    let ret = b.method(d, method).ret
+    if ret == types.VOID { return b.spoils(d, err.BAD_AWAIT_WITHOUT_VOID_ASYNC_METHOD, id, []) }
+    if f.iterates && b.iterated_later(d, ret) != 0 { return false }
+    b.spoils(d, err.BAD_AWAIT_WITHOUT_ASYNC_METHOD, id, [b.type_name(d, ret)])
+}
+
+/// What a function without a name is called.
+pub fn word_for(k: u16) -> str { if k == node.ANONYMOUS_METHOD_EXPRESSION { "anonymous method" } else { "lambda expression" } }

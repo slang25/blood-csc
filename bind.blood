@@ -40,6 +40,10 @@ pub struct State {
     pub made: u32
     pub accesses: u32
     pub checked: bool
+    /// In `unchecked`: constants may overflow. Elsewhere they may not, `checked` or not.
+    pub loose: bool
+    /// The type that a lambda is looked at aloud for.
+    pub delegate: u32
     /// `x += y` wants an event itself, not the field behind it.
     pub raw_event: u32
     /// The expression that a local variable starts with.
@@ -89,7 +93,7 @@ pub struct State {
 
 pub fn State.new() -> State {
     State {
-        names: [], names_from: 0, gone: [], gone_from: 0, scopes: [], locals: [], args: [], receivers: [], holders: [], made: NONE, accesses: 0, checked: false, raw_event: NONE, starts_with: NONE, function: 0, uses_this: false, backing: NONE,
+        names: [], names_from: 0, gone: [], gone_from: 0, scopes: [], locals: [], args: [], receivers: [], holders: [], made: NONE, accesses: 0, checked: false, loose: false, delegate: 0, raw_event: NONE, starts_with: NONE, function: 0, uses_this: false, backing: NONE,
         extended: false, limit: 0, ambiguous: false, rivals: [], any_access: false, left: NONE, adding: false, unsupported: false, trying: 0, on_break: NONE, on_continue: NONE, labels: [], switches: [], spilling: false, body: NONE, plain: NONE, arrow: false, quiet: false, extra: [], returns: [], tree: false, arrays_only: false,
     }
 }
@@ -107,6 +111,7 @@ pub fn State.clear(mut s: State) {
     s.made = NONE
     s.accesses = 0
     s.checked = false
+    s.loose = false
     s.raw_event = NONE
     s.function = 0
     s.uses_this = false
@@ -208,7 +213,8 @@ pub fn bound.Body.declare(mut b: bound.Body, name: u32, ty: u32, syntax: u32) ->
 /// What is thrown; `new(..)` makes an `Exception`.
 pub fn bound.Body.thrown(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     let e = b.value(d, id)
-    if b.ty(e) == types.ERROR && !b.stop { b.to(d, e, types.EXCEPTION, id) } else { e }
+    if b.stop { return e }
+    if b.ty(e) == types.ERROR || b.ty(e) != types.EXCEPTION && b.careful && !b.classify(d, e, types.EXCEPTION).exists() { b.to(d, e, types.EXCEPTION, id) } else { e }
 }
 
 /// Makes variables of a scope that was left known again, until `close`.
@@ -370,9 +376,12 @@ priv fn bound.Body.statement_of(mut b: bound.Body, d: code.Program, id: u32, mut
         node.UNSAFE_STATEMENT => b.statement_of(d, u.kid(id, 0), mut out)
         node.CHECKED_STATEMENT | node.UNCHECKED_STATEMENT => {
             let was = b.s.checked
+            let loose = b.s.loose
             b.s.checked = u.kind(id) == node.CHECKED_STATEMENT
+            b.s.loose = !b.s.checked
             b.statement_of(d, u.kid(id, 0), mut out)
             b.s.checked = was
+            b.s.loose = loose
         }
         node.EMPTY_STATEMENT => out.push(b.idle(2, id))
         node.EXPRESSION_STATEMENT => b.effect_at(d, u.kid(id, 0), mut out)
@@ -459,6 +468,7 @@ priv fn bound.Body.effect_at(mut b: bound.Body, d: code.Program, id: u32, mut ou
     let e = b.expr(d, id)
     if b.stop { return }
     if b.careful && !lambda.is_statement(d.units[b.at.file.to_u64()], id) { let _ = b.err(d, err.ILLEGAL_STATEMENT, id, []); return }
+    b.tell_unawaited(d, e, id)
     if b.op(e) == bound.NOTHING { out.push(b.idle(1, id)); return }
     let x = if b.s.tree { e } else { b.lower(d, e, false) }
     if b.stop { return }
@@ -488,7 +498,14 @@ priv fn bound.Body.result(mut b: bound.Body, d: code.Program, e: u32, id: u32) -
         if b.f.types.plain(b.ty(x)) != b.f.types.plain(b.me.ret) { return b.err(d, err.REF_RETURN_MUST_HAVE_IDENTITY_CONVERSION, u.kid(e, 0), [b.type_name(d, b.me.ret)]) }
         return b.add_as(bound.RETURN, b.me.ret_ref, 0, 0, b.lower(d, x, true), 0, 0, id)
     }
-    let x = b.expr_as(d, e, b.me.ret)
+    let x = b.expr(d, e)
+    let said = b.f.log.all.len()
+    x = b.to(d, x, b.me.ret, e)
+    if b.stop && b.f.log.all.len() != said && b.functions[b.s.function.to_u64()].is_lambda {
+        let f = b.functions[b.s.function.to_u64()]
+        if f.waits && f.ret != 0 { return b.err(d, err.CANT_CONV_ASYNC_ANON_FUNC_RETURNS, e, [asks.word_for(u.kind(f.syntax)), b.type_name(d, f.ret)]) }
+        if u.kind(f.syntax) == node.PARENTHESIZED_LAMBDA_EXPRESSION || u.kind(f.syntax) == node.SIMPLE_LAMBDA_EXPRESSION || u.kind(f.syntax) == node.ANONYMOUS_METHOD_EXPRESSION { return b.err(d, err.CANT_CONV_ANON_METH_RETURNS, e, [asks.word_for(u.kind(f.syntax))]) }
+    }
     b.add(bound.RETURN, 0, if b.s.tree { x } else { b.lower(d, x, true) }, 0, 0, id)
 }
 
@@ -542,6 +559,7 @@ priv fn bound.Body.declarations(mut b: bound.Body, d: code.Program, id: u32) -> 
     let ty = b.maybe_var(d, at)
     // Nothing is known of variables with a type that there is not.
     let unknown = b.stop
+    if is_const && !unknown && ty != types.ERROR && !b.may_be_const(d, ty) { b.note(d, err.BAD_CONST_TYPE, at, [b.type_name(d, ty)]) }
     for i in 1..kids.len() {
         if b.over() { return made }
         let k = kids[i]
@@ -1336,11 +1354,13 @@ priv fn bound.Body.try_at(mut b: bound.Body, d: code.Program, id: u32, mut out: 
     let body = b.block_at(d, kids[0])
     let catches: Vec<u32> = []
     let end = NONE
+    let caught: Vec<u32> = []
     for i in 1..kids.len() {
         if b.over() { return }
         let k = kids[i]
         if u.kind(k) == node.FINALLY_CLAUSE { end = b.block_at(d, u.kid(k, 0)); continue }
         let c = b.catch_at(d, k)
+        b.tell_caught(d, k, mut caught)
         if c != NONE { catches.push(c) }
     }
     if b.over() || b.failed { return }
@@ -1348,6 +1368,18 @@ priv fn bound.Body.try_at(mut b: bound.Body, d: code.Program, id: u32, mut out: 
     if end != NONE && !b.acts(end) { end = NONE }
     if catches.len() == 0 && end == NONE { out.push(body); return }
     out.push(b.add(bound.TRY, 0, body, if catches.len() == 0 { NONE } else { b.list(catches) }, end, id))
+}
+
+/// Says so if the ones before take all that `id` could catch.
+priv fn bound.Body.tell_caught(mut b: bound.Body, d: code.Program, id: u32, mut caught: Vec<u32>) {
+    if !b.careful { return }
+    let u = d.units[b.at.file.to_u64()]
+    let what = u.find(id, node.CATCH_DECLARATION)
+    let filtered = u.find(id, node.CATCH_FILTER_CLAUSE) != NONE
+    let ty = if what == NONE { types.OBJECT } else { b.f.ty(d, b.at, u.kid(what, 0)) }
+    if ty == types.ERROR || b.is_broken(ty) { return }
+    if what != NONE && b.implicit(d, ty, types.EXCEPTION) != bound.NO_CONVERSION { for t in caught { let k = b.implicit(d, ty, t); if k == bound.IDENTITY || k == bound.REFERENCE { b.note(d, err.UNREACHABLE_CATCH, u.kid(what, 0), [b.type_name(d, t)]); break } } }
+    if !filtered { caught.push(ty) }
 }
 
 /// A CATCH, or NONE if its filter is never true.
@@ -1360,6 +1392,7 @@ priv fn bound.Body.catch_at(mut b: bound.Body, d: code.Program, id: u32) -> u32 
     if what != NONE {
         ty = b.type_at(d, u.kid(what, 0))
         if b.over() { return NONE }
+        if b.careful && !b.is_broken(ty) && b.implicit(d, ty, types.EXCEPTION) == bound.NO_CONVERSION { b.note(d, err.BAD_EXCEPTION_TYPE, u.kid(what, 0), []) }
         let main = u.node(what).main
         if u.token(main) != kind.CLOSE_PAREN {
             let v = b.declare(u.name(what), ty, what)

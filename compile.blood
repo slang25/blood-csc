@@ -119,20 +119,46 @@ priv fn keep(mut d: code.Program, b: bound.Body, c: world.Const) -> u32 {
     }
 }
 
-/// Binds a constant expression, working out the constants it needs first.
-priv fn constant(mut d: code.Program, mut b: bound.Body, c: code.Context, id: u32, ty: u32) -> u32 {
+/// Binds a constant expression, working out the constants it needs first. NONE if there is no telling what it is;
+/// if `aloud`, that was said then.
+priv fn as_written(mut d: code.Program, mut b: bound.Body, c: code.Context, id: u32, aloud: bool) -> u32 {
     while true {
         b.reset()
+        b.careful = aloud
         b.at = c
         b.me = bound.Function { ty: d.w.def(c.def).this, ..bound.NO_FUNCTION }
         let e = b.expr(d, id)
-        if !b.stop && ty != types.ERROR { e = b.to(d, e, ty, id) }
-        if b.need == NONE { return if b.stop || b.op(e) != bound.LITERAL { NONE } else { e } }
+        if b.need == NONE {
+            told(d, mut b)
+            return if b.stop { NONE } else { e }
+        }
         let first = b.need
         evaluate(mut d, mut b, first)
-        if d.w.field(first).value == 0 { return NONE }
+        if d.w.field(first).value == 0 { b.stop = true; return NONE }
     }
     NONE
+}
+
+/// Says what cannot be said better.
+priv fn told(d: code.Program, mut b: bound.Body) {
+    for x in b.untold {
+        let at = d.span(x.file, x.syntax)
+        b.f.log.add(0, x.file, at.start, at.end, [x.why.clone()])
+    }
+    b.untold.clear()
+}
+
+/// The same as a literal of type `ty`, if that is not 0; NONE if it is not constant.
+priv fn constant(mut d: code.Program, mut b: bound.Body, c: code.Context, id: u32, ty: u32) -> u32 {
+    let e = as_written(mut d, mut b, c, id, false)
+    if e == NONE { return NONE }
+    if ty != types.ERROR { e = b.to(d, e, ty, id) }
+    if b.stop || b.op(e) != bound.LITERAL { NONE } else { e }
+}
+
+/// Can there be constants of the type?
+pub fn bound.Body.may_be_const(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    ty >= types.BOOL && ty <= types.DECIMAL || b.is_reference(d, ty) || b.is_enum(d, ty) || b.is_broken(ty)
 }
 
 @overflow(wrap)
@@ -163,15 +189,43 @@ priv fn work_out(mut d: code.Program, mut b: bound.Body, index: u32, f: world.Fi
         let before = d.w.field(index - 1)
         if before.flags & world.LITERAL == 0 || before.owner != f.owner { d.w.fields[index.to_u64()].value = d.w.add_const(under, 0); return }
         evaluate(mut d, mut b, index - 1)
+        if d.w.field(index - 1).value == 0 { return }
         let last = d.w.consts[d.w.field(index - 1).value.to_u64()]
+        if fold.overflows(bound.ADD, under, last.bits, 1) || under != types.LONG && under != types.ULONG && fold.convert(types.LONG, next(last.bits), under) != next(last.bits) {
+            let t = u.node(f.node).main.to_u64()
+            b.f.log.add(err.ENUMERATOR_OVERFLOW, f.file, u.tokens.starts[t], u.tokens.ends[t], [b.field_name(d, index, d.w.def(f.owner).this)])
+        }
         d.w.fields[index.to_u64()].value = d.w.add_const(under, fold.convert(types.LONG, next(last.bits), under))
         return
     }
     let c = code.Context { file: f.file, scope: d.scope_at(f.owner, f.file, f.node), def: f.owner, method: NONE }
-    let e = constant(mut d, mut b, c, u.kid(init, 0), if is_enum { types.ERROR } else { f.ty })
+    let id = u.kid(init, 0)
+    if !is_enum && !b.may_be_const(d, f.ty) {
+        // The word `const` is told off.
+        let t = u.node(f.node).first
+        for x in u.path(f.node) { if u.kind(x) == node.FIELD_DECLARATION { t = u.after_attributes(x) } }
+        while u.token(t) != kind.CONST_KW && t < u.node(f.node).first { t += 1 }
+        b.at = c
+        if u.token(t) == kind.CONST_KW { b.f.log.add(err.BAD_CONST_TYPE, f.file, u.tokens.starts[t.to_u64()], u.tokens.ends[t.to_u64()], [b.type_name(d, f.ty)]) }
+    }
+    let e = as_written(mut d, mut b, c, id, true)
     if e == NONE { return }
+    let from = e
+    // Members of enums are numbers to other members.
+    if is_enum && b.op(e) == bound.LITERAL && b.is_enum(d, b.ty(e)) { b.nodes[e.to_u64()].ty = b.under(d, b.ty(e)) }
+    if !is_enum || b.ty(e) != f.ty { e = b.to(d, e, if is_enum { under } else { f.ty }, id) }
+    told(d, mut b)
+    if b.stop { return }
+    if b.op(e) != bound.LITERAL {
+        if b.op(from) == bound.BAD { return }
+        while b.op(from) == bound.CONVERT { from = b.node(from).a }
+        let name = b.field_name(d, index, d.w.def(f.owner).this)
+        if b.op(from) == bound.LITERAL && b.constant_of(from).ty != types.NULL && b.is_reference(d, f.ty) && f.ty != types.STRING { b.note(d, err.NOT_NULL_CONST_REF_FIELD, id, [name, b.type_name(d, f.ty)]) }
+        else { b.note(d, err.NOT_CONSTANT_EXPRESSION, id, [name]) }
+        return
+    }
     let v = b.constant_of(e)
-    if is_enum { v = world.Const { ty: under, bits: fold.convert(v.ty, v.bits, under) } }
+    if is_enum { v = world.Const { ty: under, bits: v.bits } }
     d.w.fields[index.to_u64()].value = keep(mut d, b, v)
 }
 
@@ -213,8 +267,15 @@ priv fn method_constants(mut d: code.Program, mut b: bound.Body, index: u32) {
             if init == NONE { continue }
         }
         if c.scope == NONE { c.scope = d.scope_at(m.owner, m.file, m.node) }
-        let e = constant(mut d, mut b, c, u.kid(init, 0), q.ty)
-        if e == NONE {
+        let written = as_written(mut d, mut b, c, u.kid(init, 0), true)
+        if init != u.kid(init, 0) && written != NONE && b.default_fails(d, written, q, k, u.kid(init, 0)) { written = NONE }
+        b.careful = false
+        let e = NONE
+        if written != NONE {
+            e = b.to(d, written, q.ty, u.kid(init, 0))
+            if b.stop || b.op(e) != bound.LITERAL { e = NONE }
+        }
+        if e == NONE && written != NONE {
             // `null` or a value for `T?`.
             let inner = b.strip_nullable(d, q.ty)
             if inner != q.ty { e = constant(mut d, mut b, c, u.kid(init, 0), inner) }
@@ -222,6 +283,32 @@ priv fn method_constants(mut d: code.Program, mut b: bound.Body, index: u32) {
         let v = if e == NONE { world.Const { ty: types.NULL, bits: 0 } } else { b.constant_of(e) }
         d.w.params[(m.params + i).to_u64()].value = if v.ty == types.NULL { d.w.add_const(types.NULL, 0) } else { keep(mut d, b, v) }
     }
+}
+
+/// Says so if a parameter cannot have this default value; `id` is the parameter's syntax.
+priv fn bound.Body.default_fails(mut b: bound.Body, d: code.Program, e: u32, q: world.Param, id: u32, value: u32) -> bool {
+    let u = d.units[b.at.file.to_u64()]
+    if u.kind(id) != node.PARAMETER || u.find(id, node.EQUALS_VALUE_CLAUSE) == NONE { return false }
+    let said = b.f.log.all.len()
+    let main = u.node(id).main
+    let t = u.after_attributes(id)
+    while t < main {
+        let code = match u.token(t) { kind.REF_KW | kind.OUT_KW => err.REF_OUT_DEFAULT_VALUE, kind.PARAMS_KW => err.DEFAULT_VALUE_FOR_PARAMS_PARAMETER, kind.THIS_KW => err.DEFAULT_VALUE_FOR_EXTENSION_PARAMETER, _ => 0 }
+        if code == err.REF_OUT_DEFAULT_VALUE && u.token(t + 1) == kind.READONLY_KW { code = 0 }
+        if code != 0 { let _ = b.err_at(d, code, t, id, []); return true }
+        t += 1
+    }
+    let n = b.node(e)
+    if n.op == bound.BAD || b.is_broken(q.ty) { return true }
+    let name = b.short_name(d, u.name(id))
+    let plain = match n.op { bound.LITERAL | bound.DEFAULT | bound.DEFAULT_LITERAL | bound.NAMELESS_NEW => true, bound.NEW => b.targets[n.b.to_u64()].method == NONE && n.a == NONE, _ => false }
+    let c = b.classify(d, e, q.ty)
+    let inner = b.strip_nullable(d, q.ty)
+    if !plain { b.note(d, err.DEFAULT_VALUE_MUST_BE_CONSTANT, value, [name]) }
+    else if !c.exists() || c.kind == bound.USER { let _ = b.err_at(d, err.NO_CONVERSION_FOR_DEFAULT_PARAM, main, id, [b.shown(d, e), b.type_name(d, q.ty)]) }
+    else if c.kind == bound.BOXING || c.kind == bound.REFERENCE && n.ty == types.STRING { let _ = b.err_at(d, err.NOT_NULL_REF_DEFAULT_PARAMETER, main, id, [name, b.type_name(d, q.ty)]) }
+    else if c.kind == bound.NULLABLE && inner != q.ty && n.ty != types.ERROR && b.strip_nullable(d, n.ty) == n.ty && !(inner >= types.BOOL && inner <= types.DECIMAL || b.is_enum(d, inner)) { let _ = b.err_at(d, err.NO_CONVERSION_FOR_NUB_DEFAULT_PARAM, main, id, [b.type_name(d, n.ty), name]) }
+    b.f.log.all.len() != said
 }
 
 // ---- Bodies ----
@@ -498,13 +585,24 @@ priv fn fields(mut b: bound.Body, d: code.Program, all: Fields, m: world.Method,
         if u.kind(e) == node.DEFAULT_LITERAL_EXPRESSION && !b.is_reference(d, f.ty) && b.primitive(d, f.ty) != types.NINT && b.primitive(d, f.ty) != types.NUINT && b.op(b.default_of(d, f.ty, e)) == bound.DEFAULT { told = true }
         let s = b.open()
         let x = if u.kind(e) == node.ARRAY_INITIALIZER_EXPRESSION { b.new_array(d, f.ty, [], e, e) } else { b.expr_as(d, e, f.ty) }
-        if b.stop { for j in i..all.to[k] { b.use_field(d, j, unused.READ | unused.WRITTEN) }; return told }
+        if b.stop {
+            b.use_field(d, i, unused.READ | unused.WRITTEN)
+            let _ = b.close(s)
+            if b.over() { for j in i..all.to[k] { b.use_field(d, j, unused.READ | unused.WRITTEN) }; return told }
+            told = true
+            continue
+        }
         if !b.used_as(d, i, unused.INITIALIZED) && f.file != d.made.file { b.follow_field(d, i, init) }
         // What is known of its syntax would be taken for that of the body, which may be in another file.
         b.facts.clear()
         if !b.is_default_value(x) { told = true }
         let y = b.lower(d, x, true)
-        if b.stop { for j in i..all.to[k] { b.use_field(d, j, unused.READ | unused.WRITTEN) }; return told }
+        if b.stop {
+            let _ = b.close(s)
+            if b.over() { for j in i..all.to[k] { b.use_field(d, j, unused.READ | unused.WRITTEN) }; return told }
+            told = true
+            continue
+        }
         for v in b.s.extra { b.s.locals.push(v) }
         b.s.extra.clear()
         let locals = b.close(s)
@@ -550,7 +648,19 @@ priv fn chained(mut b: bound.Body, d: code.Program, m: world.Method, this_init: 
     // That of a struct which has none only makes it empty; one that needs all its arguments made up is not as good.
     let empty = b.s.args.len() == base && d.w.def(m.owner).kind == world.STRUCT && this_init != NONE
     if empty && (p.method == NONE || b.method(d, p.method).count > 0) { return b.effect(b.assign(me, b.add(bound.DEFAULT, b.me.ty, 0, 0, 0, syntax), false, syntax), syntax) }
-    if p.method == NONE { return b.wrong("no constructor to call", syntax) }
+    if p.method == NONE {
+        let said = b.f.log.all.len()
+        let r = b.no_constructor(d, ty, from, syntax, base)
+        if b.f.log.all.len() > said && b.f.log.all[b.f.log.all.len() - 1].start == d.span(m.file, syntax).start {
+            // At the word `base` or the name of what has no such word.
+            let at = if id == NONE { u.node(m.node).main } else { u.node(id).first }
+            while id != NONE && u.token(at) != kind.BASE_KW && u.token(at) != kind.THIS_KW { at += 1 }
+            let last = b.f.log.all.len() - 1
+            b.f.log.all[last].start = u.tokens.starts[at.to_u64()]
+            b.f.log.all[last].end = u.tokens.ends[at.to_u64()]
+        }
+        return r
+    }
     let c = b.finish_call(d, p, bound.CALL, me, base, syntax)
     if b.stop { return NONE }
     b.effect(b.lower(d, c, false), syntax)
