@@ -63,10 +63,11 @@ pub struct Good {
 /// What is in the file after a build in the other checkout.
 pub fn Good.moved(g: Good, way: Way) -> Vec<u8> fails { Stuck } {
     match g.kind {
-        SAME | COPIED => { if way.is_in(g.data) { fail Stuck { why: "the path is in it" } }; g.data.clone() }
+        SAME => { if way.is_in(g.data) { fail Stuck { why: "the path is in it" } }; way.recommitted(g.data) }
+        COPIED => g.data.clone()
         PATHS => way.lines(g.data)?
         WIDE => way.wide_bytes(g.data)?
-        FRAGMENT => way.fragment(g.data)?
+        FRAGMENT => way.fragment(way.recommitted(g.data))?
         HASH => {
             if g.from.len() != 2 { fail Stuck { why: "it is not known what it is a hash of" } }
             let b = std.bytes.Bytes.new()
@@ -116,6 +117,7 @@ pub fn Good.studied(mut g: Good, way: Way, hashes: Map<str, (str, bool)>, assets
     let nowhere = Way { from: way.from.clone(), to: way.from.clone() }
     if g.moved(nowhere)? != g.data { fail Stuck { why: "it cannot be made again as it is" } }
     let there = Good { path: "", kind: g.kind, data: g.moved(way)?, from: [] }
+    if g.kind != COPIED && (way.is_in(there.data) || way.old != "" && (Way { from: way.old.clone(), to: "" }).is_in(there.data)) { fail Stuck { why: "it still has the old place in it" } }
     if g.kind == PATHS || g.kind == WIDE || g.kind == FRAGMENT { if there.moved(way.back())? != g.data { fail Stuck { why: "it is not the same after moving it away and back" } } }
 }
 

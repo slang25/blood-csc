@@ -10,11 +10,43 @@ namespace accel
 /// Why something cannot be moved.
 pub struct Stuck { why: str }
 
-/// From one checkout to another: absolute paths without a slash at the end.
-pub struct Way { from: str, to: str }
+/// From one checkout to another: absolute paths without a slash at the end. And from one commit to another,
+/// in full, where the commit is written into what is built; nothing if it stays the same.
+pub struct Way { from: str, to: str, old: str = "", new: str = "" }
 
 /// The other way round.
-pub fn Way.back(w: Way) -> Way { Way { from: w.to.clone(), to: w.from.clone() } }
+pub fn Way.back(w: Way) -> Way { Way { from: w.to.clone(), to: w.from.clone(), old: w.new.clone(), new: w.old.clone() } }
+
+/// Only the change of commit.
+pub fn Way.only_commit(w: Way) -> Way { Way { from: w.from.clone(), to: w.from.clone(), old: w.old.clone(), new: w.new.clone() } }
+
+/// `d` with the other commit in it, in UTF-8 or UTF-16. It is as long as the old one, so nothing moves.
+pub fn Way.recommitted(w: Way, d: [u8]) -> Vec<u8> {
+    let out = d.to_vec()
+    if w.old == "" || w.old == w.new { return out }
+    for (old, new) in [(std.bytes.of_str(w.old), std.bytes.of_str(w.new)), (wide(w.old), wide(w.new))] {
+        let i = std.bytes.find(d, 0, d.len(), old)
+        while i < d.len() {
+            for k in 0..new.len() { out[i + k] = new[k] }
+            i = std.bytes.find(d, i + old.len(), d.len(), old)
+        }
+    }
+    out
+}
+
+/// Whether the start of the commit stands somewhere without the rest of it, as in a short version.
+priv fn has_short(d: [u8], commit: str) -> bool {
+    if commit.len() != 40 { return false }
+    for whole in [std.bytes.of_str(commit), wide(commit)] {
+        let some = whole.len() / 40 * 7
+        let i = std.bytes.find(d, 0, d.len(), whole.view_of()[0..some])
+        while i < d.len() {
+            if d.len() - i < whole.len() || !std.slice.eq(d[i..i + whole.len()], whole) { return true }
+            i = std.bytes.find(d, i + whole.len(), d.len(), whole.view_of()[0..some])
+        }
+    }
+    false
+}
 
 priv fn is_name(c: u8) -> bool { is_word(c) || c == '-' || c >= 0x80 }
 
@@ -51,7 +83,7 @@ priv fn wide(s: str) -> Vec<u8> {
 }
 
 /// `d` with every mention of the one folder made one of the other.
-pub fn Way.bytes(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } { w.replaced(d, std.bytes.of_str(w.from), std.bytes.of_str(w.to), 1)? }
+pub fn Way.bytes(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } { w.recommitted(w.replaced(d, std.bytes.of_str(w.from), std.bytes.of_str(w.to), 1)?) }
 
 priv fn Way.replaced(w: Way, d: [u8], from: [u8], to: [u8], unit: u64) -> Vec<u8> fails { Stuck } {
     let i = w.next(d, 0, from, unit)?
@@ -72,7 +104,7 @@ priv fn Way.replaced(w: Way, d: [u8], from: [u8], to: [u8], unit: u64) -> Vec<u8
 pub fn Way.wide_bytes(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } { w.replaced(d, wide(w.from), wide(w.to), 2)? }
 
 pub fn Way.text(w: Way, s: str) -> str fails { Stuck } {
-    if !s.contains(w.from) { return s.clone() }
+    if !s.contains(w.from) && (w.old == "" || !s.contains(w.old)) { return s.clone() }
     std.text.from_utf8_lossy(w.bytes(std.bytes.of_str(s))?)
 }
 
@@ -260,6 +292,13 @@ pub struct Moved { ids: Map<Vec<u8>, Vec<u8>> }
 
 pub fn Moved.new() -> Moved { Moved { ids: Map.new<Vec<u8>, Vec<u8>>() } }
 
+/// The sources that were written anew because of the commit: their SHA-256 before and after.
+pub struct Edits { hashes: Map<Vec<u8>, Vec<u8>> }
+
+pub fn Edits.none() -> Edits { Edits { hashes: Map.new<Vec<u8>, Vec<u8>>() } }
+
+pub fn Edits.add(mut e: Edits, before: [u8], after: [u8]) { if before != after { e.hashes.insert(std.crypto.sha256(before).to_vec(), std.crypto.sha256(after).to_vec()) } }
+
 /// One debug file, taken apart as far as moving it needs.
 priv struct Debug {
     t: Tables
@@ -323,8 +362,11 @@ priv fn document(blobs: [u8], name: [u8]) -> Vec<u8> fails { Stuck } {
     out
 }
 
-/// The debug file `d`, moved. `known` says which assemblies have other ids by now.
-pub fn moved_debug(d: [u8], way: Way, known: Moved) -> Vec<u8> fails { Stuck } {
+/// The debug file `d`, moved. `known` says which assemblies have other ids by now, and `edits` which sources
+/// have other contents.
+pub fn moved_debug(d: [u8], way: Way, known: Moved, edits: Edits, library: str) -> Vec<u8> needs { Zlib } fails { Stuck } {
+    let edited: u64 = 0
+    let old_commit = std.bytes.of_str(way.old)
     let x = debug_of(d)?
     let heap = stream(x.t.streams, "#Blob")?
     let blobs = part(d, heap.at, heap.len)?
@@ -381,10 +423,25 @@ pub fn moved_debug(d: [u8], way: Way, known: Moved) -> Vec<u8> fails { Stuck } {
             // added again by the first name that needs it
             now.insert(at, NOT_YET)
             continue
+        } else if n == 32 && edits.hashes.get_view(old.to_vec()) is .Some(other) {
+            new = other.to_owned()
+            edited += 1
+        } else if way.old != "" && x.sources.contains(at) && n > 4 {
+            let len = n32(old, 0)?
+            let text = if len == 0 { old[4..].to_vec() } else { inflated(library, old[4..], len)? }
+            if std.bytes.find(text, 0, text.len(), old_commit) < text.len() {
+                // the build's own, whose hash is changed as well; not one from a generator
+                if !edits.hashes.contains(std.crypto.sha256(text).to_vec()) { fail Stuck { why: "a source that was generated has the commit in it" } }
+                new = part(old, 0, 4)?.to_vec()
+                let other = way.recommitted(text)
+                append(mut new, if len == 0 { other } else { deflated(library, other, [len.to_u32()])? })
+            } else { new = old.to_vec() }
         } else { new = old.to_vec() }
         now.insert(at, h.add(new))
     }
     for p in x.parts.items_view() { if (now.lookup(p) ?? NOT_YET) == NOT_YET { if h.known.lookup((blob_at(blobs, p.to_u64())?).to_vec()) is .Some(to) { now.insert(p, to) } } }
+
+    if edited != edits.hashes.len() { fail Stuck { why: "a source with the commit in it is not in its debug information" } }
 
     let wide_blobs = h.out.len() > 0xFFFF
     let was = stream(x.t.streams, "#~")?
@@ -606,7 +663,7 @@ pub struct Tools {
 /// The assembly `d`, moved, given its moved debug file, also if that is inside it.
 pub fn moved_assembly(d: [u8], debug: [u8], x: Tools) -> Vec<u8> needs { Zlib } fails { Stuck } {
     let l = layout_of(d)?
-    let base = d.to_vec()
+    let base = x.way.recommitted(d)
     let signed = false
     if l.signature_len > 0 {
         for c in part(d, l.signature, l.signature_len)? { if c != 0 { signed = true; break } }
@@ -736,24 +793,58 @@ pub fn moved_assembly(d: [u8], debug: [u8], x: Tools) -> Vec<u8> needs { Zlib } 
         put16(mut out, r + 8, 0x3000 | target % 4096)?
     }
 
-    // its own id, and the signature
+    let done = outer_layout(out)?
+    done.section_count = l.section_count
+    done.signature = l.signature
+    done.signature_len = if signed { l.signature_len } else { 0 }
+    give_id(mut out, done, x.key)?
+    out
+}
+
+/// Gives `out` its id, which is a hash of all of it, and then its signature if it has one: where they go
+/// there has to be room, and nothing else than zeros yet.
+priv fn give_id(mut out: Vec<u8>, l: Layout, key: [u8]) fails { Stuck } {
     let g = (stream(streams(out, l.metadata)?, "#GUID")?).at
     put_all(mut out, g, [0u8; 16])?
     put32(mut out, l.pe + 8, 0)?
     let made = id_of(std.crypto.sha256(out))
     put_all(mut out, g, made[0..16])?
     put_all(mut out, l.pe + 8, made[16..20])?
-    if signed {
-        let headers = l.sections + 40 * l.section_count
+    let first = l.optional + n16(out, l.pe + 20)?
+    // a reference assembly has its id a second time, in front, where it is quick to read
+    if first != l.sections { put_all(mut out, n32(out, first + 20)?, made[0..16])? }
+    if l.signature_len > 0 {
+        let headers = first + 40 * l.section_count
         let h = std.crypto.Sha1.new()
         h.update(part(out, 0, headers)?)
         let from = aligned(headers, 512)
         h.update(part(out, from, less(l.signature, from)?)?)
         let rest = l.signature + l.signature_len
         h.update(part(out, rest, less(out.len(), rest)?)?)
-        put_all(mut out, l.signature, signature(x.key, h.finish(), l.signature_len)?)?
+        put_all(mut out, l.signature, signature(key, h.finish(), l.signature_len)?)?
         put32(mut out, l.optional + 64, checksum(out))?
     }
+}
+
+/// The reference assembly `d` of another commit.
+priv fn moved_reference(d: [u8], x: Tools) -> Vec<u8> fails { Stuck } {
+    if x.way.old == "" { return d.to_vec() }
+    let l = outer_layout(d)?
+    let out = x.way.recommitted(d)
+    let first = l.optional + n16(d, l.pe + 20)?
+    l.section_count = n16(d, l.pe + 6)?
+    if first != l.sections { blank_out(mut out, n32(d, first + 20)?, 16)? }
+    put32(mut out, l.optional + 64, 0)?
+    let cor = l.at(n32(d, l.directories + 112)?)?
+    let len = n32(d, cor + 36)?
+    if len > 0 {
+        let at = l.at(n32(d, cor + 32)?)?
+        let signed = false
+        for c in part(d, at, len)? { if c != 0 { signed = true; break } }
+        if signed { blank_out(mut out, at, len)?; l.signature = at; l.signature_len = len }
+        if signed && x.key.len() == 0 { fail Stuck { why: "it is signed, and there is no key" } }
+    }
+    give_id(mut out, l, x.key)?
     out
 }
 

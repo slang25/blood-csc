@@ -8,7 +8,9 @@ FOLDER holds the stand-in (accel/build.sh). WORK is made if need be, and holds t
 shelf. `other` is built with the real `dotnet`, cleaned, and built with the stand-in at the same path. Then every file, the
 text printed and the exit code are compared, and the real `dotnet` builds `other` once more: it should find
 nothing to compile, and change nothing. Set KEEP_TRUTH=1 to use the real build of `other` of an
-earlier run, and OTHER=path to have it somewhere else. An assembly of a project that says
+earlier run, and OTHER=path to have it somewhere else. With EDIT=file, `other`
+is one commit further than `one`, and that commit adds a line to the file, or changes nothing if the
+file is `-`. An assembly of a project that says
 `<Deterministic>false` is another every time, and is left out.
 """
 import glob, hashlib, json, os, re, subprocess, sys, time
@@ -26,7 +28,9 @@ recorder = next(tool + "/" + f for f in os.listdir(tool) if f.startswith("Record
 
 
 def git(at, *what):
-    subprocess.run(["git", "-C", at, *what], check=True, stdout=subprocess.DEVNULL)
+    # the same commit every time
+    dated = dict(os.environ, GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
+    subprocess.run(["git", "-C", at, *what], check=True, stdout=subprocess.DEVNULL, env=dated)
 
 
 def build(at, mode, *more):
@@ -81,8 +85,14 @@ for w in (a, b):
     # not another version than the donor's
     git(w, "checkout", "-q", "--detach", subprocess.run(["git", "-C", clone, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip())
 
+if edit := os.environ.get("EDIT"):
+    if edit != "-":
+        with open(b + "/" + edit, "a") as f:
+            f.write("// one more line\n")
+    git(b, "-c", "user.name=Someone", "-c", "user.email=someone@example.com", "commit", "-q", "--allow-empty", "-am", "One more line")
+
 wrong = 0
-saved = work + "/truth.json"
+saved = work + "/truth" + (edit or "").replace("/", "_") + ".json"
 if os.environ.get("KEEP_TRUTH") and os.path.exists(saved):
     code, text, t_real, truth = json.load(open(saved))
 else:

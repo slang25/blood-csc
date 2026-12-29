@@ -39,6 +39,8 @@ pub struct Donor {
     above: Vec<str>
     /// The project files look for files above the checkout by themselves.
     looks_up: bool
+    /// Why it is of no use at another commit, or nothing.
+    bound: str
     /// Texts that the project files look for in paths.
     literals: Vec<str>
 }
@@ -64,7 +66,8 @@ priv fn is_plain_path(p: str) -> bool {
 }
 
 /// A place that is not there, to try moving things to. Its length and its letters are unlike those of any real one.
-priv fn nowhere(root: str) -> Way { Way { from: root.clone(), to: "/Blood/no.such-place/${leaf(root).len()}/a+b" } }
+/// `commit`: the one that is written into what is built, if it is.
+priv fn nowhere(root: str, commit: str) -> Way { Way { from: root.clone(), to: "/Blood/no.such-place/${leaf(root).len()}/a+b", old: commit.clone(), new: if commit == "" { "" } else { hex(std.crypto.sha1(std.bytes.of_str(commit))) } } }
 
 /// Whether `path` and the checkout are in the same folder of the home folder: then a project could have come
 /// to it by `../..`, and would mean another file elsewhere.
@@ -152,8 +155,23 @@ priv fn option_of(args: Vec<str>, name: str) -> str {
     ""
 }
 
+/// The generated sources of step `x` that are others at another commit. Those that are others in another
+/// place too change more than we can follow.
+priv fn edits_of(x: Step, p: Plan, goods: Vec<Good>, index: Map<str, u64>, way: Way) -> Edits fails { Stuck } {
+    let e = Edits.none()
+    if way.old == "" { return e }
+    let only = way.only_commit()
+    for r in x.reads {
+        let f = p.files[r.to_u64()]
+        if !f.ends_with(".cs") { continue }
+        let .Some(g) = index.lookup(f) else { continue }
+        e.add(goods[g].data, goods[g].moved(only)?)
+    }
+    e
+}
+
 /// Reads what step `x` made, and tries to move it away and back.
-priv fn try_step(x: Step, p: Plan, way: Way, found: Vec<str>) -> Tried needs { std.sys.Fs, Zlib } {
+priv fn try_step(x: Step, p: Plan, way: Way, found: Vec<str>, written: Map<str, u64>, made: Vec<Good>) -> Tried needs { std.sys.Fs, Zlib } {
     let goods: Vec<Good> = []
     for w in x.writes {
         let f = p.files[w.to_u64()].clone()
@@ -179,12 +197,17 @@ priv fn try_step(x: Step, p: Plan, way: Way, found: Vec<str>) -> Tried needs { s
                 if no == "" && debug.len() > 0 { for n in documents(debug)? { let g = unstudied(n, way.from); if g != "" { no = "it has sources from $g, which we have not studied"; break } } }
                 if no == "" {
                     let none = Moved.new()
+                    let edits = edits_of(x, p, made, written, way)?
+                    let undone = Edits.none()
+                    for k in edits.hashes.keys_view() { undone.hashes.insert(edits.hashes.lookup(k) ?? Vec.new<u8>(), k.clone()) }
                     let there = Tools { way: way.clone(), library: l.clone(), key: key_data.clone() }
                     let back = Tools { way: way.back(), library: l.clone(), key: key_data.clone() }
-                    let debug_there: Vec<u8> = if debug.len() > 0 { moved_debug(debug, way, none)? } else { [] }
-                    let debug_back: Vec<u8> = if debug.len() > 0 { moved_debug(debug_there, way.back(), none)? } else { [] }
+                    let debug_there: Vec<u8> = if debug.len() > 0 { moved_debug(debug, way, none, edits, l)? } else { [] }
+                    let debug_back: Vec<u8> = if debug.len() > 0 { moved_debug(debug_there, way.back(), none, undone, l)? } else { [] }
                     let again = moved_assembly(moved_assembly(d, debug_there, there)?, debug_back, back)?
-                    if again != goods[0].data || pdb.len() > 0 && debug_back != pdb { "it does not come out the same" } else { "" }
+                    let ref_again = true
+                    for g in goods.view_of()[1..] { if g.path.ends_with(".dll") && moved_reference(moved_reference(g.data, there)?, back)? != g.data { ref_again = false } }
+                    if !ref_again || again != goods[0].data || pdb.len() > 0 && debug_back != pdb { "it does not come out the same" } else { "" }
                 } else { no }
             } catch { Stuck { why } => why.clone() }
             fixed = why.clone()
@@ -265,7 +288,7 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64) -> (V
     let assets = by_cache(r.assets)
     let specs = Map.new<str, str>()
     for g in all { if g.path.ends_with(".nuget.dgspec.json") { let d = std.path.parent(g.path) ?? "/"; specs.insert(d.clone(), if specs.contains(d) { "" } else { std.text.from_utf8_lossy(g.data) }) } }
-    let way = nowhere(root)
+    let way = nowhere(root, p.commit)
     let done = std.tasks.par_map_dynamic(all, 8) { g =>
         let x = g.clone()
         let d = std.path.parent(x.path) ?? "/"
@@ -322,10 +345,15 @@ priv fn donate(shelf: Shelf, name: str, at: Where, r: Recording, p: Plan, s: Sta
     let restores: u64 = 0
     for x in said { if x.starts_with("Restored ") { restores += 1 } }
     if restores == restored.len() { restored = move said }
-    let way = nowhere(root)
+    let way = nowhere(root, p.commit)
     let found = Map.new<str, Vec<str>>()
     for x in p.steps { if !found.contains(x.csc) { found.insert(x.csc.clone(), libraries(at.root, x.csc)) } }
-    let tried = std.tasks.par_map_dynamic(p.steps, 1) { x => try_step(x, p, way, found.lookup(x.csc) ?? Vec.new<str>()) }
+    let written = Map.new<str, u64>()
+    for g in 0..goods.len() { written.insert(goods[g].path.clone(), g) }
+    let made = goods.clone()
+    let tried = std.tasks.par_map_dynamic(p.steps, 1) { x => try_step(x, p, way, found.lookup(x.csc) ?? Vec.new<str>(), written, made) }
+    let bound = ""
+    for f in p.files { if f.starts_with("${shelf.common}/refs/tags") || f == "${shelf.common}/packed-refs" { bound = "its versions are made from tags and commits" } }
     let fixed: Vec<str> = []
     let used: Vec<str> = []
     for t in tried {
@@ -334,7 +362,8 @@ priv fn donate(shelf: Shelf, name: str, at: Where, r: Recording, p: Plan, s: Sta
         used.push(t.library.clone())
         for g in t.goods { goods.push(g.clone()); times.push(0); modes.push((std.sys.Fs.stat(g.path) ?? { return "${g.path} is gone" }).mode & 0o777) }
     }
-    let d = Donor { format: FORMAT, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, libraries: move used, restored: move restored, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }
+    if p.commit != "" && bound == "" { for g in goods { if has_short(g.data, p.commit) { bound = "${leaf(g.path)} has a short form of the commit in it" } } }
+    let d = Donor { format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, libraries: move used, restored: move restored, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }
     let b: Vec<u8> = Vec.with_capacity<u8>(1 << 20)
     d.pack(mut b.items)
     if (try std.sys.Fs.make_dir_all(shelf.folder)) is .Err(_) || (try std.sys.Fs.write_atomic("${shelf.folder}/${shelf.commit}-$name", b)) is .Err(_) { return "it could not be written" }
@@ -386,7 +415,7 @@ fn Hand.is_same(mut h: Hand, f: u32, p: Plan) -> bool needs { std.sys.Fs } {
         let now = std.sys.Fs.read(p.files[f.to_u64()]) ?? Vec.new<u8>()
         if now == d.goods[g].data { ok = true }
         else if d.goods[g].path.ends_with(".dll") || d.goods[g].path.ends_with(".exe") {
-            ok = try { let same = shape(d.goods[g].data)? == shape(now)?; if same { h.ids.ids.insert(identity(d.goods[g].data)?, identity(now)?) }; same } catch { _ => false }
+            ok = try { let same = shape(h.way.recommitted(d.goods[g].data))? == shape(now)?; if same { h.ids.ids.insert(identity(d.goods[g].data)?, identity(now)?) }; same } catch { _ => false }
         }
     }
     h.same[f.to_u64()] = if ok { 1 } else { 2 }
@@ -401,33 +430,44 @@ fn Hand.can_move(mut h: Hand, i: u32, p: Plan) -> bool needs { std.sys.Fs } {
 }
 
 /// One step whose output was moved: the ids of its assembly before and after, or why it was not.
-priv struct Shifted { old: Vec<u8>, new: Vec<u8>, why: str }
+priv struct Shifted { ids: Vec<(Vec<u8>, Vec<u8>)>, why: str }
 
 /// Writes what step `i` makes, from what it made in the other checkout.
 fn Hand.move_step(h: Hand, i: u32, p: Plan) -> Shifted needs { std.sys.Fs, Zlib } {
-    let .Some(d) = h.donor else { return Shifted { old: [], new: [], why: "there is nothing to move" } }
+    let .Some(d) = h.donor else { return Shifted { ids: [], why: "there is nothing to move" } }
     let x = p.steps[i.to_u64()].clone()
     let library = d.libraries[i.to_u64()].clone()
-    let main = h.good.lookup(x.writes[0]) ?? { return Shifted { old: [], new: [], why: "it is not there" } }
+    let main = h.good.lookup(x.writes[0]) ?? { return Shifted { ids: [], why: "it is not there" } }
     let key = option_of(x.args, "/keyfile:")
     let key_data: Vec<u8> = if key == "" { [] } else { std.sys.Fs.read(absolute(std.path.parent(x.project) ?? "/", key)) ?? Vec.new<u8>() }
     try {
         let debug = embedded(d.goods[main].data, library)?
         for w in x.writes { let g = h.good.lookup(w) ?? main; if d.goods[g].path.ends_with(".pdb") { debug = d.goods[g].data.clone() } }
-        let new_debug: Vec<u8> = if debug.len() > 0 { moved_debug(debug, h.way, h.ids)? } else { [] }
-        let new = moved_assembly(d.goods[main].data, new_debug, Tools { way: h.way.clone(), library, key: key_data })?
-        let id = identity(new)?
+        let edits = Edits.none()
+        if h.way.old != "" {
+            for r in x.reads {
+                if !p.files[r.to_u64()].ends_with(".cs") { continue }
+                let .Some(g) = h.good.lookup(r) else { continue }
+                if d.goods[g].kind != COMPILED { edits.add(d.goods[g].data, d.goods[g].moved(h.way)?) }
+            }
+        }
+        let new_debug: Vec<u8> = if debug.len() > 0 { moved_debug(debug, h.way, h.ids, edits, library)? } else { [] }
+        let tools = Tools { way: h.way.clone(), library, key: key_data }
+        let new = moved_assembly(d.goods[main].data, new_debug, tools)?
+        let ids = [(identity(d.goods[main].data)?, identity(new)?)].to_vec()
         // the assembly last, as it stands for the rest
         for w in x.writes.view_of()[1..] {
             let g = h.good.lookup(w) ?? main
             let to = p.files[w.to_u64()].clone()
-            write_new(to, if to.ends_with(".pdb") { new_debug.view_of() } else { d.goods[g].data.view_of() }, d.modes[g])?
+            let data = if to.ends_with(".pdb") { new_debug.clone() } else if to.ends_with(".dll") { moved_reference(d.goods[g].data, tools)? } else { d.goods[g].data.clone() }
+            if to.ends_with(".dll") { ids.push((identity(d.goods[g].data)?, identity(data)?)) }
+            write_new(to, data, d.modes[g])?
         }
         write_new(p.files[x.writes[0].to_u64()], new, d.modes[main])?
-        Shifted { old: identity(d.goods[main].data)?, new: move id, why: "" }
+        Shifted { ids: move ids, why: "" }
     } catch {
-        Stuck { why } => Shifted { old: [], new: [], why: why.clone() }
-        std.sys.IoError { path, .. } => Shifted { old: [], new: [], why: "$path could not be written" }
+        Stuck { why } => Shifted { ids: [], why: why.clone() }
+        std.sys.IoError { path, .. } => Shifted { ids: [], why: "$path could not be written" }
     }
 }
 
@@ -449,7 +489,7 @@ fn Hand.wave(mut h: Hand, mut w: Work, p: Plan, mut s: State, mut changed: Vec<b
                 w.ready.push(i)
                 continue
             }
-            if h.ids.ids.lookup(made[k].old) is .None { h.ids.ids.insert(made[k].old.clone(), made[k].new.clone()) }
+            for x in made[k].ids { h.ids.ids.insert(x.0.clone(), x.1.clone()) }
             for x in p.steps[i.to_u64()].writes { h.same[x.to_u64()] = 1 }
             h.moved += 1
             out.warn(p, i)
@@ -468,13 +508,15 @@ priv struct Unfit { why: str }
 
 /// The plan of `d` for the checkout `shelf` is for, and what is to be written there. Nothing is written yet.
 priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32) -> Taken needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { Unfit, Stuck } {
-    let way = Way { from: d.root.clone(), to: shelf.root.clone() }
+    let other = d.plan.commit != "" && d.plan.commit != shelf.commit
+    let way = Way { from: d.root.clone(), to: shelf.root.clone(), old: if other { d.plan.commit.clone() } else { "" }, new: if other { shelf.commit.clone() } else { "" } }
     let made = std.sys.Clock.wall().ns
     if d.format != FORMAT || d.plan.format != FORMAT { fail Unfit { why: "it is of another version" } }
     if !is_plain_path(shelf.root) { fail Unfit { why: "the path of this checkout has unusual letters in it" } }
     if d.plan.year != 0 && d.plan.year != year { fail Unfit { why: "the year has changed" } }
     if relevant(at.environment, d.plan.variables) != d.plan.environment { fail Unfit { why: "the environment is different" } }
-    if d.plan.commit != "" && d.plan.commit != shelf.commit { fail Unfit { why: "it is of another commit, which is written into it" } }
+    if other && d.bound != "" { fail Unfit { why: "it is of another commit, and ${d.bound}" } }
+    if other && shelf.commit.len() != d.plan.commit.len() { fail Unfit { why: "it is of another commit, and there is none here" } }
     for l in d.literals {
         let small = l.lower()
         if small == "" || way.from.lower().contains(small) != way.to.lower().contains(small) { fail Unfit { why: "a project file looks for \"$l\" in a path" } }
@@ -503,6 +545,7 @@ priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32) -> Taken needs { 
     for f in mut p.filter.homes { f = way.text(f)? }
     for f in mut p.said { f = way.text(f)? }
     for f in mut p.warnings { f = way.text(f)? }
+    if other { p.commit = shelf.commit.clone() }
     if p.checkout != "" { p.checkout = (repository(shelf.root)).0 }
     // the order of files in a command line comes from sorting their paths, mostly
     for i in 0..p.steps.len() { keeps_order(std.bytes.of_str(std.text.join(d.plan.steps[i].args, "\n")), std.bytes.of_str(std.text.join(p.steps[i].args, "\n")), "\n")? }
@@ -515,7 +558,7 @@ priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32) -> Taken needs { 
     let written: Vec<str> = []
     for g in 0..d.goods.len() {
         let to = "${shelf.root}${d.goods[g].path[d.root.len()..]}"
-        if d.goods[g].kind == COMPILED { if index.lookup(to) is .Some(i) { good.insert(i, g) } }
+        if index.lookup(to) is .Some(i) { good.insert(i, g) }
         comes.insert(to.clone())
         written.push(to)
     }
@@ -589,10 +632,18 @@ priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32) -> Taken needs { 
 
     let source = Map.new<u32, u32>()
     for v in whole.moves { source.insert(v.to, v.from) }
+    // what MSBuild can see of an assembly has the commit in it too
+    let outlines = d.state.outlines.clone()
+    if other {
+        let mains: Vec<u64> = []
+        for x in whole.steps { mains.push(good.lookup(x.writes[0]) ?? { fail Unfit { why: "it is not whole" } }) }
+        let goods = d.goods.view_of()
+        outlines = std.tasks.par_map_dynamic(mains, 1) { g => try { outline(way.recommitted(goods[g].data))? } catch { _ => GONE } }
+    }
     let told: Vec<str> = []
     for t in d.state.told { told.push(way.text(t)?) }
     let none: Vec<Digest> = Vec.filled(whole.steps.len(), GONE)
-    let s = State { plan: made, seen: move now, dir_modified: [], dir_changed: [], folder_stamps: move stamps, folder_digests: d.state.folder_digests.clone(), done: move none, outlines: d.state.outlines.clone(), told: move told, clean: false }
+    let s = State { plan: made, seen: move now, dir_modified: [], dir_changed: [], folder_stamps: move stamps, folder_digests: d.state.folder_digests.clone(), done: move none, outlines: move outlines, told: move told, clean: false }
     for i in 0..whole.files.len() { if whole.roles[i] == OURS { s.seen[i] = NOTHING } }
     let fixed = d.fixed.clone()
     Taken { plan: move whole, state: move s, hand: Hand { donor: .Some(move d), fixed: move fixed, way, ids: Moved.new(), same: move same, good: move good, source: move source, moved: 0 }, written: move written, newest }
@@ -642,7 +693,7 @@ priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks } fails 
         try {
             let data = g.moved(way)?
             let to = way.text(g.path)?
-            let same = data == g.data || g.path.ends_with(".editorconfig") || g.path.ends_with(".sourcelink.json")
+            let same = data == g.data || way.old != "" && data == g.moved(way.only_commit())? || g.path.ends_with(".editorconfig") || g.path.ends_with(".sourcelink.json")
             write_new(to, data, d.modes[x.0])?
             let time = x.1
             if g.kind == COPIED { if index.lookup(way.text(g.from[0])?) is .Some(i) { if !seen[i.to_u64()].is_gone() { time = seen[i.to_u64()].modified } } }
