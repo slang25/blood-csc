@@ -3,7 +3,7 @@
 Working copies, oracles and the Roslyn checkout are in `~/.cache/blood-csc`.
 
 **Run `regress.sh` after every change.** It builds and checks that all 16 assemblies and every file in `try/`
-are still byte-identical. `crash` and `crash2` always differ: Roslyn itself crashes on them. `ci`, `cl`, `co` and `cr`
+are still byte-identical. `crash` and `crash2` always differ: Roslyn itself crashes on them. `ci`, `cl` and `co`
 differ too, and are not fixed yet. It runs the copies in `~/.cache/blood-csc/try`, so **copy a new file from `tools/try` there**.
 
 The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` from the NuGet cache, run with
@@ -15,7 +15,7 @@ The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` fro
 - `pe.py OURS THEIRS [TABLE [N]]`, `rows.py FILE TABLE_HEX`, `ca.py DLL`, `cadiff.sh`: look into a difference.
 - `pdb/all.sh`: the same check with and without `/debug:portable`, then `#line`, line ends and the forms of the options. Run it
   after every change to what debuggers are told. Its files are in `~/.cache/blood-csc-pdb`. Besides `crash` and `crash2`, it reports
-  `ci`, `cl` and `cr`, whose assemblies differ without a PDB too, and `co`, which is refused.
+  `ci` and `cl`, whose assemblies differ without a PDB too, and `co`, which is refused.
 - `pdb/d.sh try|real NAME [N]`: the methods whose debug points, scopes or names differ, with the source of each point.
   `pdb.py FILE.pdb`: all that is in a PDB. `pdb.py OURS THEIRS [N]`: where two differ.
 - `probe/mk.sh NAME REPO PROJECT [TFM]`: get a real project and its response file. `probe/wave.sh NAMES`: one line
@@ -48,6 +48,7 @@ The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` fro
 - `show.py CODE [N]`: snippets where Roslyn says CODE and we do not. `show2.py CODE [N]`: the other way round. `falses.py [N]`: what
   we say about correct code, by frequency. `snip.py ID` (`LEN=99999` for all of it): one snippet.
 - `every/one.sh FILE` (absolute path): messages for one file, `<` Roslyn's, `>` ours. `every/*.cs` are files of everyday mistakes.
+  `refs.cs`, `scopes.cs` and `targets.cs` are for ref safety, and every message in them is the same; `try/refs*.cs` is what is allowed.
 - `syntax_score.py`: the same for syntax errors. `gen_errors.py`: writes `errors.blood` from Roslyn's sources.
 - `one.sh KIND NAME`: one project or file of `regress.sh`.
 

@@ -104,10 +104,10 @@ priv fn by_value(d: code.Program, ts: types.Types, g: world.TypeParam) -> bool {
     g.flags & (world.MUST_BE_STRUCT | world.MUST_BE_UNMANAGED) != 0
 }
 
-/// Is it a value type that has no note of its own? `T?` and those without arguments have none.
+/// Is it a value type that has no note of its own? `T?` and those without arguments have none, nor does the `ref` of a field.
 pub fn is_bare(d: code.Program, ts: types.Types, ty: u32) -> bool {
     let t = ts.get(ty)
-    if t.kind != types.NAMED { return ty == types.VOID }
+    if t.kind != types.NAMED { return ty == types.VOID || t.kind == types.BYREF }
     let k = d.w.any_def(ts, t.of).kind
     (t.count == 0 || t.of == d.w.known[import.NULLABLE.to_u64()]) && (k == world.STRUCT || k == world.ENUM)
 }
@@ -121,7 +121,7 @@ pub fn plain(d: code.Program, ts: types.Types, at: At, ty: u32, outer: u8, inner
 priv fn plain_inside(d: code.Program, ts: types.Types, at: At, ty: u32, inner: u8, mut out: Vec<u8>) {
     let t = ts.get(ty)
     match t.kind {
-        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER => plain(d, ts, at, t.of, inner, inner, mut out)
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER | types.BYREF => plain(d, ts, at, t.of, inner, inner, mut out)
         types.NAMED | types.FN_POINTER => { for i in 0..t.count { plain(d, ts, at, ts.arg(ty, i), inner, inner, mut out) } }
         _ => ()
     }
@@ -132,7 +132,7 @@ pub fn Notes.of(mut n: Notes, d: code.Program, ts: types.Types, at: At, id: u32,
     if id == NONE { return plain(d, ts, at, ty, SILENT, SILENT, mut out) }
     let u = d.units[at.file.to_u64()]
     match u.kind(id) {
-        node.REF_TYPE | node.SCOPED_TYPE => return n.of(d, ts, at, u.kid(id, 0), ty, mut out)
+        node.REF_TYPE | node.SCOPED_TYPE => return n.of(d, ts, at, u.kid(id, 0), if ts.kind(ty) == types.BYREF { ts.get(ty).of } else { ty }, mut out)
         node.NULLABLE_TYPE => {
             if ts.def(ty) == d.w.known[import.NULLABLE.to_u64()] { return n.of(d, ts, at, u.kid(id, 0), ts.arg(ty, 0), mut out) }
             out.push(MAYBE)
@@ -309,7 +309,7 @@ pub fn count(d: code.Program, ts: types.Types, ty: u32) -> u64 {
     let t = ts.get(ty)
     let r: u64 = if is_bare(d, ts, ty) { 0 } else { 1 }
     match t.kind {
-        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER => r += count(d, ts, t.of)
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER | types.BYREF => r += count(d, ts, t.of)
         types.NAMED | types.FN_POINTER => { for i in 0..t.count { r += count(d, ts, ts.arg(ty, i)) } }
         _ => ()
     }
@@ -320,7 +320,7 @@ pub fn count(d: code.Program, ts: types.Types, ty: u32) -> u64 {
 pub fn has_anonymous(d: code.Program, ts: types.Types, ty: u32) -> bool {
     let t = ts.get(ty)
     match t.kind {
-        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER => has_anonymous(d, ts, t.of)
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER | types.BYREF => has_anonymous(d, ts, t.of)
         types.NAMED => { if d.is_anonymous(t.of) { return true }; for i in 0..t.count { if has_anonymous(d, ts, ts.arg(ty, i)) { return true } }; false }
         _ => false
     }
@@ -331,7 +331,7 @@ pub fn trimmed(d: code.Program, ts: types.Types, ty: u32, all: [u8], mut at: u64
     if !is_bare(d, ts, ty) { if keep && at < all.len() { out.push(all[at]) }; at += 1 }
     let t = ts.get(ty)
     match t.kind {
-        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER => trimmed(d, ts, t.of, all, mut at, keep, mut out)
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER | types.BYREF => trimmed(d, ts, t.of, all, mut at, keep, mut out)
         types.NAMED | types.FN_POINTER => { let on = keep && (t.kind != types.NAMED || !d.is_anonymous(t.of)); for i in 0..t.count { trimmed(d, ts, ts.arg(ty, i), all, mut at, on, mut out) } }
         _ => ()
     }
@@ -368,6 +368,7 @@ pub fn args_of(d: code.Program, ts: types.Types, ty: u32, all: [u8]) -> Vec<Vec<
 
 /// Adds the notes for `form` with its type parameters replaced. Its own notes start at `at` in `own`.
 pub fn Notes.put(mut n: Notes, d: code.Program, ts: types.Types, form: u32, own: [u8], mut at: u64, given: Given, mut out: Vec<u8>) {
+    if ts.kind(form) == types.BYREF { return n.put(d, ts, ts.get(form).of, own, mut at, given, mut out) }
     if is_bare(d, ts, form) { for i in 0..ts.get(form).count { n.put(d, ts, ts.arg(form, i), own, mut at, given, mut out) }; return }
     let first = if at < own.len() { own[at] } else { SILENT }
     at += 1
@@ -396,7 +397,7 @@ pub fn settle(d: code.Program, ts: types.Types, at: At, ty: u32, mut all: Vec<u8
     if !is_bare(d, ts, ty) { if i < all.len() && is_value(d, ts, at, ty) { all[i] = SILENT }; i += 1 }
     let t = ts.get(ty)
     match t.kind {
-        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER => settle(d, ts, at, t.of, mut all, mut i)
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER | types.BYREF => settle(d, ts, at, t.of, mut all, mut i)
         types.NAMED | types.FN_POINTER => { for k in 0..t.count { settle(d, ts, at, ts.arg(ty, k), mut all, mut i) } }
         _ => ()
     }
@@ -410,7 +411,7 @@ pub fn Notes.loses(mut n: Notes, d: code.Program, ts: types.Types, at: At, ty: u
     let t = ts.get(ty)
     match t.kind {
         types.MVAR => { let of = param_row(d, ts, ty, at.def, at.method); return k < all.len() && all[k] == NEVER && of != NONE && !n.is_strict(d, ts, of) }
-        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER => return n.loses(d, ts, at, t.of, all, mut i)
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER | types.BYREF => return n.loses(d, ts, at, t.of, all, mut i)
         types.NAMED | types.FN_POINTER => {
             let r = false
             for k in 0..t.count { if n.loses(d, ts, at, ts.arg(ty, k), all, mut i) { r = true } }

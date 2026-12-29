@@ -273,10 +273,54 @@ priv fn find.Finder.put_params(f: find.Finder, d: code.Program, m: world.Method,
     for i in 0..count {
         let q = d.w.any_param(f.types, m, i)
         if i > 0 { out.push_str(", ") }
-        if q.marks & world.PARAMS != 0 { out.push_str("params ") }
-        out.push_str(how_passed(q.ref_kind))
+        put_passing(q, mut out)
         f.put_type(d, q.ty, x, mut out)
     }
+}
+
+/// `scoped ref `, `params ` and the like before the type of a parameter. An `out` parameter is `scoped` anyway.
+priv fn put_passing(q: world.Param, mut out: std.bytes.Bytes) {
+    if q.marks & world.PARAMS != 0 { out.push_str("params ") }
+    if q.marks & (world.SCOPED | world.PARAMS) == world.SCOPED && q.ref_kind != world.OUT { out.push_str("scoped ") }
+    out.push_str(how_passed(q.ref_kind))
+}
+
+/// `E.extension<T>(ref T).M<U>(U)`: a method of the `extension` block `block`, called as what it extends had it.
+pub fn bound.Body.block_member_name(b: bound.Body, d: code.Program, block: u32, method: u32, owner: u32, args: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let m = b.method(d, method)
+    let x = Inside { def: m.owner, method, owner, args, ..b.around() }
+    let u = d.units[m.file.to_u64()]
+    let list = u.find(block, node.TYPE_PARAMETER_LIST)
+    let of_block: u32 = if list == NONE { 0 } else { u.kids(list).len().to_u32() }
+    b.f.put_type(d, owner, b.around(), mut out)
+    out.push_str(".extension")
+    b.put_args(d, m, args, 0, of_block, mut out)
+    out.push_byte('(')
+    let receiver = u.kid(u.find(block, node.PARAMETER_LIST), 0)
+    let has = m.count > 0 && b.param(d, m, 0).name == u.name(receiver)
+    if has { b.f.put_params(d, m, 1, x, mut out) } else { out.push_bytes(u.source_of(declare.type_child(u, receiver))) }
+    out.push_str(").")
+    let name = world.any_name(d.names, b.f.types, m.name)
+    if u.kind(m.node) != node.METHOD_DECLARATION && u.kind(m.node) != node.OPERATOR_DECLARATION && name.len() > 4 && name[3] == '_' { out.push_bytes(name[4..]); return text_of(move out) }
+    if std.bytes.starts_with(name, "op_") { out.push_str("operator "); out.push_str(sign_of(name)) } else { b.f.put_name(d, m.name, mut out) }
+    b.put_args(d, m, args, of_block, m.arity, mut out)
+    out.push_byte('(')
+    let from: u32 = if has { 1 } else { 0 }
+    b.f.put_params(d, world.Method { params: m.params + from, count: m.count - from, ..m }, m.count - from, x, mut out)
+    out.push_byte(')')
+    text_of(move out)
+}
+
+/// `<int, T>`: the type arguments from `from` to `to` of a method, or its parameters.
+priv fn bound.Body.put_args(b: bound.Body, d: code.Program, m: world.Method, args: u32, from: u32, to: u32, mut out: std.bytes.Bytes) {
+    if from >= to { return }
+    out.push_byte('<')
+    for i in from..to {
+        if i > from { out.push_str(", ") }
+        if args != 0 { b.f.put_type(d, b.f.types.arg(args, i), b.around(), mut out) } else { b.f.put_name(d, b.type_param_row(d, m.type_params + i).name, mut out) }
+    }
+    out.push_byte('>')
 }
 
 /// `C<int>.M<T>(T, ref string)`: a method in the type `owner`; `args` are its type arguments, or 0 for its parameters.
@@ -312,14 +356,7 @@ pub fn bound.Body.method_name(b: bound.Body, d: code.Program, method: u32, owner
     }
     else if std.slice.eq(name, "Finalize") && m.count == 0 && m.file != NONE && d.units[m.file.to_u64()].kind(m.node) == node.DESTRUCTOR_DECLARATION { out.push_byte('~'); b.f.put_name(d, def.name, mut out) }
     else { b.f.put_name(d, m.name, mut out) }
-    if m.arity > m.outer_arity {
-        out.push_byte('<')
-        for i in m.outer_arity..m.arity {
-            if i > m.outer_arity { out.push_str(", ") }
-            if args != 0 { b.f.put_type(d, b.f.types.arg(args, i), b.around(), mut out) } else { b.f.put_name(d, b.type_param_row(d, m.type_params + i).name, mut out) }
-        }
-        out.push_byte('>')
-    }
+    b.put_args(d, m, args, m.outer_arity, m.arity, mut out)
     out.push_byte('(')
     b.f.put_params(d, m, m.count, x, mut out)
     out.push_byte(')')
@@ -651,8 +688,7 @@ pub fn bound.Body.limited_method(mut b: bound.Body, mut s: shape.Shapes, mut n: 
     for i in 0..m.count {
         let q = b.param(d, m, i)
         if i > 0 { out.push_str(", ") }
-        if q.marks & world.PARAMS != 0 { out.push_str("params ") }
-        out.push_str(how_passed(q.ref_kind))
+        put_passing(q, mut out)
         let said = s.of_method(mut b, d, mut n, method, i + 1)
         if !own { said = s.put(mut b, d, mut n, said, shape.Given { owner: me, args: 0, class: def.type_params, own: m.type_params }) }
         b.f.put_shape(d, s, said, x, false, mut out)
@@ -714,8 +750,7 @@ priv fn bound.Body.method_in_full(mut b: bound.Body, mut s: shape.Shapes, mut n:
     for i in 0..count {
         let q = b.param(d, m, i)
         if i > 0 { out.push_str(", ") }
-        if q.marks & world.PARAMS != 0 { out.push_str("params ") }
-        out.push_str(how_passed(q.ref_kind))
+        put_passing(q, mut out)
         let said = s.of_method(mut b, d, mut n, method, i + 1)
         if !((own || me == 0) && args == 0) { said = s.put(mut b, d, mut n, said, given) }
         b.f.put_shape(d, s, said, x, false, mut out)

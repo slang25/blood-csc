@@ -322,6 +322,13 @@ priv fn bound.Body.movable(b: bound.Body, id: u32, how: u8) -> bool {
     false
 }
 
+/// What is silently converted to its own type, as a tuple with other names is: `in` can then refer to the thing itself.
+priv fn bound.Body.unnamed(b: bound.Body, e: u32) -> u32 {
+    let n = b.node(e)
+    if n.op != bound.CONVERT || n.mode != bound.IDENTITY || n.flags & bound.EXPLICIT != 0 || b.f.types.plain(n.ty) != b.f.types.plain(b.ty(n.a)) { return e }
+    b.unnamed(n.a)
+}
+
 /// How an argument is really passed.
 priv fn effective(param: u8, given: u8) -> u8 {
     if param == world.IN || param == world.REF_READONLY { if given == 0 { world.IN } else { emit.STRICT_IN } } else { given }
@@ -352,7 +359,7 @@ priv fn bound.Body.ready_for(mut b: bound.Body, d: code.Program, m: world.Method
         r.refs.push(b.arg_ref(list, i))
     }
     if b.stop { return r }
-    for i in 0..r.items.len() { r.items[i] = b.empty_array(d, r.items[i]) }
+    for i in 0..r.items.len() { r.items[i] = b.empty_array(d, b.unnamed(r.items[i])) }
     if value == 0 {
         for i in 0..n { r.refs[i.to_u64()] = effective(b.param(d, m, i).ref_kind, r.refs[i.to_u64()]) }
         return r
@@ -666,7 +673,7 @@ priv fn bound.Body.lower_initializer(mut b: bound.Body, d: code.Program, me: u32
         }
         let y = b.lower(d, n.b, true)
         if b.stop { break }
-        stores.push(b.assign_to(d, place, y, false, false, n.syntax))
+        stores.push(b.assign_to(d, place, y, n.flags & bound.BY_REF != 0, false, n.syntax))
     }
     b.s.made = was
 }
