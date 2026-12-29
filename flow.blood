@@ -1,0 +1,1682 @@
+/// Which code can be reached, and which variables have a value where: what C# asks of a body beyond that
+/// each part of it means something. This goes over the syntax tree once the body is bound, in one walk where
+/// Roslyn makes two, with the few facts that only binding can tell (`Fact`).
+namespace flow
+
+priv const NONE: u32 = 0xFFFFFFFF
+priv const ALL: u64 = 0xFFFFFFFFFFFFFFFF
+
+// What binding found out about an expression or statement.
+/// Its value is a constant: `value` in `Body.values`.
+pub const CONSTANT: u8 = 1
+/// The pattern of an `is` always fits, or never does. A NOT around it is not counted.
+pub const ALWAYS: u8 = 2
+pub const NEVER: u8 = 3
+/// A `switch` whose cases leave nothing out.
+pub const FULL: u8 = 4
+/// A call that a Conditional attribute drops.
+pub const DROPPED: u8 = 5
+
+@derive(Copy)
+pub struct Fact { pub syntax: u32, pub what: u8, pub value: u32 }
+
+/// `low` and `more` have a bit for each slot: does it have a value? Bit 0 is set where an expression cannot be reached,
+/// and then all others are. `live` is what statements go by, for which only constant conditions count.
+priv struct State { live: bool, told: bool, low: u64, more: Vec<u64>, count: u32 }
+
+priv fn State.new() -> State { State { live: true, told: false, low: 0, more: [], count: 1 } }
+
+/// What can be without a value: a variable, or a field of a struct in the slot `within`.
+@derive(Copy)
+priv struct Slot { of: u32, field: u32, within: u32, ty: u32 }
+
+priv const LOCAL: u8 = 0
+priv const PARAMETER: u8 = 1
+/// Declared in a pattern: nobody minds if it is not used.
+priv const IN_PATTERN: u8 = 2
+priv const CAUGHT: u8 = 3
+priv const CONST: u8 = 4
+
+@derive(Copy)
+priv struct Variable { name: u32, syntax: u32, ty: u32, kind: u8, ref_kind: u8, function: u32, slot: u32, used: bool, written: bool }
+
+@derive(Copy)
+priv struct Name { name: u32, kind: u8, index: u32 }
+priv const VARIABLE: u8 = 0
+priv const FUNCTION: u8 = 1
+priv const LABEL: u8 = 2
+/// Labels beyond this are those of another function.
+priv const WALL: u8 = 3
+
+/// The method, a lambda or a local function. For the last `top` is what it gives a value to and `reads` what must have one before.
+priv struct Function { syntax: u32, name: u32, parent: u32, local: bool, waits: bool, used: bool, visited: bool, top: State, reads: Vec<u32> }
+
+/// A jump that has not arrived yet.
+priv struct Jump { to: u64, syntax: u32, yields: bool, state: State }
+priv const RETURN: u64 = 0
+priv const TO_LABEL: u64 = 1 << 32
+priv const TO_SECTION: u64 = 2 << 32
+priv const BREAK: u64 = 3 << 32
+priv const CONTINUE: u64 = 4 << 32
+
+priv struct Mark { to: u64, state: State }
+
+@derive(Copy)
+priv struct Note { code: u16, from: u32, to: u32, name: u32 }
+
+pub struct Flow {
+    file: u32
+    /// Syntax nodes `first..` have an entry in `facts` and `at`: an index into `Body.facts` and into `variables`.
+    first: u32
+    facts: Vec<u32>
+    at: Vec<u32>
+    types_at: Vec<u32>
+    now: State
+    /// If `split`, these are the states after a condition instead of `now`.
+    yes: State
+    no: State
+    split: bool
+    /// After something that ends in `a?.b`: the state if that is not null.
+    some: State
+    slots: Vec<Slot>
+    variables: Vec<Variable>
+    functions: Vec<Function>
+    function: u32
+    names: Vec<Name>
+    jumps: Vec<Jump>
+    /// Jumps from here on can arrive in the current part of the body, and labels that were passed there.
+    window: u64
+    passed: Vec<u64>
+    passed_from: u64
+    marks: Vec<Mark>
+    used_labels: Vec<u32>
+    labels: Vec<u32>
+    /// Slots that were complained about.
+    said: Vec<u32>
+    notes: Vec<Note>
+    /// Something behind us changed, so go over it again.
+    again: bool
+    /// The statement that `break` and `continue` belong to.
+    around: u32
+    loop_around: u32
+    /// The `switch` that `goto case` belongs to.
+    switch: u32
+}
+
+pub fn Flow.new() -> Flow {
+    Flow {
+        file: 0, first: 0, facts: [], at: [], types_at: [], now: State.new(), yes: State.new(), no: State.new(), split: false, some: State.new(), slots: [], variables: [], functions: [], function: 0,
+        names: [], jumps: [], window: 0, passed: [], passed_from: 0, marks: [], used_labels: [], labels: [], said: [], notes: [], again: false, around: NONE, loop_around: NONE, switch: NONE,
+    }
+}
+
+// ---- States ----
+
+priv fn State.has(s: State, slot: u32) -> bool {
+    if slot < 64 { return s.low >> slot.to_u64() & 1 != 0 }
+    s.more[(slot / 64 - 1).to_u64()] >> (slot % 64).to_u64() & 1 != 0
+}
+
+priv fn State.put(mut s: State, slot: u32, yes: bool) {
+    if slot < 64 {
+        let bit = 1u64 << slot.to_u64()
+        if yes { s.low |= bit } else { s.low &= ~bit }
+        return
+    }
+    let bit = 1u64 << (slot % 64).to_u64()
+    let i = (slot / 64 - 1).to_u64()
+    if yes { s.more[i] |= bit } else { s.more[i] &= ~bit }
+}
+
+/// Makes room for slots made since: a field has a value if its struct had.
+priv fn State.grow(mut s: State, slots: [Slot]) {
+    let n = slots.len.to_u32()
+    if s.count >= n { return }
+    while s.more.len() < (n / 64).to_u64() { s.more.push(0) }
+    for k in s.count..n { let within = slots[k.to_u64()].within; s.put(k, s.has(within)) }
+    s.count = n
+}
+
+/// Both ways lead here. Returns whether that takes something away from `s`.
+priv fn State.join(mut s: State, mut o: State, slots: [Slot]) -> bool {
+    s.grow(slots)
+    o.grow(slots)
+    let was = s.low
+    let live = s.live
+    s.low &= o.low
+    let changed = s.low != was
+    for i in 0..s.more.len() {
+        let x = s.more[i]
+        s.more[i] = x & o.more[i]
+        if s.more[i] != x { changed = true }
+    }
+    s.live = s.live || o.live
+    s.told = s.told && o.told
+    changed || s.live != live
+}
+
+/// One comes after the other.
+priv fn State.meet(mut s: State, mut o: State, slots: [Slot]) {
+    s.grow(slots)
+    o.grow(slots)
+    s.low |= o.low
+    for i in 0..s.more.len() { s.more[i] |= o.more[i] }
+}
+
+/// What it is where it cannot be reached.
+priv fn State.nowhere(s: State) -> State {
+    let r = s.clone()
+    r.low = ALL
+    for i in 0..r.more.len() { r.more[i] = ALL }
+    r
+}
+
+priv fn State.dead(s: State) -> State {
+    let r = s.nowhere()
+    r.live = false
+    r
+}
+
+/// Is the place reached at all, as far as values go?
+priv fn State.here(s: State) -> bool { s.low & 1 == 0 }
+
+priv fn Flow.fork(mut p: Flow) {
+    if p.split { return }
+    p.yes = p.now.clone()
+    p.no = p.now.clone()
+    p.split = true
+}
+
+priv fn Flow.merge(mut p: Flow) {
+    if !p.split { return }
+    p.split = false
+    let other = p.no.clone()
+    p.now = p.yes.clone()
+    let _ = p.now.join(mut other, p.slots)
+}
+
+priv fn Flow.swap(mut p: Flow) { let x = p.yes.clone(); p.yes = p.no.clone(); p.no = x }
+
+// ---- Slots and variables ----
+
+priv fn is_open(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    if ty == NONE || ty < types.FIXED_COUNT || !b.is_struct(d, ty) || b.is_enum(d, ty) { return false }
+    b.f.types.def(ty) != types.NO_DEF
+}
+
+/// The fields of a struct that count: those of a library that are references and cannot be seen do not.
+priv fn fields_in(b: bound.Body, d: code.Program, ty: u32) -> Vec<u32> {
+    let r: Vec<u32> = []
+    let def = b.f.types.def(ty)
+    if def >= world.MADE { return r }
+    for m in d.w.members_of(def) {
+        if world.member_kind(m) != world.FIELDS { continue }
+        let f = d.w.field(world.member_index(m))
+        if f.flags & world.STATIC != 0 { continue }
+        if def < d.first && f.flags & world.ACCESS <= 3 && b.is_reference(d, f.ty) { continue }
+        r.push(world.member_index(m))
+    }
+    r
+}
+
+/// A struct with nothing in it always has a value.
+priv fn is_empty(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    if !is_open(b, d, ty) { return false }
+    for f in fields_in(b, d, ty) { if !is_empty(b, d, d.w.field(f).ty) { return false } }
+    true
+}
+
+/// The slot of a field in a slot, made if `make`; else NONE.
+priv fn Flow.within(mut p: Flow, mut b: bound.Body, d: code.Program, slot: u32, field: u32, make: bool) -> u32 {
+    for i in 1..p.slots.len() { if p.slots[i].within == slot && p.slots[i].field == field { return i.to_u32() } }
+    if !make { return NONE }
+    let ty = b.f.types.subst(d.w.field(field).ty, b.f.types.subst_of(p.slots[slot.to_u64()].ty))
+    if is_empty(b, d, ty) { return NONE }
+    p.slots.push(Slot { of: p.slots[slot.to_u64()].of, field, within: slot, ty })
+    p.slots.len().to_u32() - 1
+}
+
+priv fn Flow.set(mut p: Flow, mut b: bound.Body, d: code.Program, slot: u32, yes: bool) {
+    p.now.grow(p.slots)
+    if p.now.has(slot) == yes { return }
+    p.now.put(slot, yes)
+    for i in 1..p.slots.len() { if p.slots[i].within == slot { p.set_inside(i.to_u32(), yes) } }
+    let at = p.slots[slot.to_u64()].within
+    while at != 0 {
+        if yes {
+            if p.now.has(at) { break }
+            let whole = true
+            for f in fields_in(b, d, p.slots[at.to_u64()].ty) {
+                if is_empty(b, d, d.w.field(f).ty) { continue }
+                let k = p.within(mut b, d, at, f, false)
+                if k == NONE || !p.now.has(k) { whole = false; break }
+            }
+            if !whole { break }
+        }
+        p.now.put(at, yes)
+        at = p.slots[at.to_u64()].within
+    }
+}
+
+priv fn Flow.set_inside(mut p: Flow, slot: u32, yes: bool) {
+    p.now.put(slot, yes)
+    for i in 1..p.slots.len() { if p.slots[i].within == slot { p.set_inside(i.to_u32(), yes) } }
+}
+
+/// Makes a variable known in the current scope. On a later round it is the same one.
+priv fn Flow.declare(mut p: Flow, name: u32, syntax: u32, kind: u8, assigned: bool) -> u32 {
+    let k = (syntax - p.first).to_u64()
+    let v = p.at[k]
+    if v == NONE {
+        v = p.variables.len().to_u32()
+        p.at[k] = v
+        let ty = p.types_at[k]
+        p.slots.push(Slot { of: v, field: NONE, within: 0, ty })
+        p.variables.push(Variable { name, syntax, ty, kind, ref_kind: 0, function: p.function, slot: p.slots.len().to_u32() - 1, used: false, written: false })
+    }
+    p.names.push(Name { name, kind: VARIABLE, index: v })
+    p.now.grow(p.slots)
+    let slot = p.variables[v.to_u64()].slot
+    p.now.put(slot, assigned)
+    for i in slot + 1..p.slots.len().to_u32() { if p.slots[i.to_u64()].of == v { p.now.put(i, assigned) } }
+    v
+}
+
+/// What a name stands for: an index into `names`, or NONE.
+priv fn Flow.find(p: Flow, name: u32) -> u32 {
+    let i = p.names.len()
+    while i > 0 { i -= 1; if p.names[i].name == name && p.names[i].kind <= FUNCTION { return i.to_u32() } }
+    NONE
+}
+
+priv fn Flow.variable(p: Flow, u: code.Unit, id: u32) -> u32 {
+    if u.kind(id) != node.IDENTIFIER_NAME { return NONE }
+    let i = p.find(u.name(id))
+    if i == NONE || p.names[i.to_u64()].kind != VARIABLE { NONE } else { p.names[i.to_u64()].index }
+}
+
+/// The nearest local function around, or NONE.
+priv fn Flow.nearest(p: Flow) -> u32 {
+    let f = p.function
+    while f != NONE { if p.functions[f.to_u64()].local { return f }; f = p.functions[f.to_u64()].parent }
+    NONE
+}
+
+/// Is a variable from outside of the function `f`?
+priv fn Flow.outside(p: Flow, v: u32, f: u32) -> bool {
+    if f == NONE { return false }
+    let at = p.variables[v.to_u64()].function
+    let k = f
+    while k != NONE { if k == at { return false }; k = if p.functions[k.to_u64()].local && k == f { break } else { p.functions[k.to_u64()].parent } }
+    // One declared further in belongs to a lambda in there.
+    k = at
+    while k != NONE { if k == f { return false }; k = p.functions[k.to_u64()].parent }
+    true
+}
+
+priv fn Flow.tell(mut p: Flow, u: code.Unit, code: u16, id: u32, name: u32) { let n = u.node(id); p.notes.push(Note { code, from: n.first, to: std.num.max(n.end, n.first + 1), name }) }
+priv fn Flow.tell_at(mut p: Flow, code: u16, token: u32, name: u32) { p.notes.push(Note { code, from: token, to: token + 1, name }) }
+
+/// Something in `slot` is read at `id`.
+priv fn Flow.read(mut p: Flow, u: code.Unit, b: bound.Body, d: code.Program, slot: u32, id: u32, replay: bool) {
+    p.now.grow(p.slots)
+    let s = p.slots[slot.to_u64()]
+    let v = p.variables[s.of.to_u64()]
+    if !p.now.here() || p.now.has(slot) || v.kind == CONST { return }
+    let f = p.nearest()
+    if p.outside(s.of, f) {
+        for x in p.functions[f.to_u64()].reads { if x == slot { return } }
+        p.functions[f.to_u64()].reads.push(slot)
+        return
+    }
+    for x in p.said { if x == slot { return } }
+    p.said.push(slot)
+    if s.ty == types.ERROR || is_empty(b, d, s.ty) { return }
+    // One that comes only later is told as such.
+    if !replay && v.kind != PARAMETER && u.node(id).end <= u.node(v.syntax).main { return }
+    let name = if s.field == NONE { v.name } else { d.w.field(s.field).name }
+    p.tell(u, if s.field != NONE { err.USE_DEF_VIOLATION_FIELD } else if v.kind == PARAMETER && v.ref_kind == world.OUT { err.USE_DEF_VIOLATION_OUT } else { err.USE_DEF_VIOLATION }, id, name)
+}
+
+/// The slot that an expression stands for, or 0: a variable or a field in one.
+priv fn Flow.place(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    match u.kind(id) {
+        node.IDENTIFIER_NAME => { let v = p.variable(u, id); if v == NONE { 0 } else { p.variables[v.to_u64()].slot } }
+        node.PARENTHESIZED_EXPRESSION | node.SUPPRESS_NULLABLE_WARNING_EXPRESSION => p.place(u, mut b, d, u.kid(id, 0))
+        node.SIMPLE_MEMBER_ACCESS_EXPRESSION => {
+            let s = p.place(u, mut b, d, u.kid(id, 0))
+            if s == 0 { return 0 }
+            let ty = p.slots[s.to_u64()].ty
+            if !is_open(b, d, ty) || b.f.types.def(ty) >= world.MADE { return 0 }
+            for m in d.w.named(b.f.types.def(ty), u.name(u.kid(id, 1))) {
+                if world.member_kind(m) != world.FIELDS { continue }
+                let f = world.member_index(m)
+                if d.w.field(f).flags & world.STATIC != 0 { return 0 }
+                let k = p.within(mut b, d, s, f, true)
+                return if k == NONE { 0 } else { k }
+            }
+            0
+        }
+        _ => 0
+    }
+}
+
+// ---- Facts ----
+
+priv fn Flow.fact(p: Flow, id: u32) -> u32 { p.facts[(id - p.first).to_u64()] }
+
+/// The index of the constant that an expression is, or 0.
+priv fn Flow.constant(p: Flow, b: bound.Body, id: u32) -> u32 {
+    let f = p.fact(id)
+    if f == NONE || b.facts[f.to_u64()].what != CONSTANT { 0 } else { b.facts[f.to_u64()].value }
+}
+
+priv const UNKNOWN: u8 = 0
+priv const TRUE: u8 = 1
+priv const FALSE: u8 = 2
+
+/// Is it the constant `true` or `false`?
+priv fn Flow.truth(p: Flow, u: code.Unit, b: bound.Body, id: u32) -> u8 {
+    match u.kind(id) {
+        node.TRUE_LITERAL_EXPRESSION => TRUE
+        node.FALSE_LITERAL_EXPRESSION => FALSE
+        node.PARENTHESIZED_EXPRESSION => p.truth(u, b, u.kid(id, 0))
+        node.LOGICAL_NOT_EXPRESSION => match p.truth(u, b, u.kid(id, 0)) { TRUE => FALSE, FALSE => TRUE, _ => UNKNOWN }
+        node.LOGICAL_AND_EXPRESSION | node.LOGICAL_OR_EXPRESSION => {
+            let x = p.truth(u, b, u.kid(id, 1))
+            if x == UNKNOWN { return UNKNOWN }
+            let y = p.truth(u, b, u.kid(id, 0))
+            if y == UNKNOWN { return UNKNOWN }
+            if u.kind(id) == node.LOGICAL_AND_EXPRESSION { std.num.max(x, y) } else { std.num.min(x, y) }
+        }
+        _ => {
+            let c = p.constant(b, id)
+            if c == 0 || b.values[c.to_u64()].ty != types.BOOL { UNKNOWN } else if b.values[c.to_u64()].bits != 0 { TRUE } else { FALSE }
+        }
+    }
+}
+
+priv fn Flow.is_null(p: Flow, u: code.Unit, b: bound.Body, id: u32) -> bool {
+    match u.kind(id) {
+        node.NULL_LITERAL_EXPRESSION => true
+        node.PARENTHESIZED_EXPRESSION | node.SUPPRESS_NULLABLE_WARNING_EXPRESSION => p.is_null(u, b, u.kid(id, 0))
+        node.CAST_EXPRESSION => p.is_null(u, b, u.kid(id, 1))
+        _ => { let c = p.constant(b, id); c != 0 && b.values[c.to_u64()].ty == types.NULL }
+    }
+}
+
+priv fn Flow.is_wrong(p: Flow, u: code.Unit, b: bound.Body, id: u32) -> bool {
+    let n = u.node(id)
+    let from = u.tokens.starts[n.first.to_u64()]
+    let to = u.tokens.ends[std.num.max(n.end, n.first + 1).to_u64() - 1]
+    for x in b.f.log.all { if x.file == p.file && x.start >= from && x.end <= to && diag.level(x.code) == 0 { return true } }
+    for x in b.untold { if x.file == p.file && u.node(x.syntax).first >= n.first && u.node(x.syntax).end <= n.end { return true } }
+    false
+}
+
+/// Does setting something of type `ty` to `id` count as a use of it? Not if that is only a constant.
+priv fn Flow.counts(p: Flow, u: code.Unit, b: bound.Body, d: code.Program, ty: u32, id: u32) -> bool {
+    if id == NONE || p.is_wrong(u, b, id) { return true }
+    let sure = ty != NONE && ty != types.ERROR
+    if sure && b.is_reference(d, ty) && ty != types.STRING && !(b.f.types.kind(ty) == types.SZ_ARRAY && b.f.types.get(ty).of == types.BYTE) { return !p.is_null(u, b, id) }
+    if sure && (b.f.types.kind(ty) == types.POINTER || b.f.types.kind(ty) == types.FN_POINTER) { return true }
+    let k = u.kind(id)
+    if k == node.PARENTHESIZED_EXPRESSION || k == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION || k == node.CHECKED_EXPRESSION || k == node.UNCHECKED_EXPRESSION { return p.counts(u, b, d, ty, u.kid(id, 0)) }
+    let special = sure && is_open(b, d, ty) && !b.is_nullable(d, ty) && ty != types.DECIMAL && ty != types.NINT && ty != types.NUINT
+    if p.constant(b, id) != 0 && k != node.INTERPOLATED_STRING_EXPRESSION { return special && !p.is_null(u, b, id) }
+    match k {
+        node.CAST_EXPRESSION => p.counts(u, b, d, NONE, u.kid(id, 1))
+        node.DEFAULT_LITERAL_EXPRESSION | node.DEFAULT_EXPRESSION | node.TUPLE_EXPRESSION | node.UTF8_STRING_LITERAL_EXPRESSION => false
+        node.OBJECT_CREATION_EXPRESSION | node.IMPLICIT_OBJECT_CREATION_EXPRESSION => {
+            for c in u.kids(id) {
+                if u.kind(c) == node.ARGUMENT_LIST && u.kids(c).len() > 0 { return true }
+                if u.kind(c) == node.OBJECT_INITIALIZER_EXPRESSION || u.kind(c) == node.COLLECTION_INITIALIZER_EXPRESSION { return true }
+            }
+            if !sure { return true }
+            let def = b.f.types.def(ty)
+            if def == types.NO_DEF || def >= world.MADE { return true }
+            for m in d.w.named(def, import.name_of(import.CTOR)) { if world.member_kind(m) == world.METHODS && d.w.method(world.member_index(m)).count == 0 { return true } }
+            false
+        }
+        _ => true
+    }
+}
+
+// ---- Expressions ----
+
+/// Visits an expression whose value is wanted.
+priv fn Flow.value(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    p.visit(u, mut b, d, id)
+    p.merge()
+}
+
+priv fn Flow.values(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) { for k in u.kids(id) { p.value(u, mut b, d, k) } }
+
+/// Visits a condition; `yes` and `no` are what follows.
+priv fn Flow.condition(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    p.visit(u, mut b, d, id)
+    p.settle(u, b, id)
+}
+
+priv fn Flow.settle(mut p: Flow, u: code.Unit, b: bound.Body, id: u32) {
+    match p.truth(u, b, id) {
+        TRUE => { p.merge(); p.fork(); p.no = p.now.nowhere() }
+        FALSE => { p.merge(); p.fork(); p.yes = p.now.nowhere() }
+        _ => p.fork()
+    }
+}
+
+/// The condition of a statement: only if it is a constant is one way closed.
+priv fn Flow.check(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    p.condition(u, mut b, d, id)
+    let t = p.truth(u, b, id)
+    p.split = false
+    if t == FALSE { p.yes.live = false }
+    if t == TRUE { p.no.live = false }
+}
+
+/// A function that is called, or made a delegate of, at `id`.
+priv fn Flow.use_function(mut p: Flow, u: code.Unit, b: bound.Body, d: code.Program, f: u32, id: u32, called: bool) {
+    p.functions[f.to_u64()].used = true
+    for s in p.functions[f.to_u64()].reads.clone() {
+        let v = p.slots[s.to_u64()].of
+        p.variables[v.to_u64()].used = true
+        p.read(u, b, d, s, id, true)
+    }
+    if called && !p.functions[f.to_u64()].waits { let top = p.functions[f.to_u64()].top.clone(); p.now.meet(mut top, p.slots) }
+    p.functions[f.to_u64()].visited = true
+}
+
+/// Visits something that ends in `a?.b`, if it does: then `some` is the state if that is not null.
+priv fn Flow.maybe(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) -> bool {
+    let k = u.kind(id)
+    if k == node.PARENTHESIZED_EXPRESSION || k == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION { return p.maybe(u, mut b, d, u.kid(id, 0)) }
+    if k != node.CONDITIONAL_ACCESS_EXPRESSION { p.visit(u, mut b, d, id); return false }
+    let from = u.kid(id, 0)
+    if !p.maybe(u, mut b, d, from) { p.merge(); p.some = p.now.clone() }
+    let kept = p.now.clone()
+    p.now = if p.is_null(u, b, from) { p.now.nowhere() } else { p.some.clone() }
+    let to = u.kid(id, 1)
+    while u.kind(to) == node.CONDITIONAL_ACCESS_EXPRESSION {
+        p.value(u, mut b, d, u.kid(to, 0))
+        to = u.kid(to, 1)
+        let here = p.now.clone()
+        let _ = kept.join(mut here, p.slots)
+    }
+    p.value(u, mut b, d, to)
+    p.some = p.now.clone()
+    let here = p.now.clone()
+    p.now = kept
+    let _ = p.now.join(mut here, p.slots)
+    true
+}
+
+/// Is it plain whether a value is null?
+priv fn Flow.is_plain(p: Flow, u: code.Unit, b: bound.Body, id: u32) -> bool { p.is_null(u, b, id) || p.constant(b, id) != 0 || p.truth(u, b, id) != UNKNOWN }
+
+priv fn Flow.visit(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let k = u.kind(id)
+    match k {
+        node.IDENTIFIER_NAME | node.GENERIC_NAME => {
+            let i = p.find(u.name(id))
+            if i == NONE { return }
+            let n = p.names[i.to_u64()]
+            if n.kind == FUNCTION { p.use_function(u, b, d, n.index, id, false); return }
+            if k == node.GENERIC_NAME { return }
+            p.variables[n.index.to_u64()].used = true
+            p.read(u, b, d, p.variables[n.index.to_u64()].slot, id, false)
+            p.by_constant(u, b, id)
+        }
+        node.TRUE_LITERAL_EXPRESSION | node.FALSE_LITERAL_EXPRESSION => p.by_constant(u, b, id)
+        node.NUMERIC_LITERAL_EXPRESSION | node.STRING_LITERAL_EXPRESSION | node.CHARACTER_LITERAL_EXPRESSION | node.NULL_LITERAL_EXPRESSION | node.DEFAULT_LITERAL_EXPRESSION | node.UTF8_STRING_LITERAL_EXPRESSION => {}
+        node.THIS_EXPRESSION | node.BASE_EXPRESSION | node.FIELD_EXPRESSION | node.TYPE_OF_EXPRESSION | node.SIZE_OF_EXPRESSION | node.DEFAULT_EXPRESSION | node.PREDEFINED_TYPE | node.NULLABLE_TYPE | node.MEMBER_BINDING_EXPRESSION => {}
+        node.ALIAS_QUALIFIED_NAME | node.QUALIFIED_NAME | node.TUPLE_TYPE | node.POINTER_TYPE | node.FUNCTION_POINTER_TYPE | node.OMITTED_ARRAY_SIZE_EXPRESSION | node.DECLARATION_EXPRESSION | node.ARG_LIST_EXPRESSION => {}
+        node.ATTRIBUTE_LIST | node.NAME_COLON | node.NAME_EQUALS | node.INTERPOLATED_STRING_TEXT | node.INTERPOLATION_FORMAT_CLAUSE | node.IMPLICIT_ELEMENT_ACCESS => {}
+        node.PARENTHESIZED_EXPRESSION | node.CHECKED_EXPRESSION | node.UNCHECKED_EXPRESSION | node.SUPPRESS_NULLABLE_WARNING_EXPRESSION => p.visit(u, mut b, d, u.kid(id, 0))
+        node.CAST_EXPRESSION => p.visit(u, mut b, d, u.kid(id, 1))
+        node.AS_EXPRESSION => p.value(u, mut b, d, u.kid(id, 0))
+        node.ARRAY_TYPE => for r in u.kids(id) { if u.kind(r) == node.ARRAY_RANK_SPECIFIER { p.values(u, mut b, d, r) } }
+        node.IS_EXPRESSION => {
+            if p.maybe(u, mut b, d, u.kid(id, 0)) { p.yes = p.some.clone(); p.no = p.now.clone(); p.split = true } else { p.merge() }
+            // It may be a constant.
+            if p.variable(u, u.kid(id, 1)) != NONE { p.merge(); p.value(u, mut b, d, u.kid(id, 1)) }
+        }
+        node.IS_PATTERN_EXPRESSION => p.is_pattern(u, mut b, d, id)
+        node.SIMPLE_MEMBER_ACCESS_EXPRESSION | node.POINTER_MEMBER_ACCESS_EXPRESSION => {
+            let s = if k == node.SIMPLE_MEMBER_ACCESS_EXPRESSION { p.place(u, mut b, d, id) } else { 0 }
+            if s != 0 {
+                p.variables[p.slots[s.to_u64()].of.to_u64()].used = true
+                p.read(u, b, d, s, id, false)
+            } else { p.value(u, mut b, d, u.kid(id, 0)) }
+            p.by_constant(u, b, id)
+        }
+        node.SIMPLE_ASSIGNMENT_EXPRESSION => {
+            let left = u.kid(id, 0)
+            let right = u.kid(id, 1)
+            p.target(u, mut b, d, left)
+            p.value(u, mut b, d, right)
+            let apart = u.kind(left) == node.TUPLE_EXPRESSION || u.kind(left) == node.DECLARATION_EXPRESSION
+            p.assign(u, mut b, d, left, if apart { NONE } else { right }, u.kind(right) == node.REF_EXPRESSION)
+        }
+        node.COALESCE_ASSIGNMENT_EXPRESSION => {
+            p.value(u, mut b, d, u.kid(id, 0))
+            let kept = p.now.clone()
+            p.value(u, mut b, d, u.kid(id, 1))
+            p.assign(u, mut b, d, u.kid(id, 0), u.kid(id, 1), false)
+            let _ = p.now.join(mut kept, p.slots)
+        }
+        node.ADD_ASSIGNMENT_EXPRESSION | node.SUBTRACT_ASSIGNMENT_EXPRESSION | node.MULTIPLY_ASSIGNMENT_EXPRESSION | node.DIVIDE_ASSIGNMENT_EXPRESSION
+        | node.MODULO_ASSIGNMENT_EXPRESSION | node.AND_ASSIGNMENT_EXPRESSION | node.EXCLUSIVE_OR_ASSIGNMENT_EXPRESSION | node.OR_ASSIGNMENT_EXPRESSION
+        | node.LEFT_SHIFT_ASSIGNMENT_EXPRESSION | node.RIGHT_SHIFT_ASSIGNMENT_EXPRESSION | node.UNSIGNED_RIGHT_SHIFT_ASSIGNMENT_EXPRESSION => {
+            p.value(u, mut b, d, u.kid(id, 0))
+            p.value(u, mut b, d, u.kid(id, 1))
+            p.assign(u, mut b, d, u.kid(id, 0), NONE, false)
+        }
+        node.PRE_INCREMENT_EXPRESSION | node.PRE_DECREMENT_EXPRESSION | node.POST_INCREMENT_EXPRESSION | node.POST_DECREMENT_EXPRESSION => {
+            p.value(u, mut b, d, u.kid(id, 0))
+            p.assign(u, mut b, d, u.kid(id, 0), NONE, false)
+        }
+        node.LOGICAL_NOT_EXPRESSION => { p.condition(u, mut b, d, u.kid(id, 0)); p.swap() }
+        node.LOGICAL_AND_EXPRESSION | node.LOGICAL_OR_EXPRESSION => {
+            let and = k == node.LOGICAL_AND_EXPRESSION
+            p.condition(u, mut b, d, u.kid(id, 0))
+            let kept = if and { p.no.clone() } else { p.yes.clone() }
+            p.now = if and { p.yes.clone() } else { p.no.clone() }
+            p.split = false
+            p.condition(u, mut b, d, u.kid(id, 1))
+            if and { let _ = p.no.join(mut kept, p.slots) } else { let _ = p.yes.join(mut kept, p.slots) }
+        }
+        node.ADD_EXPRESSION | node.SUBTRACT_EXPRESSION | node.MULTIPLY_EXPRESSION | node.DIVIDE_EXPRESSION | node.MODULO_EXPRESSION | node.LEFT_SHIFT_EXPRESSION | node.RIGHT_SHIFT_EXPRESSION
+        | node.UNSIGNED_RIGHT_SHIFT_EXPRESSION | node.BITWISE_OR_EXPRESSION | node.BITWISE_AND_EXPRESSION | node.EXCLUSIVE_OR_EXPRESSION | node.LESS_THAN_EXPRESSION | node.LESS_THAN_OR_EQUAL_EXPRESSION
+        | node.GREATER_THAN_EXPRESSION | node.GREATER_THAN_OR_EQUAL_EXPRESSION => {
+            // Long sums lean to the left.
+            let chain: Vec<u32> = [id]
+            let at = u.kid(id, 0)
+            while u.kind(at) >= node.ADD_EXPRESSION && u.kind(at) <= node.MODULO_EXPRESSION { chain.push(at); at = u.kid(at, 0) }
+            p.value(u, mut b, d, at)
+            let i = chain.len()
+            while i > 0 { i -= 1; p.value(u, mut b, d, u.kid(chain[i], 1)) }
+        }
+        node.EQUALS_EXPRESSION | node.NOT_EQUALS_EXPRESSION => p.equality(u, mut b, d, id, k == node.EQUALS_EXPRESSION)
+        node.COALESCE_EXPRESSION => {
+            let left = u.kid(id, 0)
+            if p.is_null(u, b, left) { p.value(u, mut b, d, left); p.visit(u, mut b, d, u.kid(id, 1)); return }
+            let kept = if p.maybe(u, mut b, d, left) { p.some.clone() } else { p.merge(); p.now.clone() }
+            if p.constant(b, left) != 0 { p.now = p.now.nowhere() }
+            p.visit(u, mut b, d, u.kid(id, 1))
+            if p.split { let other = kept.clone(); let _ = p.yes.join(mut kept, p.slots); let _ = p.no.join(mut other, p.slots) } else { let _ = p.now.join(mut kept, p.slots) }
+        }
+        node.CONDITIONAL_EXPRESSION => p.choice(u, mut b, d, id)
+        node.CONDITIONAL_ACCESS_EXPRESSION => { let _ = p.maybe(u, mut b, d, id) }
+        node.SWITCH_EXPRESSION => p.switch_value(u, mut b, d, id)
+        node.THROW_EXPRESSION => { p.value(u, mut b, d, u.kid(id, 0)); p.now = p.now.nowhere() }
+        node.INVOCATION_EXPRESSION => p.call(u, mut b, d, id)
+        node.ELEMENT_ACCESS_EXPRESSION => { p.value(u, mut b, d, u.kid(id, 0)); p.arguments(u, mut b, d, u.kid(id, 1)) }
+        node.ELEMENT_BINDING_EXPRESSION => p.arguments(u, mut b, d, u.kid(id, 0))
+        node.ARGUMENT_LIST | node.BRACKETED_ARGUMENT_LIST | node.TUPLE_EXPRESSION => p.arguments(u, mut b, d, id)
+        node.OBJECT_CREATION_EXPRESSION => for i in 1..u.kids(id).len() { p.value(u, mut b, d, u.kid(id, i)) }
+        node.OBJECT_INITIALIZER_EXPRESSION | node.WITH_INITIALIZER_EXPRESSION => p.members(u, mut b, d, id)
+        node.ADDRESS_OF_EXPRESSION => {
+            let e = u.kid(id, 0)
+            p.target(u, mut b, d, e)
+            let s = p.place(u, mut b, d, e)
+            if s != 0 { p.variables[p.slots[s.to_u64()].of.to_u64()].used = true; p.assign(u, mut b, d, e, NONE, false) }
+            else if u.kind(e) == node.IDENTIFIER_NAME || u.kind(e) == node.GENERIC_NAME { p.value(u, mut b, d, e) }
+        }
+        node.PARENTHESIZED_LAMBDA_EXPRESSION | node.SIMPLE_LAMBDA_EXPRESSION | node.ANONYMOUS_METHOD_EXPRESSION => p.lambda(u, mut b, d, id)
+        node.QUERY_EXPRESSION => { p.values(u, mut b, d, u.kid(id, 0)); p.query(u, mut b, d, u.kid(id, 1)) }
+        // `T x in e` starts with a type.
+        node.FROM_CLAUSE => p.value(u, mut b, d, u.kid(id, u.kids(id).len() - 1))
+        _ => p.values(u, mut b, d, id)
+    }
+}
+
+priv fn Flow.by_constant(mut p: Flow, u: code.Unit, b: bound.Body, id: u32) {
+    match p.truth(u, b, id) {
+        TRUE => { p.merge(); p.fork(); p.no = p.now.nowhere() }
+        FALSE => { p.merge(); p.fork(); p.yes = p.now.nowhere() }
+        _ => {}
+    }
+}
+
+/// `==` and `!=` with something plain on one side say something about the other.
+priv fn Flow.equality(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32, same: bool) {
+    let left = u.kid(id, 0)
+    let right = u.kid(id, 1)
+    if p.maybe(u, mut b, d, left) {
+        if !p.is_plain(u, b, right) { p.value(u, mut b, d, right); return }
+        let some = p.some.clone()
+        p.value(u, mut b, d, right)
+        if p.is_null(u, b, right) == same { p.yes = p.now.clone(); p.no = some } else { p.yes = some; p.no = p.now.clone() }
+        p.split = true
+        return
+    }
+    let t = p.truth(u, b, right)
+    if p.split && t != UNKNOWN {
+        let yes = p.yes.clone()
+        let no = p.no.clone()
+        p.merge()
+        p.value(u, mut b, d, right)
+        p.split = true
+        if same == (t == TRUE) { p.yes = yes; p.no = no } else { p.yes = no; p.no = yes }
+        return
+    }
+    p.merge()
+    if p.is_plain(u, b, left) && p.maybe(u, mut b, d, right) {
+        if p.is_null(u, b, left) == same { p.yes = p.now.clone(); p.no = p.some.clone() } else { p.yes = p.some.clone(); p.no = p.now.clone() }
+        p.split = true
+        return
+    }
+    if !p.is_plain(u, b, left) { p.value(u, mut b, d, right); return }
+    let l = p.truth(u, b, left)
+    if l == UNKNOWN { p.merge(); return }
+    if p.split && same != (l == TRUE) { p.swap() }
+}
+
+priv fn Flow.choice(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    p.condition(u, mut b, d, u.kid(id, 0))
+    let t = p.truth(u, b, u.kid(id, 0))
+    let yes = p.yes.clone()
+    let no = p.no.clone()
+    p.split = false
+    if t != UNKNOWN {
+        // The one that is not taken goes first.
+        p.now = if t == TRUE { no.clone() } else { yes.clone() }
+        p.visit(u, mut b, d, u.kid(id, if t == TRUE { 2 } else { 1 }))
+        p.split = false
+        p.now = if t == TRUE { yes } else { no }
+        p.visit(u, mut b, d, u.kid(id, if t == TRUE { 1 } else { 2 }))
+        return
+    }
+    p.now = yes
+    p.visit(u, mut b, d, u.kid(id, 1))
+    let split = p.split
+    let one = if split { p.yes.clone() } else { p.now.clone() }
+    let two = if split { p.no.clone() } else { p.now.clone() }
+    p.split = false
+    p.now = no
+    p.visit(u, mut b, d, u.kid(id, 2))
+    if !split && !p.split { let _ = p.now.join(mut one, p.slots); return }
+    p.fork()
+    let _ = p.yes.join(mut one, p.slots)
+    let _ = p.no.join(mut two, p.slots)
+}
+
+priv fn Flow.arguments(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, list: u32) {
+    let any = false
+    for a in u.kids(list) {
+        if u.kind(a) != node.ARGUMENT { p.value(u, mut b, d, a); continue }
+        let e = u.kid(a, u.kids(a).len() - 1)
+        let k = u.token(u.node(a).main)
+        if k == kind.OUT_KW { any = true; p.target(u, mut b, d, e) } else { if k == kind.REF_KW { any = true }; p.value(u, mut b, d, e) }
+    }
+    if !any { return }
+    for a in u.kids(list) {
+        if u.kind(a) != node.ARGUMENT { continue }
+        let k = u.token(u.node(a).main)
+        if k == kind.OUT_KW || k == kind.REF_KW { p.assign(u, mut b, d, u.kid(a, u.kids(a).len() - 1), NONE, false) }
+    }
+}
+
+priv fn Flow.call(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let what = u.kid(id, 0)
+    let k = u.kind(what)
+    let f = p.fact(id)
+    if k == node.IDENTIFIER_NAME && u.token(u.node(what).main) == kind.C_NAMEOF && p.find(u.name(what)) == NONE || f != NONE && b.facts[f.to_u64()].what == DROPPED {
+        let kept = p.now.clone()
+        p.now = p.now.nowhere()
+        if k != node.IDENTIFIER_NAME { p.value(u, mut b, d, what) }
+        p.arguments(u, mut b, d, u.kid(id, 1))
+        p.now = kept
+        return
+    }
+    if k == node.IDENTIFIER_NAME || k == node.GENERIC_NAME {
+        let i = p.find(u.name(what))
+        if i != NONE && p.names[i.to_u64()].kind == FUNCTION {
+            p.arguments(u, mut b, d, u.kid(id, 1))
+            p.use_function(u, b, d, p.names[i.to_u64()].index, id, true)
+            return
+        }
+    }
+    p.value(u, mut b, d, what)
+    p.arguments(u, mut b, d, u.kid(id, 1))
+}
+
+/// `{ X = 1, [i] = 2 }`: what stands left are members.
+priv fn Flow.members(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    for k in u.kids(id) {
+        if u.kind(k) != node.SIMPLE_ASSIGNMENT_EXPRESSION { p.value(u, mut b, d, k); continue }
+        let left = u.kid(k, 0)
+        if u.kind(left) == node.IMPLICIT_ELEMENT_ACCESS { p.arguments(u, mut b, d, u.kid(left, 0)) }
+        p.value(u, mut b, d, u.kid(k, 1))
+    }
+}
+
+/// Looks at something that is about to be set: it need not have a value.
+priv fn Flow.target(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    match u.kind(id) {
+        node.IDENTIFIER_NAME | node.DECLARATION_EXPRESSION => {}
+        node.PARENTHESIZED_EXPRESSION | node.SUPPRESS_NULLABLE_WARNING_EXPRESSION => p.target(u, mut b, d, u.kid(id, 0))
+        node.SIMPLE_MEMBER_ACCESS_EXPRESSION => if p.place(u, mut b, d, id) == 0 {
+            // A field of a struct can be set by itself, however deep.
+            let e = u.kid(id, 0)
+            if p.place(u, mut b, d, e) == 0 || !p.has_field(u, mut b, d, id) { p.value(u, mut b, d, e) }
+        }
+        node.TUPLE_EXPRESSION => for a in u.kids(id) { p.target(u, mut b, d, u.kid(a, u.kids(a).len() - 1)) }
+        _ => p.value(u, mut b, d, id)
+    }
+}
+
+/// Is `x.f` a field of the struct in `x`, one that needs no value among them?
+priv fn Flow.has_field(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) -> bool {
+    let s = p.place(u, mut b, d, u.kid(id, 0))
+    let ty = p.slots[s.to_u64()].ty
+    if !is_open(b, d, ty) || b.f.types.def(ty) >= world.MADE { return false }
+    for m in d.w.named(b.f.types.def(ty), u.name(u.kid(id, 1))) { if world.member_kind(m) == world.FIELDS { return true } }
+    false
+}
+
+/// `id` gets `value`, or something that is not in the source if that is NONE.
+priv fn Flow.assign(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32, value: u32, by_ref: bool) {
+    match u.kind(id) {
+        node.PARENTHESIZED_EXPRESSION | node.SUPPRESS_NULLABLE_WARNING_EXPRESSION => p.assign(u, mut b, d, u.kid(id, 0), value, by_ref)
+        node.IDENTIFIER_NAME => {
+            let v = p.variable(u, id)
+            if v == NONE { return }
+            let x = p.variables[v.to_u64()]
+            if x.kind == LOCAL && x.ref_kind != 0 && !by_ref { p.value(u, mut b, d, id); return }
+            p.give(u, mut b, d, v, value)
+        }
+        node.SIMPLE_MEMBER_ACCESS_EXPRESSION => {
+            let s = p.place(u, mut b, d, id)
+            if s == 0 { return }
+            p.set(mut b, d, s, true)
+            let v = p.slots[s.to_u64()].of.to_u64()
+            p.variables[v].used = true
+            p.variables[v].written = true
+        }
+        node.TUPLE_EXPRESSION => for a in u.kids(id) { p.assign(u, mut b, d, u.kid(a, u.kids(a).len() - 1), NONE, by_ref) }
+        node.DECLARATION_EXPRESSION => p.give_each(u, mut b, d, u.kid(id, 1))
+        node.DECLARATION_PATTERN | node.SINGLE_VARIABLE_DESIGNATION => p.give_each(u, mut b, d, id)
+        _ => {}
+    }
+}
+
+/// A variable gets a value.
+priv fn Flow.give(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, v: u32, value: u32) {
+    p.set(mut b, d, p.variables[v.to_u64()].slot, true)
+    p.variables[v.to_u64()].written = true
+    if !p.variables[v.to_u64()].used && p.counts(u, b, d, p.variables[v.to_u64()].ty, value) { p.variables[v.to_u64()].used = true }
+}
+
+/// The variables that a declaration makes get values.
+priv fn Flow.give_each(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    if u.kind(id) == node.SINGLE_VARIABLE_DESIGNATION {
+        let v = p.at[(id - p.first).to_u64()]
+        if v != NONE { p.give(u, mut b, d, v, NONE) }
+        return
+    }
+    for k in u.kids(id) { p.give_each(u, mut b, d, k) }
+}
+
+// ---- Patterns ----
+
+priv fn Flow.is_pattern(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let pat = u.kid(id, 1)
+    let negated = false
+    while u.kind(pat) == node.NOT_PATTERN || u.kind(pat) == node.PARENTHESIZED_PATTERN {
+        if u.kind(pat) == node.NOT_PATTERN { negated = !negated }
+        pat = u.kid(pat, 0)
+    }
+    if p.maybe(u, mut b, d, u.kid(id, 0)) {
+        if p.fits_null(u, b, pat) { p.yes = p.now.clone(); p.no = p.some.clone() } else { p.yes = p.some.clone(); p.no = p.now.clone() }
+        p.split = true
+    } else if p.split {
+        match p.asks(u, b, pat) { UNKNOWN => p.merge(), FALSE => p.swap(), _ => {} }
+    }
+    p.matched(u, mut b, d, pat)
+    let f = p.fact(id)
+    if f != NONE {
+        match b.facts[f.to_u64()].what {
+            ALWAYS => { p.now = p.yes.clone(); p.split = false; p.fork(); p.no = p.now.nowhere() }
+            NEVER => { p.now = p.no.clone(); p.split = false; p.fork(); p.yes = p.now.nowhere() }
+            _ => {}
+        }
+    }
+    if negated { p.swap() }
+}
+
+/// After `id` was tried: its variables have values if it fits.
+priv fn Flow.matched(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    p.fork()
+    let no = p.no.clone()
+    p.now = p.yes.clone()
+    p.split = false
+    p.captures(u, mut b, d, id, true)
+    p.yes = p.now.clone()
+    p.no = no
+    p.split = true
+}
+
+priv fn Flow.captures(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32, sure: bool) {
+    match u.kind(id) {
+        node.CONSTANT_PATTERN | node.RELATIONAL_PATTERN => p.value(u, mut b, d, u.kid(id, 0))
+        node.NOT_PATTERN => p.captures(u, mut b, d, u.kid(id, 0), false)
+        node.OR_PATTERN => for k in u.kids(id) { p.captures(u, mut b, d, k, false) }
+        node.SINGLE_VARIABLE_DESIGNATION => {
+            let v = p.at[(id - p.first).to_u64()]
+            if v == NONE || !sure { return }
+            p.set(mut b, d, p.variables[v.to_u64()].slot, true)
+            p.variables[v.to_u64()].written = true
+        }
+        node.AND_PATTERN | node.PARENTHESIZED_PATTERN | node.DECLARATION_PATTERN | node.VAR_PATTERN | node.RECURSIVE_PATTERN | node.POSITIONAL_PATTERN_CLAUSE | node.PROPERTY_PATTERN_CLAUSE
+        | node.SUBPATTERN | node.LIST_PATTERN | node.SLICE_PATTERN | node.PARENTHESIZED_VARIABLE_DESIGNATION => for k in u.kids(id) { p.captures(u, mut b, d, k, sure) }
+        _ => {}
+    }
+}
+
+priv fn Flow.fits_null(p: Flow, u: code.Unit, b: bound.Body, id: u32) -> bool {
+    match u.kind(id) {
+        node.CONSTANT_PATTERN => p.is_null(u, b, u.kid(id, 0))
+        node.NOT_PATTERN => !p.fits_null(u, b, u.kid(id, 0))
+        node.PARENTHESIZED_PATTERN => p.fits_null(u, b, u.kid(id, 0))
+        node.OR_PATTERN => p.fits_null(u, b, u.kid(id, 0)) || p.fits_null(u, b, u.kid(id, 1))
+        node.AND_PATTERN => p.fits_null(u, b, u.kid(id, 0)) && p.fits_null(u, b, u.kid(id, 1))
+        node.VAR_PATTERN | node.DISCARD_PATTERN => true
+        _ => false
+    }
+}
+
+/// Does a pattern ask for `true` or for `false`?
+priv fn Flow.asks(p: Flow, u: code.Unit, b: bound.Body, id: u32) -> u8 {
+    match u.kind(id) {
+        node.CONSTANT_PATTERN => p.truth(u, b, u.kid(id, 0))
+        node.NOT_PATTERN => match p.asks(u, b, u.kid(id, 0)) { TRUE => FALSE, FALSE => TRUE, _ => UNKNOWN }
+        node.PARENTHESIZED_PATTERN => p.asks(u, b, u.kid(id, 0))
+        node.OR_PATTERN => { let x = p.asks(u, b, u.kid(id, 0)); if x == p.asks(u, b, u.kid(id, 1)) { x } else { UNKNOWN } }
+        node.AND_PATTERN => { let x = p.asks(u, b, u.kid(id, 0)); if x != UNKNOWN { x } else { p.asks(u, b, u.kid(id, 1)) } }
+        _ => UNKNOWN
+    }
+}
+
+priv fn Flow.switch_value(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kids = u.kids(id)
+    p.value(u, mut b, d, kids[0])
+    let start = p.now.clone()
+    let end = p.now.nowhere()
+    for i in 1..kids.len() {
+        let parts = u.kids(kids[i])
+        let names = p.names.len()
+        p.declares(u, kids[i])
+        p.now = start.clone()
+        p.matched(u, mut b, d, parts[0])
+        p.now = p.yes.clone()
+        p.split = false
+        if parts.len() == 3 { p.condition(u, mut b, d, u.kid(parts[1], 0)); p.now = p.yes.clone(); p.split = false }
+        p.value(u, mut b, d, parts[parts.len() - 1])
+        let here = p.now.clone()
+        let _ = end.join(mut here, p.slots)
+        p.names.truncate(names)
+    }
+    p.now = end
+}
+
+// ---- Functions ----
+
+/// Starts a part of the body that no jump enters.
+@derive(Copy)
+priv struct Window { from: u64, passed: u64 }
+
+priv fn Flow.shut(mut p: Flow) -> Window {
+    let w = Window { from: p.window, passed: p.passed_from }
+    p.window = p.jumps.len()
+    p.passed_from = p.passed.len()
+    w
+}
+
+/// Ends it: jumps back arrive now, the others go on outside.
+priv fn Flow.reopen(mut p: Flow, w: Window) {
+    for i in p.passed_from..p.passed.len() {
+        let to = p.passed[i]
+        let k: u64 = 0
+        while k < p.marks.len() && p.marks[k].to != to { k += 1 }
+        let at = p.marks[k].state.clone()
+        if p.arrive(mut at, to) { p.again = true; p.marks[k].state = at }
+    }
+    p.passed.truncate(p.passed_from)
+    p.window = w.from
+    p.passed_from = w.passed
+}
+
+/// Takes the jumps to a place into its state; returns whether that changed it.
+priv fn Flow.arrive(mut p: Flow, mut s: State, to: u64) -> bool {
+    let changed = false
+    let kept = p.window
+    for i in p.window..p.jumps.len() {
+        if p.jumps[i].to == to {
+            let from = p.jumps[i].state.clone()
+            if s.join(mut from, p.slots) { changed = true }
+            continue
+        }
+        if kept != i { p.jumps.swap(kept, i) }
+        kept += 1
+    }
+    p.jumps.truncate(kept)
+    changed
+}
+
+priv fn Flow.jump(mut p: Flow, to: u64, syntax: u32, yields: bool) {
+    p.jumps.push(Jump { to, syntax, yields, state: p.now.clone() })
+    p.now = p.now.dead()
+}
+
+priv fn Flow.enter(mut p: Flow, syntax: u32, name: u32, local: bool, waits: bool) -> u32 {
+    for i in 1..p.functions.len() { if p.functions[i].syntax == syntax { return i.to_u32() } }
+    let top = p.now.nowhere()
+    top.live = true
+    p.functions.push(Function { syntax, name, parent: p.function, local, waits, used: false, visited: false, top, reads: [] })
+    p.functions.len().to_u32() - 1
+}
+
+/// Whether the parameters of a function that is left have values, in the state `now`.
+priv fn Flow.leave(mut p: Flow, u: code.Unit, f: u32, id: u32, token: u32) {
+    if !p.now.here() { return }
+    p.now.grow(p.slots)
+    for v in p.variables {
+        if v.function != f || v.kind != PARAMETER || v.ref_kind != world.OUT || p.now.has(v.slot) { continue }
+        if token != NONE { p.tell_at(err.PARAM_UNASSIGNED, token, v.name) } else { p.tell(u, err.PARAM_UNASSIGNED, id, v.name) }
+    }
+}
+
+priv fn Flow.parameters(mut p: Flow, u: code.Unit, list: u32, is_static: bool) {
+    for k in u.kids(list) {
+        if u.kind(k) != node.PARAMETER { continue }
+        let how = world.BY_VALUE
+        let at = u.after_attributes(k)
+        while at < u.node(k).main {
+            match u.token(at) { kind.OUT_KW => how = world.OUT, kind.REF_KW => how = world.REF, kind.IN_KW => how = world.IN, kind.THIS_KW | kind.C_SCOPED | kind.READONLY_KW | kind.PARAMS_KW => {}, _ => break }
+            at += 1
+        }
+        let v = p.declare(u.name(k), k, PARAMETER, how != world.OUT)
+        p.variables[v.to_u64()].ref_kind = how
+    }
+}
+
+priv fn Flow.lambda(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kids = u.kids(id)
+    let f = p.enter(id, 0, false, false)
+    let kept = p.now.clone()
+    let was = p.function
+    let around = p.around
+    let loops = p.loop_around
+    let switch = p.switch
+    let names = p.names.len()
+    p.names.push(Name { name: 0, kind: WALL, index: 0 })
+    p.function = f
+    p.around = NONE
+    p.loop_around = NONE
+    p.switch = NONE
+    if !p.now.here() { p.now.low &= ~1u64 }
+    p.now.live = true
+    p.now.told = false
+    let w = p.shut()
+    for i in 0..kids.len() - 1 { if u.kind(kids[i]) == node.PARAMETER { p.parameters(u, id, false); break } else if u.kind(kids[i]) == node.PARAMETER_LIST { p.parameters(u, kids[i], false) } }
+    let body = kids[kids.len() - 1]
+    if u.kind(body) == node.BLOCK { p.block(u, mut b, d, body) } else { p.declares(u, body); p.value(u, mut b, d, if u.kind(body) == node.REF_EXPRESSION { u.kid(body, 0) } else { body }) }
+    p.leave(u, f, id, NONE)
+    p.back(u, f, NONE, w)
+    p.names.truncate(names)
+    p.function = was
+    p.around = around
+    p.loop_around = loops
+    p.switch = switch
+    p.now = kept
+}
+
+/// At the end of a function: every `return` leaves it too. `now` becomes what all of them have in common.
+priv fn Flow.back(mut p: Flow, u: code.Unit, f: u32, token: u32, w: Window) {
+    let from = p.window
+    p.reopen(w)
+    let end = p.now.clone()
+    for i in from..p.jumps.len() {
+        if p.jumps[i].to != RETURN { continue }
+        p.now = p.jumps[i].state.clone()
+        p.leave(u, f, p.jumps[i].syntax, NONE)
+        let here = p.now.clone()
+        let live = end.live
+        let _ = end.join(mut here, p.slots)
+        end.live = live
+    }
+    p.jumps.truncate(from)
+    p.now = end
+}
+
+priv fn Flow.local_function(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let mods = u.modifiers(id)
+    let f = p.enter(id, u.name(id), true, mods & code.ASYNC != 0)
+    if mods & code.EXTERN != 0 { return }
+    let kept = p.now.clone()
+    let was = p.function
+    let around = p.around
+    let loops = p.loop_around
+    let switch = p.switch
+    let names = p.names.len()
+    p.names.push(Name { name: 0, kind: WALL, index: 0 })
+    p.function = f
+    p.around = NONE
+    p.loop_around = NONE
+    p.switch = NONE
+    p.now = State.new()
+    p.now.grow(p.slots)
+    let w = p.shut()
+    let before = p.functions[f.to_u64()].reads.len()
+    p.parameters(u, u.find(id, node.PARAMETER_LIST), false)
+    let body = u.find(id, node.BLOCK)
+    let live = false
+    if body != NONE { p.block(u, mut b, d, body); live = p.now.live }
+    else {
+        body = u.find(id, node.ARROW_EXPRESSION_CLAUSE)
+        if body != NONE { p.declares(u, body); let e = u.kid(body, 0); p.value(u, mut b, d, if u.kind(e) == node.REF_EXPRESSION { u.kid(e, 0) } else { e }) }
+    }
+    p.leave(u, f, id, u.node(id).main)
+    p.back(u, f, NONE, w)
+    if live {
+        for g in b.functions {
+            if g.syntax != id || g.is_lambda || g.method == NONE || g.iterates { continue }
+            let ret = b.method(d, g.method).ret
+            if ret != types.VOID && ret != types.ERROR && (!g.waits || b.result_type(d, ret, true) != types.VOID) { p.tell_at(err.RETURN_EXPECTED, u.node(id).main, id); break }
+        }
+    }
+    // What matters outside is only what comes from there.
+    let end = p.now.clone()
+    end.grow(p.slots)
+    for s in 1..p.slots.len().to_u32() { if !p.outside(p.slots[s.to_u64()].of, f) { end.put(s, false) } }
+    end.live = true
+    let changed = p.functions[f.to_u64()].reads.len() != before
+    if p.functions[f.to_u64()].top.join(mut end, p.slots) { changed = true }
+    if changed && p.functions[f.to_u64()].visited { p.again = true; p.functions[f.to_u64()].visited = false }
+    p.names.truncate(names)
+    p.function = was
+    p.around = around
+    p.loop_around = loops
+    p.switch = switch
+    p.now = kept
+}
+
+/// All but the first source of a query are lambdas.
+priv fn Flow.query(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    for k in u.kids(id) {
+        match u.kind(k) {
+            node.QUERY_CONTINUATION => p.query(u, mut b, d, u.kid(k, 0))
+            node.ORDER_BY_CLAUSE => for o in u.kids(k) { p.aside(u, mut b, d, u.kid(o, 0)) }
+            node.JOIN_CLAUSE => {
+                let kids = u.kids(k)
+                let n = if u.kind(kids[kids.len() - 1]) == node.JOIN_INTO_CLAUSE { kids.len() - 1 } else { kids.len() }
+                p.value(u, mut b, d, kids[n - 3])
+                p.aside(u, mut b, d, kids[n - 2])
+                p.aside(u, mut b, d, kids[n - 1])
+            }
+            node.FROM_CLAUSE => p.aside(u, mut b, d, u.kid(k, u.kids(k).len() - 1))
+            _ => for e in u.kids(k) { p.aside(u, mut b, d, e) }
+        }
+    }
+}
+
+priv fn Flow.aside(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kept = p.now.clone()
+    let names = p.names.len()
+    p.declares(u, id)
+    p.value(u, mut b, d, id)
+    p.names.truncate(names)
+    p.now = kept
+}
+
+// ---- Statements ----
+
+/// Declares what the patterns and `out var`s of an expression do, but not those of lambdas in it.
+priv fn Flow.declares(mut p: Flow, u: code.Unit, id: u32) {
+    match u.kind(id) {
+        node.SINGLE_VARIABLE_DESIGNATION => { let _ = p.declare(u.name(id), id, IN_PATTERN, false) }
+        node.IDENTIFIER_NAME | node.PARENTHESIZED_LAMBDA_EXPRESSION | node.SIMPLE_LAMBDA_EXPRESSION | node.ANONYMOUS_METHOD_EXPRESSION => {}
+        node.QUERY_BODY => {}
+        node.SWITCH_EXPRESSION => p.declares(u, u.kid(id, 0))
+        _ => for k in u.kids(id) { p.declares(u, k) }
+    }
+}
+
+/// Declares what a statement leaves in the scope around it.
+priv fn Flow.announce(mut p: Flow, u: code.Unit, id: u32) {
+    match u.kind(id) {
+        node.LOCAL_DECLARATION_STATEMENT => {
+            let e = u.find(id, node.VARIABLE_DECLARATION)
+            if e != NONE { p.declarators(u, e) }
+        }
+        node.EXPRESSION_STATEMENT | node.RETURN_STATEMENT | node.THROW_STATEMENT | node.YIELD_RETURN_STATEMENT => p.declares(u, id)
+        node.IF_STATEMENT => p.declares(u, u.kid(id, 0))
+        node.LABELED_STATEMENT => { p.names.push(Name { name: u.name(id), kind: LABEL, index: id }); p.announce(u, u.kid(id, 0)) }
+        node.LOCAL_FUNCTION_STATEMENT => { let f = p.enter(id, u.name(id), true, u.modifiers(id) & code.ASYNC != 0); p.names.push(Name { name: u.name(id), kind: FUNCTION, index: f }) }
+        _ => {}
+    }
+}
+
+priv fn Flow.declarators(mut p: Flow, u: code.Unit, id: u32) {
+    let first = u.node(id).first
+    let is_const = first > 0 && u.token(first - 1) == kind.CONST_KW
+    let disposes = first > 0 && u.token(first - 1) == kind.USING_KW
+    let kids = u.kids(id)
+    let at = kids[0]
+    while u.kind(at) == node.SCOPED_TYPE { at = u.kid(at, 0) }
+    let how = if u.kind(at) == node.REF_TYPE { world.REF } else { world.BY_VALUE }
+    for i in 1..kids.len() {
+        let v = p.declare(u.name(kids[i]), kids[i], if is_const { CONST } else { LOCAL }, is_const)
+        p.variables[v.to_u64()].ref_kind = how
+        if disposes { p.variables[v.to_u64()].used = true }
+        p.declares(u, kids[i])
+    }
+}
+
+priv fn Flow.block(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let names = p.names.len()
+    p.statements(u, mut b, d, u.kids(id))
+    p.names.truncate(names)
+}
+
+priv fn Flow.statements(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, ids: [u32]) {
+    for k in ids { p.announce(u, k) }
+    for k in ids { if u.kind(k) == node.LOCAL_FUNCTION_STATEMENT { p.local_function(u, mut b, d, k) } }
+    for k in ids { p.statement(u, mut b, d, k) }
+}
+
+/// Tells about the first statement that cannot be reached.
+priv fn Flow.reached(mut p: Flow, u: code.Unit, id: u32) {
+    if p.now.live || p.now.told { return }
+    p.tell_at(err.UNREACHABLE_CODE, u.node(id).first, 0)
+    p.now.told = true
+}
+
+/// A statement under another, with a scope of its own.
+priv fn Flow.under(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let names = p.names.len()
+    p.announce(u, id)
+    p.statement(u, mut b, d, id)
+    p.names.truncate(names)
+}
+
+/// The body of a loop. Afterwards `now` is where `continue` leads.
+priv fn Flow.looped(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32, body: u32) {
+    let around = p.around
+    let loops = p.loop_around
+    p.around = id
+    p.loop_around = id
+    p.under(u, mut b, d, body)
+    p.around = around
+    p.loop_around = loops
+    let s = p.now.clone()
+    let _ = p.arrive(mut s, CONTINUE | id.to_u64())
+    p.now = s
+}
+
+/// After a loop or `switch`: `s` is the state if it just ends.
+priv fn Flow.after(mut p: Flow, move s: State, id: u32) {
+    let end = s
+    let _ = p.arrive(mut end, BREAK | id.to_u64())
+    p.now = end
+}
+
+priv fn Flow.declaration(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kids = u.kids(id)
+    for i in 1..kids.len() {
+        let init = u.find(kids[i], node.EQUALS_VALUE_CLAUSE)
+        if init == NONE { continue }
+        let e = u.kid(init, 0)
+        p.value(u, mut b, d, if u.kind(e) == node.REF_EXPRESSION { u.kid(e, 0) } else { e })
+        let v = p.at[(kids[i] - p.first).to_u64()]
+        if v != NONE { p.give(u, mut b, d, v, if u.kind(e) == node.REF_EXPRESSION { NONE } else { e }) }
+    }
+}
+
+priv fn Flow.statement(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let k = u.kind(id)
+    match k {
+        node.BLOCK => { p.block(u, mut b, d, id); return }
+        node.UNSAFE_STATEMENT | node.CHECKED_STATEMENT | node.UNCHECKED_STATEMENT => { p.statement(u, mut b, d, u.kid(id, 0)); return }
+        node.EMPTY_STATEMENT | node.LOCAL_FUNCTION_STATEMENT => return
+        node.THROW_STATEMENT => { p.values(u, mut b, d, id); p.now = p.now.dead(); return }
+        node.LABELED_STATEMENT => {
+            p.pass(TO_LABEL | id.to_u64())
+            p.labels.push(id)
+            p.reached(u, id)
+            p.statement(u, mut b, d, u.kid(id, 0))
+            return
+        }
+        _ => p.reached(u, id)
+    }
+    match k {
+        node.EXPRESSION_STATEMENT => p.value(u, mut b, d, u.kid(id, 0))
+        node.LOCAL_DECLARATION_STATEMENT => p.declaration(u, mut b, d, u.find(id, node.VARIABLE_DECLARATION))
+        node.IF_STATEMENT => p.if_(u, mut b, d, id)
+        node.WHILE_STATEMENT => {
+            let names = p.names.len()
+            p.declares(u, u.kid(id, 0))
+            p.check(u, mut b, d, u.kid(id, 0))
+            let end = p.no.clone()
+            p.now = p.yes.clone()
+            p.looped(u, mut b, d, id, u.kid(id, 1))
+            p.names.truncate(names)
+            p.after(move end, id)
+        }
+        node.DO_STATEMENT => {
+            p.looped(u, mut b, d, id, u.kid(id, 0))
+            let names = p.names.len()
+            p.declares(u, u.kid(id, 1))
+            p.check(u, mut b, d, u.kid(id, 1))
+            p.names.truncate(names)
+            let end = p.no.clone()
+            p.after(move end, id)
+        }
+        node.FOR_STATEMENT => p.for_(u, mut b, d, id)
+        node.FOR_EACH_STATEMENT | node.FOR_EACH_VARIABLE_STATEMENT => {
+            let kids = u.kids(id)
+            let names = p.names.len()
+            p.declares(u, kids[1])
+            p.value(u, mut b, d, kids[1])
+            let end = p.now.clone()
+            if k == node.FOR_EACH_STATEMENT {
+                let v = p.declare(u.name(id), id, LOCAL, true)
+                p.variables[v.to_u64()].used = true
+                if u.kind(kids[0]) == node.REF_TYPE { p.variables[v.to_u64()].ref_kind = world.REF }
+            } else {
+                p.declares(u, kids[0])
+                p.target(u, mut b, d, kids[0])
+                p.assign(u, mut b, d, kids[0], NONE, false)
+            }
+            p.looped(u, mut b, d, id, kids[2])
+            p.names.truncate(names)
+            p.after(move end, id)
+        }
+        node.RETURN_STATEMENT => {
+            if u.kids(id).len() > 0 { let e = u.kid(id, 0); p.value(u, mut b, d, if u.kind(e) == node.REF_EXPRESSION { u.kid(e, 0) } else { e }) }
+            p.jump(RETURN, id, false)
+        }
+        node.YIELD_RETURN_STATEMENT => p.value(u, mut b, d, u.kid(id, 0))
+        node.YIELD_BREAK_STATEMENT => p.jump(RETURN, id, true)
+        node.BREAK_STATEMENT => if p.around == NONE { p.now = p.now.dead() } else { p.jump(BREAK | p.around.to_u64(), id, false) }
+        node.CONTINUE_STATEMENT => if p.loop_around == NONE { p.now = p.now.dead() } else { p.jump(CONTINUE | p.loop_around.to_u64(), id, false) }
+        node.GOTO_STATEMENT => {
+            let name = u.name(u.kid(id, 0))
+            let to = NONE
+            let i = p.names.len()
+            while i > 0 && p.names[i - 1].kind != WALL { i -= 1; if p.names[i].kind == LABEL && p.names[i].name == name { to = p.names[i].index; break } }
+            if to == NONE { p.tell(u, err.LABEL_NOT_FOUND, u.kid(id, 0), name); p.now = p.now.dead(); return }
+            p.used_labels.push(to)
+            p.jump(TO_LABEL | to.to_u64(), id, false)
+        }
+        node.GOTO_CASE_STATEMENT | node.GOTO_DEFAULT_STATEMENT => {
+            if k == node.GOTO_CASE_STATEMENT { p.value(u, mut b, d, u.kid(id, 0)) }
+            let to = p.section_for(u, b, id)
+            if to == NONE { if p.switch != NONE && !p.is_wrong(u, b, id) { p.tell(u, err.LABEL_NOT_FOUND, id, NONE) }; p.now = p.now.dead(); return }
+            p.jump(TO_SECTION | to.to_u64(), id, false)
+        }
+        node.TRY_STATEMENT => p.try_(u, mut b, d, id)
+        node.USING_STATEMENT => {
+            let names = p.names.len()
+            let what = u.kid(id, 0)
+            if u.kind(what) == node.VARIABLE_DECLARATION {
+                p.declarators(u, what)
+                p.declaration(u, mut b, d, what)
+                for i in 1..u.kids(what).len() { let v = p.at[(u.kid(what, i) - p.first).to_u64()]; if v != NONE { p.variables[v.to_u64()].used = true } }
+            } else { p.declares(u, what); p.value(u, mut b, d, what) }
+            p.under(u, mut b, d, u.kid(id, 1))
+            p.names.truncate(names)
+        }
+        node.LOCK_STATEMENT => {
+            let names = p.names.len()
+            p.declares(u, u.kid(id, 0))
+            p.value(u, mut b, d, u.kid(id, 0))
+            p.under(u, mut b, d, u.kid(id, 1))
+            p.names.truncate(names)
+        }
+        node.FIXED_STATEMENT => {
+            let names = p.names.len()
+            p.declarators(u, u.kid(id, 0))
+            p.declaration(u, mut b, d, u.kid(id, 0))
+            p.under(u, mut b, d, u.kid(id, 1))
+            p.names.truncate(names)
+        }
+        node.SWITCH_STATEMENT => p.switch_(u, mut b, d, id)
+        _ => p.values(u, mut b, d, id)
+    }
+}
+
+/// A label that jumps lead to.
+priv fn Flow.pass(mut p: Flow, to: u64) {
+    let k: u64 = 0
+    while k < p.marks.len() && p.marks[k].to != to { k += 1 }
+    if k == p.marks.len() { p.marks.push(Mark { to, state: p.now.dead() }) }
+    let s = p.marks[k].state.clone()
+    let _ = p.arrive(mut s, to)
+    s.told = false
+    let _ = p.now.join(mut s, p.slots)
+    p.marks[k].state = p.now.clone()
+    p.passed.push(to)
+}
+
+priv fn Flow.if_(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let at = id
+    let ends: Vec<State> = []
+    while true {
+        let kids = u.kids(at)
+        p.check(u, mut b, d, kids[0])
+        let no = p.no.clone()
+        p.now = p.yes.clone()
+        p.under(u, mut b, d, kids[1])
+        ends.push(p.now.clone())
+        p.now = no
+        if kids.len() == 2 { break }
+        let other = u.kid(kids[2], 0)
+        if u.kind(other) != node.IF_STATEMENT || bind.declares(u, u.kid(other, 0)) { p.under(u, mut b, d, other); break }
+        at = other
+    }
+    let i = ends.len()
+    while i > 0 { i -= 1; let s = ends[i].clone(); let _ = p.now.join(mut s, p.slots) }
+}
+
+priv fn Flow.for_(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kids = u.kids(id)
+    let parts = u.node(id).parts
+    let names = p.names.len()
+    let at: u64 = 0
+    if parts & parse.FOR_DECLARES != 0 {
+        p.declarators(u, kids[0])
+        p.reached(u, kids[0])
+        p.declaration(u, mut b, d, kids[0])
+        at = 1
+    } else {
+        for _ in 0..parts >> parse.FOR_INITIALIZERS_SHIFT { p.declares(u, kids[at]); p.value(u, mut b, d, kids[at]); at += 1 }
+    }
+    let end = p.now.dead()
+    if parts & parse.FOR_CONDITION != 0 {
+        p.declares(u, kids[at])
+        p.check(u, mut b, d, kids[at])
+        end = p.no.clone()
+        p.now = p.yes.clone()
+        at += 1
+    }
+    let last = kids.len() - 1
+    p.looped(u, mut b, d, id, kids[last])
+    while at < last {
+        p.reached(u, kids[at])
+        let inner = p.names.len()
+        p.declares(u, kids[at])
+        p.value(u, mut b, d, kids[at])
+        p.names.truncate(inner)
+        at += 1
+    }
+    p.names.truncate(names)
+    p.after(move end, id)
+}
+
+priv fn Flow.try_(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kids = u.kids(id)
+    let w = p.shut()
+    let first = p.now.clone()
+    let inner = p.shut()
+    p.block(u, mut b, d, kids[0])
+    let end = p.now.clone()
+    let finally = NONE
+    for i in 1..kids.len() {
+        if u.kind(kids[i]) == node.FINALLY_CLAUSE { finally = u.kid(kids[i], 0); continue }
+        p.now = first.clone()
+        p.catch_(u, mut b, d, kids[i])
+        let here = p.now.clone()
+        let _ = end.join(mut here, p.slots)
+    }
+    p.reopen(inner)
+    if finally != NONE {
+        p.now = first
+        let from = p.window
+        let f = p.shut()
+        p.block(u, mut b, d, finally)
+        let own = p.window
+        p.reopen(f)
+        for i in own..p.jumps.len() { if !p.jumps[i].yields { p.tell_at(err.BAD_FINALLY_LEAVE, u.node(p.jumps[i].syntax).first, 0) } }
+        p.jumps.truncate(own)
+        for i in from..p.jumps.len() {
+            let here = p.now.clone()
+            p.jumps[i].state.meet(mut here, p.slots)
+            if !p.now.live { p.jumps[i].state.live = false }
+        }
+        let here = p.now.clone()
+        let live = here.live
+        end.meet(mut here, p.slots)
+        end.live = end.live && live
+        end.told = end.told && p.now.told
+    }
+    p.now = end
+    p.reopen(w)
+}
+
+priv fn Flow.catch_(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let names = p.names.len()
+    let what = u.find(id, node.CATCH_DECLARATION)
+    if what != NONE && u.token(u.node(what).main) != kind.CLOSE_PAREN {
+        let v = p.declare(u.name(what), what, CAUGHT, true)
+        p.variables[v.to_u64()].written = true
+    }
+    let when = u.find(id, node.CATCH_FILTER_CLAUSE)
+    if when != NONE {
+        p.declares(u, when)
+        p.check(u, mut b, d, u.kid(when, 0))
+        p.now = p.yes.clone()
+    }
+    p.block(u, mut b, d, u.find(id, node.BLOCK))
+    p.names.truncate(names)
+}
+
+/// The section of the `switch` around that a `goto case` or `goto default` leads to.
+priv fn Flow.section_for(p: Flow, u: code.Unit, b: bound.Body, id: u32) -> u32 {
+    if p.switch == NONE { return NONE }
+    let kids = u.kids(p.switch)
+    let c = if u.kind(id) == node.GOTO_CASE_STATEMENT { p.constant(b, u.kid(id, 0)) } else { 0 }
+    let null = u.kind(id) == node.GOTO_CASE_STATEMENT && p.is_null(u, b, u.kid(id, 0))
+    for i in 1..kids.len() {
+        for l in u.kids(kids[i]) {
+            if u.kind(id) == node.GOTO_DEFAULT_STATEMENT { if u.kind(l) == node.DEFAULT_SWITCH_LABEL { return kids[i] }; continue }
+            if u.kind(l) != node.CASE_SWITCH_LABEL { continue }
+            if null { if p.is_null(u, b, u.kid(l, 0)) { return kids[i] }; continue }
+            let o = p.constant(b, u.kid(l, 0))
+            if o != 0 && c != 0 && b.same_value(b.values[c.to_u64()], b.values[o.to_u64()]) { return kids[i] }
+        }
+    }
+    NONE
+}
+
+priv fn Flow.switch_(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let kids = u.kids(id)
+    let names = p.names.len()
+    p.declares(u, kids[0])
+    p.value(u, mut b, d, kids[0])
+    let start = p.now.clone()
+    let fixed = p.constant(b, kids[0])
+    let null = p.is_null(u, b, kids[0])
+    let around = p.around
+    let switch = p.switch
+    let default = false
+    let hit = false
+    let from = p.names.len()
+    for i in 1..kids.len() {
+        let labels = p.names.len()
+        for l in u.kids(kids[i]) {
+            let k = u.kind(l)
+            let open = true
+            if k == node.DEFAULT_SWITCH_LABEL { default = true; continue }
+            if k != node.CASE_SWITCH_LABEL && k != node.CASE_PATTERN_SWITCH_LABEL { break }
+            if fixed != 0 && k == node.CASE_SWITCH_LABEL {
+                let c = p.constant(b, u.kid(l, 0))
+                let same = if null { p.is_null(u, b, u.kid(l, 0)) } else { c != 0 && b.same_value(b.values[fixed.to_u64()], b.values[c.to_u64()]) }
+                open = same && !hit || c == 0 && !null
+                if same { hit = true }
+            }
+            p.now = if open { start.clone() } else { start.dead() }
+            if k == node.CASE_SWITCH_LABEL { p.value(u, mut b, d, u.kid(l, 0)) }
+            else {
+                p.declares(u, l)
+                p.matched(u, mut b, d, u.kid(l, 0))
+                p.now = p.yes.clone()
+                p.split = false
+                if u.kids(l).len() > 1 { p.check(u, mut b, d, u.kid(u.kid(l, 1), 0)); p.now = p.yes.clone() }
+            }
+            p.jumps.push(Jump { to: TO_SECTION | kids[i].to_u64(), syntax: l, yields: false, state: p.now.clone() })
+        }
+        p.names.truncate(labels)
+    }
+    let f = p.fact(id)
+    let full = f != NONE && b.facts[f.to_u64()].what == FULL
+    let end = if !default && (if fixed != 0 { !hit } else { !full }) { start.clone() } else { start.dead() }
+    for i in 1..kids.len() { for l in u.kids(kids[i]) { if u.kind(l) == node.DEFAULT_SWITCH_LABEL { p.jumps.push(Jump { to: TO_SECTION | kids[i].to_u64(), syntax: l, yields: false, state: if hit || full { start.dead() } else { start.clone() } }) } } }
+    p.around = id
+    p.switch = id
+    // The statements of all sections share a scope.
+    for i in 1..kids.len() { for k in u.kids(kids[i]) { p.announce(u, k) } }
+    for i in 1..kids.len() { for k in u.kids(kids[i]) { if u.kind(k) == node.LOCAL_FUNCTION_STATEMENT { p.local_function(u, mut b, d, k) } } }
+    for i in 1..kids.len() {
+        let own = p.names.len()
+        let last = NONE
+        for l in u.kids(kids[i]) { if u.kind(l) == node.CASE_PATTERN_SWITCH_LABEL { p.recall(u, l) } }
+        p.now = start.dead()
+        p.now.told = start.told
+        p.pass(TO_SECTION | kids[i].to_u64())
+        for k in u.kids(kids[i]) {
+            let what = u.kind(k)
+            if what == node.CASE_SWITCH_LABEL || what == node.CASE_PATTERN_SWITCH_LABEL || what == node.DEFAULT_SWITCH_LABEL { last = k; continue }
+            p.statement(u, mut b, d, k)
+        }
+        if p.now.live && last != NONE { p.notes.push(Note { code: if i + 1 == kids.len() { err.SWITCH_FALL_OUT } else { err.SWITCH_FALL_THROUGH }, from: u.node(last).first, to: u.node(last).end, name: NONE }) }
+        let here = p.now.clone()
+        let _ = end.join(mut here, p.slots)
+        p.names.truncate(own)
+    }
+    let _ = from
+    p.around = around
+    p.switch = switch
+    p.names.truncate(names)
+    p.after(move end, id)
+}
+
+/// Makes the variables of a pattern known again, as they are.
+priv fn Flow.recall(mut p: Flow, u: code.Unit, id: u32) {
+    if u.kind(id) == node.SINGLE_VARIABLE_DESIGNATION { let v = p.at[(id - p.first).to_u64()]; if v != NONE { p.names.push(Name { name: u.name(id), kind: VARIABLE, index: v }) }; return }
+    for k in u.kids(id) { p.recall(u, k) }
+}
+
+// ---- The whole ----
+
+/// The first of the nodes that belong to `id`: they come before it, without gaps.
+priv fn start_of(u: code.Unit, id: u32) -> u32 {
+    let at = id
+    while u.kids(at).len() > 0 { at = u.kid(at, 0) }
+    at
+}
+
+/// Goes over the body of the method `b` is at and tells what is wrong. `id` is its declaration, `body` a block or `=>` clause.
+pub fn bound.Body.follow(mut b: bound.Body, d: code.Program, id: u32, body: u32) {
+    let p = std.mem.replace(mut b.flow, Flow.new())
+    p.run(mut b, d, id, body)
+    b.flow = p
+}
+
+priv fn Flow.run(mut p: Flow, mut b: bound.Body, d: code.Program, id: u32, body: u32) {
+    let u = d.units[b.at.file.to_u64()]
+    p.file = b.at.file
+    p.first = start_of(u, id)
+    let size = (id - p.first + 1).to_u64()
+    empty(mut p.facts, size)
+    empty(mut p.at, size)
+    empty(mut p.types_at, size)
+    for i in 0..b.facts.len() { let x = b.facts[i].syntax; if x >= p.first && x <= id { p.facts[(x - p.first).to_u64()] = i.to_u32() } }
+    for v in b.vars { if v.syntax >= p.first && v.syntax <= id && v.kind != bound.PARAMETER && v.name != 0 && v.name == name_at(u, v.syntax) { p.types_at[(v.syntax - p.first).to_u64()] = v.ty } }
+    p.slots.clear()
+    p.slots.push(Slot { of: NONE, field: NONE, within: 0, ty: NONE })
+    p.variables.clear()
+    p.functions.clear()
+    p.functions.push(Function { syntax: NONE, name: 0, parent: NONE, local: false, waits: false, used: true, visited: false, top: State.new(), reads: [] })
+    p.marks.clear()
+    let rounds: u32 = 0
+    while true {
+        p.round(u, mut b, d, id, body)
+        rounds += 1
+        if !p.again || rounds > 20 { break }
+    }
+    p.report(u, mut b, d)
+}
+
+priv fn empty(mut v: Vec<u32>, size: u64) {
+    v.clear()
+    v.reserve(size)
+    for _ in 0..size { v.push(NONE) }
+}
+
+priv fn name_at(u: code.Unit, id: u32) -> u32 { u.tokens.names[u.node(id).main.to_u64()] }
+
+priv fn Flow.round(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32, body: u32) {
+    p.again = false
+    p.now = State.new()
+    p.now.grow(p.slots)
+    p.split = false
+    p.function = 0
+    p.names.clear()
+    p.jumps.clear()
+    p.window = 0
+    p.passed.clear()
+    p.passed_from = 0
+    p.labels.clear()
+    p.used_labels.clear()
+    p.said.clear()
+    p.notes.clear()
+    p.around = NONE
+    p.loop_around = NONE
+    p.switch = NONE
+    for list in [u.find(id, node.PARAMETER_LIST), u.find(id, node.BRACKETED_PARAMETER_LIST)] { if list != NONE { p.parameters(u, list, b.me.is_static) } }
+    let live = false
+    let w = p.shut()
+    for k in u.kids(id) { if u.kind(k) == node.BASE_CONSTRUCTOR_INITIALIZER || u.kind(k) == node.THIS_CONSTRUCTOR_INITIALIZER { p.declares(u, k); p.arguments(u, mut b, d, u.kid(k, 0)) } }
+    if u.kind(body) == node.BLOCK { p.block(u, mut b, d, body); live = p.now.live }
+    else { p.declares(u, body); let e = if u.kind(body) == node.ARROW_EXPRESSION_CLAUSE { u.kid(body, 0) } else { body }; p.value(u, mut b, d, if u.kind(e) == node.REF_EXPRESSION { u.kid(e, 0) } else { e }) }
+    let name = name_token(u, id)
+    p.leave(u, 0, id, name)
+    p.back(u, 0, NONE, w)
+    if live && b.me.ret != types.VOID && b.me.ret != types.ERROR && !b.functions[0].iterates { p.tell_at(err.RETURN_EXPECTED, name, NONE) }
+}
+
+/// The token where a method is said to be.
+priv fn name_token(u: code.Unit, id: u32) -> u32 { u.node(id).main }
+
+priv fn Flow.report(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program) {
+    for v in p.variables {
+        if v.used || v.kind == IN_PATTERN || v.kind == PARAMETER || v.name == 0 { continue }
+        p.tell_at(if v.written && v.kind != CAUGHT { err.UNREFERENCED_VAR_ASSG } else { err.UNREFERENCED_VAR }, u.node(v.syntax).main, v.name)
+    }
+    for i in 1..p.functions.len() { if p.functions[i].local && !p.functions[i].used { p.tell_at(err.UNREFERENCED_LOCAL_FUNCTION, u.node(p.functions[i].syntax).main, p.functions[i].name) } }
+    for l in p.labels { let used = false; for x in p.used_labels { if x == l { used = true } }; if !used { p.tell_at(err.UNREFERENCED_LABEL, u.node(l).first, 0) } }
+    for n in p.notes {
+        let what = ""
+        if n.code == err.RETURN_EXPECTED {
+            if n.name == NONE { what = b.method_name(d, b.home, b.me.ty, 0) }
+            else { for g in b.functions { if g.syntax == n.name && g.method != NONE { what = b.method_name(d, g.method, b.me.ty, 0) } } }
+        } else if n.name == NONE { what = std.bytes.Bytes.into_str_lossy(shortened(u, n.from, n.to)) }
+        else if n.name != 0 { what = b.short_name(d, n.name) }
+        b.f.log.add(n.code, p.file, u.tokens.starts[n.from.to_u64()], u.tokens.ends[n.to.to_u64() - 1], [what])
+        if diag.level(n.code) == 0 { b.failed = true }
+    }
+}
+
+/// `case 1:` as it stands there; of `goto case 1;` what follows the `goto`, with a colon.
+priv fn shortened(u: code.Unit, from: u32, to: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let jump = u.token(from) == kind.GOTO_KW
+    let first = u.tokens.starts[(if jump { from + 1 } else { from }).to_u64()].to_u64()
+    let end = u.tokens.ends[(if jump { to - 2 } else { to - 1 }).to_u64()].to_u64()
+    out.push_bytes(u.text[first..end])
+    if jump { out.push_byte(':') }
+    out
+}

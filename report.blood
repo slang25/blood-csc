@@ -59,25 +59,25 @@ priv fn diagnose_one(files: Vec<Vec<u8>>, paths: Vec<str>, move text: Vec<u8>, l
     let f = find.Finder.new(std.mem.replace(mut w.types, types.Types.new()))
     f.nullable = nullable
     let d = declare.run(move w, move names, move units, mut f)
-    if f.log.has_errors() { return shown(f.log, index, "D") }
+    if f.log.has_errors() { return shown(mut f.log, d, index, "D") }
     let b = bound.Body.new(move f)
     compile.prepare(mut d, mut b, none)
     d.explicit = b.all_explicit(d)
     let log = std.mem.replace(mut b.f.log, diag.Log.new())
-    if log.has_errors() { return shown(log, index, "D") }
+    if log.has_errors() { return shown(mut log, d, index, "D") }
     for p in compile.one_by_one(d, b.f.types) { log.join(p.b.f.log) }
-    shown(log, index, "B")
+    shown(mut log, d, index, "B")
 }
 
-priv fn shown(l: diag.Log, index: u64, stage: str) -> str {
+priv fn shown(mut l: diag.Log, d: code.Program, index: u64, stage: str) -> str {
+    l.quiet(d.units)
     let out = std.bytes.Bytes.new()
     out.push_str("#$index $stage\n")
-    let all = l
-    for x in all.all {
+    for x in l.all {
         let v = diag.level(x.code)
         if v > 99 { continue }
         out.push_str("${diag.id_of(x.code)} ${if v == 0 { "E" } else { "W" }} $v ${x.start} ${x.end} ")
-        for c in std.bytes.of_str(all.texts[x.text.to_u64()]) { if c == '\n' { out.push_str("\\n") } else if c != '\r' { out.push_byte(c) } }
+        for c in std.bytes.of_str(l.texts[x.text.to_u64()]) { if c == '\n' { out.push_str("\\n") } else if c != '\r' { out.push_byte(c) } }
         out.push_byte('\n')
     }
     std.bytes.Bytes.into_str_lossy(move out)

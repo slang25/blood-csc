@@ -13,6 +13,8 @@ pub struct Tokens {
     pub names: Vec<u32>
     /// Where `#nullable` says something about annotations: the position, then 1 for `enable`, 0 for `disable` and 2 for `restore`.
     pub nullable: Vec<(u32, u8)>
+    /// What `#pragma warning` turns off and on again: from which byte on, which number (0 for all, 1 for those on null), and whether it is off.
+    pub pragmas: Vec<(u32, u32, bool)>
 }
 
 pub fn Tokens.clear(mut t: Tokens) {
@@ -21,13 +23,14 @@ pub fn Tokens.clear(mut t: Tokens) {
     t.ends.clear()
     t.names.clear()
     t.nullable.clear()
+    t.pragmas.clear()
 }
 
 /// The number of tokens, END_OF_FILE included.
 pub fn Tokens.count(t: Tokens) -> u64 { t.starts.len() }
 
 pub fn Tokens.new(cap: u64) -> Tokens {
-    Tokens { kinds: Vec.with_capacity(cap), starts: Vec.with_capacity(cap), ends: Vec.with_capacity(cap), names: Vec.with_capacity(cap), nullable: [] }
+    Tokens { kinds: Vec.with_capacity(cap), starts: Vec.with_capacity(cap), ends: Vec.with_capacity(cap), names: Vec.with_capacity(cap), nullable: [], pragmas: [] }
 }
 
 @inline
@@ -481,8 +484,38 @@ priv fn directive(d: [u8], i: u64, n: u64, mut p: Pre, mut out: Tokens) -> u64 {
         let e = word_end(d, s)
         let t = skip_spaces(d, e)
         if !is_word(d, t, word_end(d, t), "warnings") { out.nullable.push((i.to_u32(), if is_word(d, s, e, "enable") { 1u8 } else if is_word(d, s, e, "disable") { 0u8 } else { 2u8 })) }
+    } else if p.live && is_word(d, a, b, "pragma") {
+        let s = skip_spaces(d, b)
+        let e = word_end(d, s)
+        let t = skip_spaces(d, e)
+        let end = word_end(d, t)
+        let off = is_word(d, t, end, "disable")
+        if !is_word(d, s, e, "warning") || !off && !is_word(d, t, end, "restore") { return line_end(d, a, n) }
+        let at = skip_spaces(d, end)
+        let any = false
+        while true {
+            let stop = word_end(d, at)
+            if stop == at { break }
+            any = true
+            out.pragmas.push((a.to_u32(), warning_number(d[at..stop]), off))
+            at = skip_spaces(d, stop)
+            if d[at] != ',' { break }
+            at = skip_spaces(d, at + 1)
+        }
+        if !any { out.pragmas.push((a.to_u32(), 0, off)) }
     }
     line_end(d, a, n)
+}
+
+/// `CS0168`, `168` and `nullable`; 2 for what is no warning of ours.
+priv fn warning_number(w: [u8]) -> u32 {
+    if std.slice.eq(w, "nullable") { return 1 }
+    let r: u32 = 0
+    for c in if w.len > 2 && (w[0] | 0x20) == 'c' && (w[1] | 0x20) == 's' { w[2..w.len] } else { w } {
+        if c < '0' || c > '9' || r > 100000 { return 2 }
+        r = r * 10 + (c - '0').to_u32()
+    }
+    if r < 3 { 2 } else { r }
 }
 
 /// From inside a dead branch, the `#` of the next directive, or `n`.
