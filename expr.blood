@@ -1106,7 +1106,9 @@ priv fn bound.Body.coalesce(mut b: bound.Body, d: code.Program, id: u32) -> u32 
     let x = b.value(d, kids[0])
     let y = b.expr(d, kids[1])
     if b.stop { return b.bad(id) }
+    if b.op(x) == bound.DEFAULT_LITERAL { return b.untyped(d, x) }
     let left = b.ty(x)
+    if b.is_never_null(d, x) { return b.no_common_type(d, x, y, id) }
     let inner = b.strip_nullable(d, left)
     // `a ?? b` has the type `A0` if b converts to it, else `A`, else that of b.
     if inner != left {
@@ -1124,7 +1126,7 @@ priv fn bound.Body.coalesce(mut b: bound.Body, d: code.Program, id: u32) -> u32 
         }
     }
     let right = b.ty(y)
-    if right == types.ERROR { return b.wrong("types of ??", id) }
+    if right == types.ERROR { return b.no_common_type(d, x, y, id) }
     if left == types.NULL || left == types.ERROR {
         let z = b.to(d, x, right, kids[0])
         return b.coalesced(z, y, bound.IDENTITY, right, id)
@@ -1133,13 +1135,38 @@ priv fn bound.Body.coalesce(mut b: bound.Body, d: code.Program, id: u32) -> u32 
     if c == bound.NO_CONVERSION {
         let h = b.holder(inner, id)
         let how = b.classify(d, h, right)
-        if !how.exists() { return b.wrong("types of ??", id) }
+        if !how.exists() { return b.no_common_type(d, x, y, id) }
         let r = b.coalesced(x, y, bound.USER, right, id)
         let tree = b.convert(d, h, how, right, false, id)
         b.nodes[r.to_u64()].c = tree
         return r
     }
     b.coalesced(x, y, c, right, id)
+}
+
+/// Is it something that `??` and `?.` make no sense for: of a type that is never null, or of none?
+priv fn bound.Body.is_never_null(b: bound.Body, d: code.Program, e: u32) -> bool {
+    let ty = b.ty(e)
+    b.op(e) == bound.LAMBDA || b.op(e) == bound.GROUP || ty != types.ERROR && b.is_value(d, ty) && !b.is_nullable(d, ty)
+}
+
+@cold
+priv fn bound.Body.no_common_type(mut b: bound.Body, d: code.Program, x: u32, y: u32, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    b.err(d, err.BAD_BINARY_OPS, id, [u.token_text(u.node(id).main).to_str() ?? "", b.shown(d, x), b.shown(d, y)])
+}
+
+/// Does what is around an expression take its value?
+priv fn bound.Body.is_asked_for(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let u = d.units[b.at.file.to_u64()]
+    let path = u.path(id)
+    if path.len() == 0 { return true }
+    let k = path[path.len() - 1]
+    match u.kind(k) {
+        node.EXPRESSION_STATEMENT | node.FOR_STATEMENT => false
+        node.SIMPLE_LAMBDA_EXPRESSION | node.PARENTHESIZED_LAMBDA_EXPRESSION | node.ARROW_EXPRESSION_CLAUSE => b.me.ret != types.VOID
+        _ => true
+    }
 }
 
 /// `mode` says how the value of the left side becomes the result.
@@ -1157,7 +1184,9 @@ priv fn bound.Body.coalesce_assignment(mut b: bound.Body, d: code.Program, id: u
     let left = b.ty(x)
     let inner = b.strip_nullable(d, left)
     let ty = left
+    if b.is_never_null(d, x) { return b.no_common_type(d, x, y, id) }
     if inner != left && b.classify(d, y, inner).exists() { ty = inner }
+    else if left != types.ERROR && !b.classify(d, y, left).exists() { return b.no_common_type(d, x, y, id) }
     let r = b.to(d, y, ty, kids[1])
     b.add(bound.COALESCE_ASSIGN, ty, x, r, 0, id)
 }
@@ -1210,6 +1239,8 @@ priv fn bound.Body.conditional_access(mut b: bound.Body, d: code.Program, id: u3
     if b.stop { return b.bad(id) }
     let ty = b.ty(x)
     if ty == types.DYNAMIC { return b.give_up("dynamic", id) }
+    if b.op(x) == bound.GROUP && b.tells() { return b.not_a_receiver(d, x, kids[0]) }
+    if ty == types.VOID || ty == types.NULL || b.is_never_null(d, x) { return b.err_at(d, err.BAD_UNARY_OP, u.node(id).main, id, ["?", b.shown(d, x)]) }
     b.s.accesses += 1
     let number = b.s.accesses
     b.s.receivers.push(bind.Receiver { number, ty: b.strip_nullable(d, ty), access: NONE })
@@ -1218,8 +1249,14 @@ priv fn bound.Body.conditional_access(mut b: bound.Body, d: code.Program, id: u3
     if b.stop { return b.bad(id) }
     let t = b.ty(y)
     if b.op(y) == bound.NOTHING { return y }
+    if b.op(y) == bound.GROUP { return b.err(d, err.CANNOT_BE_MADE_NULLABLE, kids[1], [b.shown(d, y)]) }
+    if t != types.VOID && (!b.is_reference(d, t) && !b.is_value(d, t) || b.is_value(d, t) && b.is_ref_like(d, t)) {
+        // What cannot be null has no value here: that is fine if nobody asks for it.
+        if b.is_asked_for(d, id) { return b.err(d, err.CANNOT_BE_MADE_NULLABLE, kids[1], [b.shown(d, y)]) }
+        return b.add(bound.CONDITIONAL_ACCESS, types.VOID, x, y, number, id)
+    }
     let result = if t == types.VOID || b.is_reference(d, t) || b.is_nullable(d, t) { t }
         else if b.is_value(d, t) && b.f.types.kind(t) != types.POINTER { b.nullable_of(d, t) }
-        else { return b.wrong("type of ?.", id) }
+        else { return b.err(d, err.CANNOT_BE_MADE_NULLABLE, kids[1], [b.shown(d, y)]) }
     b.add(bound.CONDITIONAL_ACCESS, result, x, y, number, id)
 }

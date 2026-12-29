@@ -1,13 +1,13 @@
 # times.py [RUNS]: the compiler before error reporting (bin/csc-before) and now, in turns; medians of wall and CPU seconds
 import subprocess,time,os,statistics as st,sys,re
-C=os.path.expanduser('~/.cache/blood-csc'); N=int(sys.argv[1]) if len(sys.argv)>1 else 9
+BASE=os.environ.get('BASE','csc-before'); C=os.path.expanduser('~/.cache/blood-csc'); N=int(sys.argv[1]) if len(sys.argv)>1 else 9
 key=[l.strip() for l in open(C+'/cs.rsp') if l.startswith('/keyfile')]
 jobs=[('corpus1',C,['@gold/gold.rsp',*key,'/publicsign+']),('core',C,['@core/core.rsp',*key,'/publicsign+'])]
 for p in ('human','npgsql','json','polly'): jobs.append((p,C+'/probe',[f'@{p}/{p}.rsp']))
 for name,cwd,args in jobs:
     dll={'corpus1':'Microsoft.CodeAnalysis.CSharp.dll','core':'Microsoft.CodeAnalysis.dll'}.get(name) or open(f'{C}/probe/{name}/dll').read().strip()
     for pin in ('0','0-15'):
-        r={'csc-before':[],'csc':[]}
+        r={BASE:[],'csc':[]}
         for i in range(N):
             for b in r:
                 t=time.time();u=os.times()

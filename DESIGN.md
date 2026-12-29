@@ -1,6 +1,6 @@
 # A C# compiler designed for Blood
 
-Status: 29 December 2026. It compiles 16 real assemblies, Roslyn's own two among them, to files that are **byte for byte what Roslyn writes**, on all cores. It reports the everyday errors and warnings with Roslyn's codes, positions and texts, but **not yet nullable warnings or ref safety errors**, and it still accepts some wrong programs (see [Errors](#errors)). When it meets a feature it does not know, it says so. It writes libraries, without PDB or resources.
+Status: 29 December 2026. It compiles 16 real assemblies, Roslyn's own two among them, to files that are **byte for byte what Roslyn writes**, on all cores. It reports the everyday errors and warnings, **nullable warnings included**, with Roslyn's codes, positions and texts, but **not yet ref safety errors**, and it still accepts some wrong programs (see [Errors](#errors)). When it meets a feature it does not know, it says so. It writes libraries, without PDB or resources.
 
 ## The idea in one paragraph
 
@@ -66,8 +66,19 @@ Whole process, from start to written file. Ryzen 7 8845HS, 16 threads. Medians o
 | Newtonsoft.Json | 0.09 s | **0.06 s** | 47 MB | 1.6 s | 7.8 s | 259 MB |
 
 - **Cold Roslyn is mostly the JIT.** The fair opponent is a warm compiler server: 2.1 s for the first row, on 16 threads. Against that we are about **2.8x** faster on one thread and **5x** on 16.
-- **The table is from before error reporting.** With it, measured in turns on a busy machine on 29 December, compiling takes 3% to 23% longer on one thread and 5% to 19% longer on 16. The largest project is the worst case (19% on 16 threads), which would put its 0.42 s at about 0.50 s. The table should be measured again on an idle machine.
-- **We still do less work.** No nullable analysis or ref safety. Roslyn's time includes them, and ours will grow when they are added.
+- **The table is from before errors and nullable analysis.** What they add was measured in turns on a busy machine on 29 December, so compare the columns with each other, not with the table above:
+
+| Assembly | 1 thread, with errors | plus nullable | 16 threads, with errors | plus nullable |
+|---|---|---|---|---|
+| Microsoft.CodeAnalysis.CSharp | 0.95 s | 1.41 s | 0.53 s | **0.62 s** |
+| Microsoft.CodeAnalysis | 0.35 s | 0.51 s | 0.22 s | **0.25 s** |
+| Humanizer | 0.27 s | 0.35 s | 0.16 s | **0.17 s** |
+| Npgsql | 0.16 s | 0.20 s | 0.10 s | **0.11 s** |
+| Newtonsoft.Json | 0.10 s | 0.13 s | 0.07 s | **0.08 s** |
+| Polly.Core | 0.04 s | 0.05 s | 0.03 s | **0.04 s** |
+
+- **Nullable analysis costs 21% to 48% on one thread and 6% to 17% on 16**, because it runs with the bodies. Peak memory for the largest project goes from 301 to 334 MB. Everything should be measured again on an idle machine.
+- **We still do less work.** Ref safety is missing, and Roslyn's time includes it.
 - **Only bodies are compiled in parallel:** 0.42 s of work takes 0.07 s, plus 0.01 s to merge. Everything else (reading, parsing, declarations, writing the file) still runs on one thread and is most of what is left. The machine has 8 cores, and going from 8 threads to 16 gains nothing.
 
 ## What is proven phase by phase
@@ -85,11 +96,11 @@ Whole process, from start to written file. Ryzen 7 8845HS, 16 threads. Medians o
 
 ## What is not done
 
-- **Diagnostics:** nullable warnings, ref safety errors, and a long tail of rarer codes. See [Errors](#errors).
+- **Diagnostics:** ref safety errors, and a long tail of rarer codes. See [Errors](#errors).
 - **Four known differences in the output** for small test files, none of them in the 16 assemblies: the order of custom attributes on some fields (`ci`), five method rows (`cl`), two custom attributes (`cr`), and a lambda with default parameters (`co`), which is refused. An earlier note that all test files matched was wrong.
 - **Output:** executables, PDB, resources, real signing, `/debug` and unoptimised code.
 - **Options:** `extern alias`, older language versions.
-- **Features refused:** `dynamic` or 8-element tuple equality, user-defined `&&`, fixed buffers, some function pointer forms, extension operators, unions and closed classes, `with(...)` collection arguments, `with` on a type parameter, arguments out of order in expression trees, and a few rarer ones.
+- **Features refused:** calls with `dynamic` arguments (they gave wrong IL until 29 December), `dynamic` or 8-element tuple equality, user-defined `&&`, fixed buffers, some function pointer forms, extension operators, unions and closed classes, `with(...)` collection arguments, `with` on a type parameter, arguments out of order in expression trees, and a few rarer ones.
 - **Lexer:** checks on directives, raw-string indentation and escapes; Unicode letter categories; non-UTF-8 files.
 - **Decimal constants** follow .NET 11's arithmetic. Roslyn's own result depends on the .NET version it runs on.
 
@@ -158,13 +169,33 @@ Measured on the C# in the strings of Roslyn's own tests, without `/nullable`. "S
 |---|---|---|---|---|
 | stops at a syntax error (sample) | 6,000 of 77,468 | 89.7% | 99.6% | 0 |
 | stops at an error in a declaration | 10,788 | 42.9% | 73.0% | 0 |
-| takes as far as the bodies: 25,823 correct, 8,958 not | 34,781 | 71.9% | 86.3% | 0 |
+| takes as far as the bodies: 25,823 correct, 8,958 not | 34,781 | 73.9% | 86.3% | 0 |
 
 - **These are compiler tests, not everyday mistakes.** Much of what is missing is exotic, so the numbers are a lower bound for ordinary code. How far off they are is not measured.
 - **On the 14 projects from outside Roslyn** there is no false error or warning. Only CS2023, about the command line, is missing.
-- **Refused though correct:** 3,027 of the 25,823 correct ones (12%). Nearly all are the refused features above and say so; in a sample of 8,000, 96 (1.2%) got an error that is simply wrong.
-- **Accepted though wrong:** 1,746 of 8,958 with errors in bodies (19%) and 2,910 of 10,788 with errors in declarations (27%). **Until these are closed, a clean compile is no proof that Roslyn would accept the code.**
-- **Largest gaps:** ref safety (CS8352, CS8347, CS8350 and others), nullable (CS8602, CS8603, CS8600, CS8618), names in odd scopes of pattern and `out` variables (CS0103), and rules of declarations.
+- **Refused though correct:** 3,046 of the 25,823 correct ones (12%). Nearly all are the refused features above and say so; in a sample of 8,000, 96 (1.2%) got an error that is simply wrong.
+- **Accepted though wrong:** 1,706 of 8,958 with errors in bodies (19%) and 2,910 of 10,788 with errors in declarations (27%). **Until these are closed, a clean compile is no proof that Roslyn would accept the code.**
+- **Largest gaps:** ref safety (CS8352, CS8347, CS8350 and others), names in odd scopes of pattern and `out` variables (CS0103), and rules of declarations.
+
+## Nullable analysis
+
+A walker goes over the bound code of each body once more and follows what may be null, as Roslyn's `NullableWalker` does: type arguments are inferred again with their `?`, attributes such as `NotNullWhen` count, and what a loop or a `goto` leads back to is gone over until nothing changes. It never touches the IL.
+
+Real projects build without nullable warnings, so they only show that nothing false is said. To get warnings, **both compilers were given the same real projects with their annotations taken out**: once without any `!` that silences a warning, once without the `?` of reference types.
+
+| Compared | Messages by Roslyn | The same: code, place and text |
+|---|---|---|
+| 12 real projects as they are | 0 nullable warnings | none here either |
+| Roslyn's two projects without `!` | 2,152 | 2,152 |
+| Roslyn's two projects without `?` | 8,667 | 8,660 |
+| Ten other projects without `!` | 1,246 | 1,246 |
+| Nine of them without `?` | 3,599 | 3,596 |
+| Snippets of Roslyn's tests with `/nullable` that both accept | 6,275 snippets with warnings | 6,000 snippets (95.6%) |
+
+- **These were worked on until they matched.** At first contact, the other projects gave 4,835 of 4,845 (99.8%). Eight of the ten differences came from five bugs, now fixed. The other two are CS8826, below.
+- Humanizer is left out of the row for nine: without its `?` Roslyn gives 45,422 warnings, nearly all of them CS8625 in generated tables. All are the same here.
+- In the snippets, 14,706 warnings are right, 507 are missing and 143 are false. The largest groups missing are CS8602 (114) and CS8619 (69), and the most false ones are CS8602 (58). On real code no false warning is known, only two about tuples with another text than Roslyn's.
+- Partial methods whose two halves differ only in `?` or in parameter names (CS8826) are not told.
 
 ## Analyzers and source generators
 
@@ -190,7 +221,7 @@ Phases have explicit inputs, so a body's IL can be cached by its tokens plus the
 
 | Risk | Response |
 |---|---|
-| Missing analysis eats the speed gain | Flow analysis and diagnostics cost 3% to 23%; nullable and ref safety are still to come |
+| Missing analysis eats the speed gain | Diagnostics cost 5% to 19% on 16 threads, nullable another 6% to 17%; ref safety is still to come |
 | C#'s long tail: about 20 years of rules | Recorded corpus; unsupported features fail loudly |
 | Blood is pre-alpha; its checker accepts some unsafe programs | Pin the version; compare against Roslyn at every phase |
 | No `dyn`, no stored capturing closures | Not needed: enums, tables and `match` throughout |
@@ -207,7 +238,7 @@ Phases have explicit inputs, so a body's IL can be cached by its tokens plus the
 | 5 | Lambdas, patterns, iterators, async, nullable attributes, expression trees; grow by corpus pass rate | **Done** for the 16 assemblies above |
 | 6 | Compile Roslyn's C# project | **Done**: 0.76 s on one thread |
 | 7 | Bodies on all cores | **Done**: still byte-identical at any thread count, 0.42 s; gate was 0.5 s |
-| 8 | Flow analysis and diagnostics | **Partly done**: see Errors. Left: nullable, ref safety, the long tail |
+| 8 | Flow analysis and diagnostics | **Partly done**: see Errors and Nullable analysis. Left: ref safety, the long tail |
 | 9 | Executables, PDB, resources; run in a real `dotnet build` | |
 
-Nullable analysis and ref safety are the largest pieces left.
+Ref safety is the largest piece left of the language; executables, PDB and resources are the largest left of the output.

@@ -46,8 +46,18 @@ The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` fro
 - `syntax_score.py`: the same for syntax errors. `gen_errors.py`: writes `errors.blood` from Roslyn's sources.
 - `one.sh KIND NAME`: one project or file of `regress.sh`.
 
+## Nullable warnings
+
+- `nullreal.sh`: Roslyn's own two projects. Both compilers must say nothing.
+- `mutate.py '!'|'?' [NAME…]`: both compilers on real projects without any `!`, or without the `?` of reference types. NAME is `core`, `gold`
+  (both if left out) or a project in `probe/`. Differences go to `every/mutate-*.txt`; `KEEP=1` leaves the changed source in `/dev/shm/mutate`.
+  **The best test there is for this**: when a difference shows up, make it small in a new `every/tN.cs`.
+- `null.py run`: the snippets of Roslyn's tests with `/nullable`. `null.py CODE[,CODE] missed|false|text [K] [SKIP] [LEN]`: examples. `gold.py ID…`: all
+  messages for a snippet, `=` both, `R` Roslyn's, `o` ours.
+- `every/t*.cs`: small files for one thing each. Those from `t24.cs` to `t33.cs` are the same but for one line of `t32.cs` (a `null` arm for a struct).
+
 ## Time
 
-- `times.py [RUNS]`: `bin/csc-before` against `bin/csc` in turns, so that both see the same load. `/times` prints the phases.
+- `times.py [RUNS]`: `bin/csc-before` (or `bin/$BASE`) against `bin/csc` in turns, so that both see the same load. `/times` prints the phases.
 - `profile/sample.c`, `profile/read.py`: a sampling profiler for where `perf` is not allowed. Build with `gcc -O1 -shared -fPIC`, run
   with `LD_PRELOAD` and `PROF_OUT`, then `read.py EXE OUT [FUNCTION]`; with a function, who calls it.
