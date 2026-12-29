@@ -61,6 +61,8 @@ priv fn shelf_of(cache: str, at: Where, args: Vec<str>, tool: str) -> Option<She
     .Some(Shelf { folder: "$cache/shelf/${id.a}-${id.b}", root, common: common.clone(), commit: commit(mine, common) })
 }
 
+priv fn commit_of(s: Shelf) -> str needs { std.sys.Fs } { let (mine, common) = repository(s.root); commit(mine, common) }
+
 /// Paths are looked for in files and command lines, so one that could be written in several ways there is no good.
 priv fn is_plain_path(p: str) -> bool {
     for c in std.bytes.of_str(p) { if !is_word(c) && c != '/' && c != '.' && c != '+' && c != '-' && c != '~' && c != '=' { return false } }
@@ -374,10 +376,10 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, emitt
     (move good, move empty, "")
 }
 
-/// Puts the build that was just recorded on the shelf. Says why not, if it cannot be.
-priv fn donate(shelf: Shelf, name: str, at: Where, r: Recording, p: Plan, s: State, started: i64) -> str needs { std.sys.Fs, std.tasks.Tasks, Zlib } {
-    if p.refused != "" { return "it cannot be replayed" }
-    if !is_plain_path(shelf.root) { return "the path of the checkout has unusual letters in it" }
+/// What others need to take over the build that was just recorded, or why they cannot.
+priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, started: i64) -> (Option<Donor>, str) needs { std.sys.Fs, std.tasks.Tasks, Zlib } {
+    if p.refused != "" { return (.None, "it cannot be replayed") }
+    if !is_plain_path(shelf.root) { return (.None, "the path of the checkout has unusual letters in it") }
     let root = shelf.root.clone()
     let within = "$root/"
     let literals: Vec<str> = []
@@ -395,16 +397,16 @@ priv fn donate(shelf: Shelf, name: str, at: Where, r: Recording, p: Plan, s: Sta
         if f == "/" || at.is_foreign(f) || f.starts_with("${shelf.common}/") || !is_near(f, root, at.home) { continue }
         let known = false
         for n in LOOKED_FOR { if leaf(f) == n { known = true } }
-        if !known { return "it looks at $f, which is outside the checkout" }
+        if !known { return (.None, "it looks at $f, which is outside the checkout") }
     }
     let emitted = emitted_of(p, started)
     let (goods, empty, why) = goods_of(p, s, r, root, started, emitted)
-    if why != "" { return why }
+    if why != "" { return (.None, why) }
     let times: Vec<i64> = []
     let modes: Vec<u16> = []
     let restored: Vec<str> = []
     for g in goods {
-        let st = std.sys.Fs.stat(g.path) ?? { return "${g.path} is gone" }
+        let st = std.sys.Fs.stat(g.path) ?? { return (.None, "${g.path} is gone") }
         times.push(st.modified.ns)
         modes.push(st.mode & 0o777)
         if g.kind == RESTORED {
@@ -433,23 +435,27 @@ priv fn donate(shelf: Shelf, name: str, at: Where, r: Recording, p: Plan, s: Sta
     let fixed: Vec<str> = []
     let used: Vec<str> = []
     for t in tried {
-        if t.why != "" { return t.why.clone() }
+        if t.why != "" { return (.None, t.why.clone()) }
         fixed.push(t.fixed.clone())
         unseen.push(t.unseen.clone())
         used.push(t.library.clone())
-        for g in t.goods { goods.push(g.clone()); times.push(0); modes.push((std.sys.Fs.stat(g.path) ?? { return "${g.path} is gone" }).mode & 0o777) }
+        for g in t.goods { goods.push(g.clone()); times.push(0); modes.push((std.sys.Fs.stat(g.path) ?? { return (.None, "${g.path} is gone") }).mode & 0o777) }
     }
     for i in 0..p.steps.len() {
         let to = option_of(p.steps[i].args, "/generatedfilesout:")
         if to == "" || fixed[i] != "" { continue }
         for g in emitted.lookup(absolute(std.path.parent(p.steps[i].project) ?? "/", to)) ?? Vec.new<Good>() {
-            if !g.path.starts_with(within) { return "it makes ${g.path}, which is outside the checkout" }
+            if !g.path.starts_with(within) { return (.None, "it makes ${g.path}, which is outside the checkout") }
             if way.is_in(g.data) || has_file_local(g.data) || way.recommitted(g.data) != g.data { fixed[i] = "its generators write files that know their place" }
         }
     }
-    for e in emitted.values_view() { for g in e { if !g.path.starts_with(within) { continue }; goods.push(g.clone()); times.push(0); modes.push((std.sys.Fs.stat(g.path) ?? { return "${g.path} is gone" }).mode & 0o777) } }
+    for e in emitted.values_view() { for g in e { if !g.path.starts_with(within) { continue }; goods.push(g.clone()); times.push(0); modes.push((std.sys.Fs.stat(g.path) ?? { return (.None, "${g.path} is gone") }).mode & 0o777) } }
     if p.commit != "" && bound == "" { for g in goods { if has_short(g.data, p.commit) { bound = "${leaf(g.path)} has a short form of the commit in it" } } }
-    let d = Donor { format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, unseen: move unseen, libraries: move used, restored: move restored, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }
+    (.Some(Donor { format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, unseen: move unseen, libraries: move used, restored: move restored, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }), "")
+}
+
+/// Puts a build on the shelf. Says why not, if it cannot be.
+priv fn put(shelf: Shelf, name: str, d: Donor) -> str needs { std.sys.Fs } {
     let b: Vec<u8> = Vec.with_capacity<u8>(1 << 20)
     d.pack(mut b.items)
     if (try std.sys.Fs.make_dir_all(shelf.folder)) is .Err(_) || (try std.sys.Fs.write_atomic("${shelf.folder}/${shelf.commit}-$name", b)) is .Err(_) { return "it could not be written" }

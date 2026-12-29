@@ -78,7 +78,7 @@ pub struct Kept { folder: str }
 fn Kept.watch(k: Kept) -> Option<Watch> needs { std.sys.Fs } {
     let b = std.sys.Fs.read("${k.folder}/watch") ?? { return .None }
     try {
-        let r = bind.reader(b)?
+        let r = bind.reader_with_limit(b, b.len())?
         let w: Watch = bind.Pack.unpack(b, mut r)?
         if w.format == FORMAT { .Some(w) } else { .None }
     } catch { _ => .None }
@@ -87,7 +87,7 @@ fn Kept.watch(k: Kept) -> Option<Watch> needs { std.sys.Fs } {
 fn Kept.plan(k: Kept) -> Option<Plan> needs { std.sys.Fs } {
     let b = std.sys.Fs.read("${k.folder}/plan") ?? { return .None }
     try {
-        let r = bind.reader(b)?
+        let r = bind.reader_with_limit(b, b.len())?
         let p: Plan = bind.Pack.unpack(b, mut r)?
         if p.format == FORMAT { .Some(p) } else { .None }
     } catch { _ => .None }
@@ -96,7 +96,7 @@ fn Kept.plan(k: Kept) -> Option<Plan> needs { std.sys.Fs } {
 fn Kept.state(k: Kept) -> Option<State> needs { std.sys.Fs } {
     let b = std.sys.Fs.read("${k.folder}/state") ?? { return .None }
     try {
-        let r = bind.reader(b)?
+        let r = bind.reader_with_limit(b, b.len())?
         let s: State = bind.Pack.unpack(b, mut r)?
         .Some(s)
     } catch { _ => .None }
@@ -121,12 +121,28 @@ pub fn Kept.keep(k: Kept, p: Plan, w: Watch, s: State) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.write_atomic("${k.folder}/watch", wb)
 }
 
+/// One folder for each build that is asked for, and for each version of this program.
+priv fn kept_of(dotnet: str, here: str, log: str, home: str, args: Vec<str>) -> Kept needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let me = look(std.sys.Process.self_path() ?? "")
+    let what = "$dotnet\n$here\n$log\n${me.modified}\n${me.len}\n${std.text.join(args, "\n")}"
+    let id = digest(std.bytes.of_str(what))
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"
+    Kept { folder: "$cache/blood-dotnet/${id.a}-${id.b}" }
+}
+
+priv fn where_of(kept: Kept, here: str, dotnet: str, home: str, log: str, env_pairs: Vec<(str, str)>) -> Where needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let me = look(std.sys.Process.self_path() ?? "")
+    let vars: Vec<str> = Vec.with_capacity(env_pairs.len())
+    for v in env_pairs { vars.push("${v.0}=${v.1}") }
+    Where { folder: here.clone(), dotnet: dotnet.clone(), root: std.path.parent(dotnet) ?? "/", packages: std.sys.Env.var("NUGET_PACKAGES") ?? "$home/.nuget/packages", home: home.clone(), environment: move vars, cache: std.path.parent(kept.folder) ?? "/", tool: "$log ${me.modified} ${me.len}" }
+}
+
 /// Throws away what was kept about builds that have not been asked for in a month.
 priv fn tidy(cache: str) needs { std.sys.Fs, std.sys.Clock } {
     let old = std.sys.Clock.wall().ns - 30 * 86_400_000_000_000
     tidy_shelf(cache, old)
     for e in std.sys.Fs.list(cache) ?? Vec.new<std.sys.DirEntry>() {
-        let names = ["watch", "plan", "state", "failed", "unsettled", "recording", "adopting", "build"]
+        let names = ["watch", "plan", "state", "failed", "unsettled", "recording", "shelving", "adopting", "build"]
         let used: i64 = look("$cache/${e.name}").modified
         for n in names { let s = look("$cache/${e.name}/$n"); if !s.is_gone() && s.modified > used { used = s.modified } }
         if used > old { continue }
@@ -158,6 +174,7 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Pr
     if dotnet == "" { std.sys.Stdio.eprintln("dotnet: there is no other dotnet on the PATH to pass this on to"); return 127 }
     let mode = std.sys.Env.var("BLOOD_DOTNET") ?? ""
     let explain = mode == "explain"
+    if args.len() > 4 && args[0] == SHELVE { return shelve(args, dotnet, explain) }
     if args.len() == 0 || args[0] != "build" || mode == "off" { return pass_on(dotnet, args) }
     let .Some(ask) = asked(args.view_of()[1..]) else {
         if explain { std.sys.Stdio.eprintln("accel: not a build that we know how to follow") }
@@ -170,12 +187,7 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Pr
     let home = std.sys.Env.var("HOME") ?? "/"
     let env_pairs = std.sys.Env.vars()
 
-    // one folder for each build that is asked for, and for each version of this program
-    let me = look(std.sys.Process.self_path() ?? "")
-    let what = "$dotnet\n$here\n$log\n${me.modified}\n${me.len}\n${std.text.join(args, "\n")}"
-    let id = digest(std.bytes.of_str(what))
-    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"
-    let kept = Kept { folder: "$cache/blood-dotnet/${id.a}-${id.b}" }
+    let kept = kept_of(dotnet, here, log, home, args)
     if (try std.sys.Fs.make_dir_all(kept.folder)) is .Err(_) { return pass_on(dotnet, args) }
     // the same build may be running already: wait for it, and have less to do
     let guard = std.sys.Fs.lock_path("${kept.folder}/build") ?? { return pass_on(dotnet, args) }
@@ -236,10 +248,7 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
         }
     }
     let is_new = why == "this build is new"
-    let me = look(std.sys.Process.self_path() ?? "")
-    let vars: Vec<str> = Vec.with_capacity(env_pairs.len())
-    for v in env_pairs { vars.push("${v.0}=${v.1}") }
-    let at = Where { folder: here.clone(), dotnet: dotnet.clone(), root: std.path.parent(dotnet) ?? "/", packages: std.sys.Env.var("NUGET_PACKAGES") ?? "$home/.nuget/packages", home: home.clone(), environment: move vars, cache: std.path.parent(kept.folder) ?? "/", tool: "$log ${me.modified} ${me.len}" }
+    let at = where_of(kept, here, dotnet, home, log, env_pairs)
     if is_new { if take_over(kept, at, ask, args, t0, explain, mut why) is .Some(code) { return .Some(code) } }
     if explain { std.sys.Stdio.eprintln("accel: recording, because $why") }
     let old = if have_plan { move loaded_plan } else { kept.plan() }
@@ -283,10 +292,12 @@ priv fn record(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, log: st
     let started = std.sys.Clock.wall().ns
     let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Inherit, stdout: std.sys.Stream.Inherit, stderr: std.sys.Stream.Inherit, own_group: false, reset_sigpipe: true }
     let exit = std.sys.run_raw_inherit(c, options) ?? { return .None }
+    let ended = std.sys.Clock.wall().ns
     let code: u8 = match exit { .Code { code } => code, .Signal { number } => 128 + number, .Unknown => 1 }
     let t0 = std.perf.now_ns()
     let r = recording_bytes(std.sys.Fs.read(facts) ?? Vec.new<u8>())
-    if !explain { let _ = try std.sys.Fs.remove(facts) }
+    // what is still there when this is done is of no more use; `explain` keeps it to be looked at
+    defer { if !explain { let _ = try std.sys.Fs.remove(facts) } }
     if code != 0 || !r.succeeded {
         // keep a plan that was good, for its commands; its files no longer match, so it is not used as it is
         if !usable { kept.forget() }
@@ -307,14 +318,79 @@ priv fn record(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, log: st
                 let what = if plan.refused != "" { "cannot be replayed, because ${plan.refused}" } else { "${plan.steps.len()} compilations, ${plan.moves.len()} copies, ${plan.files.len()} files and ${plan.folders.len()} folders to watch" }
                 std.sys.Stdio.eprintln("accel: plan made in ${(std.perf.now_ns() - t0) / 1_000_000} ms: $what")
             }
-            if shelf_of(at.cache, at, args, at.tool) is .Some(shelf) {
-                let t1 = std.perf.now_ns()
-                let why = donate(shelf, leaf(kept.folder), at, r, plan, s, started)
-                if explain { std.sys.Stdio.eprintln(if why == "" { "accel: put on the shelf for other checkouts in ${(std.perf.now_ns() - t1) / 1_000_000} ms" } else { "accel: other checkouts cannot take this over, because $why" }) }
+            if plan.refused == "" && (try std.sys.Fs.rename(facts, "${kept.folder}/shelving")) is .Ok(_) {
+                match try start_shelving(args, plan.made, started, ended, explain) {
+                    .Ok(_) => {}
+                    .Err(e) => if explain { std.sys.Stdio.eprintln("accel: other checkouts cannot take this over, because saving it could not be started: ${e.kind.message()}") }
+                }
             }
         }
     }
     .Some(code)
+}
+
+/// The first argument of the process that puts a build on the shelf. After it: `made` of the plan, when the build
+/// started and ended, and what was asked for.
+priv const SHELVE: str = "--blood-shelve"
+
+/// Puts the build that was just recorded on the shelf, in a process of its own: nobody has to wait for it, and the
+/// build went well whatever becomes of it. Waits for it only to say how it went.
+priv fn start_shelving(args: Vec<str>, made: i64, started: i64, ended: i64, explain: bool) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let c = std.sys.command(std.sys.Process.self_path() ?? "")
+    for a in [SHELVE.clone(), "$made", "$started", "$ended"] { std.sys.arg(mut c, a) }
+    for a in args { std.sys.arg(mut c, a) }
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: if explain { std.sys.Stream.Inherit } else { std.sys.Stream.Null }, own_group: false, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(c, options)?
+    if explain {
+        let e = std.sys.IoChild.wait(move child)?
+        if !(e is .Code { code: 0 }) { std.sys.Stdio.eprintln("accel: other checkouts cannot take this over, because the process that was to save it failed") }
+        return
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child, error } = move e; std.sys.IoChild.abort(move child); fail error }
+    }
+}
+
+/// What that process does. The next build may be running by now, or the files edited: then nothing is saved.
+priv fn shelve(all: Vec<str>, dotnet: str, explain: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Zlib } {
+    let t0 = std.perf.now_ns()
+    let args = all.view_of()[4..].to_vec()
+    let here = std.sys.Fs.resolve(".") ?? "/"
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let log = recorder()
+    let env_pairs = std.sys.Env.vars()
+    let kept = kept_of(dotnet, here, log, home, args)
+    let at = where_of(kept, here, dotnet, home, log, env_pairs)
+    // the recording first: if a later build has put its own there, then its plan is there as well
+    let facts = "${kept.folder}/shelving"
+    let r = recording_bytes(std.sys.Fs.read(facts) ?? Vec.new<u8>())
+    if !explain { let _ = try std.sys.Fs.remove(facts) }
+    let why = save(kept, args, at, r, env_pairs, all[1], std.num.parse_i64(all[2]) ?? 0, std.num.parse_i64(all[3]) ?? 0)
+    if explain { std.sys.Stdio.eprintln(if why == "" { "accel: put on the shelf for other checkouts in ${(std.perf.now_ns() - t0) / 1_000_000} ms" } else { "accel: other checkouts cannot take this over, because $why" }) }
+    0
+}
+
+/// Says why not, if it cannot be saved.
+priv fn save(kept: Kept, args: Vec<str>, at: Where, r: Recording, env_pairs: Vec<(str, str)>, made: str, started: i64, ended: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Zlib } {
+    let .Some(p) = kept.plan() else { return "there is no plan" }
+    let .Some(w) = kept.watch() else { return "there is no plan" }
+    let .Some(s) = kept.state() else { return "there is no plan" }
+    if "${p.made}" != made || w.made != p.made || s.plan != p.made || !s.clean || !r.succeeded { return "it was built again" }
+    let .Some(shelf) = shelf_of(at.cache, at, args, at.tool) else { return "it is in no repository" }
+    let (d, why) = donor_of(shelf, at, r, p, s, started)
+    let .Some(donor) = d else { return why }
+    // all has been read now: was it still what the build left?
+    let now = s.clone()
+    let changed: Vec<bool> = []
+    let any_changed = false
+    let dirty = false
+    let moved_on = still_holds_watch(w, mut now, env_pairs, year(), mut changed, mut any_changed, mut dirty)
+    if moved_on != "" { return "$moved_on since" }
+    if any_changed { return "a source file was changed since" }
+    for g in donor.goods { if look(g.path).changed > ended { return "${g.path} was written since" } }
+    if commit_of(shelf) != shelf.commit { return "another commit is checked out since" }
+    put(shelf, leaf(kept.folder), donor)
 }
 
 test "builds that we follow" {

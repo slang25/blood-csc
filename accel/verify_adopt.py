@@ -66,7 +66,7 @@ def lines(text):
 def differ(x, y, what):
     bad = []
     random = set()
-    for f in glob.glob(work + "/cache/blood-dotnet/*/recording"):
+    for f in glob.glob(work + "/cache/blood-dotnet/*/shelving"):
         for l in open(f, encoding="utf-8"):
             if l.startswith("command\t") and "/deterministic- " in l:
                 random.add(os.path.basename(re.search(r" /out:(\S+)", l)[1])[:-4])
