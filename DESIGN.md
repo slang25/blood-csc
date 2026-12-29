@@ -57,9 +57,9 @@ One of the fourteen files, MediatR, was identical at first contact. A new projec
 
 With `/debug:portable` all 16 assemblies and their PDBs are byte for byte Roslyn's as well: 110,827 methods, 94,210 of them with sequence points.
 
-- **A debug point is a field of a bound node** (`Node.point`: none, hidden, or an index into spans). The lowering carries it along where Roslyn wraps a node in a `BoundSequencePoint`. The emitter turns points and scopes into marks (`debug.blood`), which get their places once the method is laid out. Each worker keeps its own, and they are merged with the bodies, so a PDB too is the same at any thread count.
-- **The same instructions with and without.** `/debug` changes nothing in the assembly but the debug directory, and what hangs on the hash. Rows for types that only the PDB mentions go into the assembly's tables, as Roslyn's do, so the PDB is gathered (`pdb.blood`) before those are full.
-- **A PDB names its compiler.** Roslyn writes its own version and that of the .NET it runs on into it. Both are constants in `pdb.blood`, those of the reference compiler here; with another .NET under Roslyn the files differ in that string.
+- **A debug point is a field of a bound node** (`Node.point`: none, hidden, or an index into spans). The lowering carries it along where Roslyn wraps a node in a `BoundSequencePoint`. The emitter turns points and scopes into marks (`emit/debug.blood`), which get their places once the method is laid out. Each worker keeps its own, and they are merged with the bodies, so a PDB too is the same at any thread count.
+- **The same instructions with and without.** `/debug` changes nothing in the assembly but the debug directory, and what hangs on the hash. Rows for types that only the PDB mentions go into the assembly's tables, as Roslyn's do, so the PDB is gathered (`write/pdb.blood`) before those are full.
+- **A PDB names its compiler.** Roslyn writes its own version and that of the .NET it runs on into it. Both are constants in `write/pdb.blood`, those of the reference compiler here; with another .NET under Roslyn the files differ in that string.
 - **Paths are full ones,** so two PDBs can only be the same if they were built from the same place.
 - **Forms:** `/debug`, `/debug:portable`, `full` and `pdbonly` (portable too, as Roslyn does outside Windows), `/debug-`, `/pdb:`. Refused: `/debug+`, for which Roslyn emits other instructions, and what is listed below.
 
@@ -191,7 +191,7 @@ Measured on the C# in the strings of Roslyn's own tests, without `/nullable`. "S
 
 ## Ref safety
 
-No reference may outlive what it refers to. A walker goes over the bound code of each body that has a reference or a `ref struct` in it, as Roslyn's `RefSafetyAnalysis` does, once and in the order of the source. Each expression has two answers to how far it may go: the reference to where it is, and its value. Calls are judged by `scoped`, `ref`, `out` and `[UnscopedRef]` of the parameters alone. In `unsafe` code the errors are warnings, as in Roslyn. It never touches the IL. What stands for another method (overrides, implementations, partial halves, lambdas and methods given for a delegate) must admit all that the other one does; that is `escape_agree.blood`.
+No reference may outlive what it refers to. A walker goes over the bound code of each body that has a reference or a `ref struct` in it, as Roslyn's `RefSafetyAnalysis` does, once and in the order of the source. Each expression has two answers to how far it may go: the reference to where it is, and its value. Calls are judged by `scoped`, `ref`, `out` and `[UnscopedRef]` of the parameters alone. In `unsafe` code the errors are warnings, as in Roslyn. It never touches the IL. What stands for another method (overrides, implementations, partial halves, lambdas and methods given for a delegate) must admit all that the other one does; that is `check/escape/escape_agree.blood`.
 
 | Compared, in the snippets of Roslyn's tests | Messages by Roslyn | The same: code and place | False |
 |---|---|---|---|

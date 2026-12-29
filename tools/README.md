@@ -21,14 +21,14 @@ The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` fro
 - `probe/mk.sh NAME REPO PROJECT [TFM]`: get a real project and its response file. `probe/wave.sh NAMES`: one line
   for each. `probe/cmp.sh`, `il.sh`, `ca.sh`: its file, its bodies, its attributes.
 
-- `gen_kinds.py ROSLYN OUTDIR`: writes `kinds.blood` (tokens, operator tables, token sets) and
+- `gen_kinds.py ROSLYN syntax`: writes `kinds.blood` (tokens, operator tables, token sets) and
   `nodes.blood` (node kinds) from Roslyn's own sources.
 - `compare_tokens.py ORACLE MINE`: compares `csc dump` with Roslyn's tokens, file by file.
 - `compare_trees.py ORACLE MINE ERRORS NODES_BLOOD [SHOW]`: compares `csc trees` with Roslyn's trees.
 - `compare_snippets.py ORACLE_DIR MINE NODES_BLOOD [SHOW] [-a]`: compares `csc snippets` with Roslyn on
   the C# found in the strings of Roslyn's own tests, valid and invalid. `-a` lists invalid code that
   was accepted, by error id.
-- `gen_opcodes.py`: writes `opcodes.blood`.
+- `gen_opcodes.py > emit/opcodes.blood`: writes the opcodes.
 - `compare_symbols.py`: compares what `csc` reads from references with Roslyn's symbols.
 - `compare_source.py MINE GOLD [SHOW] [NAME]`: compares `csc declare` with the built assembly.
 - `compare_il.py MINE GOLD [--groups N --show N --only TEXT]`: compares `csc bodies` with `csc il`
@@ -49,7 +49,8 @@ The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` fro
   we say about correct code, by frequency. `snip.py ID` (`LEN=99999` for all of it): one snippet.
 - `every/one.sh FILE` (absolute path): messages for one file, `<` Roslyn's, `>` ours. `every/*.cs` are files of everyday mistakes.
   `refs.cs`, `scopes.cs` and `targets.cs` are for ref safety, and every message in them is the same; `try/refs*.cs` is what is allowed.
-- `syntax_score.py`: the same for syntax errors. `gen_errors.py`: writes `errors.blood` from Roslyn's sources.
+- `syntax_score.py`: the same for syntax errors. `gen_errors.py ROSLYN > report/errors.blood`: writes the
+  codes and texts from Roslyn's sources.
 - `one.sh KIND NAME`: one project or file of `regress.sh`.
 
 ## Nullable warnings

@@ -15,5 +15,21 @@ blood build -o csc
 ./csc @project.rsp /out:Some.dll      # the options and response files of csc
 ```
 
-Written with Blood 0.0.25. `kinds.blood`, `nodes.blood` and `opcodes.blood` are generated from the sources of
+| Folder | What is in it |
+|---|---|
+| `.` | the command line, and compiling bodies on all threads |
+| `syntax/` | the lexer, the parser, token and node kinds, names |
+| `symbols/` | types and members, from references and from source, and finding them |
+| `bind/` | what statements and expressions mean: calls, conversions, lambdas, patterns |
+| `check/` | what is wrong beyond that: declarations, flow; `null/` for nullable warnings, `escape/` for ref safety |
+| `lower/` | from what the source says to what the emitter knows: closures, iterators, async, spilling |
+| `emit/` | instructions, their layout, and debug points |
+| `write/` | the assembly and the PDB as bytes: rows, attributes, signatures |
+| `report/` | error codes, and how messages are worded and shown |
+| `accel/` | the stand-in for `dotnet`, a program of its own |
+| `tools/` | how it is all checked against Roslyn, and the generators |
+
+The folders are for people: a file's `namespace` does not follow from where it is.
+
+Written with Blood 0.0.25. `syntax/kinds.blood`, `syntax/nodes.blood`, `emit/opcodes.blood` and `report/errors.blood` are generated from the sources of
 [Roslyn](https://github.com/dotnet/roslyn) (MIT, .NET Foundation and contributors), whose behaviour the rest follows.

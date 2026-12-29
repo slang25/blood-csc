@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Writes opcodes.blood: one constant per CIL opcode, with its operand and effect on the stack.
+"""Writes emit/opcodes.blood: one constant per CIL opcode, with its operand and effect on the stack.
 
-Two-byte opcodes FE xx are 0x100 + xx. Usage: gen_opcodes.py > opcodes.blood"""
+Two-byte opcodes FE xx are 0x100 + xx. Usage: gen_opcodes.py > emit/opcodes.blood"""
 # name:operand:effect; operand n(one) b(yte) w(ord,2) i(4) l(8) t(oken) j(ump,1) J(ump,4) s(witch)
 T="""00 nop:n:0 break:n:0 ldarg.0:n:1 ldarg.1:n:1 ldarg.2:n:1 ldarg.3:n:1 ldloc.0:n:1 ldloc.1:n:1 ldloc.2:n:1 ldloc.3:n:1 stloc.0:n:-1 stloc.1:n:-1 stloc.2:n:-1 stloc.3:n:-1 ldarg.s:b:1 ldarga.s:b:1 starg.s:b:-1 ldloc.s:b:1 ldloca.s:b:1 stloc.s:b:-1 ldnull:n:1 ldc.i4.m1:n:1 ldc.i4.0:n:1 ldc.i4.1:n:1 ldc.i4.2:n:1 ldc.i4.3:n:1 ldc.i4.4:n:1 ldc.i4.5:n:1 ldc.i4.6:n:1 ldc.i4.7:n:1 ldc.i4.8:n:1 ldc.i4.s:b:1 ldc.i4:i:1 ldc.i8:l:1 ldc.r4:i:1 ldc.r8:l:1
 25 dup:n:1 pop:n:-1 jmp:t:0 call:t:0 calli:t:0 ret:n:0 br.s:j:0 brfalse.s:j:-1 brtrue.s:j:-1 beq.s:j:-2 bge.s:j:-2 bgt.s:j:-2 ble.s:j:-2 blt.s:j:-2 bne.un.s:j:-2 bge.un.s:j:-2 bgt.un.s:j:-2 ble.un.s:j:-2 blt.un.s:j:-2 br:J:0 brfalse:J:-1 brtrue:J:-1 beq:J:-2 bge:J:-2 bgt:J:-2 ble:J:-2 blt:J:-2 bne.un:J:-2 bge.un:J:-2 bgt.un:J:-2 ble.un:J:-2 blt.un:J:-2 switch:s:-1 ldind.i1:n:0 ldind.u1:n:0 ldind.i2:n:0 ldind.u2:n:0 ldind.i4:n:0 ldind.u4:n:0 ldind.i8:n:0 ldind.i:n:0 ldind.r4:n:0 ldind.r8:n:0 ldind.ref:n:0 stind.ref:n:-2 stind.i1:n:-2 stind.i2:n:-2 stind.i4:n:-2 stind.i8:n:-2 stind.r4:n:-2 stind.r8:n:-2 add:n:-1 sub:n:-1 mul:n:-1 div:n:-1 div.un:n:-1 rem:n:-1 rem.un:n:-1 and:n:-1 or:n:-1 xor:n:-1 shl:n:-1 shr:n:-1 shr.un:n:-1 neg:n:0 not:n:0 conv.i1:n:0 conv.i2:n:0 conv.i4:n:0 conv.i8:n:0 conv.r4:n:0 conv.r8:n:0 conv.u4:n:0 conv.u8:n:0 callvirt:t:0 cpobj:t:-2 ldobj:t:0 ldstr:t:1 newobj:t:0 castclass:t:0 isinst:t:0 conv.r.un:n:0
