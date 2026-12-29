@@ -590,8 +590,11 @@ pub fn bound.Body.is_invariant(b: bound.Body, d: code.Program, array_ty: u32) ->
 @inline
 priv fn field_is_static(b: bound.Body, d: code.Program, field: u32) -> bool { b.field_row(d, field).flags & world.STATIC != 0 }
 
-/// REF for a `ref` field.
-pub fn bound.Body.field_ref(b: bound.Body, d: code.Program, field: u32) -> u8 { if b.f.types.kind(b.field_row(d, field).ty) == types.BYREF { world.REF } else { 0 } }
+/// How a field refers to what it is for, or 0 if it holds that itself.
+pub fn bound.Body.field_ref(b: bound.Body, d: code.Program, field: u32) -> u8 {
+    let x = b.field_row(d, field)
+    if b.f.types.kind(x.ty) != types.BYREF { 0 } else if x.marks & world.READONLY != 0 { world.REF_READONLY } else { world.REF }
+}
 
 priv fn bound.Body.reads_through(b: bound.Body, d: code.Program, id: u32) -> bool {
     let n = b.node(id)
@@ -1132,7 +1135,9 @@ priv fn bound.Body.emit_assignment(mut b: bound.Body, d: code.Program, id: u32, 
     else {
         let before = b.e.temps.len()
         let l = b.node(n.a)
-        b.ref_value(d, b.ref_kind_of(d, n.a), n.b, true)
+        // A field that a constructor left out refers to nothing.
+        if b.op(n.b) == bound.DEFAULT { b.il.op(op.LDC_I4_0); b.il.op(op.CONV_U) }
+        else { b.ref_value(d, if l.op == bound.FIELD { b.field_ref(d, l.b) } else { b.ref_kind_of(d, n.a) }, n.b, true) }
         // A reference that outlives the statement keeps what it refers to.
         if l.op == bound.LOCAL {
             let k = b.vars[l.a.to_u64()].kind
@@ -1334,7 +1339,8 @@ pub fn bound.Body.has_home(b: bound.Body, d: code.Program, id: u32, how: u8) -> 
 priv fn bound.Body.field_has_home(b: bound.Body, d: code.Program, n: bound.Node, how: u8) -> bool {
     // A decimal constant is no place, though it is kept in a field.
     if n.op == bound.FIELD && n.a == NONE && n.mode != 0 { return false }
-    if b.field_ref(d, n.b) != 0 || how >= READ { return true }
+    let by = b.field_ref(d, n.b)
+    if by != 0 || how >= READ { return by != world.REF_READONLY || how >= READ }
     let f = b.field_row(d, n.b)
     // A field of a value that was only computed.
     if n.flags & bound.BY_VALUE != 0 { return false }

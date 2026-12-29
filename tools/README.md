@@ -3,7 +3,7 @@
 Working copies, oracles and the Roslyn checkout are in `~/.cache/blood-csc`.
 
 **Run `regress.sh` after every change.** It builds and checks that all 16 assemblies and every file in `try/`
-are still byte-identical. `crash` and `crash2` always differ: Roslyn itself crashes on them. `ci`, `cl`, `co` and `cr`
+are still byte-identical. `crash` and `crash2` always differ: Roslyn itself crashes on them. `ci`, `cl` and `co`
 differ too, and are not fixed yet. It runs the copies in `~/.cache/blood-csc/try`, so **copy a new file from `tools/try` there**.
 
 The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` from the NuGet cache, run with
@@ -43,6 +43,7 @@ The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` fro
 - `show.py CODE [N]`: snippets where Roslyn says CODE and we do not. `show2.py CODE [N]`: the other way round. `falses.py [N]`: what
   we say about correct code, by frequency. `snip.py ID` (`LEN=99999` for all of it): one snippet.
 - `every/one.sh FILE` (absolute path): messages for one file, `<` Roslyn's, `>` ours. `every/*.cs` are files of everyday mistakes.
+  `refs.cs`, `scopes.cs` and `targets.cs` are for ref safety, and every message in them is the same; `try/refs*.cs` is what is allowed.
 - `syntax_score.py`: the same for syntax errors. `gen_errors.py`: writes `errors.blood` from Roslyn's sources.
 - `one.sh KIND NAME`: one project or file of `regress.sh`.
 
