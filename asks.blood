@@ -13,7 +13,11 @@ priv fn bound.Body.has_parameters(b: bound.Body, ty: u32) -> bool { b.f.types.ge
 priv fn bound.Body.answer(mut b: bound.Body, d: code.Program, e: u32, to: u32) -> u8 {
     let from = b.ty(e)
     if b.is_null(e) || b.op(e) == bound.LITERAL && b.constant_of(e).ty == types.NULL { return NEVER }
-    let could = if b.op(e) != bound.LITERAL && b.may_be_null(d, from) { OPEN } else { ALWAYS }
+    b.answer_for(d, from, to, if b.op(e) != bound.LITERAL && b.may_be_null(d, from) { OPEN } else { ALWAYS })
+}
+
+/// `could` is the answer if the value has that type unless it is null.
+priv fn bound.Body.answer_for(mut b: bound.Body, d: code.Program, from: u32, to: u32, could: u8) -> u8 {
     match b.explicit(d, from, to) {
         bound.NO_CONVERSION | bound.SPAN => {
             if !b.has_parameters(from) && !b.has_parameters(to) { return NEVER }
@@ -70,6 +74,43 @@ pub fn bound.Body.tell_as(mut b: bound.Body, d: code.Program, e: u32, to: u32, i
     }
     if b.answer(d, e, to) == NEVER { b.note(d, err.ALWAYS_NULL, id, [b.type_name(d, to)]) }
     true
+}
+
+// ---- Patterns ----
+
+/// May a value of type `input` be asked whether it is a `ty`? Says so and gives true if not; `at` is where the type is.
+pub fn bound.Body.never_fits(mut b: bound.Body, d: code.Program, ty: u32, input: u32, at: u32) -> bool {
+    if !b.careful || b.stop || b.is_broken(ty) || b.is_broken(input) { return false }
+    for t in [input, ty] {
+        let k = b.f.types.kind(t)
+        if k == types.POINTER || k == types.FN_POINTER { return b.spoils(d, err.POINTER_TYPE_IN_PATTERN_MATCHING, at, []) }
+    }
+    if b.is_nullable(d, ty) || d.units[b.at.file.to_u64()].kind(at) == node.NULLABLE_TYPE { return b.spoils(d, err.PATTERN_NULLABLE_TYPE, at, [b.type_name(d, b.strip_nullable(d, ty))]) }
+    if ty == types.DYNAMIC { return b.spoils(d, err.PATTERN_DYNAMIC_TYPE, at, []) }
+    let def = b.f.types.def(ty)
+    if def != types.NO_DEF && b.def(d, def).flags & 0x180 == 0x180 && b.def(d, def).kind == world.CLASS { return b.spoils(d, err.VAR_DECL_IS_STATIC_CLASS, at, [b.type_name(d, ty)]) }
+    if input == types.DYNAMIC || b.f.types.plain(input) == b.f.types.plain(ty) { return false }
+    if b.answer_for(d, input, ty, OPEN) != NEVER { return false }
+    b.spoils(d, err.PATTERN_WRONG_TYPE, at, [b.type_name(d, input), b.type_name(d, ty)])
+}
+
+/// The constant `e` in a pattern for a value of type `input`, which has type parameters or for which it is null.
+pub fn bound.Body.never_equals(mut b: bound.Body, d: code.Program, e: u32, input: u32) -> bool {
+    if !b.careful || b.stop || b.is_broken(input) { return false }
+    let at = b.node(e).syntax
+    if b.is_null_constant(e) {
+        let k = b.f.types.kind(input)
+        if !b.is_value(d, input) || b.is_nullable(d, input) || k == types.POINTER || k == types.FN_POINTER { return false }
+        return b.spoils(d, err.VALUE_CANT_BE_NULL, at, [b.type_name(d, input)])
+    }
+    if b.op(e) != bound.LITERAL || !b.has_parameters(input) || b.answer_for(d, input, b.ty(e), OPEN) != NEVER { return false }
+    b.spoils(d, err.PATTERN_WRONG_TYPE, at, [b.type_name(d, input), b.shown(d, e)])
+}
+
+/// What is matched must have a type. Says so otherwise.
+pub fn bound.Body.tell_untyped(mut b: bound.Body, d: code.Program, e: u32, code: u16, syntax: u32) {
+    if b.stop || b.op(e) == bound.BAD { return }
+    let _ = if b.op(e) == bound.TYPE || b.op(e) == bound.SPACE { b.not_a_value(d, e) } else { b.err(d, code, syntax, [b.shown(d, e)]) }
 }
 
 // ---- Statements that do nothing, or not what they seem to ----
