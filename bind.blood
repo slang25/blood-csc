@@ -313,6 +313,8 @@ pub fn bound.Body.statements(mut b: bound.Body, d: code.Program, ids: [u32], mut
             let waits = u.token(u.node(id).first) == kind.C_AWAIT
             let made = b.declarations(d, u.find(id, node.VARIABLE_DECLARATION))
             for m in made { b.vars[m.var.to_u64()].held = bound.BY_USING }
+            b.can_dispose(d, made, waits, u.find(id, node.VARIABLE_DECLARATION), id)
+            if b.over() { return }
             let rest: Vec<u32> = []
             b.statements(d, ids[i + 1..ids.len()], mut rest)
             if b.over() || b.failed { return }
@@ -447,6 +449,10 @@ priv fn bound.Body.statement_of(mut b: bound.Body, d: code.Program, id: u32, mut
         node.FIXED_STATEMENT => b.fixed(d, id, mut out)
         node.YIELD_RETURN_STATEMENT | node.YIELD_BREAK_STATEMENT => {
             b.functions[b.s.function.to_u64()].iterates = true
+            if b.careful {
+                let wrong = misplaced_yield(u, id)
+                if wrong != 0 { let _ = b.err_at(d, wrong, u.node(id).first, id, []); if b.over() { return } }
+            }
             let e = NONE
             if u.kind(id) == node.YIELD_RETURN_STATEMENT {
                 let item = if b.functions[b.s.function.to_u64()].waits { b.iterated_later(d, b.me.ret) } else { b.iterated(d, b.me.ret) }
@@ -459,6 +465,29 @@ priv fn bound.Body.statement_of(mut b: bound.Body, d: code.Program, id: u32, mut
         }
         _ => { let _ = b.give_up("statement kind ${u.kind(id)}", id) }
     }
+}
+
+/// What is wrong with where a `yield` stands, or 0.
+priv fn misplaced_yield(u: code.Unit, id: u32) -> u16 {
+    let path = u.path(id)
+    let returns = u.kind(id) == node.YIELD_RETURN_STATEMENT
+    let below = id
+    // From the inside out.
+    let i = path.len()
+    let from_top = path.len() > 1 && path[0] > path[path.len() - 1]
+    for n in 0..path.len() {
+        let k = if from_top { path[path.len() - 1 - n] } else { path[n] }
+        match u.kind(k) {
+            node.FINALLY_CLAUSE => return err.BAD_YIELD_IN_FINALLY
+            node.CATCH_CLAUSE => if returns { return err.BAD_YIELD_IN_CATCH }
+            node.TRY_STATEMENT => if returns && u.kid(k, 0) == below && u.find(k, node.CATCH_CLAUSE) != NONE { return err.BAD_YIELD_IN_TRY_OF_CATCH }
+            node.LOCAL_FUNCTION_STATEMENT | node.SIMPLE_LAMBDA_EXPRESSION | node.PARENTHESIZED_LAMBDA_EXPRESSION | node.ANONYMOUS_METHOD_EXPRESSION => return 0
+            _ => {}
+        }
+        below = k
+    }
+    let _ = i
+    0
 }
 
 priv fn bound.Body.label_of(mut b: bound.Body, name: u32) -> u32 {
@@ -890,6 +919,7 @@ priv fn bound.Body.foreach(mut b: bound.Body, d: code.Program, id: u32, mut out:
     if b.stop {
         // The body is still worth a look.
         let _ = b.over()
+        if apart && b.tells() { b.nothing_for(d, kids[0]) }
         let all: Vec<u32> = []
         b.looped(d, kids[2], on_break, on_continue, mut all)
         b.close(s)
@@ -915,10 +945,20 @@ priv fn bound.Body.foreach_nothing(mut b: bound.Body, d: code.Program, id: u32) 
         let _ = b.over()
         let v = b.declare(u.name(id), ty, id)
         b.vars[v.to_u64()].held = bound.BY_FOREACH
-    } else { b.declare_unknown(d, kids[0]) }
+    } else if b.tells() { b.nothing_for(d, kids[0]) } else { b.declare_unknown(d, kids[0]) }
     let all: Vec<u32> = []
     b.looped(d, kids[2], b.label(), b.label(), mut all)
     let _ = b.close(s)
+}
+
+/// Says of the variables in `var (x, y)` that nothing gives their types.
+@cold
+priv fn bound.Body.nothing_for(mut b: bound.Body, d: code.Program, id: u32) {
+    let u = d.units[b.at.file.to_u64()]
+    if u.kind(id) == node.DISCARD_DESIGNATION { b.note(d, err.TYPE_INFERENCE_FAILED_FOR_IMPLICITLY_TYPED_DECONSTRUCTION_VARIABLE, id, ["_"]); b.note(d, err.DISCARD_TYPE_INFERENCE_FAILED, id, []); return }
+    if u.kind(id) == node.SINGLE_VARIABLE_DESIGNATION { b.note(d, err.TYPE_INFERENCE_FAILED_FOR_IMPLICITLY_TYPED_DECONSTRUCTION_VARIABLE, id, [b.short_name(d, u.name(id))]); let _ = b.declare(u.name(id), types.ERROR, id); return }
+    if u.kind(id) == node.DECLARATION_EXPRESSION && u.kind(u.kid(id, 0)) != node.IDENTIFIER_NAME { let ty = b.maybe_var(d, u.kid(id, 0)); let _ = b.over(); let _ = b.declare(u.name(u.kid(id, 1)), ty, id); return }
+    for k in u.kids(id).to_vec() { b.nothing_for(d, k) }
 }
 
 /// Declares the variables in `var (x, y)` or a pattern when nothing says what they are.
@@ -952,7 +992,7 @@ pub fn bound.Body.enumeration(mut b: bound.Body, d: code.Program, ty: u32) -> En
     r.over = b.f.types.subst(b.method(d, r.get.method).ret, b.f.types.subst_of(r.get.owner))
     r.next = b.simple_method(d, r.over, import.name_of(import.MOVE_NEXT))
     r.current = b.getter(d, r.over, import.name_of(import.CURRENT))
-    if r.next.method == NONE || r.current.method == NONE { return r }
+    if r.next.method == NONE || r.current.method == NONE || b.method(d, r.next.method).ret != types.BOOL { return r }
     let it = b.f.types.subst(b.method(d, r.current.method).ret, b.f.types.subst_of(r.current.owner))
     r.item = if b.f.types.kind(it) == types.BYREF { b.f.types.get(it).of } else { it }
     r
@@ -1020,8 +1060,35 @@ pub fn bound.Body.walk(mut b: bound.Body, d: code.Program, x: u32, plainly: bool
     }
     let e = b.enumeration(d, from)
     if b.stop { return r }
-    if e.get.method == NONE || e.through == 0 && e.over == types.ERROR { let _ = b.give_up("foreach without GetEnumerator", id); return r }
-    if e.item == types.ERROR { let _ = b.wrong("no enumerator", id); return r }
+    if e.get.method == NONE && b.has_extension(d, import.name_of(import.GET_ENUMERATOR), 0) {
+        // The same by an extension method.
+        b.s.trying += 1
+        let f = b.member_of(d, x, id, import.name_of(import.GET_ENUMERATOR), 0, 0, true, id)
+        let c = if b.stop { f } else { b.call_made(d, f, [], id) }
+        b.s.trying -= 1
+        if !b.stop {
+            let start = b.lower(d, c, true)
+            if b.stop { return r }
+            let ty = b.ty(c)
+            let next = b.simple_method(d, ty, import.name_of(import.MOVE_NEXT))
+            let current = b.getter(d, ty, import.name_of(import.CURRENT))
+            if next.method == NONE || current.method == NONE { let _ = b.give_up("foreach by an odd extension method", id); return r }
+            r.v = b.long_temp(ty, id)
+            r.first = b.set(r.v, start, id)
+            r.item = b.call_target(d, current, b.local(r.v, id), NONE, id)
+            r.check = b.call_target(d, next, b.local(r.v, id), NONE, id)
+            return r
+        }
+        b.stop = false
+        b.bail = ""
+    }
+    if e.get.method == NONE || e.through == 0 && e.over == types.ERROR { b.no_foreach(d, x, false, id); return r }
+    if e.item == types.ERROR {
+        if b.tells() && e.through == 0 {
+            if e.next.method == NONE || e.current.method == NONE { b.note(d, err.NO_SUCH_MEMBER, b.gone_through(d, id), [b.type_name(d, e.over), if e.next.method == NONE { "MoveNext" } else { "Current" }]) }
+            let _ = b.err(d, err.BAD_GET_ENUMERATOR, b.gone_through(d, id), [b.type_name(d, e.over), b.method_name(d, e.get.method, e.get.owner, 0)]) } else { let _ = b.wrong("no enumerator", id) }
+        return r
+    }
     let me = if e.through != 0 && b.is_reference(d, from) { b.to(d, x, e.through, id) } else { x }
     if b.stop { return r }
     let receiver = b.lower(d, me, true)
@@ -1043,6 +1110,48 @@ priv fn bound.Body.own_call(mut b: bound.Body, d: code.Program, me: u32, name: u
     b.call_made(d, f, [], id)
 }
 
+/// The expression of a `foreach`.
+priv fn bound.Body.gone_through(b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    if u.kind(id) == node.FOR_EACH_STATEMENT || u.kind(id) == node.FOR_EACH_VARIABLE_STATEMENT { u.kid(id, 1) } else { id }
+}
+
+/// Nothing says how to go through `x`.
+@cold
+priv fn bound.Body.no_foreach(mut b: bound.Body, d: code.Program, x: u32, waits: bool, id: u32) {
+    let at = b.gone_through(d, id)
+    if !b.tells() || at == id { let _ = b.give_up("foreach without GetEnumerator", id); return }
+    let ty = b.ty(x)
+    match b.op(x) {
+        bound.GROUP | bound.LAMBDA => { let _ = b.err(d, err.ANON_METH_GRP_IN_FOR_EACH, at, [b.shown(d, x)]); return }
+        _ => {}
+    }
+    if ty == types.NULL { let _ = b.err(d, err.NULL_NOT_VALID, at, []); return }
+    if ty == types.ERROR { let _ = b.give_up("foreach over something without a type", id); return }
+    if b.is_broken(ty) { let _ = b.hush(at); return }
+    // More than one way is another matter.
+    let many: u32 = 0
+    let other = false
+    for t in b.interfaces_of(d, ty) { let k = b.f.types.def(t); if k == d.w.known[import.ENUMERABLE_T.to_u64()] || k == d.w.known[import.ASYNC_ENUMERABLE_T.to_u64()] { many += 1 } }
+    let def = b.f.types.def(ty)
+    if def != types.NO_DEF && def < world.MADE {
+        let y = b.def(d, def)
+        for i in 0..y.interface_count {
+            let k = b.f.types.def(b.f.types.lists[(y.interfaces + i).to_u64()])
+            if k == d.w.known[(if waits { import.ASYNC_ENUMERABLE_T } else { import.ENUMERABLE_T }).to_u64()] { many += 1 }
+            if k == d.w.known[(if waits { import.ENUMERABLE_T } else { import.ASYNC_ENUMERABLE_T }).to_u64()] { other = true }
+        }
+        if def == d.w.known[(if waits { import.ENUMERABLE_T } else { import.ASYNC_ENUMERABLE_T }).to_u64()] { other = true }
+    }
+    if many > 1 { let _ = b.give_up("foreach over many sequences at once", id); return }
+    let from = b.found.len()
+    if b.member(d, ty, import.name_of(if waits { import.GET_ENUMERATOR } else { import.GET_ASYNC_ENUMERATOR }), 0, true).kind == world.METHODS { other = true }
+    b.found.truncate(from)
+    if waits && (b.f.types.kind(ty) == types.SZ_ARRAY || b.f.types.kind(ty) == types.MD_ARRAY) { other = true }
+    let code = if waits { if other { err.AWAIT_FOR_EACH_MISSING_MEMBER_WRONG_ASYNC } else { err.AWAIT_FOR_EACH_MISSING_MEMBER } } else if other { err.FOR_EACH_MISSING_MEMBER_WRONG_ASYNC } else { err.FOR_EACH_MISSING_MEMBER }
+    let _ = b.err(d, code, at, [b.type_name(d, ty), if waits { "GetAsyncEnumerator" } else { "GetEnumerator" }])
+}
+
 /// Starts an `await foreach` over `x`.
 priv fn bound.Body.walk_later(mut b: bound.Body, d: code.Program, x: u32, id: u32) -> Walk {
     let r = Walk { ends: NONE, places: NONE, v: NONE, position: NONE, first: NONE, item: NONE, size: NONE, check: NONE, waits: true }
@@ -1058,9 +1167,11 @@ priv fn bound.Body.walk_later(mut b: bound.Body, d: code.Program, x: u32, id: u3
             if b.stop { return r }
             b.nodes[start.to_u64()].a = me
         } else {
+            if !b.has_extension(d, name, 0) { b.no_foreach(d, x, true, id); return r }
             let f = b.member_of(d, x, id, name, 0, 0, true, id)
             start = b.call_made(d, f, [], id)
         }
+        if start == NONE { let _ = b.give_up("no async enumerator", id); return r }
     }
     let made = b.lower(d, start, true)
     if b.stop { return r }
@@ -1156,7 +1267,7 @@ pub fn bound.Body.walked(mut b: bound.Body, d: code.Program, w: Walk, locals: u3
 priv fn bound.Body.with_item(mut b: bound.Body, d: code.Program, v: u32, how: u8, item: u32, at: u32, body: u32, on_break: u32, on_continue: u32, id: u32) -> Vec<u32> {
     let all: Vec<u32> = []
     if v == NONE {
-        let h = b.holder(b.ty(item), id)
+        let h = b.holder(b.ty(item), b.gone_through(d, id))
         let e = b.deconstruction(d, at, NONE, h, false, id)
         if b.stop { return all }
         b.s.holders[b.node(h).a.to_u64() - 1] = item
@@ -1175,7 +1286,12 @@ priv fn bound.Body.with_item(mut b: bound.Body, d: code.Program, v: u32, how: u8
     let e = item
     if how == 0 && ty != b.ty(item) {
         let c = b.classify_cast(d, item, ty)
-        if !c.exists() { let _ = b.wrong("foreach item", id); return all }
+        if !c.exists() {
+            if b.is_broken(ty) || b.is_broken(b.ty(item)) { let _ = b.hush(id) } else { let _ = b.err_at(d, err.NO_EXPLICIT_CONV, d.units[b.at.file.to_u64()].node(id).first, id, [b.type_name(d, b.ty(item)), b.type_name(d, ty)]) }
+            let _ = b.over()
+            b.looped(d, body, on_break, on_continue, mut all)
+            return all
+        }
         e = b.lower(d, b.convert(d, item, c, ty, false, id), true)
     }
     if b.stop { return all }
@@ -1282,6 +1398,36 @@ priv fn bound.Body.used(mut b: bound.Body, d: code.Program, made: Vec<Made>, bod
     all
 }
 
+/// Are declared resources there, and of a type that can be given back?
+priv fn bound.Body.can_dispose(mut b: bound.Body, d: code.Program, made: Vec<Made>, waits: bool, id: u32, whole: u32) {
+    if !b.careful || b.stop { return }
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    for i in 1..kids.len() { if u.find(kids[i], node.EQUALS_VALUE_CLAUSE) == NONE { b.note(d, err.FIXED_MUST_INIT, kids[i], []); b.stop = true } }
+    if b.stop || made.len() == 0 { return }
+    b.may_dispose(d, b.vars[made[0].var.to_u64()].ty, NONE, waits, whole)
+}
+
+priv fn bound.Body.may_dispose(mut b: bound.Body, d: code.Program, ty: u32, e: u32, waits: bool, id: u32) {
+    if ty == types.DYNAMIC || ty != types.ERROR && b.is_broken(ty) || e == NONE && ty == types.ERROR || e != NONE && b.op(e) == bound.BAD { return }
+    let later = b.def(d, d.w.known[import.ASYNC_DISPOSABLE.to_u64()]).this
+    let by = if waits { later } else { types.DISPOSABLE }
+    let other = if waits { types.DISPOSABLE } else { later }
+    let shown = if e == NONE { b.type_name(d, ty) } else { b.shown(d, e) }
+    let plain = b.strip_nullable(d, ty)
+    if ty != types.ERROR {
+        if b.implicit(d, plain, by) != bound.NO_CONVERSION && !b.is_ref_like(d, plain) || b.is_ref_like(d, plain) && b.has_interface(d, plain, by) { return }
+        if (waits || b.is_ref_like(d, ty)) {
+            let from = b.found.len()
+            let h = b.member(d, ty, import.name_of(if waits { import.DISPOSE_ASYNC } else { import.DISPOSE }), 0, true)
+            b.found.truncate(from)
+            if h.kind == world.METHODS { return }
+        }
+        if b.implicit(d, plain, other) != bound.NO_CONVERSION { let _ = b.err(d, if waits { err.NO_CONV_TO_I_ASYNC_DISP_WRONG_ASYNC } else { err.NO_CONV_TO_I_DISP_WRONG_ASYNC }, id, [shown]); return }
+    }
+    let _ = b.err(d, if waits { err.NO_CONV_TO_I_ASYNC_DISP } else { err.NO_CONV_TO_I_DISP }, id, [shown])
+}
+
 priv fn bound.Body.using(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
     let u = d.units[b.at.file.to_u64()]
     let waits = u.token(u.node(id).first) == kind.C_AWAIT
@@ -1291,6 +1437,8 @@ priv fn bound.Body.using(mut b: bound.Body, d: code.Program, id: u32, mut out: V
         let made = b.declarations(d, kids[0])
         if b.over() { return }
         for m in made { b.vars[m.var.to_u64()].held = bound.BY_USING }
+        b.can_dispose(d, made, waits, kids[0], kids[0])
+        if b.over() { return }
         let body: Vec<u32> = []
         b.embedded(d, kids[1], mut body)
         let locals = b.close(s)
@@ -1301,7 +1449,8 @@ priv fn bound.Body.using(mut b: bound.Body, d: code.Program, id: u32, mut out: V
     }
     let e = b.value(d, kids[0])
     if !b.stop && b.ty(e) == types.DYNAMIC { let _ = b.give_up("dynamic", id) }
-    let x = b.lower(d, e, true)
+    if b.careful && !b.stop && b.ty(e) != types.NULL { b.may_dispose(d, b.ty(e), e, waits, b.node(e).syntax) }
+    let x = if b.stop { e } else { b.lower(d, e, true) }
     if b.over() { return }
     let body: Vec<u32> = []
     b.embedded(d, kids[1], mut body)
@@ -1455,7 +1604,13 @@ pub fn bound.Body.whole(mut b: bound.Body, d: code.Program, id: u32, before: [u3
         if before.len() > 0 && locals != NONE {
             all.push(b.block_of(locals, here, id))
             locals = b.list(extra)
-        } else { for x in here { all.push(x) } }
+        } else {
+            for x in here { all.push(x) }
+            if before.len() > 0 && extra.len() > 0 { locals = b.list(extra) }
+        }
+    } else {
+        let extra = std.mem.take(mut b.s.extra)
+        if extra.len() > 0 { locals = b.list(extra) }
     }
     if b.s.locals.len() > 0 && before.len() > 0 {
         // What the call of the other constructor declares is there for the whole body.
