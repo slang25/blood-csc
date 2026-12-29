@@ -723,6 +723,15 @@ fn lambda_marks(d: code.Program, u: code.Unit, syntax: u32, i: u32) -> u32 {
     marks.written(d, u, u.kid(list, i.to_u64()), "", 0, mut no)
 }
 
+/// The names in `[NotNullIfNotNull("x")]` of the same.
+fn lambda_names(d: code.Program, u: code.Unit, syntax: u32, i: u32) -> Vec<u32> {
+    let r: Vec<u32> = []
+    if lambda_marks(d, u, syntax, i) & marks.IF_NOT_NULL == 0 { return r }
+    let at = if i == NONE { syntax } else { u.kid(u.find(syntax, node.PARAMETER_LIST), i.to_u64()) }
+    let _ = marks.written(d, u, at, if i == NONE { "return" } else { "" }, marks.IF_NOT_NULL, mut r)
+    r
+}
+
 /// Goes over a lambda as the delegate that `to` says; `gathers` its results only.
 fn Walk.lambda(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, to0: u32, gathers: bool, start: State) {
     let f = b.old(id).a
@@ -776,9 +785,16 @@ fn Walk.closure(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, aim: u
     if aim == NONE { to = w.own_delegate(mut b, d, id, start) }
     if w.hushed == 0 {
         w.lambda(mut b, d, id, to, false, start)
-        if aim != NONE { w.check_lambda(mut b, d, id, to) }
+        if aim != NONE || is_told(d.units[w.file.to_u64()], n.c) { w.check_lambda(mut b, d, id, to) }
     }
     to & ~3u32
+}
+
+/// Is its type written at it, in a cast or after `new`?
+fn is_told(u: code.Unit, syntax: u32) -> bool {
+    if syntax.to_u64() >= u.tree.nodes.len() { return false }
+    let k = u.kind(syntax)
+    k == node.OBJECT_CREATION_EXPRESSION || k == node.CAST_EXPRESSION
 }
 
 /// The delegate that a lambda is by itself.
@@ -789,8 +805,7 @@ priv fn Walk.own_delegate(mut w: Walk, mut b: bound.Body, d: code.Program, id: u
     let u = d.units[w.file.to_u64()]
     let list = lambda_types(u, x.syntax)
     let count = b.f.types.get(n.ty).count
-    let k = u.kind(n.syntax)
-    if k == node.OBJECT_CREATION_EXPRESSION || k == node.CAST_EXPRESSION { return w.written(mut b, d, u.kid(n.syntax, 0), n.ty) }
+    if is_told(u, n.c) { return w.written(mut b, d, u.kid(n.c, 0), n.ty) }
     if count == 0 || count != x.count && count != x.count + 1 || b.f.types.kind(n.ty) != types.NAMED { return r }
     let all: Vec<u32> = []
     for i in 0..x.count { all.push(if list == NONE { w.shapes.arg(r >> 2, i) } else { w.written(mut b, d, declare.type_child(u, u.kid(list, i.to_u64())), b.vars[(x.first + i).to_u64()].ty) }) }
@@ -800,34 +815,48 @@ priv fn Walk.own_delegate(mut w: Walk, mut b: bound.Body, d: code.Program, id: u
 
 /// Tells if a lambda says something else than the delegate it becomes.
 priv fn Walk.check_lambda(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, to0: u32) {
+    if !w.speaks() || to0 >> 2 == 0 { return }
     let x = b.functions[b.old(id).a.to_u64()]
     let u = d.units[w.file.to_u64()]
-    let list = lambda_types(u, x.syntax)
-    let own = w.lambda_said(mut b, d, b.old(id).a)
-    let rm = lambda_marks(d, u, x.syntax, NONE) & (marks.MAYBE_NULL | marks.NOT_NULL)
-    if list == NONE && own == 0 && rm == 0 { return }
     let to = to0
     if b.delegate_of(d, w.shapes.ty(to)) != w.shapes.ty(to) { to = w.shapes.arg(to >> 2, 0) }
     let inv = d.invoke_of(b.f.types.def(w.shapes.ty(to)))
-    if inv == NONE || !w.speaks() { return }
-    // Up to its arrow.
-    let arrow = u.node(x.syntax).main
-    let start = u.tokens.starts[u.node(x.syntax).first.to_u64()]
-    let end = u.tokens.ends[arrow.to_u64()]
-    if own >> 2 != 0 && b.method(d, inv).ret != types.VOID {
-        let want = w.method_said(mut b, d, inv, 0, to >> 2, 0)
-        if !w.fits_in(mut b, d, own, want) && !w.fits_in(mut b, d, want, own) { w.tell_at(mut b, d, err.NULLABILITY_MISMATCH_IN_RETURN_TYPE_OF_TARGET_DELEGATE, start, end, ["lambda expression", w.shape_text(b, d, to >> 2)]) }
+    if inv == NONE || b.method(d, inv).count != x.count { return }
+    let list = lambda_types(u, x.syntax)
+    let own = w.lambda_said(mut b, d, b.old(id).a)
+    let plain = list == NONE && own == 0 && lambda_marks(d, u, x.syntax, NONE) == 0 && w.marks_of(b, d, marks.RESULT, inv) == 0
+    for i in 0..x.count { if w.param_marks(b, d, inv, i) != 0 || lambda_marks(d, u, x.syntax, i) != 0 { plain = false } }
+    if plain { return }
+    if b.old(id).c.to_u64() < u.tree.nodes.len() {
+        let e = inside_parentheses(u, b.old(id).c)
+        if u.kind(e) == node.CAST_EXPRESSION { e = inside_parentheses(u, u.kid(e, 1)) }
+        else if u.kind(e) == node.OBJECT_CREATION_EXPRESSION { let a = u.kid(u.kid(e, 1), 0); e = inside_parentheses(u, u.kid(a, u.kids(a).len() - 1)) }
+        if u.kind(e) == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION { return }
     }
-    else if rm != 0 && b.method(d, inv).ret != types.VOID {
-        let want = w.method_said(mut b, d, inv, 0, to >> 2, 0)
-        if marked_by(want, rm) != want { w.tell_at(mut b, d, err.NULLABILITY_MISMATCH_IN_RETURN_TYPE_OF_TARGET_DELEGATE, start, end, ["lambda expression", w.shape_text(b, d, to >> 2)]) }
-    }
-    if list == NONE { return }
+    let theirs = w.invoked(mut b, d, inv, to)
+    let mine: Vec<Side> = []
+    let void = b.method(d, inv).ret == types.VOID
+    mine.push(Side { said: if void { 0 } else if own >> 2 != 0 { own } else { theirs[0].said }, marks: lambda_marks(d, u, x.syntax, NONE), how: if x.ret_ref == world.REF { world.REF } else { world.OUT }, name: NONE, names: lambda_names(d, u, x.syntax, NONE) })
     for i in 0..x.count {
-        if i >= b.method(d, inv).count { break }
-        let mine = w.variable(mut b, d, x.first + i)
-        let want = w.method_said(mut b, d, inv, i + 1, to >> 2, 0)
-        if !w.fits_in(mut b, d, want, mine) && !w.fits_in(mut b, d, mine, want) { w.tell_at(mut b, d, err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_OF_TARGET_DELEGATE, start, end, [b.short_name(d, b.vars[(x.first + i).to_u64()].name), "lambda expression", w.shape_text(b, d, to >> 2)]) }
+        let v = b.vars[(x.first + i).to_u64()]
+        let said = w.variable(mut b, d, x.first + i)
+        mine.push(Side { said, marks: lambda_marks(d, u, x.syntax, i), how: v.ref_kind, name: v.name, names: lambda_names(d, u, x.syntax, i) })
+    }
+    let bad = w.unlike(mut b, d, mine, theirs)
+    if bad.len() == 0 { bad = w.unlike(mut b, d, theirs, mine) }
+    if bad.len() == 0 { return }
+    // Up to its arrow, or all of `delegate { }`.
+    let called = "lambda expression"
+    let start = u.tokens.starts[u.node(x.syntax).first.to_u64()]
+    let end = u.tokens.ends[u.node(x.syntax).main.to_u64()]
+    if u.kind(x.syntax) == node.ANONYMOUS_METHOD_EXPRESSION {
+        called = "anonymous method"
+        if !is_told(u, b.old(id).c) || u.kind(b.old(id).c) == node.CAST_EXPRESSION { let s = d.span(w.file, x.syntax); start = s.start; end = s.end }
+    }
+    for k in bad {
+        if k < 2 { w.tell_at(mut b, d, err.NULLABILITY_MISMATCH_IN_RETURN_TYPE_OF_TARGET_DELEGATE, start, end, [called.clone(), w.shape_text(b, d, to >> 2)]); return }
+        if u.kind(x.syntax) == node.ANONYMOUS_METHOD_EXPRESSION && u.find(x.syntax, node.PARAMETER_LIST) == NONE { return }
+        w.tell_at(mut b, d, err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_OF_TARGET_DELEGATE, start, end, [b.short_name(d, mine[k / 2].name), called.clone(), w.shape_text(b, d, to >> 2)])
     }
 }
 
@@ -841,8 +870,8 @@ fn Walk.delegate(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, aim: 
     let n = b.old(id)
     let u = d.units[w.file.to_u64()]
     let to = aim
-    if aim == NONE { to = if u.kind(n.syntax) == node.OBJECT_CREATION_EXPRESSION { w.written(mut b, d, u.kid(n.syntax, 0), n.ty) } else { w.plain(b, n.ty) << 2 } }
-    let t = b.targets[n.b.to_u64()]
+    if aim == NONE || is_told(u, n.syntax) { to = if is_told(u, n.syntax) { w.written(mut b, d, u.kid(n.syntax, 0), n.ty) } else { w.plain(b, n.ty) << 2 } }
+    let t = b.closest(d, n)
     let m = b.method(d, t.method)
     let me: u32 = 0
     // What is given: a method, or another delegate.
@@ -874,7 +903,11 @@ fn Walk.delegate(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, aim: 
     let owner = if m.flags & world.STATIC != 0 { w.static_owner(mut b, d, n.a, t.owner) } else { w.seen(mut b, d, me, t.owner) }
     let args: u32 = 0
     if t.args != 0 {
-        let written = b.old(id).syntax
+        let written = at
+        while written.to_u64() < u.tree.nodes.len() {
+            let k = u.kind(written)
+            if k == node.CAST_EXPRESSION { written = u.kid(written, 1) } else if k == node.PARENTHESIZED_EXPRESSION || k == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION { written = u.kid(written, 0) } else { break }
+        }
         args = w.written_args(mut b, d, written, t.args)
         if args == 0 {
             // By the parameters of the delegate.
@@ -890,22 +923,17 @@ fn Walk.delegate(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, aim: 
         }
         w.bounds(mut b, d, at, t, owner, args)
     }
-    let who = Asker { how: AS_ARGUMENT, target: n.b, i: 0, me: owner, args }
-    if m.ret != types.VOID && b.method(d, inv).ret != types.VOID {
-        let gives = w.method_said(mut b, d, t.method, 0, owner, args)
-        let gm = w.marks_of(b, d, marks.RESULT, t.method)
-        if gm & marks.MAYBE_NULL != 0 { gives = gives & ~3u32 | shape.MAYBE } else if gm & marks.NOT_NULL == marks.NOT_NULL { gives = gives & ~3u32 | shape.NEVER }
-        let want = w.method_said(mut b, d, inv, 0, to >> 2, 0)
-        if !w.fits_in(mut b, d, gives, want) { let of = w.callee_text(mut b, d, who); w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_RETURN_TYPE_OF_TARGET_DELEGATE, at, [of, w.shape_text(b, d, to >> 2)]); return to & ~3u32 }
+    let mine: Vec<Side> = []
+    for i in 0..m.count + 1 {
+        if i != 0 && i <= extra { continue }
+        let said = w.method_said(mut b, d, t.method, i, owner, args)
+        mine.push(w.side(mut b, d, t.method, i, said))
     }
-    for i in 0..b.method(d, inv).count {
-        if i + extra >= m.count { break }
-        let q = b.param(d, m, i + extra)
-        let mine = w.method_said(mut b, d, t.method, i + extra + 1, owner, args)
-        let pm = w.param_marks(b, d, t.method, i + extra)
-        let want = w.method_said(mut b, d, inv, i + 1, to >> 2, 0)
-        let fits = if q.ref_kind == world.OUT { w.fits_in(mut b, d, if pm & marks.MAYBE_NULL != 0 { mine & ~3u32 | shape.MAYBE } else { mine }, want) } else { w.fits_in(mut b, d, want, wanted(mine, pm)) }
-        if !fits { let of = w.callee_text(mut b, d, who); w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_OF_TARGET_DELEGATE, at, [b.short_name(d, q.name), of, w.shape_text(b, d, to >> 2)]) }
+    let theirs = w.invoked(mut b, d, inv, to)
+    for k in w.unlike(mut b, d, mine, theirs) {
+        let of = w.callee_text(mut b, d, Asker { how: AS_ARGUMENT, target: n.b, i: 0, me: owner, args })
+        if k < 2 { w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_RETURN_TYPE_OF_TARGET_DELEGATE, at, [of, w.shape_text(b, d, to >> 2)]) }
+        else { w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_OF_TARGET_DELEGATE, at, [b.short_name(d, mine[k / 2].name), of, w.shape_text(b, d, to >> 2)]) }
     }
     to & ~3u32
 }

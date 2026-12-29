@@ -174,8 +174,22 @@ fn Walk.referred(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, said:
 }
 
 priv fn Walk.literal(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) -> u32 {
+    if b.values[n.value.to_u64()].ty == types.STRING { w.folded(mut b, d, n.syntax) }
     if b.values[n.value.to_u64()].ty != types.NULL { return if n.ty == types.ERROR || n.ty == types.NULL { 0 } else { w.plain(b, n.ty) << 2 } }
-    if w.is_suppressed(b, d, id) { return if n.ty == types.ERROR || n.ty == types.NULL { 0 } else { w.plain(b, n.ty) << 2 } }
+    if w.is_suppressed(b, d, id) {
+        if n.ty == types.ERROR || n.ty == types.NULL { return 0 }
+        let u = d.units[w.file.to_u64()]
+        if n.syntax.to_u64() < u.tree.nodes.len() {
+            // `((string)null)!`
+            let at = inside_parentheses(u, n.syntax)
+            while u.kind(at) == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION { at = inside_parentheses(u, u.kid(at, 0)) }
+            if u.kind(at) == node.CAST_EXPRESSION && u.kind(inside_parentheses(u, u.kid(at, 1))) != node.SUPPRESS_NULLABLE_WARNING_EXPRESSION {
+                let said = w.written(mut b, d, u.kid(at, 0), n.ty)
+                w.assigns(mut b, d, NONE, said, w.fit(mut b, d, said >> 2, shape.MAYBE_DEFAULT), true, NOBODY, at, NONE)
+            }
+        }
+        return w.plain(b, n.ty) << 2
+    }
     if n.ty == types.ERROR || n.ty == types.NULL { return shape.MAYBE_DEFAULT }
     let u = d.units[w.file.to_u64()]
     if n.syntax.to_u64() < u.tree.nodes.len() {
@@ -191,6 +205,17 @@ priv fn Walk.literal(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n
     }
     // It has no type before it is converted.
     shape.MAYBE_DEFAULT
+}
+
+/// Tells of `(string)null` in what became one text.
+priv fn Walk.folded(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32) {
+    let u = d.units[w.file.to_u64()]
+    if syntax.to_u64() >= u.tree.nodes.len() { return }
+    let at = inside_parentheses(u, syntax)
+    if u.kind(at) == node.ADD_EXPRESSION { w.folded(mut b, d, u.kid(at, 0)); w.folded(mut b, d, u.kid(at, 1)); return }
+    if u.kind(at) != node.CAST_EXPRESSION || u.kind(inside_parentheses(u, u.kid(at, 1))) != node.NULL_LITERAL_EXPRESSION { return }
+    let said = w.written(mut b, d, u.kid(at, 0), types.STRING)
+    w.assigns(mut b, d, NONE, said, w.fit(mut b, d, said >> 2, shape.MAYBE_DEFAULT), true, NOBODY, at, NONE)
 }
 
 priv fn Walk.stand_in(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) -> u32 {
@@ -362,7 +387,8 @@ priv fn Walk.compound(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, 
     else if k.lifted { r = w.fit(mut b, d, r >> 2, left & 3 | right & 3) }
     let to = wanted(said, m)
     if r >> 2 != 0 && to >> 2 != 0 {
-        let v = w.convert(mut b, d, Cast { id: NONE, operand: NONE, mode: mode_between(b, d, w.shapes.ty(r), w.shapes.ty(to)), said: to, legacy: false, who: NOBODY, top: false, rest: false, track: false, explicit: false, quiet: false, token: NONE, made: false }, r)
+        let last = if k.result == NONE { NONE } else { peel(b, k.result, true).user }
+        let v = w.convert(mut b, d, Cast { id: if last == NONE { NONE } else { k.result }, operand: NONE, mode: if last != NONE { bound.USER } else { mode_between(b, d, w.shapes.ty(r), w.shapes.ty(to)) }, said: to, legacy: false, who: NOBODY, top: false, rest: false, track: false, explicit: false, quiet: false, token: NONE, made: false }, r)
         w.assigns(mut b, d, NONE, to, v, false, NOBODY, n.syntax, NONE)
         let _ = w.forbids(mut b, d, v, m, n.syntax)
         let own = w.adjusted(mut b, d, n.a, v)
@@ -377,9 +403,24 @@ priv fn Walk.compound(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, 
 
 priv fn Walk.increment(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) -> u32 {
     let left = w.value(mut b, d, n.a)
+    let place = w.place_said(mut b, d, left)
     w.merge()
+    let k = b.compounds[n.c.to_u64()]
     // Of numbers; what may be null stays so.
-    w.fit(mut b, d, w.plain(b, n.ty), left & 3)
+    if k.target == NONE { return w.fit(mut b, d, w.plain(b, n.ty), left & 3) }
+    let t = b.targets[k.target.to_u64()]
+    let me = w.operator_owner(mut b, d, t.owner, left, left)
+    w.operand(mut b, d, k.target, 0, me, n.a, left, false)
+    let r = w.outcome(mut b, d, t.method, Called { me, args: 0, never: false }, types.ERROR)
+    let to = w.said(mut b, d, left, false)
+    if r >> 2 != 0 && to >> 2 != 0 {
+        r = w.convert(mut b, d, Cast { id: NONE, operand: NONE, mode: bound.IDENTITY, said: to, legacy: false, who: NOBODY, top: false, rest: false, track: false, explicit: false, quiet: false, token: NONE, made: false }, r)
+        w.assigns(mut b, d, NONE, to, r, false, NOBODY, n.syntax, NONE)
+        let s = w.slot_of(mut b, d, n.a)
+        w.track(mut b, d, place, s, r, 0, false)
+    }
+    let what = d.units[w.file.to_u64()].kind(n.syntax)
+    if what == node.POST_INCREMENT_EXPRESSION || what == node.POST_DECREMENT_EXPRESSION { left } else { r }
 }
 
 /// The shape of the type that has an operator: that of an operand that is one.
@@ -879,6 +920,10 @@ priv fn Walk.tuple(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: 
         saids.push(if v >> 2 == 0 || !same(b, w.shapes.ty(v), of) { let x = w.plain(b, of) << 2 | v & 3; w.said(mut b, d, w.fit(mut b, d, x >> 2, x & 3), false) } else { w.said(mut b, d, v, false) })
     }
     let me = w.shapes.dressed(b.f.types, w.shapes.named(mut b.f.types, b.f.types.def(n.ty), saids), n.ty)
+    if n.flags & bound.EXPLICIT != 0 && n.mode != bound.TUPLE_CONVERSION && cast != 0 {
+        // What its parts are is lost.
+        for i in 0..count { slots[i.to_u64()] = 0; all[i.to_u64()] = w.value_of(mut b, d, w.shapes.arg(cast >> 2, i)) }
+    }
     let s = w.node_slot(mut b, d, id, me << 2)
     w.put(s, shape.NOT_NULL)
     for i in 0..count {
@@ -967,6 +1012,16 @@ priv fn Walk.is_new(w: Walk, b: bound.Body, d: code.Program, id: u32) -> bool {
     q.first >= k.first && q.end <= k.end && type_of_local(u, x.syntax) == NONE
 }
 
+/// `T x` for the `x` in it.
+priv fn Walk.where_declared(w: Walk, b: bound.Body, d: code.Program, syntax: u32) -> u32 {
+    let _ = b
+    let u = d.units[w.file.to_u64()]
+    if u.kind(syntax) != node.SINGLE_VARIABLE_DESIGNATION { return syntax }
+    let r = syntax
+    for k in u.path(syntax) { if u.kind(k) == node.DECLARATION_EXPRESSION && u.kid(k, 1) == syntax { r = k } }
+    r
+}
+
 /// Gives the parts of a value to the targets; `from` is its node or NONE.
 priv fn Walk.parts(mut w: Walk, mut b: bound.Body, d: code.Program, targets: u32, from: u32, value: u32, step: u32, saids: Vec<u32>, mut at: u64) {
     let list = b.old(targets).a
@@ -1048,11 +1103,18 @@ priv fn Walk.parts(mut w: Walk, mut b: bound.Body, d: code.Program, targets: u32
                 let _ = w.forbids(mut b, d, v, m, syntax_of(b, part))
             } else {
                 let mode = if v >> 2 == 0 { bound.IDENTITY } else { mode_between(b, d, w.shapes.ty(v), w.shapes.ty(to)) }
-                let where_ = if from != NONE { syntax_of(b, from) } else { NONE }
+                let where_ = if by_method { w.where_declared(b, d, syntax_of(b, e)) } else if from != NONE { syntax_of(b, from) } else { NONE }
                 let r = w.convert(mut b, d, Cast { id: NONE, operand: NONE, mode, said: to, legacy, who: NOBODY, top: false, rest: false, track: false, explicit: false, quiet: false, token: NONE, made: false }, v)
-                if where_ != NONE && !w.is_suppressed(b, d, from) {
+                if where_ != NONE && !w.is_suppressed(b, d, if by_method { e } else { from }) {
                     w.assigns(mut b, d, NONE, to, r, legacy, NOBODY, where_, NONE)
-                    if v >> 2 != 0 && !w.shapes.converts(mut b, d, mut w.notes, v >> 2, to >> 2) { w.differs(mut b, d, where_, v >> 2, to >> 2, NOBODY) }
+                    if by_method {
+                        if part_said >> 2 != 0 && (mode != bound.IDENTITY && mode != bound.REFERENCE || !w.shapes.converts(mut b, d, mut w.notes, part_said >> 2, to >> 2)) {
+                            let who = Asker { how: AS_ARGUMENT, target: s.target, i: i + first, me: owner, args }
+                            let what = w.parameter_text(mut b, d, who)
+                            let of = w.callee_text(mut b, d, who)
+                            w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_ARGUMENT_FOR_OUTPUT, where_, [w.shape_text(b, d, to >> 2), w.shape_text(b, d, part_said >> 2), what, of])
+                        }
+                    } else if v >> 2 != 0 && !w.shapes.converts(mut b, d, mut w.notes, v >> 2, to >> 2) { w.differs(mut b, d, where_, v >> 2, to >> 2, NOBODY) }
                     let _ = w.forbids(mut b, d, r, m, where_)
                 }
                 v = r
