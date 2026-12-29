@@ -9,11 +9,12 @@ fn bound.Body.fixed(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u3
     let ty = b.type_at(d, parts[0])
     let all: Vec<u32> = []
     let pins: Vec<u32> = []
-    for k in parts[1..] {
+    for i in 1..parts.len() {
+        let k = parts[i]
         let init = d.units[b.at.file.to_u64()].find(k, node.EQUALS_VALUE_CLAUSE)
         if init == NONE { let _ = b.wrong("fixed without a value", k); return }
         let v = b.declare(d.units[b.at.file.to_u64()].name(k), ty, k)
-        let pin = b.pin(d, v, d.units[b.at.file.to_u64()].kid(init, 0), k, mut all)
+        let pin = b.pin(d, v, d.units[b.at.file.to_u64()].kid(init, 0), k, b.span_declared(d, d.units[b.at.file.to_u64()].node(kids[0]).first, d.units[b.at.file.to_u64()].node(k).end, k, i - 1, parts.len() - 1), mut all)
         if b.stop { return }
         pins.push(pin)
     }
@@ -23,7 +24,9 @@ fn bound.Body.fixed(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u3
     if b.stop { return }
     let leaves = b.leaves(body)
     for x in body { all.push(x) }
-    all.push(b.idle(1, id))
+    let after = b.idle(1, id)
+    b.nodes[after.to_u64()].point = bound.HIDDEN
+    all.push(after)
     // Dev10 lets go in the order of declaration, and so does Roslyn.
     let end: Vec<u32> = []
     for v in pins {
@@ -48,8 +51,8 @@ fn bound.Body.fixed(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u3
     out.push(b.block_of(list, all, id))
 }
 
-/// Pins what `e` gives and points `v` into it; gives the pinned local.
-priv fn bound.Body.pin(mut b: bound.Body, d: code.Program, v: u32, e: u32, id: u32, mut out: Vec<u32>) -> u32 {
+/// Pins what `e` gives and points `v` into it, for which `point` is there; gives the pinned local.
+priv fn bound.Body.pin(mut b: bound.Body, d: code.Program, v: u32, e: u32, id: u32, point: u32, mut out: Vec<u32>) -> u32 {
     let ptr = b.vars[v.to_u64()].ty
     let x = b.expr(d, e)
     if b.stop { return NONE }
@@ -62,7 +65,7 @@ priv fn bound.Body.pin(mut b: bound.Body, d: code.Program, v: u32, e: u32, id: u
         let t = b.pinned(b.ty(place), world.REF_READONLY, bound.LONG_TEMP, id)
         let hold = b.set(t, place, id)
         let p = b.pointer_to(d, b.local(t, id), ptr, id)
-        let start = b.point(b.set(v, p, id))
+        let start = b.point_at(b.set(v, p, id), point)
         out.push(b.block_of(NONE, [hold, start], id))
         return t
     }
@@ -78,7 +81,7 @@ priv fn bound.Body.pin(mut b: bound.Body, d: code.Program, v: u32, e: u32, id: u
         let first = b.add(bound.ELEMENT, b.f.types.get(ty).of, b.local(t, id), b.list([b.int(0, id)]), 0, id)
         let yes = b.assign(b.local(v, id), b.pointer_to(d, first, ptr, id), false, id)
         let no = b.assign(b.local(v, id), b.add_as(bound.CONVERT, bound.NULL_TO_POINTER, 0, ptr, b.null(types.NULL, id), 0, 0, id), false, id)
-        out.push(b.point(b.effect(b.add(bound.CONDITIONAL, ptr, check, yes, no, id), id)))
+        out.push(b.point_at(b.effect(b.add(bound.CONDITIONAL, ptr, check, yes, no, id), id), point))
         return t
     }
     // A method that gives a reference to the first of the elements.
@@ -97,7 +100,7 @@ priv fn bound.Body.pin(mut b: bound.Body, d: code.Program, v: u32, e: u32, id: u
     let p = b.pointer_to(d, b.local(t, id), ptr, id)
     let r = b.add(bound.SEQUENCE, ptr, NONE, b.list([hold]), p, id)
     if maybe { r = b.add(bound.ACCESS, ptr, y, r, i, id) }
-    out.push(b.point(b.set(v, r, id)))
+    out.push(b.point_at(b.set(v, r, id), point))
     t
 }
 

@@ -582,7 +582,7 @@ priv fn Plan.matches(mut p: Plan, mut b: bound.Body, d: code.Program) {
             p.sections[s].push(go)
         } else {
             let check = b.branch(n.when, true, yes, n.syntax)
-            p.sections[s].push(b.point(check))
+            p.sections[s].push(b.point_at(check, b.node(n.when).point))
             let l = p.label_for(mut b, n.no)
             let go = b.jump(l, n.syntax)
             p.sections[s].push(b.point(go))
@@ -613,7 +613,7 @@ priv fn Plan.matches(mut p: Plan, mut b: bound.Body, d: code.Program) {
         p.set_variables(mut b, n, s)
         let yes = p.label_for(mut b, n.yes)
         let check = b.branch(n.when, true, yes, n.syntax)
-        p.sections[s].push(b.point(check))
+        p.sections[s].push(b.point_at(check, b.node(n.when).point))
         jumps.push(b.mark(end, n.syntax))
         let key = b.local(p.from_node, n.syntax)
         let cases = b.list(list)
@@ -974,7 +974,7 @@ pub fn bound.Body.decide_switch(mut b: bound.Body, d: code.Program, value: u32, 
         for s in sections[i].statements { here.push(s) }
         if sections[i].locals.len() == 0 { for s in here { all.push(s) }; all.push(b.idle(1, id)) }
         else {
-            for v in sections[i].locals { locals.push(v) }
+            for v in sections[i].locals { locals.push(v); b.vars[v.to_u64()].in_section = true }
             let x = b.list(sections[i].locals)
             let y = b.list(here)
             all.push(b.add(bound.SCOPE, 0, x, y, 0, id))
@@ -984,7 +984,7 @@ pub fn bound.Body.decide_switch(mut b: bound.Body, d: code.Program, value: u32, 
     all.push(b.mark(end, id))
     for v in p.locals { locals.push(v) }
     let r = b.block_of(if locals.len() == 0 { NONE } else { b.list(locals) }, all, id)
-    out.push(b.point(r))
+    out.push(b.point_at(r, b.span_to(d, id, d.units[b.at.file.to_u64()].kid(id, 0))))
     b.dags.push(p.g)
 }
 
@@ -1009,8 +1009,10 @@ pub fn bound.Body.decide_value(mut b: bound.Body, d: code.Program, id: u32) -> u
         let when = b.item(n.b, at + 1)
         if when != NONE {
             if b.may_assign(d, when) { changes = true }
+            let point = b.node(when).point
             when = b.lower(d, when, true)
             if b.stop { return id }
+            b.nodes[when.to_u64()].point = point
             if b.op(when) == bound.LITERAL {
                 if b.constant_of(when).bits == 0 { return b.give_up("when that is never true", n.syntax) }
                 when = NONE
@@ -1053,18 +1055,23 @@ pub fn bound.Body.decide_value(mut b: bound.Body, d: code.Program, id: u32) -> u
         let at = i * pattern.ARM
         let here: Vec<u32> = p.sections[i.to_u64()].clone()
         here.push(b.mark(labels[i.to_u64()], n.syntax))
-        let v = b.lower(d, b.item(n.b, at + 2), true)
+        let value = b.item(n.b, at + 2)
+        let point = b.node(value).point
+        b.nodes[value.to_u64()].point = bound.NO_POINT
+        let v = b.lower(d, value, true)
         if b.stop { return id }
         // The value has a debug point of its own.
         let store = b.set(result, v, n.syntax)
         let set = b.node(store).a
         b.nodes[set.to_u64()].flags |= bound.POINT
-        here.push(b.point(store))
+        b.nodes[set.to_u64()].point = point
+        b.nodes[store.to_u64()].value += 1
+        here.push(store)
         here.push(b.jump(after, n.syntax))
         let own = b.item(n.b, at + 3)
         if own == NONE { for s in here { all.push(s) }; all.push(b.idle(1, n.syntax)) }
         else {
-            for v in b.items(own).to_vec() { locals.push(v) }
+            for v in b.items(own).to_vec() { locals.push(v); b.vars[v.to_u64()].in_section = true }
             let y = b.list(here)
             all.push(b.add(bound.SCOPE, 0, own, y, 0, n.syntax))
         }

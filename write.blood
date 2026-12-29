@@ -8,12 +8,17 @@ const NONE: u32 = 0xFFFFFFFF
 
 @derive(Copy)
 /// `from` is the method in the source that it was compiled with.
-pub struct Kept { pub method: u32, pub from: u32, pub code: u32, pub code_to: u32, pub slots: u32, pub slots_to: u32, pub regions: u32, pub regions_to: u32, pub max: u32, pub grows: bool }
+pub struct Kept { pub method: u32, pub from: u32, pub code: u32, pub code_to: u32, pub slots: u32, pub slots_to: u32, pub regions: u32, pub regions_to: u32, pub constants: u32, pub constants_to: u32, pub max: u32, pub grows: bool }
 
 /// `bare` are methods made without a body.
-pub struct Bodies { pub all: Vec<Kept>, pub bare: Vec<u32>, pub code: Vec<u8>, pub slots: Vec<emit.Slot>, pub regions: Vec<il.Region> }
+pub struct Bodies { pub all: Vec<Kept>, pub bare: Vec<u32>, pub code: Vec<u8>, pub slots: Vec<emit.Slot>, pub regions: Vec<il.Region>,
+    /// The types of the constants that methods declare.
+    pub constants: Vec<u32>
+    /// What a debugger is told about each of `all`, if it is told anything.
+    pub book: debug.Book, pub booked: bool
+}
 
-pub fn Bodies.new() -> Bodies { Bodies { all: [], bare: [], code: [], slots: [], regions: [] } }
+pub fn Bodies.new() -> Bodies { Bodies { all: [], bare: [], code: [], slots: [], regions: [], constants: [], book: debug.Book.new(), booked: false } }
 
 /// Keeps the body just emitted for `method`.
 pub fn Bodies.keep(mut k: Bodies, mut b: bound.Body, method: u32, from: u32) {
@@ -22,14 +27,19 @@ pub fn Bodies.keep(mut k: Bodies, mut b: bound.Body, method: u32, from: u32) {
     let regions = k.regions.len().to_u32()
     b.il.realize(mut k.code, mut k.regions)
     for s in b.e.slots { k.slots.push(s) }
+    let constants = k.constants.len().to_u32()
+    debug.constant_types(b, mut k.constants)
     k.all.push(Kept {
-        method, from, code, code_to: k.code.len().to_u32(), slots, slots_to: k.slots.len().to_u32(), regions, regions_to: k.regions.len().to_u32(), max: b.il.max.to_u32(), grows: b.il.grows,
+        method, from, code, code_to: k.code.len().to_u32(), slots, slots_to: k.slots.len().to_u32(), regions, regions_to: k.regions.len().to_u32(), constants, constants_to: k.constants.len().to_u32(), max: b.il.max.to_u32(), grows: b.il.grows,
     })
+    if k.booked { k.book.keep(b) }
 }
 
 pub fn Bodies.code_of(k: Bodies, i: u64) -> [u8] from { k } { k.code[k.all[i].code.to_u64()..k.all[i].code_to.to_u64()] }
 pub fn Bodies.slots_of(k: Bodies, i: u64) -> [emit.Slot] from { k } { k.slots[k.all[i].slots.to_u64()..k.all[i].slots_to.to_u64()] }
 pub fn Bodies.regions_of(k: Bodies, i: u64) -> [il.Region] from { k } { k.regions[k.all[i].regions.to_u64()..k.all[i].regions_to.to_u64()] }
+
+pub fn Bodies.constants_of(k: Bodies, i: u64) -> [u32] from { k } { k.constants[k.all[i].constants.to_u64()..k.all[i].constants_to.to_u64()] }
 
 /// Is there room in the short form of a body?
 pub fn Bodies.is_tiny(k: Bodies, i: u64) -> bool {

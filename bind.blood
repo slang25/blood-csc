@@ -62,6 +62,10 @@ pub struct State {
     pub spilling: bool
     /// The block that is the body of the current function.
     body: u32
+    /// Its last return is already there, within a `using`.
+    ended: bool
+    /// What runs before the body of a constructor is part of that.
+    pub flat: bool
     /// Loops being made are not in the source, and so have no debug points.
     pub quiet: bool
     /// Temporaries that live as long as the whole body.
@@ -77,7 +81,7 @@ pub struct State {
 pub fn State.new() -> State {
     State {
         names: [], locals: [], args: [], receivers: [], holders: [], made: NONE, accesses: 0, checked: false, raw_event: NONE, starts_with: NONE, function: 0, uses_this: false, backing: NONE,
-        extended: false, limit: 0, ambiguous: false, rivals: [], unsupported: false, trying: 0, on_break: NONE, on_continue: NONE, labels: [], switches: [], spilling: false, body: NONE, plain: NONE, arrow: false, quiet: false, extra: [], returns: [], tree: false, arrays_only: false,
+        extended: false, limit: 0, ambiguous: false, rivals: [], unsupported: false, trying: 0, on_break: NONE, on_continue: NONE, labels: [], switches: [], spilling: false, body: NONE, ended: false, flat: false, plain: NONE, arrow: false, quiet: false, extra: [], returns: [], tree: false, arrays_only: false,
     }
 }
 
@@ -179,14 +183,66 @@ priv fn bound.Body.put(mut b: bound.Body, locals: u32, statements: [u32], id: u3
 // Roslyn's tree: debug points, which are there without debug information too, and lists count. The
 // field `value` of a statement has the number of nodes around it, `c` of a BLOCK of those at its start.
 
+/// A statement with a hidden debug point.
+pub fn bound.Body.point(mut b: bound.Body, s: u32) -> u32 { b.point_at(s, bound.HIDDEN) }
+
 /// A statement with a debug point.
-pub fn bound.Body.point(mut b: bound.Body, s: u32) -> u32 {
-    if s != NONE { b.nodes[s.to_u64()].value += 1 }
+pub fn bound.Body.point_at(mut b: bound.Body, s: u32, p: u32) -> u32 {
+    if s != NONE {
+        b.nodes[s.to_u64()].value += 1
+        b.nodes[s.to_u64()].point = p
+    }
     s
 }
 
-/// Nodes that do nothing; a debug point without a statement is 2.
-pub fn bound.Body.idle(mut b: bound.Body, count: u32, id: u32) -> u32 { b.add(bound.NOTHING, 0, count - 1, 0, 0, id) }
+/// Nodes that do nothing; more than 1 have a hidden debug point.
+pub fn bound.Body.idle(mut b: bound.Body, count: u32, id: u32) -> u32 {
+    let s = b.add(bound.NOTHING, 0, count - 1, 0, 0, id)
+    if count > 1 { b.nodes[s.to_u64()].point = bound.HIDDEN }
+    s
+}
+
+/// A debug point without a statement.
+pub fn bound.Body.stop_at(mut b: bound.Body, p: u32, id: u32) -> u32 {
+    let s = b.idle(2, id)
+    b.nodes[s.to_u64()].point = p
+    s
+}
+
+/// The debug point for the tokens from `first` up to `end`, which is not part of it.
+pub fn bound.Body.span(mut b: bound.Body, d: code.Program, first: u32, end: u32) -> u32 {
+    let t = d.units[b.at.file.to_u64()].tokens
+    b.points.push(if end <= first { bound.Span { file: b.at.file, from: 0, to: 0 } } else { bound.Span { file: b.at.file, from: t.starts[first.to_u64()], to: t.ends[end.to_u64() - 1] } })
+    b.points.len().to_u32() - 1
+}
+
+/// The debug point of a node.
+pub fn bound.Body.span_of(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = d.units[b.at.file.to_u64()].node(id)
+    b.span(d, n.first, n.end)
+}
+
+/// The debug point of an expression as Roslyn binds it: without parentheses, `checked` and `!`.
+pub fn bound.Body.span_in(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let e = id
+    while u.kind(e) == node.PARENTHESIZED_EXPRESSION || u.kind(e) == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION || u.kind(e) == node.CHECKED_EXPRESSION || u.kind(e) == node.UNCHECKED_EXPRESSION { e = u.kid(e, 0) }
+    b.span_of(d, e)
+}
+
+/// The debug point of `if (e)` and the like, from the first token of `id` to the `)` after `e`.
+pub fn bound.Body.span_to(mut b: bound.Body, d: code.Program, id: u32, e: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let end = u.node(e).end
+    b.span(d, u.node(id).first, if u.token(end) == kind.CLOSE_PAREN { end + 1 } else { end })
+}
+
+/// The debug point of what `id` declares: the first with its type and what stands before that, the others alone. The
+/// tokens before `first` belong to it as well, and those up to `end` if it is the only one.
+fn bound.Body.span_declared(mut b: bound.Body, d: code.Program, first: u32, end: u32, id: u32, which: u64, count: u64) -> u32 {
+    let n = d.units[b.at.file.to_u64()].node(id)
+    b.span(d, if which == 0 { first } else { n.first }, if count == 1 { end } else { n.end })
+}
 
 pub fn bound.Body.effect(mut b: bound.Body, e: u32, id: u32) -> u32 { b.add(bound.EXPRESSION, 0, e, 0, 0, id) }
 pub fn bound.Body.mark(mut b: bound.Body, label: u32, id: u32) -> u32 { b.add(bound.LABEL, 0, label, 0, 0, id) }
@@ -227,13 +283,14 @@ pub fn bound.Body.statements(mut b: bound.Body, d: code.Program, ids: [u32], mut
         let u = d.units[b.at.file.to_u64()]
         if u.kind(id) == node.LOCAL_DECLARATION_STATEMENT && (u.token(u.node(id).first) == kind.USING_KW || u.token(u.node(id).first + 1) == kind.USING_KW) {
             let waits = u.token(u.node(id).first) == kind.C_AWAIT
-            let made = b.declarations(d, u.find(id, node.VARIABLE_DECLARATION))
+            let made = b.declarations(d, u.find(id, node.VARIABLE_DECLARATION), id)
             let rest: Vec<u32> = []
             b.statements(d, ids[i + 1..ids.len()], mut rest)
             if b.stop { return }
             // The end of an iterator comes before the resources are given back.
-            if b.functions[b.s.function.to_u64()].iterates && b.s.body != NONE && b.is_body(d, id) && b.may_finish(b.block_of(NONE, rest, id)) { rest.push(b.implied_end(id)) }
-            if b.functions[b.s.function.to_u64()].waits && b.me.ret == types.VOID && b.s.body != NONE && b.is_body(d, id) && b.may_finish(b.block_of(NONE, rest, id)) { rest.push(b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id)) }
+            if b.functions[b.s.function.to_u64()].iterates && b.s.body != NONE && b.is_body(d, id) && b.may_finish(b.block_of(NONE, rest, id)) { let p = b.end_of(d, b.s.body); rest.push(b.implied_end(id, p)) }
+            // As does that of any method.
+            if (b.functions[b.s.function.to_u64()].waits || !b.functions[b.s.function.to_u64()].iterates) && b.me.ret == types.VOID && b.s.body != NONE && b.is_body(d, id) && b.may_finish(b.block_of(NONE, rest, id)) { rest.push(b.last_return(d, b.s.body)); b.s.ended = true }
             let all = b.used(d, made, rest, waits, id)
             out.push(b.block_of(NONE, all, id))
             return
@@ -242,9 +299,20 @@ pub fn bound.Body.statements(mut b: bound.Body, d: code.Program, ids: [u32], mut
     }
 }
 
-/// What an iterator ends with.
-priv fn bound.Body.implied_end(mut b: bound.Body, id: u32) -> u32 {
-    if b.functions[b.s.function.to_u64()].waits { b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id) } else { b.add(bound.YIELD, 0, NONE, 0, 0, id) }
+/// What an iterator ends with, for which `point` is there.
+priv fn bound.Body.implied_end(mut b: bound.Body, id: u32, point: u32) -> u32 {
+    if b.functions[b.s.function.to_u64()].waits { return b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id) }
+    let s = b.add(bound.YIELD, 0, NONE, 0, 0, id)
+    b.nodes[s.to_u64()].point = point
+    s
+}
+
+/// The debug point of the `}` of a body, if it has one.
+pub fn bound.Body.end_of(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    if id == NONE || u.kind(id) != node.BLOCK { return bound.NO_POINT }
+    let end = u.node(id).end
+    b.span(d, end - 1, end)
 }
 
 /// Is a statement directly in the body of the current function?
@@ -264,7 +332,16 @@ priv fn bound.Body.block_at(mut b: bound.Body, d: code.Program, id: u32) -> u32 
     let r = b.block_of(locals, all, id)
     b.nodes[r.to_u64()].c = 2
     b.nodes[r.to_u64()].value = 2
+    b.braces(d, r, id, true)
     r
+}
+
+/// Gives a BLOCK the debug points of the braces of `id`, that of `}` only if it `ends` with one.
+priv fn bound.Body.braces(mut b: bound.Body, d: code.Program, r: u32, id: u32, ends: bool) {
+    let n = d.units[b.at.file.to_u64()].node(id)
+    b.nodes[r.to_u64()].mode = bound.BRACES
+    b.nodes[r.to_u64()].point = b.span(d, n.first, n.first + 1)
+    let _ = b.span(d, if ends { n.end - 1 } else { n.end }, n.end)
 }
 
 /// The statement under an `if` or a around; what it declares is its own.
@@ -302,10 +379,10 @@ priv fn bound.Body.statement_of(mut b: bound.Body, d: code.Program, id: u32, mut
             b.statement_of(d, u.kid(id, 0), mut out)
             b.s.checked = was
         }
-        node.EMPTY_STATEMENT => out.push(b.idle(2, id))
-        node.EXPRESSION_STATEMENT => b.effect_at(d, u.kid(id, 0), mut out)
+        node.EMPTY_STATEMENT => { let p = b.span_of(d, id); out.push(b.stop_at(p, id)) }
+        node.EXPRESSION_STATEMENT => b.effect_at(d, u.kid(id, 0), id, mut out)
         node.LOCAL_DECLARATION_STATEMENT => {
-            let made = b.declarations(d, u.find(id, node.VARIABLE_DECLARATION))
+            let made = b.declarations(d, u.find(id, node.VARIABLE_DECLARATION), id)
             for m in made { if m.start != NONE { out.push(m.start) } }
             if made.len() > 1 { out.push(b.idle(1, id)) }
         }
@@ -319,7 +396,7 @@ priv fn bound.Body.statement_of(mut b: bound.Body, d: code.Program, id: u32, mut
             if kids.len() == 0 && b.me.ret != types.VOID && b.me.ret != lambda.GUESS { let _ = b.wrong("return without a value", id); return }
             let s = if kids.len() == 0 { b.add(bound.RETURN, 0, NONE, 0, 0, id) } else { b.result(d, kids[0], id) }
             if b.stop { return }
-            out.push(b.point(s))
+            out.push(b.point_at(s, b.span_of(d, id)))
         }
         node.THROW_STATEMENT => {
             let kids = u.kids(id)
@@ -329,27 +406,28 @@ priv fn bound.Body.statement_of(mut b: bound.Body, d: code.Program, id: u32, mut
                 e = b.lower(d, x, true)
             }
             let s = b.add(bound.THROW, 0, e, 0, 0, id)
-            out.push(b.point(s))
+            out.push(b.point_at(s, b.span_of(d, id)))
         }
-        node.BREAK_STATEMENT => { let s = b.jump(b.s.on_break, id); out.push(b.point(s)) }
-        node.CONTINUE_STATEMENT => { let s = b.jump(b.s.on_continue, id); out.push(b.point(s)) }
+        node.BREAK_STATEMENT => { let s = b.jump(b.s.on_break, id); out.push(b.point_at(s, b.span_of(d, id))) }
+        node.CONTINUE_STATEMENT => { let s = b.jump(b.s.on_continue, id); out.push(b.point_at(s, b.span_of(d, id))) }
         node.LABELED_STATEMENT => {
             let l = b.label_of(u.name(id))
             let s = b.mark(l, id)
-            out.push(b.point(s))
+            let first = u.node(id).first
+            out.push(b.point_at(s, b.span(d, first, first + 2)))
             b.statement_of(d, u.kid(id, 0), mut out)
             out.push(b.idle(1, id))
         }
         node.GOTO_STATEMENT => {
             let l = b.label_of(u.name(u.kid(id, 0)))
             let s = b.jump(l, id)
-            out.push(b.point(s))
+            out.push(b.point_at(s, b.span_of(d, id)))
         }
         node.TRY_STATEMENT => b.try_at(d, id, mut out)
         node.USING_STATEMENT => b.using(d, id, mut out)
         node.LOCK_STATEMENT => b.lock(d, id, mut out)
         node.SWITCH_STATEMENT => b.switch_statement(d, id, mut out)
-        node.GOTO_CASE_STATEMENT | node.GOTO_DEFAULT_STATEMENT => { let s = b.goto_case(d, id); if !b.stop { out.push(b.point(s)) } }
+        node.GOTO_CASE_STATEMENT | node.GOTO_DEFAULT_STATEMENT => { let s = b.goto_case(d, id); if !b.stop { out.push(b.point_at(s, b.span_of(d, id))) } }
         node.LOCAL_FUNCTION_STATEMENT => { let x = b.local_function(d, id); out.push(x) }
         node.FIXED_STATEMENT => b.fixed(d, id, mut out)
         node.YIELD_RETURN_STATEMENT | node.YIELD_BREAK_STATEMENT => {
@@ -362,7 +440,7 @@ priv fn bound.Body.statement_of(mut b: bound.Body, d: code.Program, id: u32, mut
                 e = b.lower(d, x, true)
             }
             let s = b.add(bound.YIELD, 0, e, 0, 0, id)
-            out.push(b.point(s))
+            out.push(b.point_at(s, b.span_of(d, id)))
         }
         _ => { let _ = b.give_up("statement kind ${u.kind(id)}", id) }
     }
@@ -375,8 +453,8 @@ priv fn bound.Body.label_of(mut b: bound.Body, name: u32) -> u32 {
     label
 }
 
-/// An expression for its effects only.
-priv fn bound.Body.effect_at(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+/// An expression for its effects only, which is the statement `whole` or part of one.
+priv fn bound.Body.effect_at(mut b: bound.Body, d: code.Program, id: u32, whole: u32, mut out: Vec<u32>) {
     // The body in `=> e` counts as used for some purposes.
     b.s.plain = if d.units[b.at.file.to_u64()].kind(id) == node.SIMPLE_ASSIGNMENT_EXPRESSION && !b.s.arrow { id } else { NONE }
     b.s.arrow = false
@@ -386,7 +464,7 @@ priv fn bound.Body.effect_at(mut b: bound.Body, d: code.Program, id: u32, mut ou
     let x = if b.s.tree { e } else { b.lower(d, e, false) }
     if b.stop { return }
     let s = if x != NONE { b.effect(x, id) } else { b.idle(1, id) }
-    out.push(if x != NONE { b.point(s) } else { s })
+    out.push(if x != NONE { b.point_at(s, b.span_of(d, whole)) } else { s })
 }
 
 /// `return e;`
@@ -423,8 +501,8 @@ pub fn bound.Body.returned_value(mut b: bound.Body, d: code.Program, e: u32, id:
 @derive(Copy)
 struct Made { var: u32, start: u32 }
 
-/// `T x = 1, y` as in a statement, `for` or `using`.
-priv fn bound.Body.declarations(mut b: bound.Body, d: code.Program, id: u32) -> Vec<Made> {
+/// `T x = 1, y` as in a statement, which is `whole`, or as in `for` or `using`.
+priv fn bound.Body.declarations(mut b: bound.Body, d: code.Program, id: u32, whole: u32) -> Vec<Made> {
     let made: Vec<Made> = []
     let u = d.units[b.at.file.to_u64()]
     let kids = u.kids(id).to_vec()
@@ -465,13 +543,13 @@ priv fn bound.Body.declarations(mut b: bound.Body, d: code.Program, id: u32) -> 
             if b.op(x) != bound.LITERAL { let _ = b.wrong("no constant", e); return made }
             b.vars[v.to_u64()].kind = bound.CONST_LOCAL
             b.vars[v.to_u64()].value = b.node(x).value
-            b.s.locals.pop() catch { _ => 0 }
             continue
         }
         b.vars[v.to_u64()].ref_kind = how
         let y = b.lower(d, x, true)
         let s = b.set(v, y, k)
-        made.push(Made { var: v, start: b.point(s) })
+        let p = b.span_declared(d, u.node(if whole != NONE { whole } else { id }).first, if whole != NONE { u.node(whole).end } else { u.node(k).end }, k, i - 1, kids.len() - 1)
+        made.push(Made { var: v, start: b.point_at(s, p) })
     }
     made
 }
@@ -515,7 +593,7 @@ priv fn bound.Body.if_(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec
         if b.stop { return }
         let after = b.label()
         let go = b.branch(check, false, after, at)
-        out.push(b.point(go))
+        out.push(b.point_at(go, b.span_to(d, at, kids[0])))
         b.embedded(d, kids[1], mut out)
         if kids.len() == 2 {
             out.push(b.idle(2, at))
@@ -544,13 +622,13 @@ priv fn bound.Body.if_(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec
     out.push(b.idle(1, id))
 }
 
-/// `while (check) body` once both are there; `locals` are those of the check.
-priv fn bound.Body.while_loop(mut b: bound.Body, locals: u32, check: u32, body: [u32], on_break: u32, on_continue: u32, id: u32, mut out: Vec<u32>) {
+/// `while (check) body` once both are there; `locals` are those of the check and `p` is its debug point.
+priv fn bound.Body.while_loop(mut b: bound.Body, locals: u32, check: u32, p: u32, body: [u32], on_break: u32, on_continue: u32, id: u32, mut out: Vec<u32>) {
     if locals != NONE {
         let s = b.mark(on_continue, id)
         out.push(b.point(s))
         s = b.branch(check, false, on_break, id)
-        let all: Vec<u32> = [b.point(s)]
+        let all: Vec<u32> = [b.point_at(s, p)]
         for s in body { all.push(s) }
         all.push(b.jump(on_continue, id))
         out.push(b.block_of(locals, all, id))
@@ -565,7 +643,7 @@ priv fn bound.Body.while_loop(mut b: bound.Body, locals: u32, check: u32, body: 
     for s in body { out.push(s) }
     out.push(b.mark(on_continue, id))
     go = b.branch(check, true, start, id)
-    out.push(b.said(go))
+    out.push(b.said(go, p))
     out.push(b.mark(on_break, id))
     out.push(b.idle(1, id))
 }
@@ -580,7 +658,8 @@ priv fn bound.Body.while_(mut b: bound.Body, d: code.Program, id: u32, mut out: 
     let body: Vec<u32> = []
     b.looped(d, kids[1], on_break, on_continue, mut body)
     let locals = b.close(s)
-    b.while_loop(locals, check, body, on_break, on_continue, id, mut out)
+    let p = b.span_to(d, id, kids[0])
+    b.while_loop(locals, check, p, body, on_break, on_continue, id, mut out)
 }
 
 priv fn bound.Body.do_(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
@@ -596,22 +675,23 @@ priv fn bound.Body.do_(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec
     let locals = b.close(s)
     all.push(b.mark(on_continue, id))
     let go = b.branch(check, true, start, id)
-    all.push(b.point(go))
+    all.push(b.point_at(go, b.span(d, u.node(kids[0]).end, u.node(id).end)))
     out.push(b.mark(start, id))
     b.put(locals, all, id, mut out)
     out.push(b.mark(on_break, id))
     out.push(b.idle(1, id))
 }
 
-/// A `for` around once its parts are there. `inner` are the locals of the check, NONE for `check` is `true`.
-priv fn bound.Body.for_loop(mut b: bound.Body, outer: u32, start_with: [u32], inner: u32, check: u32, step: [u32], body: [u32], on_break: u32, on_continue: u32, id: u32, mut out: Vec<u32>) {
+/// A `for` around once its parts are there. `inner` are the locals of the check, NONE for `check` is `true`; `p`
+/// is the debug point of the check.
+priv fn bound.Body.for_loop(mut b: bound.Body, outer: u32, start_with: [u32], inner: u32, check: u32, p: u32, step: [u32], body: [u32], on_break: u32, on_continue: u32, id: u32, mut out: Vec<u32>) {
     let all: Vec<u32> = start_with.to_vec()
     let start = b.label()
     if inner != NONE {
         let at = b.mark(start, id)
         all.push(b.point(at))
         let within: Vec<u32> = []
-        if check != NONE { let go = b.branch(check, false, on_break, id); within.push(b.point(go)) }
+        if check != NONE { let go = b.branch(check, false, on_break, id); within.push(b.point_at(go, p)) }
         for s in body { within.push(s) }
         within.push(b.mark(on_continue, id))
         for s in step { within.push(s) }
@@ -626,7 +706,7 @@ priv fn bound.Body.for_loop(mut b: bound.Body, outer: u32, start_with: [u32], in
         for s in step { all.push(s) }
         all.push(b.mark(end, id))
         let go = if check != NONE { b.branch(check, true, start, id) } else { b.jump(start, id) }
-        all.push(b.said(go))
+        all.push(b.said(go, p))
     }
     all.push(b.mark(on_break, id))
     out.push(b.block_of(outer, all, id))
@@ -640,13 +720,13 @@ priv fn bound.Body.for_(mut b: bound.Body, d: code.Program, id: u32, mut out: Ve
     let first: Vec<u32> = []
     let at: u64 = 0
     if parts & parse.FOR_DECLARES != 0 {
-        let made = b.declarations(d, kids[0])
+        let made = b.declarations(d, kids[0], NONE)
         for m in made { if m.start != NONE { first.push(m.start) } }
         if made.len() > 1 { first.push(b.idle(1, id)) }
         at = 1
     } else {
         for _ in 0..parts >> parse.FOR_INITIALIZERS_SHIFT {
-            b.effect_at(d, kids[at], mut first)
+            b.effect_at(d, kids[at], kids[at], mut first)
             at += 1
         }
         if at > 1 { first.push(b.idle(1, id)) }
@@ -655,7 +735,9 @@ priv fn bound.Body.for_(mut b: bound.Body, d: code.Program, id: u32, mut out: Ve
     let on_continue = b.label()
     let inner = b.open()
     let check = NONE
+    let p = bound.HIDDEN
     if parts & parse.FOR_CONDITION != 0 {
+        p = b.span_in(d, kids[at])
         check = b.check(d, kids[at])
         at += 1
     }
@@ -664,7 +746,7 @@ priv fn bound.Body.for_(mut b: bound.Body, d: code.Program, id: u32, mut out: Ve
     while at < last {
         let s = b.open()
         let one: Vec<u32> = []
-        b.effect_at(d, kids[at], mut one)
+        b.effect_at(d, kids[at], kids[at], mut one)
         b.put(b.close(s), one, id, mut step)
         at += 1
     }
@@ -674,7 +756,7 @@ priv fn bound.Body.for_(mut b: bound.Body, d: code.Program, id: u32, mut out: Ve
     let inner_locals = b.close(inner)
     let outer_locals = b.close(outer)
     if b.stop { return }
-    b.for_loop(outer_locals, first, inner_locals, check, step, body, on_break, on_continue, id, mut out)
+    b.for_loop(outer_locals, first, inner_locals, check, p, step, body, on_break, on_continue, id, mut out)
 }
 
 // ---- foreach ----
@@ -697,6 +779,7 @@ priv fn bound.Body.foreach(mut b: bound.Body, d: code.Program, id: u32, mut out:
     let u = d.units[b.at.file.to_u64()]
     let kids = u.kids(id)
     let waits = u.token(u.node(id).first) == kind.C_AWAIT
+    let around = b.open()
     let x = b.value(d, kids[1])
     if b.stop { return }
     if b.ty(x) == types.DYNAMIC { let _ = b.give_up("dynamic", id); return }
@@ -723,9 +806,15 @@ priv fn bound.Body.foreach(mut b: bound.Body, d: code.Program, id: u32, mut out:
     let body = b.with_item(d, v, how, w.item, at, kids[2], on_break, on_continue, id)
     let locals = b.close(s)
     if b.stop { return }
-    out.push(b.idle(2, id))
-    b.walked(d, w, locals, body, on_break, on_continue, id, mut out)
-    out.push(b.idle(1, id))
+    let first = u.node(id).first
+    let p = b.span(d, first, if waits { first + 2 } else { first + 1 })
+    let all: Vec<u32> = [b.stop_at(p, id)]
+    p = b.span_of(d, kids[1])
+    let before = u.node(kids[1]).first
+    b.walked(d, w, p, b.span(d, before - 1, before), locals, body, on_break, on_continue, id, mut all)
+    all.push(b.idle(1, id))
+    // What the expression declares.
+    b.put(b.close(around), all, id, mut out)
 }
 
 /// How the items of a type are gone through: by its own pattern or as the interface `through` (else 0).
@@ -766,7 +855,7 @@ pub struct Walk {
     pub check: u32, pub waits: bool
 }
 
-priv fn bound.Body.said(mut b: bound.Body, s: u32) -> u32 { if b.s.quiet { s } else { b.point(s) } }
+priv fn bound.Body.said(mut b: bound.Body, s: u32, p: u32) -> u32 { if b.s.quiet { s } else { b.point_at(s, p) } }
 
 /// Starts a loop over `x`. `plainly`: only arrays are indexed, not strings and spans.
 pub fn bound.Body.walk(mut b: bound.Body, d: code.Program, x: u32, plainly: bool, id: u32) -> Walk {
@@ -895,9 +984,9 @@ priv fn bound.Body.dispose_of(mut b: bound.Body, d: code.Program, me: u32, waits
     b.waited(d, x, id)
 }
 
-/// Finishes a loop around `body`.
-pub fn bound.Body.walked(mut b: bound.Body, d: code.Program, w: Walk, locals: u32, body: [u32], on_break: u32, on_continue: u32, id: u32, mut out: Vec<u32>) {
-    let load = b.said(w.first)
+/// Finishes a loop around `body`. `over` is the debug point of what it goes over and `back` that of going on.
+pub fn bound.Body.walked(mut b: bound.Body, d: code.Program, w: Walk, over: u32, back: u32, locals: u32, body: [u32], on_break: u32, on_continue: u32, id: u32, mut out: Vec<u32>) {
+    let load = b.said(w.first, over)
     let block = b.block_of(locals, body, id)
     if w.position != NONE {
         let first: Vec<u32> = [load, b.set(w.position, b.int(0, id), id)]
@@ -907,7 +996,8 @@ pub fn bound.Body.walked(mut b: bound.Body, d: code.Program, w: Walk, locals: u3
         let next = b.add(bound.BINARY, types.INT, b.local(w.position, id), b.int(1, id), types.INT, id)
         b.nodes[next.to_u64()].mode = bound.ADD
         let step = b.set(w.position, next, id)
-        b.for_loop(b.list([w.v, w.position]), first, NONE, check, [step], [block], on_break, on_continue, id, mut out)
+        b.nodes[step.to_u64()].point = bound.HIDDEN
+        b.for_loop(b.list([w.v, w.position]), first, NONE, check, back, [step], [block], on_break, on_continue, id, mut out)
         return
     }
     if w.ends != NONE {
@@ -932,10 +1022,11 @@ pub fn bound.Body.walked(mut b: bound.Body, d: code.Program, w: Walk, locals: u3
             let next = b.add(bound.BINARY, types.INT, b.local(p, id), b.int(1, id), types.INT, id)
             b.nodes[next.to_u64()].mode = bound.ADD
             let step = b.set(p, next, id)
+            b.nodes[step.to_u64()].point = bound.HIDDEN
             let out_of = if i == 0 { on_break } else { b.label() }
             let on = if i + 1 == rank { on_continue } else { b.label() }
             let made: Vec<u32> = []
-            b.for_loop(b.list([p]), [start], NONE, check, [step], [within], out_of, on, id, mut made)
+            b.for_loop(b.list([p]), [start], NONE, check, back, [step], [within], out_of, on, id, mut made)
             within = made[0]
         }
         first.push(within)
@@ -943,7 +1034,7 @@ pub fn bound.Body.walked(mut b: bound.Body, d: code.Program, w: Walk, locals: u3
         return
     }
     let around: Vec<u32> = []
-    b.while_loop(NONE, w.check, [block], on_break, on_continue, id, mut around)
+    b.while_loop(NONE, w.check, back, [block], on_break, on_continue, id, mut around)
     let all: Vec<u32> = [load]
     let end: Vec<u32> = []
     b.dispose_enumerator(d, w.v, w.waits, id, mut end)
@@ -962,7 +1053,7 @@ priv fn bound.Body.with_item(mut b: bound.Body, d: code.Program, v: u32, how: u8
         b.past.stands.push(h.to_u64() << 32 | item.to_u64())
         let x = b.lower(d, e, false)
         if b.stop { return all }
-        if x != NONE { let s = b.effect(x, id); all.push(b.point(s)) }
+        if x != NONE { let s = b.effect(x, id); all.push(b.point_at(s, b.span_of(d, at))) }
         b.looped(d, body, on_break, on_continue, mut all)
         return all
     }
@@ -979,7 +1070,8 @@ priv fn bound.Body.with_item(mut b: bound.Body, d: code.Program, v: u32, how: u8
     }
     if b.stop { return all }
     let load = b.set(v, e, id)
-    all.push(b.point(load))
+    let u = d.units[b.at.file.to_u64()]
+    all.push(b.point_at(load, b.span(d, u.node(u.kid(id, 0)).first, u.node(id).main + 1)))
     b.looped(d, body, on_break, on_continue, mut all)
     all
 }
@@ -1087,7 +1179,7 @@ priv fn bound.Body.using(mut b: bound.Body, d: code.Program, id: u32, mut out: V
     let kids = u.kids(id)
     let s = b.open()
     if u.kind(kids[0]) == node.VARIABLE_DECLARATION {
-        let made = b.declarations(d, kids[0])
+        let made = b.declarations(d, kids[0], NONE)
         let body: Vec<u32> = []
         b.embedded(d, kids[1], mut body)
         let locals = b.close(s)
@@ -1107,7 +1199,7 @@ priv fn bound.Body.using(mut b: bound.Body, d: code.Program, id: u32, mut out: V
     if b.op(x) == bound.LITERAL { b.put(locals, body, id, mut out); return }
     let v = b.long_temp(b.ty(x), id)
     let start = b.set(v, x, id)
-    start = b.point(start)
+    start = b.point_at(start, b.span_to(d, id, kids[0]))
     b.nodes[start.to_u64()].flags |= bound.LATE
     let rest = b.disposing(d, v, body, waits, id)
     let inner = b.block_of(b.list([v]), [start, rest], id)
@@ -1131,7 +1223,8 @@ priv fn bound.Body.lock(mut b: bound.Body, d: code.Program, id: u32, mut out: Ve
         if own.method == NONE { let _ = b.wrong("Lock without EnterScope", id); return }
         let call = b.call_target(d, own, x, NONE, id)
         let v = b.long_temp(b.ty(call), id)
-        let start = b.point(b.set(v, call, id))
+        let start = b.set(v, call, id)
+        start = b.point_at(start, bound.NO_POINT)
         let rest = b.disposing(d, v, body, false, id)
         out.push(b.block_of(b.list([v]), [start, rest], id))
         return
@@ -1145,7 +1238,7 @@ priv fn bound.Body.lock(mut b: bound.Body, d: code.Program, id: u32, mut out: Ve
     let end: Vec<u32> = []
     b.guarded(b.local(taken, id), b.effect(exit, id), id, mut end)
     let load = b.set(object, x, id)
-    let all: Vec<u32> = [b.point(load), b.set(taken, b.bool(false, id), id), b.try_finally(within, end, id)]
+    let all: Vec<u32> = [b.point_at(load, b.span_to(d, id, kids[0])), b.set(taken, b.bool(false, id), id), b.try_finally(within, end, id)]
     out.push(b.block_of(b.list([object, taken]), all, id))
 }
 
@@ -1200,16 +1293,34 @@ priv fn bound.Body.catch_at(mut b: bound.Body, d: code.Program, id: u32) -> u32 
     let body = b.block_at(d, u.find(id, node.BLOCK))
     let locals = b.close(s)
     if b.stop || filter != NONE && b.op(filter) == bound.LITERAL && b.constant_of(filter).bits == 0 { return NONE }
-    b.catches.push(bound.Catch { ty, prologue: NONE, filter, body })
-    b.add(bound.CATCH, 0, locals, to, b.catches.len().to_u32() - 1, id)
+    let point = if when != NONE { b.span_of(d, when) } else { bound.NO_POINT }
+    b.catches.push(bound.Catch { ty, prologue: NONE, filter, body, point })
+    let r = b.add(bound.CATCH, 0, locals, to, b.catches.len().to_u32() - 1, id)
+    let first = u.node(id).first
+    b.nodes[r.to_u64()].point = b.span(d, first, if what != NONE { u.node(what).end } else { first + 1 })
+    r
 }
 
 // ---- Whole bodies ----
 
+/// The return at the end of a body, which nobody wrote.
+priv fn bound.Body.last_return(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let r = b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id)
+    // An async method has another end.
+    if !b.functions[b.s.function.to_u64()].waits { b.nodes[r.to_u64()].point = b.end_of(d, id) }
+    r
+}
+
 /// The body `id` of the current method: a block or `=> e`. `before` runs first.
 pub fn bound.Body.whole(mut b: bound.Body, d: code.Program, id: u32, before: [u32]) -> u32 {
     let all: Vec<u32> = before.to_vec()
+    // Whether the body is a block of its own after `before`.
+    let nested = before.len() > 0 && !b.s.flat
+    b.s.flat = false
     let locals = NONE
+    let returned = false
+    // The `}` of accessors and local functions counts even if nothing gets there.
+    let ends = if b.s.function == 0 { b.home < world.MADE && d.w.method(b.home).marks & world.ACCESSOR != 0 } else { !b.functions[b.s.function.to_u64()].is_lambda }
     if id != NONE {
         let u = d.units[b.at.file.to_u64()]
         let s = b.open()
@@ -1217,24 +1328,44 @@ pub fn bound.Body.whole(mut b: bound.Body, d: code.Program, id: u32, before: [u3
         if u.kind(id) != node.BLOCK {
             let e = if u.kind(id) == node.ARROW_EXPRESSION_CLAUSE { u.kid(id, 0) } else { id }
             if b.me.ret == types.VOID && !lambda.is_statement(u, e) { return b.wrong("no statement", e) }
-            if b.me.ret == types.VOID { b.s.arrow = true; b.effect_at(d, e, mut here) } else { here.push(b.result(d, e, e)) }
+            if b.me.ret == types.VOID { b.s.arrow = true; b.effect_at(d, e, e, mut here) }
+            else {
+                let r = b.result(d, e, e)
+                b.nodes[r.to_u64()].point = b.span_of(d, if u.kind(e) == node.REF_EXPRESSION { u.kid(e, 0) } else { e })
+                here.push(r)
+            }
         } else {
             let ids = u.kids(id).to_vec()
             let was = b.s.body
             b.s.body = id
+            b.s.ended = false
             b.local_functions(d, ids)
             b.statements(d, ids, mut here)
+            returned = b.s.ended
             b.s.body = was
         }
         let extra = std.mem.take(mut b.s.extra)
-        if before.len() == 0 { for v in extra { b.s.locals.push(v) } }
+        if !nested { for v in extra { b.s.locals.push(v) } }
         locals = b.close(s)
-        if before.len() > 0 && locals != NONE {
-            all.push(b.block_of(locals, here, id))
+        if nested && locals != NONE {
+            // The locals are there until the method returns.
+            if b.me.ret == types.VOID && !b.stop && !returned && !b.functions[b.s.function.to_u64()].waits { here.push(b.last_return(d, id)); returned = true }
+            let r = b.block_of(locals, here, id)
+            if u.kind(id) == node.BLOCK { b.braces(d, r, id, ends) }
+            all.push(r)
             locals = b.list(extra)
-        } else { for x in here { all.push(x) } }
+        } else {
+            if nested && u.kind(id) == node.BLOCK && d.pdb {
+                let r = b.block_of(NONE, [], id)
+                b.braces(d, r, id, ends)
+                b.nodes[r.to_u64()].flags = bound.UNCOUNTED
+                all.push(r)
+            }
+            for x in here { all.push(x) }
+        }
     }
-    if b.s.locals.len() > 0 && before.len() > 0 {
+    if b.s.locals.len() > 0 && nested {
+        if b.me.ret == types.VOID && !b.stop && !returned && !b.functions[b.s.function.to_u64()].waits { all.push(b.last_return(d, id)); returned = true }
         // What the call of the other constructor declares is there for the whole body.
         let k = before.len() - 1
         let one = b.block_of(b.list(b.s.locals), all[k..all.len()], id)
@@ -1242,11 +1373,16 @@ pub fn bound.Body.whole(mut b: bound.Body, d: code.Program, id: u32, before: [u3
         all.push(one)
     }
     let waits = b.functions[b.s.function.to_u64()].waits
-    if b.me.ret == types.VOID && !b.stop && (!waits || b.may_finish(b.block_of(NONE, all, id))) { all.push(b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id)) }
+    if b.me.ret == types.VOID && !b.stop && !returned && (!waits || b.may_finish(b.block_of(NONE, all, id))) {
+        all.push(b.last_return(d, id))
+    }
     let r = b.block_of(locals, all, id)
+    if !nested && id != NONE && d.units[b.at.file.to_u64()].kind(id) == node.BLOCK { b.braces(d, r, id, ends) }
     if b.functions[b.s.function.to_u64()].iterates && !b.stop && b.may_finish(r) {
-        all.push(b.implied_end(id))
+        let p = b.end_of(d, id)
+        all.push(b.implied_end(id, p))
         r = b.block_of(locals, all, id)
+        if !nested && p != bound.NO_POINT { b.braces(d, r, id, ends) }
     }
     if b.s.spilling && !b.stop { b.unspill(d, r) }
     if waits && !b.stop { r = b.free_handlers(d, r) }

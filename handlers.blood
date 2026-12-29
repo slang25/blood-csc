@@ -36,7 +36,8 @@ pub fn bound.Body.free_handlers(mut b: bound.Body, d: code.Program, body: u32) -
     let r = b.free(d, mut w, body)
     if !w.throws || b.stop { return r }
     let id = b.node(body).syntax
-    b.block_of(NONE, [r, b.add(bound.THROW, 0, b.null(types.OBJECT, id), 0, 0, id)], id)
+    // Even in a lambda the `}` for debuggers is then that of the method.
+    b.block_of(NONE, [r, b.add(bound.THROW, 0, b.null(types.OBJECT, id), 0, 0, id)], b.outer)
 }
 
 /// Is there an `await` in the statement?
@@ -148,11 +149,13 @@ priv fn bound.Body.free(mut b: bound.Body, d: code.Program, mut w: Work, id: u32
         bound.RETURN => if w.final != 0 {
             let r = b.give_back(mut w, w.final, n.a, n.syntax)
             b.nodes[r.to_u64()].value = n.value
+            b.nodes[r.to_u64()].point = n.point
             return r
         }
         bound.THROW => if n.a == NONE && w.caught != NONE && !w.plainly {
             let r = b.throw_again(d, w.caughts[w.caught.to_u64()].pending, n.syntax)
             b.nodes[r.to_u64()].value += n.value
+            b.nodes[r.to_u64()].point = n.point
             return r
         }
         bound.TRY => {
@@ -254,7 +257,7 @@ priv fn bound.Body.free_catch(mut b: bound.Body, d: code.Program, mut w: Work, i
     let locals = n.a
     if c.filter == NONE {
         if back != NONE { handler.push(back) }
-        b.catches.push(bound.Catch { ty, prologue: c.prologue, filter: NONE, body: b.block_of(NONE, [b.idle(2, at), keep, number], at) })
+        b.catches.push(bound.Catch { ty, prologue: c.prologue, filter: NONE, body: b.block_of(NONE, [b.idle(2, at), keep, number], at), point: bound.NO_POINT })
     } else {
         // Its locals are used from the filter on, so they live as long as the exception that is kept.
         for v in b.items(n.a).to_vec() { b.keep_longer(mut w, v) }
@@ -264,13 +267,15 @@ priv fn bound.Body.free_catch(mut b: bound.Body, d: code.Program, mut w: Work, i
         b.free_list(d, mut w, c.prologue)
         for s in b.items(c.prologue) { first.push(s) }
         let list = b.list(first)
-        b.catches.push(bound.Catch { ty, prologue: list, filter: c.filter, body: b.block_of(NONE, [b.idle(2, at), number], at) })
+        b.catches.push(bound.Catch { ty, prologue: list, filter: c.filter, body: b.block_of(NONE, [b.idle(2, at), number], at), point: c.point })
     }
     let made = b.catches.len().to_u32() - 1
     handler.push(b.free(d, mut w, c.body))
     let all = b.block_of(locals, handler, at)
     w.caughts[f].handlers.push(all)
-    b.add(bound.CATCH, 0, b.list([v]), b.local(v, at), made, at)
+    let r = b.add(bound.CATCH, 0, b.list([v]), b.local(v, at), made, at)
+    b.nodes[r.to_u64()].point = n.point
+    r
 }
 
 /// A local with the name and type of another one is replaced with a nameless one.
@@ -330,7 +335,7 @@ priv fn bound.Body.free_try(mut b: bound.Body, d: code.Program, mut w: Work, id:
         let value = if w.finals[f].result == NONE { NONE } else { b.local(w.finals[f].result, at) }
         sections.push([b.give_back(mut w, parent, value, at)])
     }
-    b.catches.push(bound.Catch { ty: types.OBJECT, prologue: NONE, filter: NONE, body: b.block_of(NONE, [], at) })
+    b.catches.push(bound.Catch { ty: types.OBJECT, prologue: NONE, filter: NONE, body: b.block_of(NONE, [], at), point: bound.NO_POINT })
     let all = b.add(bound.CATCH, 0, NONE, b.local(pending, at), b.catches.len().to_u32() - 1, at)
     let tried = b.add(bound.TRY, 0, b.block_of(NONE, [body, b.idle(2, at), b.jump(last, at), b.block_of(NONE, first, at)], at), b.list([all]), NONE, at)
     // Async iterators jump there to clean up.

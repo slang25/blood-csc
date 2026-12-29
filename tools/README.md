@@ -12,6 +12,11 @@ The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` fro
   table; `X=name` compiles `try/name.cs` instead, `NOBUILD=1` skips the build. `corpus.sh DIR DLL`: the same for another response file.
 - `whole.sh [names]`: every try file, whole assemblies.
 - `pe.py OURS THEIRS [TABLE [N]]`, `rows.py FILE TABLE_HEX`, `ca.py DLL`, `cadiff.sh`: look into a difference.
+- `pdb/all.sh`: the same check with and without `/debug:portable`, then `#line`, line ends and the forms of the options. Run it
+  after every change to what debuggers are told. Its files are in `~/.cache/blood-csc-pdb`. Besides `crash` and `crash2`, it reports
+  `ci`, `cl`, `co` and `cr`: their assemblies differ without a PDB too.
+- `pdb/d.sh try|real NAME [N]`: the methods whose debug points, scopes or names differ, with the source of each point.
+  `pdb.py FILE.pdb`: all that is in a PDB. `pdb.py OURS THEIRS [N]`: where two differ.
 - `probe/mk.sh NAME REPO PROJECT [TFM]`: get a real project and its response file. `probe/wave.sh NAMES`: one line
   for each. `probe/cmp.sh`, `il.sh`, `ca.sh`: its file, its bodies, its attributes.
 

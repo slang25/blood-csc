@@ -194,7 +194,26 @@ pub const QUERY_VARIABLE: u8 = 135
 pub const TUPLE_EQUAL: u8 = 136
 
 @derive(Copy)
-pub struct Node { pub op: u8, pub mode: u8, pub flags: u16, pub ty: u32, pub a: u32, pub b: u32, pub c: u32, pub value: u32, pub syntax: u32 }
+pub struct Node { pub op: u8, pub mode: u8, pub flags: u16, pub ty: u32, pub a: u32, pub b: u32, pub c: u32, pub value: u32, pub syntax: u32,
+    /// The debug point before a statement: NO_POINT, HIDDEN or an index into `points`.
+    pub point: u32
+}
+
+/// A piece of the source that a debugger shows, in bytes; `from` equals `to` for none.
+@derive(Copy)
+pub struct Span { pub file: u32, pub from: u32, pub to: u32 }
+
+pub const NO_POINT: u32 = 0
+pub const HIDDEN: u32 = 1
+/// The mode of a BLOCK of the source: its point is that of `{`, the one after it that of `}`.
+pub const BRACES: u8 = 2
+/// The mode of a BLOCK with one statement in which fields of a state machine are there; `ty` is a LIST of their numbers.
+pub const SHOWN: u8 = 3
+/// The modes of an EXPRESSION right before which a method stops for an `await`, and after which it goes on.
+pub const STOPS: u8 = 1
+pub const RESUMES: u8 = 2
+/// The mode of the CATCH around an async method.
+pub const CATCH_ALL: u8 = 1
 
 // Node flags.
 pub const CHECKED: u16 = 1
@@ -236,6 +255,11 @@ pub const CAST_SECOND: u16 = 0x4000
 pub const CACHED: u16 = 0x8000
 /// The EXPRESSION sets what a `using` holds; the rest of the block is its body.
 pub const LATE: u16 = 0x8000
+
+/// BLOCK without statements that is only there for its debug point; the optimizer does not see it.
+pub const UNCOUNTED: u16 = 0x8000
+/// BLOCK that is all of a constructor but the initializers of fields.
+pub const REST: u16 = 0x4000
 
 // Conversions.
 pub const NO_CONVERSION: u8 = 0
@@ -359,6 +383,8 @@ pub struct Var {
     pub captured: bool
     /// It cannot be assigned: the variable of a `foreach` or `using`.
     pub fixed: bool
+    /// Declared in a section of a `switch`: its names are there in a SCOPE.
+    pub in_section: bool
     /// Parameters: the argument number. Locals: the slot once the emitter gave it one.
     pub slot: u32
     /// Optimizer: index into its table.
@@ -377,7 +403,10 @@ pub struct Target { pub method: u32, pub owner: u32, pub args: u32, pub ret: u32
 pub struct Access { pub has_value: u32, pub when_null: u32, pub force_copy: bool }
 
 @derive(Copy)
-pub struct Catch { pub ty: u32, pub prologue: u32, pub filter: u32, pub body: u32 }
+pub struct Catch { pub ty: u32, pub prologue: u32, pub filter: u32, pub body: u32,
+    /// The debug point of the filter.
+    pub point: u32
+}
 
 /// The parts of `x op= y` beyond target and value. `left` converts what is read, which PLACEHOLDER
 /// `from` stands for in it; `result` converts what the operator gives, with `out`.
@@ -412,6 +441,8 @@ pub struct Body {
     pub nodes: Vec<Node>
     /// Lists: the length, then the entries. Argument lists have ref kinds after that if ARGS_REFS is set.
     pub lists: Vec<u32>
+    /// The first two stand for NO_POINT and HIDDEN.
+    pub points: Vec<Span>
     pub vars: Vec<Var>
     pub targets: Vec<Target>
     pub accesses: Vec<Access>
@@ -435,6 +466,8 @@ pub struct Body {
     pub at: code.Context
     /// The method that all of it is part of.
     pub home: u32
+    /// What Roslyn takes for the source of all of the method: its body, or for most constructors the declaration.
+    pub outer: u32
     /// Why the method cannot be compiled yet, or "".
     pub bail: str
     /// Set with `bail`, or when an answer is needed first: nothing more needs binding.
@@ -446,6 +479,7 @@ pub struct Body {
     pub nothing: bool
     /// The function being emitted.
     pub me: Function
+    pub told: Told
     pub il: il.Builder
     pub e: emit.State
     /// Methods that names stand for; a GROUP has a range of them.
@@ -512,21 +546,53 @@ pub struct Function {
     pub ret_ref: u8
 }
 
+/// What a debugger is told about the function being emitted.
+@derive(Copy)
+pub struct Told {
+    /// Does it have debug points?
+    pub says: bool
+    /// Nobody wrote it, so it starts hidden.
+    pub hides: bool
+    /// It has a body in the source.
+    pub written: bool
+    pub primary: bool
+    /// The debug point of its `}`, or NO_POINT.
+    pub end: u32
+    /// Is it the MoveNext of a state machine: MOVES, WAITS or WAITS_VOID?
+    pub moves: u8
+    /// The method that starts it.
+    pub kickoff: u32
+    /// The method is the start of a state machine.
+    pub starts: bool
+    /// And has nothing that says what its file imports.
+    pub bare: bool
+}
+
+pub const MOVES: u8 = 1
+pub const WAITS: u8 = 2
+pub const WAITS_VOID: u8 = 3
+pub const UNTOLD: Told = Told { says: false, hides: false, written: false, primary: false, end: NO_POINT, moves: 0, kickoff: NONE, starts: false, bare: false }
+/// Made from something that is in the source.
+pub const FROM_SOURCE: Told = Told { hides: true, says: true, ..UNTOLD }
+
 pub const NO_FUNCTION: Function = Function { ty: 0, is_static: true, is_ctor: false, is_cctor: false, is_readonly: false, is_init: false, ret: 0, ret_ref: 0 }
 
 pub fn Body.new(move f: find.Finder) -> Body {
     Body {
-        f: move f, converts: world.Table.new(1 << 12), nodes: [], lists: [], vars: [], targets: [], accesses: [], catches: [], awaits: [], compounds: [], steps: [], compares: [], implicit_accesses: [], values: [world.Const { ty: 0, bits: 0 }], text: [], decimals: [],
-        symbols: [], symbol_index: world.Table.new(1 << 10), data: [], data_symbols: [], labels: 0, at: code.Context { file: 0, scope: 0, def: NONE, method: NONE }, home: NONE, bail: "", stop: false, need: NONE, bail_node: NONE, nothing: false,
-        me: NO_FUNCTION, il: il.Builder.new(), e: emit.State.new(), found: [], groups: [], s: bind.State.new(), pats: [], dags: [], functions: [], lambdas: [], lambda_params: [], tries: [], seen: [], hidden: [], results: [], failure: "", failure_node: NONE, caching: false, used: 0, embedded: 0, outputs: [], numbered: 0, frames: 0, generic_caches: [], per_type: closure.PerType.new(), explicit: [], past: past.Past.new(),
+        f: move f, converts: world.Table.new(1 << 12), nodes: [], lists: [], points: [NOWHERE, NOWHERE], vars: [], targets: [], accesses: [], catches: [], awaits: [], compounds: [], steps: [], compares: [], implicit_accesses: [], values: [world.Const { ty: 0, bits: 0 }], text: [], decimals: [],
+        symbols: [], symbol_index: world.Table.new(1 << 10), data: [], data_symbols: [], labels: 0, at: code.Context { file: 0, scope: 0, def: NONE, method: NONE }, home: NONE, outer: NONE, bail: "", stop: false, need: NONE, bail_node: NONE, nothing: false,
+        me: NO_FUNCTION, told: UNTOLD, il: il.Builder.new(), e: emit.State.new(), found: [], groups: [], s: bind.State.new(), pats: [], dags: [], functions: [], lambdas: [], lambda_params: [], tries: [], seen: [], hidden: [], results: [], failure: "", failure_node: NONE, caching: false, used: 0, embedded: 0, outputs: [], numbered: 0, frames: 0, generic_caches: [], per_type: closure.PerType.new(), explicit: [], past: past.Past.new(),
     }
 }
+
+const NOWHERE: Span = Span { file: 0, from: 0, to: 0 }
 
 /// Forgets the last method. Symbols stay: they are what the assembly is written from.
 pub fn Body.reset(mut b: Body) {
     b.past.clear()
     b.nodes.clear()
     b.lists.clear()
+    b.points.truncate(2)
     b.vars.clear()
     b.targets.clear()
     b.accesses.clear()
@@ -603,13 +669,13 @@ pub fn Body.type_param_row(b: Body, d: code.Program, i: u32) -> world.TypeParam 
 
 @inline
 pub fn Body.add(mut b: Body, op: u8, ty: u32, x: u32, y: u32, z: u32, syntax: u32) -> u32 {
-    b.nodes.push(Node { op, mode: 0, flags: 0, ty, a: x, b: y, c: z, value: 0, syntax })
+    b.nodes.push(Node { op, mode: 0, flags: 0, ty, a: x, b: y, c: z, value: 0, syntax, point: 0 })
     b.nodes.len().to_u32() - 1
 }
 
 @inline
 pub fn Body.add_as(mut b: Body, op: u8, mode: u8, flags: u16, ty: u32, x: u32, y: u32, z: u32, syntax: u32) -> u32 {
-    b.nodes.push(Node { op, mode, flags, ty, a: x, b: y, c: z, value: 0, syntax })
+    b.nodes.push(Node { op, mode, flags, ty, a: x, b: y, c: z, value: 0, syntax, point: 0 })
     b.nodes.len().to_u32() - 1
 }
 
@@ -666,7 +732,7 @@ pub fn Body.label(mut b: Body) -> u32 {
 }
 
 pub fn Body.temp(mut b: Body, ty: u32, ref_kind: u8, syntax: u32) -> u32 {
-    b.vars.push(Var { name: 0, ty, ref_kind, kind: TEMP, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false, slot: NONE, uses: NONE, value: 0, syntax })
+    b.vars.push(Var { name: 0, ty, ref_kind, kind: TEMP, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false, in_section: false, slot: NONE, uses: NONE, value: 0, syntax })
     b.vars.len().to_u32() - 1
 }
 
@@ -685,7 +751,7 @@ pub fn Body.assign(mut b: Body, left: u32, right: u32, by_ref: bool, syntax: u32
 pub fn Body.constant(mut b: Body, ty: u32, value_ty: u32, bits: u64, syntax: u32) -> u32 {
     b.values.push(world.Const { ty: value_ty, bits })
     let v = b.values.len().to_u32() - 1
-    b.nodes.push(Node { op: LITERAL, mode: 0, flags: 0, ty, a: 0, b: 0, c: 0, value: v, syntax })
+    b.nodes.push(Node { op: LITERAL, mode: 0, flags: 0, ty, a: 0, b: 0, c: 0, value: v, syntax, point: 0 })
     b.nodes.len().to_u32() - 1
 }
 

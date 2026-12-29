@@ -113,7 +113,7 @@ struct Work {
 
 /// A method made from a function, or one that a frame needs; that has NONE as its `function`.
 @derive(Copy)
-pub struct Output { pub method: u32, pub body: u32, pub is_static: bool, pub function: u32 }
+pub struct Output { pub method: u32, pub body: u32, pub is_static: bool, pub function: u32, pub told: bound.Told }
 
 /// A delegate kept for a static method.
 @derive(Copy)
@@ -530,7 +530,7 @@ priv fn Work.cache(mut w: Work, mut b: bound.Body, d: code.Program, id: u32) {
     let x = b.add(bound.FIELD, n.ty, NONE, field, at, n.syntax)
     let y = b.add(bound.FIELD, n.ty, NONE, field, at, n.syntax)
     let set = b.assign(y, new, false, n.syntax)
-    b.nodes[id.to_u64()] = bound.Node { op: bound.COALESCE, mode: bound.IDENTITY, flags: if b.past.changed { bound.CAST_SECOND | bound.CACHED } else { 0 }, ty: n.ty, a: x, b: set, c: 0, value: 0, syntax: n.syntax }
+    b.nodes[id.to_u64()] = bound.Node { op: bound.COALESCE, mode: bound.IDENTITY, flags: if b.past.changed { bound.CAST_SECOND | bound.CACHED } else { 0 }, ty: n.ty, a: x, b: set, c: 0, value: 0, syntax: n.syntax, point: 0 }
 }
 
 // ---- New definitions ----
@@ -652,7 +652,7 @@ priv fn bound.Body.frame_constructor(mut b: bound.Body, d: code.Program, def: u3
     let m = b.new_method(def, import.name_of(import.CTOR), 0x1886)
     let call = b.object_ctor(d, def, syntax)
     let r = b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, syntax)
-    b.outputs.push(Output { method: m, body: b.block_of(NONE, [call, r], syntax), is_static: false, function: NONE })
+    b.outputs.push(Output { method: m, body: b.block_of(NONE, [call, r], syntax), is_static: false, function: NONE, told: bound.UNTOLD })
     m
 }
 
@@ -679,7 +679,7 @@ priv fn bound.Body.singleton(mut b: bound.Body, d: code.Program, mut w: Work, sy
     let to = b.add(bound.FIELD, this, NONE, one, this, syntax)
     let set = b.effect(b.assign(to, b.new_frame(this, ctor, syntax), false, syntax), syntax)
     let r = b.add(bound.RETURN, 0, NONE, 0, 0, syntax)
-    b.outputs.push(Output { method: c, body: b.block_of(NONE, [set, r], syntax), is_static: true, function: NONE })
+    b.outputs.push(Output { method: c, body: b.block_of(NONE, [set, r], syntax), is_static: true, function: NONE, told: bound.UNTOLD })
     def
 }
 
@@ -965,7 +965,7 @@ priv fn bound.Body.make_methods(mut b: bound.Body, d: code.Program, mut w: Work)
                 if !w.envs[e.to_u64()].is_struct { continue }
                 let ty = b.frame_type(d, w.envs[e.to_u64()].def, w.envs[e.to_u64()].total, map)
                 b.vars.push(bound.Var {
-                    name: 0, ty, ref_kind: world.REF, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false,
+                    name: 0, ty, ref_kind: world.REF, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false, in_section: false,
                     slot: base + params.len().to_u32(), uses: NONE, value: 0, syntax: x.syntax,
                 })
                 w.nested[k].extra.push(e)
@@ -1395,7 +1395,7 @@ pub fn bound.Body.passes_on(mut b: bound.Body, d: code.Program, q: u32, ty: u32,
         let p = b.param(d, m, i)
         let of = b.f.types.subst(p.ty, s)
         b.vars.push(bound.Var {
-            name: p.name, ty: of, ref_kind: p.ref_kind, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false,
+            name: p.name, ty: of, ref_kind: p.ref_kind, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false, in_section: false,
             slot: i + from, uses: NONE, value: 0, syntax,
         })
         items.push(b.variable(b.vars.len().to_u32() - 1, syntax))
@@ -1415,7 +1415,7 @@ pub fn bound.Body.passes_on(mut b: bound.Body, d: code.Program, q: u32, ty: u32,
     let call = b.add_as(bound.CALL, 0, flags, ret, me, b.targets.len().to_u32() - 1, b.arg_list(items, refs), syntax)
     let all: Vec<u32> = if ret == types.VOID { [b.effect(call, syntax), b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, syntax)].to_vec() }
         else { [b.add_as(bound.RETURN, m.ret_ref, 0, 0, call, 0, 0, syntax)].to_vec() }
-    b.outputs.push(Output { method: q, body: b.block_of(NONE, all, syntax), is_static: me == NONE, function: NONE })
+    b.outputs.push(Output { method: q, body: b.block_of(NONE, all, syntax), is_static: me == NONE, function: NONE, told: bound.UNTOLD })
 }
 
 priv fn bound.Body.close_call(mut b: bound.Body, d: code.Program, mut w: Work, id: u32) -> u32 {
@@ -1473,7 +1473,11 @@ priv fn bound.Body.close_function(mut b: bound.Body, d: code.Program, mut w: Wor
     b.f.types.made.place(method)
     let body = b.functions[x.function.to_u64()].body
     let r = b.close_over(d, mut w, body)
-    b.outputs.push(Output { method, body: if b.method(d, method).marks & world.HAS_BODY == 0 { NONE } else { r }, is_static: kind == STATIC, function: x.function })
+    let file = b.at.file
+    b.at.file = b.functions[x.function.to_u64()].file
+    let end = b.end_of(d, b.functions[x.function.to_u64()].block)
+    b.at.file = file
+    b.outputs.push(Output { method, body: if b.method(d, method).marks & world.HAS_BODY == 0 { NONE } else { r }, is_static: kind == STATIC, function: x.function, told: bound.Told { end, ..bound.FROM_SOURCE } })
     w.fun = fun
     w.map = map
     w.inner = inner

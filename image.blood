@@ -4,7 +4,7 @@ namespace write
 
 
 /// `failed` gets the attributes that could not be understood: file and node.
-pub fn assembly(mut b: bound.Body, d: code.Program, kept: Bodies, o: Options, mut failed: Vec<u64>) -> Vec<u8> {
+pub fn assembly(mut b: bound.Body, d: code.Program, kept: Bodies, o: Options, mut failed: Vec<u64>, mut symbols: Vec<u8>) -> Vec<u8> {
     let defs = b.f.types.made.defs.len()
     let fields = b.f.types.made.fields.len()
     let m = arrange(mut b, d, kept)
@@ -27,14 +27,22 @@ pub fn assembly(mut b: bound.Body, d: code.Program, kept: Bodies, o: Options, mu
         b.embedded = r.embedded
         b.f.types.made.defs.truncate(defs)
         b.f.types.made.fields.truncate(fields)
-        return assembly(mut b, d, kept, o, mut failed)
+        return assembly(mut b, d, kept, o, mut failed, mut symbols)
     }
     let il: Vec<u8> = []
     let places = r.instructions(mut b, d, m, kept, mut il)
+    let told: Option<Pdb> = if o.debug.path.len() > 0 { Option.Some(r.pdb(mut b, d, m, kept, o)) } else { Option.None }
     let data: Vec<u8> = []
     r.fill(mut b, d, m, x, places, mut data, o, secured)
     failed = r.a.failed.clone()
-    container(mut r.t, il, data, r.a, o)
+    let entries: Vec<Entry> = []
+    if told is .Some(p) {
+        let hash: [u8; 32] = [0u8; 32]
+        symbols = p.write(r.t.rows(), mut hash)
+        entries = entries_of(o.debug.path, hash)
+    }
+    entries.push(Entry { stamp: 0, version: 0, kind: REPRODUCIBLE, data: [] })
+    container(mut r.t, il, data, r.a, o, entries)
 }
 
 // ---- Definitions ----
@@ -118,6 +126,7 @@ fn Refs.walk_method(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, 
     }
     let body = m.body[m.method_rows.at(i).to_u64() - 1]
     if body == 0 { return }
+    for t in kept.constants_of(body.to_u64() - 1) { r.visit(d, mut b.f.types, m, t, false) }
     for s in kept.slots_of(body.to_u64() - 1) { r.visit(d, mut b.f.types, m, s.ty, false) }
     for c in kept.regions_of(body.to_u64() - 1) { if c.kind == il.CATCH { r.visit(d, mut b.f.types, m, b.symbols[c.ty.to_u64()].a, false) } }
     // What its file imports, for debuggers, whether or not there is anything for them.
@@ -173,7 +182,7 @@ fn Refs.instructions(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module,
     let dirty = r.dirty(d, b.f.types, m, kept)
     for at in 0..m.body.len() {
         let body = m.body[at]
-        if body == 0 { places.push(0); continue }
+        if body == 0 { places.push(0); r.local_rows.push(0); continue }
         r.within = d.w.any_method(b.f.types, m.methods.items[at]).owner
         let i = body.to_u64() - 1
         let locals: u32 = 0
@@ -188,6 +197,7 @@ fn Refs.instructions(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module,
             }
             locals = metadata.STANDALONE_SIG << 24 | r.signature_row(s)
         }
+        r.local_rows.push(locals & 0xFFFFFF)
         let code = kept.code_of(i).to_vec()
         for p in dis.token_places(code) {
             let s = std.bytes.load_u32_le(code, p)

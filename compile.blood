@@ -200,7 +200,9 @@ pub fn has_body(m: world.Method) -> bool { m.marks & (world.HAS_BODY | world.AUT
 pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 {
     b.reset()
     b.home = index
+    b.told = bound.UNTOLD
     let m = d.w.method(index)
+    b.outer = m.node
     let x = d.w.def(m.owner)
     let is_static = m.flags & world.STATIC != 0
     let is_ctor = m.name == import.name_of(import.CTOR)
@@ -232,6 +234,7 @@ pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 
     if m.marks & world.SYNTHESIZED != 0 {
         parameters(mut b, d, m, id)
         b.functions[0].count = m.count
+        if is_ctor { b.told = bound.Told { says: true, ..bound.FROM_SOURCE } }
         let r = b.record_member(d, m)
         return if b.stop { NONE } else { r }
     }
@@ -273,12 +276,20 @@ pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 
             if b.stop { return NONE }
         }
     }
-    let inits = before.len()
+    // With a primary constructor, or in a struct, they are part of its body.
+    let inits = if x.kind == world.STRUCT && is_ctor && m.marks & world.IMPLICIT == 0 { 0 } else { before.len() }
+    if primary { inits = keep_parameters(mut b, d, m, mut before) }
+    if is_cctor && m.marks & world.IMPLICIT != 0 && before.len() > 0 && d.is_record_def(m.owner) {
+        let p = d.parts_of(m.owner)[0]
+        let v = d.units[p.file.to_u64()]
+        let list = v.find(p.node, node.PARAMETER_LIST)
+        if list != NONE && v.kids(list).len() > 0 { before.push(hidden(mut b, id)) }
+    }
     if !primary { parameters(mut b, d, m, id) }
     if is_ctor {
         let call = chained(mut b, d, m, init, base)
         if b.stop { return NONE }
-        if call != NONE { before.push(call) }
+        if call != NONE { b.nodes[call.to_u64()].point = call_point(mut b, d, m, if init != NONE { init } else { base }); before.push(call) }
     }
     let body = NONE
     if m.marks & world.IMPLICIT == 0 && !primary {
@@ -290,6 +301,8 @@ pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 
         if body == NONE { return b.give_up("no body, kind $what", id) }
     }
     if is_cctor && m.marks & world.IMPLICIT != 0 && before.len() == 0 && !told { b.nothing = true; return NONE }
+    b.s.flat = x.kind == world.STRUCT && !primary && init == NONE
+    if body != NONE && (!is_ctor || b.s.flat) { b.outer = body }
     let r = b.whole(d, body, before)
     b.me.ret = m.ret
     if what == node.DESTRUCTOR_DECLARATION && !b.stop { r = b.finalize(d, r, id) }
@@ -304,7 +317,39 @@ pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 
     if !b.stop { b.settle_doubts(d) }
     if !b.stop && (b.functions.len() > 1 || b.caching) { closures(mut b, d, r, inits) }
     if !b.stop { r = b.iterate_all(d, r) }
+    let starts = b.functions[0].waits || b.functions[0].iterates
+    let has = body != NONE && m.marks & world.IMPLICIT == 0 && !primary
+    // Roslyn does not know the source of what an extension block becomes.
+    let extends = false
+    for p in u.path(m.node) { if u.kind(p) == node.EXTENSION_BLOCK_DECLARATION { extends = true } }
+    b.told = bound.Told { says: !starts, hides: m.marks & world.IMPLICIT != 0, written: has && !extends || primary, primary, end: if has && !starts && !extends { b.end_of(d, body) } else { bound.NO_POINT }, moves: 0, kickoff: NONE, starts, bare: false }
     if b.stop { NONE } else { r }
+}
+
+/// Something that is only there to be hidden from debuggers.
+priv fn hidden(mut b: bound.Body, id: u32) -> u32 {
+    let r = b.block_of(NONE, [], id)
+    b.nodes[r.to_u64()].flags = bound.UNCOUNTED
+    b.nodes[r.to_u64()].point = bound.HIDDEN
+    r
+}
+
+/// A primary constructor starts with putting parameters into fields, which is hidden from debuggers. How many of those
+/// statements come before its body.
+priv fn keep_parameters(mut b: bound.Body, d: code.Program, m: world.Method, mut before: Vec<u32>) -> u64 {
+    if d.is_record_def(m.owner) {
+        if m.count > 0 {
+            let all = before.clone()
+            before.clear()
+            before.push(hidden(mut b, m.node))
+            for s in all { before.push(s) }
+        }
+        return 0
+    }
+    let r: u64 = 0
+    for x in d.captured { if x.def == m.owner { r += 1 } }
+    if r > 0 { b.nodes[before[0].to_u64()].point = bound.HIDDEN }
+    r
 }
 
 /// Lambdas and local functions become methods. The initializers of fields, the first `inits` statements,
@@ -315,9 +360,10 @@ priv fn closures(mut b: bound.Body, d: code.Program, body: u32, inits: u64) {
     let all: Vec<u32> = b.items(n.b).to_vec()
     let one = b.block_of(NONE, all[0..inits], n.syntax)
     let two = b.block_of(n.a, all[inits..all.len()], n.syntax)
-    b.close_all(d, one)
-    if b.stop { return }
+    b.nodes[two.to_u64()].flags = bound.REST
     b.close_all(d, two)
+    if b.stop { return }
+    b.close_all(d, one)
     let list = b.list([one, two])
     b.nodes[body.to_u64()].a = NONE
     b.nodes[body.to_u64()].b = list
@@ -326,6 +372,7 @@ priv fn closures(mut b: bound.Body, d: code.Program, body: u32, inits: u64) {
 /// Gets ready to emit a method that a lambda or local function became.
 pub fn output(mut b: bound.Body, d: code.Program, o: closure.Output) {
     let m = b.method(d, o.method)
+    b.told = o.told
     b.at.def = m.owner
     b.at.method = o.method
     b.me = bound.Function { ty: b.def(d, m.owner).this, is_static: o.is_static, ret: m.ret, ret_ref: m.ret_ref, ..bound.NO_FUNCTION }
@@ -336,7 +383,7 @@ priv fn parameters(mut b: bound.Body, d: code.Program, m: world.Method, id: u32)
     for i in 0..m.count {
         let q = d.w.param(m, i)
         b.vars.push(bound.Var {
-            name: q.name, ty: q.ty, ref_kind: q.ref_kind, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false,
+            name: q.name, ty: q.ty, ref_kind: q.ref_kind, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false, in_section: false,
             slot: if b.me.is_static { i } else { i + 1 }, uses: NONE, value: 0, syntax: id,
         })
         b.s.names.push(bind.Name { name: q.name, kind: bind.VARIABLE, index: b.vars.len().to_u32() - 1 })
@@ -375,12 +422,41 @@ priv fn bound.Body.finalize(mut b: bound.Body, d: code.Program, body: u32, id: u
             if world.member_kind(k) != world.METHODS || d.w.method(i).count != 0 || d.w.method(i).flags & world.VIRTUAL == 0 { continue }
             let call = b.call_of(d, i, from, b.add(bound.BASE, ty, 0, 0, 0, id), [], id)
             b.nodes[call.to_u64()].flags |= bound.NOT_VIRTUAL
-            let last = b.block_of(NONE, [b.effect(call, id)], id)
-            return b.block_of(NONE, [b.add(bound.TRY, 0, body, NONE, last, id), b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id)], id)
+            // The `}` counts for what comes after the body, not at its end.
+            let inside = b.node(body).b
+            let end = bound.NO_POINT
+            for k in 0..b.count(inside) {
+                let s = b.item(inside, k)
+                if b.op(s) == bound.RETURN && b.node(s).flags & bound.GENERATED != 0 { end = b.node(s).point; b.nodes[s.to_u64()].point = bound.NO_POINT }
+            }
+            let all = [b.effect(call, id), b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id)]
+            for s in all { b.nodes[s.to_u64()].point = end }
+            return b.block_of(NONE, [b.add(bound.TRY, 0, body, NONE, b.block_of(NONE, [all[0]], id), id), all[1]], id)
         }
         from = b.base_of(d, from)
     }
     body
+}
+
+/// The debug point of `get;`, or for the property of a record's parameter that without its attributes and default.
+priv fn accessor_point(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    b.told = bound.Told { says: true, ..bound.UNTOLD }
+    let u = d.units[b.at.file.to_u64()]
+    if u.kind(id) == node.PARAMETER { b.span(d, u.after_attributes(id), u.node(id).main + 1) } else { b.span_of(d, id) }
+}
+
+/// The debug point of the initializer of a field or property.
+priv fn initializer_point(mut b: bound.Body, d: code.Program, id: u32, init: u32) -> u32 {
+    if !d.pdb { return bound.NO_POINT }
+    let u = d.units[b.at.file.to_u64()]
+    if u.kind(id) == node.PROPERTY_DECLARATION { return b.span(d, u.node(u.kid(init, 0)).first, u.node(init).end) }
+    let path = u.path(id)
+    let all = path[path.len() - 1]
+    let whole = path[path.len() - 2]
+    let which: u64 = 0
+    let count: u64 = 0
+    for k in u.kids(all) { if u.kind(k) == node.VARIABLE_DECLARATOR { if k == id { which = count }; count += 1 } }
+    b.span_declared(d, u.after_attributes(whole), u.node(whole).end, id, which, count)
 }
 
 /// `get;` and `set;`
@@ -388,14 +464,16 @@ priv fn automatic(mut b: bound.Body, d: code.Program, m: world.Method, id: u32) 
     let f = b.field(d, b.s.backing, b.me.ty, id)
     if m.ret != types.VOID {
         let r = b.add(bound.RETURN, 0, f, 0, 0, id)
+        b.nodes[r.to_u64()].point = accessor_point(mut b, d, id)
         return b.add(bound.BLOCK, 0, NONE, b.list([r]), 0, id)
     }
     let q = d.w.param(m, m.count - 1)
     b.vars.push(bound.Var {
-        name: q.name, ty: q.ty, ref_kind: 0, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false,
+        name: q.name, ty: q.ty, ref_kind: 0, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false, in_section: false,
         slot: if b.me.is_static { m.count - 1 } else { m.count }, uses: NONE, value: 0, syntax: id,
     })
     let set = b.effect(b.assign(f, b.variable(0, id), false, id), id)
+    b.nodes[set.to_u64()].point = accessor_point(mut b, d, id)
     let r = b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id)
     b.add(bound.BLOCK, 0, NONE, b.list([set, r]), 0, id)
 }
@@ -438,6 +516,7 @@ priv fn fields(mut b: bound.Body, d: code.Program, all: Fields, m: world.Method,
         // Static ones may only go if all of them do.
         if b.is_default_value(y) { if !statics && d.w.def(m.owner).kind != world.STRUCT { continue } } else { real = true }
         let one = b.effect(b.assign(b.field(d, i, b.me.ty, e), y, false, e), e)
+        b.nodes[one.to_u64()].point = initializer_point(mut b, d, f.node, init)
         out.push(if locals == NONE { one } else { b.block_of(locals, [one], e) })
     }
     if statics && !(real && told) { out.clear() }
@@ -446,18 +525,34 @@ priv fn fields(mut b: bound.Body, d: code.Program, all: Fields, m: world.Method,
 }
 
 /// The scope whose `using` directives a method sees, or NONE if it was not written: then for a constructor
-/// that of the first initializer.
+/// that of the first initializer, as for the one that copies a record.
 pub fn imports_of(d: code.Program, all: Fields, index: u32) -> u32 {
     let m = d.w.method(index)
-    if d.is_anonymous(m.owner) || m.node == NONE || m.file == d.made.file || m.marks & (world.SYNTHESIZED | world.SHELL | world.AUTO) != 0 { return NONE }
-    if m.marks & world.IMPLICIT == 0 { return d.scope_at(m.owner, m.file, m.node) }
+    let copies = m.marks & world.SYNTHESIZED != 0 && m.name == import.name_of(import.CTOR)
+    if d.is_anonymous(m.owner) || m.node == NONE || m.file == d.made.file || m.marks & (world.SYNTHESIZED | world.SHELL | world.AUTO) != 0 && !copies { return NONE }
+    if m.marks & world.IMPLICIT == 0 && !copies { return d.scope_at(m.owner, m.file, m.node) }
     let k = (m.owner - d.first).to_u64()
     for i in all.from[k]..all.to[k] {
         let f = d.w.field(i)
-        if f.flags & world.STATIC != m.flags & world.STATIC || f.flags & world.LITERAL != 0 || d.units[f.file.to_u64()].find(f.node, node.EQUALS_VALUE_CLAUSE) == NONE { continue }
+        if f.flags & world.STATIC != m.flags & world.STATIC || f.flags & world.LITERAL != 0 { continue }
+        let u = d.units[f.file.to_u64()]
+        if u.kind(f.node) != node.PARAMETER && u.find(f.node, node.EQUALS_VALUE_CLAUSE) == NONE { continue }
         return d.scope_at(m.owner, f.file, f.node)
     }
     NONE
+}
+
+/// The debug point of the call of another constructor, `id` if it is written.
+priv fn call_point(mut b: bound.Body, d: code.Program, m: world.Method, id: u32) -> u32 {
+    if m.marks & world.IMPLICIT != 0 || !d.pdb { return bound.NO_POINT }
+    let u = d.units[m.file.to_u64()]
+    if id != NONE {
+        let first = u.node(id).first
+        return b.span(d, if u.token(first) == kind.COLON { first + 1 } else { first }, u.node(id).end)
+    }
+    if u.kind(m.node) != node.PARAMETER_LIST { return b.span(d, u.after_attributes(m.node), u.node(u.find(m.node, node.PARAMETER_LIST)).end) }
+    let path = u.path(m.node)
+    b.span(d, u.node(path[path.len() - 1]).main, u.node(m.node).end)
 }
 
 /// The call of another constructor that comes first, or NONE for a struct.

@@ -442,8 +442,8 @@ priv fn Pass.assign(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32, n:
     if b.op(n.a) == bound.SEQUENCE {
         // `{ …; x } = y` becomes `{ …; x = y }`.
         let s = b.node(n.a)
-        let inner = b.push(bound.Node { op: bound.ASSIGN, mode: n.mode, flags: n.flags, ty: n.ty, a: s.c, b: n.b, c: n.c, value: 0, syntax: n.syntax })
-        let whole = bound.Node { op: bound.SEQUENCE, mode: 0, flags: s.flags, ty: s.ty, a: s.a, b: s.b, c: inner, value: 0, syntax: s.syntax }
+        let inner = b.push(bound.Node { op: bound.ASSIGN, mode: n.mode, flags: n.flags, ty: n.ty, a: s.c, b: n.b, c: n.c, value: 0, syntax: n.syntax, point: n.point })
+        let whole = bound.Node { op: bound.SEQUENCE, mode: 0, flags: s.flags, ty: s.ty, a: s.a, b: s.b, c: inner, value: 0, syntax: s.syntax, point: 0 }
         b.nodes[id.to_u64()] = whole
         // Visited as any value, it seems, whatever it is used for.
         p.expression(mut b, d, id, VALUE)
@@ -488,6 +488,7 @@ priv fn Pass.walk(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32) {
     let depth = p.stack.len()
     let before = p.how
     let n = b.node(id)
+    if n.op == bound.BLOCK && n.flags & bound.UNCOUNTED != 0 { return }
     match n.op {
         bound.BLOCK | bound.SCOPE => {
             // Its instrumentation, which is not there, counts too.
@@ -643,6 +644,7 @@ priv fn Pass.relist(mut p: Pass, mut b: bound.Body, d: code.Program, list: u32) 
 priv fn Pass.rewrite(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     if id == NONE { return id }
     let n = b.node(id)
+    if n.op == bound.BLOCK && n.flags & bound.UNCOUNTED != 0 { return id }
     let r = if n.op == bound.LITERAL { id } else { p.change(mut b, d, id) }
     p.counter += if n.op >= bound.BLOCK { 1 + n.value } else { 1 }
     r
@@ -671,7 +673,11 @@ priv fn Pass.change(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32) ->
             if p.state(b, l.a) & 2 != 0 {
                 if n.flags & bound.BY_REF != 0 { return b.add_as(bound.REF_ACCESS, b.vars[l.a.to_u64()].ref_kind, 0, b.ty(r), r, 0, 0, n.syntax) }
                 // An expression with a debug point is made in full, also when nobody wants it.
-                if n.flags & bound.POINT != 0 { return b.add_as(bound.BY_COPY, 0, bound.ALIVE, b.ty(r), r, 0, 0, n.syntax) }
+                if n.flags & bound.POINT != 0 {
+                    let r = b.add_as(bound.BY_COPY, 0, bound.ALIVE, b.ty(r), r, 0, 0, n.syntax)
+                    b.nodes[r.to_u64()].point = n.point
+                    return r
+                }
                 return if b.is_ref(d, r) { b.add(bound.BY_COPY, b.ty(r), r, 0, 0, n.syntax) } else { r }
             }
             b.nodes[i].b = r
