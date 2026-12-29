@@ -198,10 +198,13 @@ fn Walk.arguments(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: b
         handed.push(h)
     }
     let args: u32 = 0
+    let fine: u32 = 0
     if t.args != 0 {
         args = w.written_args(mut b, d, n.syntax, t.args)
-        if args == 0 { args = w.infer(mut b, d, t, me, handed, starts) }
-        w.bounds(mut b, d, n.syntax, t, me, args)
+        let told = args != 0
+        if !told { args = w.infer(mut b, d, t, me, handed, starts) }
+        fine = w.bounds(mut b, d, n.syntax, t, me, args)
+        if told { fine = args }
     }
     let r = Called { me, args, never: false }
     let gives = w.marks_of(b, d, marks.RESULT, t.method)
@@ -226,9 +229,14 @@ fn Walk.arguments(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: b
             let to = wanted(said, pm)
             let v = h.value
             if h.waits {
-                if h.start != NONE { w.start = starts[h.start.to_u64()].clone(); w.has_start = true }
+                if h.start != NONE {
+                    w.start = starts[h.start.to_u64()].clone()
+                    w.has_start = true
+                    if fine != args { w.unmet = w.param_said(mut b, d, t.method, h, me, fine) }
+                }
                 v = w.aimed(mut b, d, h.operand, to)
                 w.has_start = false
+                w.unmet = 0
                 w.merge()
             }
             v = w.convert(mut b, d, Cast { id: h.conversion, operand: h.operand, mode: h.mode, said: to, legacy: false, who, top: true, rest: true, track: false, explicit: false, quiet: false, token: NONE, made: false }, v)
@@ -707,6 +715,13 @@ priv fn Walk.settle(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Ta
 
 // ---- Lambdas ----
 
+/// `null` or `default`, that no cast gives a type.
+priv fn is_bare_null(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let e = peel(b, id, false)
+    if b.old(e.operand).op == bound.LITERAL { return is_null(b, d, e.operand) }
+    b.old(e.operand).op == bound.DEFAULT_LITERAL || e.mode == bound.TO_DEFAULT
+}
+
 /// What a lambda returns if it is of the delegate type that `to` says, starting from `start`.
 fn Walk.lambda_gives(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, to: u32, start: State) -> u32 {
     let f = b.old(id).a
@@ -722,6 +737,10 @@ fn Walk.lambda_gives(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, t
     w.lambda(mut b, d, id, to, true, start)
     w.hushed -= 1
     let all = std.mem.replace(mut w.returns, had)
+    // One that gives nothing but `null` does not say of what type.
+    let typed = all.len() == 0
+    for i in 0..all.len() / 2 { if !is_bare_null(b, d, all[i * 2 + 1]) { typed = true } }
+    if !typed { return 0 }
     let v = w.best(mut b, d, all, inner)
     let said = w.said(mut b, d, v, false)
     if inner == x.ret || !x.waits { return said }
@@ -841,11 +860,12 @@ fn Walk.lambda(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, to0: u3
 fn Walk.closure(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, aim: u32) -> u32 {
     let n = b.old(id)
     let start = if w.has_start { w.has_start = false; w.start.clone() } else { w.now.clone() }
+    let unmet = std.mem.replace(mut w.unmet, 0)
     let to = aim
     if aim == NONE { to = w.own_delegate(mut b, d, id, start) }
     if w.hushed == 0 {
         w.lambda(mut b, d, id, to, false, start)
-        if aim != NONE || is_told(d.units[w.file.to_u64()], n.c) { w.check_lambda(mut b, d, id, to) }
+        if aim != NONE || is_told(d.units[w.file.to_u64()], n.c) { w.check_lambda(mut b, d, id, to, unmet) }
     }
     to & ~3u32
 }
@@ -874,7 +894,7 @@ priv fn Walk.own_delegate(mut w: Walk, mut b: bound.Body, d: code.Program, id: u
 }
 
 /// Tells if a lambda says something else than the delegate it becomes.
-priv fn Walk.check_lambda(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, to0: u32) {
+priv fn Walk.check_lambda(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, to0: u32, unmet: u32) {
     if !w.speaks() || to0 >> 2 == 0 { return }
     let x = b.functions[b.old(id).a.to_u64()]
     let u = d.units[w.file.to_u64()]
@@ -886,7 +906,7 @@ priv fn Walk.check_lambda(mut w: Walk, mut b: bound.Body, d: code.Program, id: u
     let own = w.lambda_said(mut b, d, b.old(id).a)
     let plain = list == NONE && own == 0 && lambda_marks(d, u, x.syntax, NONE) == 0 && w.marks_of(b, d, marks.RESULT, inv) == 0
     for i in 0..x.count { if w.param_marks(b, d, inv, i) != 0 || lambda_marks(d, u, x.syntax, i) != 0 { plain = false } }
-    if plain { return }
+    if plain && unmet >> 2 == 0 { return }
     if b.old(id).c.to_u64() < u.tree.nodes.len() {
         let e = inside_parentheses(u, b.old(id).c)
         if u.kind(e) == node.CAST_EXPRESSION { e = inside_parentheses(u, u.kid(e, 1)) }
@@ -894,12 +914,14 @@ priv fn Walk.check_lambda(mut w: Walk, mut b: bound.Body, d: code.Program, id: u
         if u.kind(e) == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION { return }
     }
     let theirs = w.invoked(mut b, d, inv, to)
+    let own_form: Vec<Side> = []
+    if unmet >> 2 != 0 { let form = unmet; if b.delegate_of(d, w.shapes.ty(form)) != w.shapes.ty(form) { form = w.shapes.arg(form >> 2, 0) }; own_form = w.invoked(mut b, d, inv, form) }
     let mine: Vec<Side> = []
     let void = b.method(d, inv).ret == types.VOID
-    mine.push(Side { said: if void { 0 } else if own >> 2 != 0 { own } else { theirs[0].said }, marks: lambda_marks(d, u, x.syntax, NONE), how: if x.ret_ref == world.REF { world.REF } else { world.OUT }, name: NONE, names: lambda_names(d, u, x.syntax, NONE) })
+    mine.push(Side { said: if void { 0 } else if own >> 2 != 0 { own } else if own_form.len() > 0 { own_form[0].said } else { theirs[0].said }, marks: lambda_marks(d, u, x.syntax, NONE), how: if x.ret_ref == world.REF { world.REF } else { world.OUT }, name: NONE, names: lambda_names(d, u, x.syntax, NONE) })
     for i in 0..x.count {
         let v = b.vars[(x.first + i).to_u64()]
-        let said = w.variable(mut b, d, x.first + i)
+        let said = if own_form.len() > 0 && list == NONE { own_form[(i + 1).to_u64()].said } else { w.variable(mut b, d, x.first + i) }
         mine.push(Side { said, marks: lambda_marks(d, u, x.syntax, i), how: v.ref_kind, name: v.name, names: lambda_names(d, u, x.syntax, i) })
     }
     let bad = w.unlike(mut b, d, mine, theirs)
@@ -981,7 +1003,7 @@ fn Walk.delegate(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, aim: 
             }
             args = w.settle(mut b, d, t, limits, Vec.filled(b.f.types.get(t.args).count.to_u64(), false))
         }
-        w.bounds(mut b, d, at, t, owner, args)
+        let _ = w.bounds(mut b, d, at, t, owner, args)
     }
     let mine: Vec<Side> = []
     for i in 0..m.count + 1 {

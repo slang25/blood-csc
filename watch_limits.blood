@@ -108,9 +108,9 @@ priv fn Walk.tell_limit(mut w: Walk, mut b: bound.Body, d: code.Program, code: u
     if at.token != NONE { b.f.log.add(code, w.file, start, u.tokens.ends[at.token.to_u64()], parts) } else { let s = d.span(w.file, at.node); b.f.log.add(code, w.file, s.start, s.end, parts) }
 }
 
-/// Tells if type arguments of a call may be null that must not be.
-fn Walk.bounds(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, t: bound.Target, me: u32, args: u32) {
-    if args == 0 || !w.speaks() { return }
+/// Tells if type arguments of a call may be null that must not be. Returns them with those not null.
+fn Walk.bounds(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, t: bound.Target, me: u32, args: u32) -> u32 {
+    if args == 0 || !w.speaks() { return args }
     let m = b.method(d, t.method)
     let u = d.units[w.file.to_u64()]
     let at = syntax
@@ -119,7 +119,14 @@ fn Walk.bounds(mut w: Walk, mut b: bound.Body, d: code.Program, syntax: u32, t: 
         node.FOR_EACH_STATEMENT | node.FOR_EACH_VARIABLE_STATEMENT => at = u.kid(syntax, u.kids(syntax).len() - 2)
         _ => ()
     } }
-    for i in m.outer_arity..m.arity { let _ = w.limited(mut b, d, Holder { method: t.method, def: m.owner, me, args }, m.type_params + i, w.shapes.arg(args, i), true, Place { file: w.file, token: NONE, node: at }) }
+    let good = true
+    let fine: Vec<u32> = []
+    for i in 0..m.arity {
+        let said = w.shapes.arg(args, i)
+        if i >= m.outer_arity && !w.limited(mut b, d, Holder { method: t.method, def: m.owner, me, args }, m.type_params + i, said, true, Place { file: w.file, token: NONE, node: at }) { good = false; said = said & ~3u32 | shape.NEVER }
+        fine.push(said)
+    }
+    if good { args } else { w.shapes.list_of(mut b.f.types, fine) }
 }
 
 // ---- Types that are written ----
