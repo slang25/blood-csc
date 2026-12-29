@@ -8,12 +8,18 @@ const NONE: u32 = 0xFFFFFFFF
 pub fn bound.Body.check_declarations(mut b: bound.Body, d: code.Program) {
     b.careful = true
     let round = b.round_bounds(d)
-    for i in 0..d.units.len().to_u32() { if i != d.made.file { b.strays(d, i) } }
+    let scopes: Vec<u32> = Vec.filled(d.units.len(), 0u32)
+    for i in 0..d.scopes.len() {
+        let s = d.scopes[i]
+        if s.parent == NONE && s.file.to_u64() < scopes.len() && scopes[s.file.to_u64()] == 0 { scopes[s.file.to_u64()] = i.to_u32() }
+    }
+    for i in 0..d.units.len().to_u32() { if i != d.made.file { b.strays(d, i, scopes[i.to_u64()]) } }
+    let rows = world.Table.new(64)
     for t in d.first..(if round { d.first } else { d.w.defs.len().to_u32() }) {
         let parts = d.parts_of(t).to_vec()
         if parts.len() == 0 || parts[0].file == d.made.file || d.w.def(t).marks & world.EXTENSION != 0 && d.units[parts[0].file.to_u64()].kind(parts[0].node) == node.EXTENSION_BLOCK_DECLARATION { continue }
         if d.units[parts[0].file.to_u64()].kind(parts[0].node) == node.UNION_DECLARATION { b.f.error(d, parts[0].file, parts[0].node, "not supported yet: union types"); continue }
-        b.type_checks(d, t, parts)
+        b.type_checks(d, t, parts, mut rows)
     }
     b.at = code.Context { file: 0, scope: 0, def: NONE, method: NONE }
     b.careful = false
@@ -100,10 +106,10 @@ priv fn bound.Body.tell_node(mut b: bound.Body, d: code.Program, code: u16, id: 
 }
 
 /// Members outside of any type, and attributes of the assembly.
-priv fn bound.Body.strays(mut b: bound.Body, d: code.Program, file: u32) {
+priv fn bound.Body.strays(mut b: bound.Body, d: code.Program, file: u32, scope: u32) {
     let u = d.units[file.to_u64()]
     if u.tree.nodes.len() == 0 { return }
-    b.at = code.Context { file, scope: file_scope(d, file), def: NONE, method: NONE }
+    b.at = code.Context { file, scope, def: NONE, method: NONE }
     let all: Vec<u32> = [u.tree.nodes.len().to_u32() - 1]
     let i: u64 = 0
     while i < all.len() {
@@ -210,7 +216,7 @@ priv fn bound.Body.attributes_in(mut b: bound.Body, d: code.Program, id: u32) {
 
 // ---- Types ----
 
-priv fn bound.Body.type_checks(mut b: bound.Body, d: code.Program, t: u32, parts: Vec<code.Part>) {
+priv fn bound.Body.type_checks(mut b: bound.Body, d: code.Program, t: u32, parts: Vec<code.Part>, mut rows: world.Table) {
     let x = d.w.def(t)
     let mods: u32 = 0
     let partial: u64 = 0
@@ -257,11 +263,12 @@ priv fn bound.Body.type_checks(mut b: bound.Body, d: code.Program, t: u32, parts
     }
     if x.outer != NONE && x.arity > x.outer_arity { for p in parts { b.at.file = p.file; b.same_as_outer(d, p.node, x.outer) } }
     b.clashes_of_names(d, t)
+    fill_rows(d, t, mut rows)
     for p in parts {
         let u = d.units[p.file.to_u64()]
         b.at = code.Context { file: p.file, scope: p.scope, def: t, method: NONE }
         if u.kind(p.node) == node.ENUM_DECLARATION || u.kind(p.node) == node.DELEGATE_DECLARATION { continue }
-        for k in u.kids(p.node).to_vec() { b.member_checks(d, k, mods, x) }
+        for k in u.kids(p.node).to_vec() { b.member_checks(d, k, mods, x, rows) }
     }
     b.at = code.Context { file: first.file, scope: first.scope, def: t, method: NONE }
     if x.kind == world.STRUCT {
@@ -271,7 +278,7 @@ priv fn bound.Body.type_checks(mut b: bound.Body, d: code.Program, t: u32, parts
             let f = d.w.field(i)
             if f.flags & world.STATIC != 0 || !b.lies_in(d, f.ty, t, mut []) { continue }
             // That of a property counts as the property.
-            let row = row_of(d, t, f.file, f.node)
+            let row = row_in(rows, f.file, f.node)
             if row.1 == NONE || f.node == NONE { continue }
             b.at.file = f.file
             b.tell_token(d, err.STRUCT_LAYOUT_CYCLE, name_of(d.units[f.file.to_u64()], f.node), [b.row_name(d, row, x.this), b.type_name(d, f.ty)])
@@ -357,6 +364,32 @@ priv fn member_flags_allowed(k: u16, x: world.Def, explicit: bool, is_static: bo
     }
 }
 
+/// Populates `rows` with `(file << 32 | node) -> (kind << 29 | index)` for O(1) lookup in `member_checks`.
+priv fn fill_rows(d: code.Program, def: u32, mut rows: world.Table) {
+    rows.clear()
+    for m in d.w.members_of(def) {
+        let i = world.member_index(m)
+        let k = world.member_kind(m)
+        if k == world.TYPES { continue }
+        if k == world.METHODS && d.w.method(i).marks & (world.SYNTHESIZED | world.IMPLICIT | world.PROBE) != 0 { continue }
+        let at = match k {
+            world.METHODS => (d.w.method(i).file, d.w.method(i).node)
+            world.PROPERTIES => (d.w.properties[i.to_u64()].file, d.w.properties[i.to_u64()].node)
+            world.EVENTS => (d.w.events[i.to_u64()].file, d.w.events[i.to_u64()].node)
+            _ => (d.w.field(i).file, d.w.field(i).node)
+        }
+        let key = at.0.to_u64() << 32 | at.1.to_u64()
+        let prev = rows.get(key)
+        if prev == NONE || (prev >> 29) == world.FIELDS { rows.set(key, k << 29 | i) }
+    }
+}
+
+@inline
+priv fn row_in(rows: world.Table, file: u32, id: u32) -> (u32, u32) {
+    let v = rows.get(file.to_u64() << 32 | id.to_u64())
+    if v == NONE { (0u32, NONE) } else { (v >> 29, v & 0x1FFFFFFF) }
+}
+
 /// What was made of a member: its kind and row, or NONE.
 pub fn row_of(d: code.Program, def: u32, file: u32, id: u32) -> (u32, u32) {
     // The field behind a property or an event comes from the same place.
@@ -384,7 +417,7 @@ priv fn bound.Body.row_name(b: bound.Body, d: code.Program, r: (u32, u32), owner
     }
 }
 
-priv fn bound.Body.member_checks(mut b: bound.Body, d: code.Program, id: u32, outer_mods: u32, x: world.Def) {
+priv fn bound.Body.member_checks(mut b: bound.Body, d: code.Program, id: u32, outer_mods: u32, x: world.Def, rows: world.Table) {
     let u = d.units[b.at.file.to_u64()]
     let k = u.kind(id)
     match k {
@@ -405,7 +438,7 @@ priv fn bound.Body.member_checks(mut b: bound.Body, d: code.Program, id: u32, ou
     let list = u.find(id, node.VARIABLE_DECLARATION)
     let fields: Vec<u32> = []
     if list != NONE { for i in 1..u.kids(list).len() { fields.push(u.kid(list, i)) } }
-    let row = row_of(d, b.at.def, b.at.file, if fields.len() > 0 { fields[0] } else { id })
+    let row = row_in(rows, b.at.file, if fields.len() > 0 { fields[0] } else { id })
     let is_static = mods & (code.STATIC | code.CONST) != 0
     let sealed = x.kind == world.STRUCT || outer_mods & (code.SEALED | code.STATIC) != 0
     let inside = x.kind == world.INTERFACE
@@ -413,17 +446,17 @@ priv fn bound.Body.member_checks(mut b: bound.Body, d: code.Program, id: u32, ou
         if k == node.CONSTRUCTOR_DECLARATION { b.tell_token(d, err.CONSTRUCTOR_IN_STATIC_CLASS, name, []) }
         else if k != node.OPERATOR_DECLARATION && k != node.CONVERSION_OPERATOR_DECLARATION && k != node.DESTRUCTOR_DECLARATION && row.1 != NONE {
             if fields.len() == 0 { b.tell_token(d, err.INSTANCE_MEMBER_IN_STATIC_CLASS, name, [b.row_name(d, row, x.this)]) }
-            for v in fields { let r = row_of(d, b.at.def, b.at.file, v); if r.1 != NONE { b.tell_token(d, err.INSTANCE_MEMBER_IN_STATIC_CLASS, u.node(v).main, [b.row_name(d, r, x.this)]) } }
+            for v in fields { let r = row_in(rows, b.at.file, v); if r.1 != NONE { b.tell_token(d, err.INSTANCE_MEMBER_IN_STATIC_CLASS, u.node(v).main, [b.row_name(d, r, x.this)]) } }
         }
     }
     if mods & code.REQUIRED != 0 {
         if fields.len() == 0 { b.required_check(d, row, x, name, false) }
-        else { for v in fields { b.required_check(d, row_of(d, b.at.def, b.at.file, v), x, u.node(v).main, mods & code.READONLY != 0) } }
+        else { for v in fields { b.required_check(d, row_in(rows, b.at.file, v), x, u.node(v).main, mods & code.READONLY != 0) } }
     }
     if k == node.FIELD_DECLARATION {
-        for v in fields { let r = row_of(d, b.at.def, b.at.file, v); if r.1 != NONE && r.0 == world.FIELDS { b.hiding_check(d, r, u.node(v).main, x, mods) } }
+        for v in fields { let r = row_in(rows, b.at.file, v); if r.1 != NONE && r.0 == world.FIELDS { b.hiding_check(d, r, u.node(v).main, x, mods) } }
         if mods & code.CONST != 0 { for v in fields { if u.find(v, node.EQUALS_VALUE_CLAUSE) == NONE { b.tell_token(d, err.CONST_VALUE_REQUIRED, u.node(v).main, []) } } }
-        for v in fields { let r = row_of(d, b.at.def, b.at.file, v); if r.1 != NONE && r.0 == world.FIELDS { b.less_visible(d, d.w.field(r.1).ty, d.w.field(r.1).flags, x, err.BAD_VIS_FIELD_TYPE, u.node(v).main, r) } }
+        for v in fields { let r = row_in(rows, b.at.file, v); if r.1 != NONE && r.0 == world.FIELDS { b.less_visible(d, d.w.field(r.1).ty, d.w.field(r.1).flags, x, err.BAD_VIS_FIELD_TYPE, u.node(v).main, r) } }
         return
     }
     if row.1 == NONE { return }
@@ -454,7 +487,7 @@ priv fn bound.Body.member_checks(mut b: bound.Body, d: code.Program, id: u32, ou
         }
         if mods & code.OVERRIDE != 0 && mods & code.STATIC == 0 { if d.based[(b.at.def - d.first).to_u64()] != code.BROKEN_BASE { b.override_check(d, row, name, x) } }
         else if fields.len() == 0 { b.hiding_check(d, row, name, x, mods) }
-        else { for v in fields { let r = row_of(d, b.at.def, b.at.file, v); if r.1 != NONE { b.hiding_check(d, r, u.node(v).main, x, mods) } } }
+        else { for v in fields { let r = row_in(rows, b.at.file, v); if r.1 != NONE { b.hiding_check(d, r, u.node(v).main, x, mods) } } }
     }
     let accessors = u.find(id, node.ACCESSOR_LIST)
     if row.0 == world.METHODS {
@@ -922,7 +955,7 @@ pub fn bound.Body.entry_for(mut b: bound.Body, d: code.Program, def: u32, parts:
 priv fn bound.Body.not_implemented(mut b: bound.Body, d: code.Program, def: u32, parts: Vec<code.Part>) {
     let x = d.w.def(def)
     if x.interface_count == 0 { return }
-    let me = b.type_name(d, x.this)
+    let me = ""
     for t in b.interfaces_in(d, x.this) {
         let i = b.f.types.def(t)
         if i == types.NO_DEF || i >= world.MADE { continue }
@@ -944,6 +977,7 @@ priv fn bound.Body.not_implemented(mut b: bound.Body, d: code.Program, def: u32,
             if left.len() == 0 { continue }
             let at = b.entry_for(d, def, parts, b.f.types.plain(t))
             if at.0 == NONE { continue }
+            if me == "" { me = b.type_name(d, x.this) }
             b.at.file = at.0
             for n in left { b.tell_node(d, err.UNIMPLEMENTED_INTERFACE_MEMBER, at.1, [me.clone(), n.clone()]) }
         }

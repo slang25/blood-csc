@@ -1069,9 +1069,41 @@ pub fn world.World.group_members(mut w: world.World, def: u32, method: u32, fiel
         w.members[k] = o.member
         w.defs[i].member_count += 1
     }
+    let need = w.methods.len()
+    while w.accessor_property.len() < need { w.accessor_property.push(world.NONE) }
+    while w.accessor_event.len() < need { w.accessor_event.push(world.NONE) }
     for i in def.to_u64()..w.defs.len() {
         let from = w.defs[i].members.to_u64()
-        std.slice.sort_u64(mut w.members.slice_mut(from, from + w.defs[i].member_count.to_u64()))
+        let to = from + w.defs[i].member_count.to_u64()
+        std.slice.sort_u64(mut w.members.slice_mut(from, to))
+        let k = to
+        while k > from {
+            k -= 1
+            let m = w.members[k]
+            let kind = world.member_kind(m)
+            let idx = world.member_index(m)
+            if kind == world.PROPERTIES {
+                let p = w.properties[idx.to_u64()]
+                if p.setter != world.NONE {
+                    w.accessor_property[p.setter.to_u64()] = idx
+                    w.add_accessor(i.to_u32(), w.methods[p.setter.to_u64()].name, p.setter)
+                }
+                if p.getter != world.NONE {
+                    w.accessor_property[p.getter.to_u64()] = idx
+                    w.add_accessor(i.to_u32(), w.methods[p.getter.to_u64()].name, p.getter)
+                }
+            } else if kind == world.EVENTS {
+                let e = w.events[idx.to_u64()]
+                if e.remover != world.NONE {
+                    w.accessor_event[e.remover.to_u64()] = idx
+                    w.add_accessor(i.to_u32(), w.methods[e.remover.to_u64()].name, e.remover)
+                }
+                if e.adder != world.NONE {
+                    w.accessor_event[e.adder.to_u64()] = idx
+                    w.add_accessor(i.to_u32(), w.methods[e.adder.to_u64()].name, e.adder)
+                }
+            }
+        }
     }
 }
 

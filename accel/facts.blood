@@ -45,11 +45,13 @@ pub struct Recording {
 /// No project instance.
 priv const NOWHERE: u64 = 0xFFFFFFFFFFFFFFFF
 
-priv fn unescaped(s: str) -> str {
-    if !s.contains("\\") { return s.clone() }
-    let out = std.bytes.Bytes.with_capacity(s.len())
+priv fn unescaped_bytes(b: [u8]) -> str {
+    let has_bs = false
+    for c in b { if c == '\\' { has_bs = true; break } }
+    if !has_bs { return std.text.from_utf8_lossy(b) }
+    let out = std.bytes.Bytes.with_capacity(b.len())
     let escaped = false
-    for c in std.bytes.of_str(s) {
+    for c in b {
         if !escaped && c == '\\' { escaped = true; continue }
         out.push_byte(if !escaped { c } else if c == 't' { '\t' } else if c == 'n' { '\n' } else if c == 'r' { '\r' } else { c })
         escaped = false
@@ -57,31 +59,85 @@ priv fn unescaped(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+priv fn number_bytes(b: [u8]) -> u64 {
+    let v: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' { return 0 }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    v
+}
 
-priv fn recording(text: str) -> Recording {
+priv fn recording(text: str) -> Recording { recording_bytes(std.bytes.of_str(text)) }
+
+priv fn recording_bytes(data: [u8]) -> Recording {
     let r = Recording { user: "", succeeded: false, projects: Map.new<u64, Project>(), imports: [], unimported: [], kinds: [], ran: [], copied: [], skipped: [], given: [], said: [], warnings: [], warned: [] }
-    for line in text.lines() {
-        let f: Vec<str> = []
-        for x in line.split("\t") { f.push(unescaped(x)) }
-        let n = f.len()
-        match f[0] {
-            "given" if n == 5 => r.given.push(Given { task: f[1].clone(), parameter: f[2].clone(), path: f[3].clone(), copied: f[4] == "copied" })
-            "copy" if n == 5 => r.copied.push(Copied { project: number(f[1]), target: f[2].clone(), dir: f[3].clone(), text: f[4].clone() })
-            "import" if n == 2 => r.imports.push(f[1].clone())
-            "noimport" if n == 2 => r.unimported.push(f[1].clone())
-            "project" if n == 4 => r.projects.insert(number(f[1]), Project { file: f[2].clone(), framework: f[3].clone() })
-            "task" if n == 4 => r.kinds.push(Kind { name: f[1].clone(), assembly: f[2].clone() })
-            "command" if n == 4 => r.ran.push(Ran { project: number(f[1]), task: f[2].clone(), line: f[3].clone() })
-            "skipped" if n == 4 => r.skipped.push(Skipped { project: number(f[1]), target: f[2].clone(), file: f[3].clone() })
-            "said" if n == 4 => r.said.push(Said { project: number(f[1]), task: f[2].clone(), text: f[3].clone() })
-            "warning" if n == 6 => if f[2] != "Csc" {
-                let framework = if r.projects.lookup(number(f[1])) is .Some(p) { p.framework.clone() } else { "" }
-                r.warned.push(if f[5] == "early" { NOWHERE } else { number(f[1]) })
-                r.warnings.push(with_project(f[3], f[4], framework))
+    let pos: u64 = 0
+    let len = data.len()
+    let starts: [u64; 8] = [0u64; 8]
+    let ends: [u64; 8] = [0u64; 8]
+    while pos < len {
+        let line_end = pos
+        while line_end < len && data[line_end] != '\n' { line_end += 1 }
+        let trim_end = if line_end > pos && data[line_end - 1] == '\r' { line_end - 1 } else { line_end }
+        let n: u64 = 0
+        let fstart = pos
+        let k = pos
+        while k < trim_end {
+            if data[k] == '\t' {
+                if n < 8 { starts[n] = fstart; ends[n] = k }
+                n += 1
+                fstart = k + 1
             }
-            "user" if n == 2 => r.user = f[1].clone()
-            "finished" if n == 2 => r.succeeded = f[1] == "yes"
+            k += 1
+        }
+        if n < 8 { starts[n] = fstart; ends[n] = trim_end }
+        n += 1
+        pos = if line_end < len { line_end + 1 } else { len }
+        let tag = data[starts[0]..ends[0]]
+        if tag.len() == 0 { continue }
+        match tag[0] {
+            'g' if n == 5 && std.slice.eq(tag, "given") => {
+                r.given.push(Given { task: unescaped_bytes(data[starts[1]..ends[1]]), parameter: unescaped_bytes(data[starts[2]..ends[2]]), path: unescaped_bytes(data[starts[3]..ends[3]]), copied: std.slice.eq(data[starts[4]..ends[4]], "copied") })
+            }
+            'c' if n == 5 && std.slice.eq(tag, "copy") => {
+                r.copied.push(Copied { project: number_bytes(data[starts[1]..ends[1]]), target: unescaped_bytes(data[starts[2]..ends[2]]), dir: unescaped_bytes(data[starts[3]..ends[3]]), text: unescaped_bytes(data[starts[4]..ends[4]]) })
+            }
+            'c' if n == 4 && std.slice.eq(tag, "command") => {
+                r.ran.push(Ran { project: number_bytes(data[starts[1]..ends[1]]), task: unescaped_bytes(data[starts[2]..ends[2]]), line: unescaped_bytes(data[starts[3]..ends[3]]) })
+            }
+            'i' if n == 2 && std.slice.eq(tag, "import") => {
+                r.imports.push(unescaped_bytes(data[starts[1]..ends[1]]))
+            }
+            'n' if n == 2 && std.slice.eq(tag, "noimport") => {
+                r.unimported.push(unescaped_bytes(data[starts[1]..ends[1]]))
+            }
+            'p' if n == 4 && std.slice.eq(tag, "project") => {
+                r.projects.insert(number_bytes(data[starts[1]..ends[1]]), Project { file: unescaped_bytes(data[starts[2]..ends[2]]), framework: unescaped_bytes(data[starts[3]..ends[3]]) })
+            }
+            't' if n == 4 && std.slice.eq(tag, "task") => {
+                r.kinds.push(Kind { name: unescaped_bytes(data[starts[1]..ends[1]]), assembly: unescaped_bytes(data[starts[2]..ends[2]]) })
+            }
+            's' if n == 4 && std.slice.eq(tag, "skipped") => {
+                r.skipped.push(Skipped { project: number_bytes(data[starts[1]..ends[1]]), target: unescaped_bytes(data[starts[2]..ends[2]]), file: unescaped_bytes(data[starts[3]..ends[3]]) })
+            }
+            's' if n == 4 && std.slice.eq(tag, "said") => {
+                r.said.push(Said { project: number_bytes(data[starts[1]..ends[1]]), task: unescaped_bytes(data[starts[2]..ends[2]]), text: unescaped_bytes(data[starts[3]..ends[3]]) })
+            }
+            'w' if n == 6 && std.slice.eq(tag, "warning") => {
+                if !std.slice.eq(data[starts[2]..ends[2]], "Csc") {
+                    let pid = number_bytes(data[starts[1]..ends[1]])
+                    let framework = if r.projects.lookup(pid) is .Some(p) { p.framework.clone() } else { "" }
+                    r.warned.push(if std.slice.eq(data[starts[5]..ends[5]], "early") { NOWHERE } else { pid })
+                    r.warnings.push(with_project(unescaped_bytes(data[starts[3]..ends[3]]), unescaped_bytes(data[starts[4]..ends[4]]), framework))
+                }
+            }
+            'u' if n == 2 && std.slice.eq(tag, "user") => {
+                r.user = unescaped_bytes(data[starts[1]..ends[1]])
+            }
+            'f' if n == 2 && std.slice.eq(tag, "finished") => {
+                r.succeeded = std.slice.eq(data[starts[1]..ends[1]], "yes")
+            }
             _ => {}
         }
     }

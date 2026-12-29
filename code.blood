@@ -133,13 +133,24 @@ pub fn Program.span(d: Program, file: u32, id: u32) -> Span {
     Span { start: u.tokens.starts[n.first.to_u64()], end: u.tokens.ends[n.end.to_u64() - 1] }
 }
 
+/// Returns `(line_1based, line_start_offset)` for byte offset `at` via O(log L) binary search.
+pub fn Unit.line_at(u: Unit, at: u32) -> (u32, u64) {
+    let ls = u.tokens.line_starts
+    let lo: u64 = 0
+    let hi = ls.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if ls[mid] <= at { lo = mid } else { hi = mid }
+    }
+    ((lo + 1).to_u32(), if ls.len() > 0 { ls[lo].to_u64() } else { 0 })
+}
+
 /// `path(line)` of a node, for messages.
 @cold
 pub fn Program.place(d: Program, file: u32, id: u32) -> str {
     let u = d.units[file.to_u64()]
-    let at = u.tokens.starts[u.node(id).first.to_u64()].to_u64()
-    let line: u64 = 1
-    for i in 0..at { if u.text[i] == '\n' { line += 1 } }
+    let at = u.tokens.starts[u.node(id).first.to_u64()]
+    let (line, _) = u.line_at(at)
     "${u.path}($line)"
 }
 
@@ -164,6 +175,7 @@ pub fn Unit.token(u: Unit, i: u32) -> u8 { u.tokens.kinds[i.to_u64()] }
 pub fn Unit.token_text(u: Unit, i: u32) -> [u8] from { u } { u.text[u.tokens.starts[i.to_u64()].to_u64()..u.tokens.ends[i.to_u64()].to_u64()] }
 
 /// The first child of kind `k`, or `world.NONE`.
+@inline
 pub fn Unit.find(u: Unit, id: u32, k: u16) -> u32 {
     for c in u.kids(id) { if u.kind(c) == k { return c } }
     world.NONE

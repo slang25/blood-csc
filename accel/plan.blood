@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 8
+priv const FORMAT: u64 = 10
 
 /// Not a step, not a file.
 priv const NONE: u32 = 0xFFFFFFFF
@@ -71,6 +71,48 @@ pub struct Plan {
     user: str
     /// The year in which it was made, if that is written into the output, or 0.
     year: i32
+    /// Cached `(bincore_dir, compiler_commit_hash)` so replay never reads `VBCSCompiler.dll`.
+    server_hashes: Vec<(str, str)>
+}
+
+/// Compact metadata needed to check whether a plan still holds and print a clean no-op build,
+/// without reading or unpacking the full `Plan` (compiler command lines, reads/writes, copies).
+@derive(bind.Pack)
+pub struct Watch {
+    format: u64
+    made: i64
+    refused: str
+    /// Unique parent directories of all watched files.
+    dirs: Vec<str>
+    /// Number of non-ABSENT entries in each directory.
+    dir_present: Vec<u32>
+    /// True if the directory contains at least one ABSENT entry.
+    dir_has_absent: Vec<bool>
+    /// Flat UTF-8 string of all basenames concatenated (`names[name_ends[k]..name_ends[k+1]]`).
+    names: str
+    /// Entry range for dir `d` is `dir_from[d]..dir_from[d+1]`.
+    dir_from: Vec<u32>
+    /// Original file index in `Plan.files` / `State.seen`.
+    entry_file: Vec<u32>
+    /// Role of each grouped entry.
+    entry_role: Vec<u8>
+    /// End byte offset in `names` for each entry (`len == entry_file.len() + 1`).
+    name_ends: Vec<u32>
+    file_count: u32
+    folders: Vec<str>
+    filter: Filter
+    variables: Vec<u64>
+    environment: Vec<str>
+    checkout: str
+    shared: str
+    commit: str
+    year: i32
+    said: Vec<str>
+    said_after: Vec<u32>
+    warnings: Vec<str>
+    warned_by: Vec<u32>
+    step_projects: Vec<str>
+    step_frameworks: Vec<str>
 }
 
 /// What was on the disk when the plan was last carried out.
@@ -79,12 +121,17 @@ pub struct State {
     /// `made` of the plan.
     plan: i64
     seen: Vec<Seen>
+    /// `(modified, changed)` of each directory in `Watch.dirs`, for skipping `ABSENT` stats.
+    dir_modified: Vec<i64>
+    dir_changed: Vec<i64>
     folder_stamps: Vec<i64>
     folder_digests: Vec<Digest>
     /// What each step last read.
     done: Vec<Digest>
     /// What MSBuild can see of each step's assembly.
     outlines: Vec<Digest>
+    /// True iff the last build succeeded cleanly with all steps and copies up to date.
+    clean: bool
 }
 
 /// Where and how a build runs.
@@ -125,6 +172,19 @@ priv fn relevant(environment: Vec<str>, variables: [u64]) -> Vec<str> {
     for e in environment {
         let name = e[0..e.find("=") ?? e.len()].clone()
         if matters(name, variables) { let d = digest(std.bytes.of_str(e)); all.push("$name=${d.a}-${d.b}") }
+    }
+    all.sort()
+    all
+}
+
+/// Same as `relevant`, operating directly on `(name, value)` pairs without formatting unrelated vars.
+priv fn relevant_pairs(env_pairs: [(str, str)], variables: [u64]) -> Vec<str> {
+    let all: Vec<str> = []
+    for v in env_pairs {
+        if matters(v.0, variables) {
+            let d = digest(std.bytes.of_str("${v.0}=${v.1}"))
+            all.push("${v.0}=${d.a}-${d.b}")
+        }
     }
     all.sort()
     all
@@ -173,9 +233,9 @@ priv enum Made {
 
 /// Makes a plan of the recording `r`. `old` is the plan before it, if any: MSBuild does not compile
 /// a project that has not changed, so its command is taken from there. `started`: when the build did.
-priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool) -> Made needs { std.sys.Fs } {
+priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks } {
     let filter = Filter { endings: [], names: [], every: false, web: false, homes: [] }
-    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0 }
+    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [] }
     let m = Making { plan: move plan, index: Map.new<str, u32>() }
 
     // the project files, which matter even if the rest cannot be replayed
@@ -185,12 +245,19 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     for i in r.imports { let _ = m.file(i, STILL) }
     m.plan.environment = at.environment.clone()
     let scan = Scan.new()
-    for p in m.plan.files.clone() {
+    let init_files = m.plan.files.clone()
+    let init_scanned = std.tasks.par_map(init_files) { p =>
         let text = std.sys.Fs.read(p) ?? Vec.new<u8>()
-        note_variables(text, mut scan.variables)
+        let vars = Set.new<u64>()
+        note_variables(text, mut vars)
+        (move text, vars.items_view().to_vec())
+    }
+    for idx in 0..init_files.len() {
+        let p = init_files[idx]
+        for v in init_scanned[idx].1 { scan.variables.insert(v) }
         if p.starts_with("${at.root}/") || p.contains(".nuget.g.") { continue }
         let ours = !at.is_foreign(p)
-        let s = std.text.from_utf8_lossy(text)
+        let s = std.text.from_utf8_lossy(init_scanned[idx].0)
         let users: Vec<str> = if is_project(p) { [p.clone()].to_vec() } else { projects.clone() }
         scan.take(s, Place { file: p.clone(), projects: move users }, ours)
         if ours && has_inputs(s) { m.refuse("$p has a target with inputs of its own") }
@@ -353,6 +420,19 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         m.refuse("$f changes during the build")
     }
     if m.plan.refused != "" { m.plan.keep_only_projects(projects.len() + r.imports.len()) }
+    else {
+        // Cache VBCSCompiler.dll commit hashes once per unique bincore so incremental replays skip reading it.
+        let cached = Map.new<str, str>()
+        if old is .Some(o) { for h in o.server_hashes { cached.insert(h.0.clone(), h.1.clone()) } }
+        let seen_bin = Set.new<str>()
+        for s in m.plan.steps {
+            let bincore = std.path.parent(s.csc) ?? "/"
+            if seen_bin.contains(bincore) { continue }
+            seen_bin.insert(bincore.clone())
+            let h = cached.lookup(bincore) ?? compiler_hash(std.sys.Fs.read("$bincore/VBCSCompiler.dll") ?? Vec.new<u8>())
+            m.plan.server_hashes.push((bincore, h))
+        }
+    }
     let Making { plan: whole, .. } = move m
     .Done { plan: move whole }
 }
@@ -449,13 +529,13 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
         waiting.push((x.0.clone(), x.1.clone()))
     }
     while waiting.len() > 0 {
+        let pending = Set.new<str>()
+        for y in waiting { pending.insert(y.1.clone()) }
         let later: Vec<(str, str)> = []
         let before = waiting.len()
         for x in waiting {
             // the source is itself to be copied first
-            let ready = true
-            for y in waiting { if y.1 == x.0 { ready = false; break } }
-            if !ready { later.push((x.0.clone(), x.1.clone())); continue }
+            if pending.contains(x.0) { later.push((x.0.clone(), x.1.clone())); continue }
             let from = m.file(x.0, INPUT)
             let to = m.file(x.1, OURS)
             let step = owner.lookup(from) ?? NONE
@@ -528,29 +608,117 @@ pub fn Making.tags(mut m: Making, folder: str) needs { std.sys.Fs } {
     }
 }
 
-/// What is on the disk now, just after the build that `p` was made from.
-priv fn state_of(p: Plan, at: Where) -> State needs { std.sys.Fs } {
-    let s = State { plan: p.made, seen: [], folder_stamps: [], folder_digests: [], done: [], outlines: [] }
-    let read = Set.new<u32>()
-    for x in p.steps {
-        for w in x.writes { read.insert(w) }
-        for r in x.reads { if p.roles[r.to_u64()] == OURS { read.insert(r) } }
-    }
+/// Splits an absolute path into `(parent_dir, basename)`. `"/"` maps to `("/", ".")`.
+priv fn split_parent_leaf(path: str) -> (str, str) {
+    if path == "/" { return ("/", ".") }
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    if i == 0 { (".", path.clone()) }
+    else if i == 1 { ("/", path[1..].clone()) }
+    else { (path[0..i - 1].clone(), path[i..].clone()) }
+}
+
+/// Reconstructs the full path for entry `k` in directory `d` of `w`.
+priv fn watch_path(w: Watch, d: u64, k: u64) -> str {
+    let dir = w.dirs[d]
+    let name = w.names[w.name_ends[k].to_u64()..w.name_ends[k + 1].to_u64()]
+    if name == "." { dir.clone() } else if dir == "/" { "/$name" } else { "$dir/$name" }
+}
+
+/// Builds the compact `Watch` file from `p`.
+priv fn watch_of(p: Plan) -> Watch {
+    let dir_idx = Map.new<str, u64>()
+    let dirs: Vec<str> = []
+    let groups: Vec<Vec<(u32, u8, str)>> = []
+    let dir_present: Vec<u32> = []
+    let dir_has_absent: Vec<bool> = []
     for i in 0..p.files.len() {
+        let (dir, name) = split_parent_leaf(p.files[i])
         let role = p.roles[i]
-        let f = p.files[i].clone()
+        let d: u64 = 0
+        if dir_idx.lookup(dir) is .Some(found) {
+            d = found
+        } else {
+            d = dirs.len()
+            dir_idx.insert(dir.clone(), d)
+            dirs.push(move dir)
+            groups.push([])
+            dir_present.push(0)
+            dir_has_absent.push(false)
+        }
+        if role == ABSENT { dir_has_absent[d] = true } else { dir_present[d] += 1 }
+        groups[d].push((i.to_u32(), role, move name))
+    }
+    let names = std.bytes.Bytes.new()
+    let dir_from: Vec<u32> = [0u32]
+    let entry_file: Vec<u32> = Vec.with_capacity(p.files.len())
+    let entry_role: Vec<u8> = Vec.with_capacity(p.files.len())
+    let name_ends: Vec<u32> = [0u32]
+    for d in 0..dirs.len() {
+        for item in groups[d] {
+            entry_file.push(item.0)
+            entry_role.push(item.1)
+            names.push_str(item.2)
+            name_ends.push(names.len().to_u32())
+        }
+        dir_from.push(entry_file.len().to_u32())
+    }
+    let step_projects: Vec<str> = []
+    let step_frameworks: Vec<str> = []
+    for s in p.steps { step_projects.push(s.project.clone()); step_frameworks.push(s.framework.clone()) }
+    Watch {
+        format: p.format, made: p.made, refused: p.refused.clone(), dirs: move dirs, dir_present: move dir_present, dir_has_absent: move dir_has_absent, names: std.bytes.Bytes.into_str_lossy(move names),
+        dir_from: move dir_from, entry_file: move entry_file, entry_role: move entry_role, name_ends: move name_ends, file_count: p.files.len().to_u32(),
+        folders: p.folders.clone(), filter: p.filter.clone(), variables: p.variables.clone(), environment: p.environment.clone(),
+        checkout: p.checkout.clone(), shared: p.shared.clone(), commit: p.commit.clone(), year: p.year,
+        said: p.said.clone(), said_after: p.said_after.clone(), warnings: p.warnings.clone(), warned_by: p.warned_by.clone(),
+        step_projects: move step_projects, step_frameworks: move step_frameworks,
+    }
+}
+
+/// What is on the disk now, just after the build that `p` was made from.
+priv fn state_of(p: Plan, w: Watch, at: Where) -> State needs { std.sys.Fs, std.tasks.Tasks } {
+    let read: Vec<bool> = Vec.filled(p.files.len(), false)
+    for x in p.steps {
+        for o in x.writes { read[o.to_u64()] = true }
+        for r in x.reads { if p.roles[r.to_u64()] == OURS { read[r.to_u64()] = true } }
+    }
+    let root_prefix = "${at.root}/"
+    let pkg_prefix = "${at.packages}/"
+    let files = p.files.view_of()
+    let roles = p.roles.view_of()
+    let read_v = read.view_of()
+    let file_ids: Vec<u64> = Vec.with_capacity(files.len())
+    for i in 0..files.len() { file_ids.push(i) }
+    let seen = std.tasks.par_map_dynamic(file_ids, 64) { i =>
+        let role = roles[i]
+        let f = files[i]
         let v = look(f)
         if role == NAMES { v.digest = names_digest(f) }
-        if v.digest == UNREAD && ((role == INPUT || role == STILL) && !at.is_foreign(f) || read.contains(i.to_u32())) { v.digest = read_digest(f) }
-        s.seen.push(v)
+        let foreign = f.starts_with(root_prefix) || f.starts_with(pkg_prefix)
+        if v.digest == UNREAD && ((role == INPUT || role == STILL) && !foreign || read_v[i]) { v.digest = read_digest(f) }
+        v
     }
-    for d in p.folders {
+    let dir_looks = look_at_all(w.dirs)
+    let dir_modified: Vec<i64> = Vec.with_capacity(w.dirs.len())
+    let dir_changed: Vec<i64> = Vec.with_capacity(w.dirs.len())
+    for dl in dir_looks { dir_modified.push(dl.modified); dir_changed.push(dl.changed) }
+    let filter = p.filter
+    let folder_res = std.tasks.par_map_dynamic(p.folders, 4) { d =>
         let none: Vec<str> = []
-        s.folder_stamps.push(look(d).modified)
-        s.folder_digests.push(listing(d, p.filter, mut none))
+        (look(d).modified, listing(d, filter, mut none))
     }
-    for x in p.steps { s.done.push(inputs_digest(x, s.seen)); s.outlines.push(outline_digest(p.files[x.writes[0].to_u64()])) }
-    s
+    let folder_stamps: Vec<i64> = Vec.with_capacity(p.folders.len())
+    let folder_digests: Vec<Digest> = Vec.with_capacity(p.folders.len())
+    for fr in folder_res { folder_stamps.push(fr.0); folder_digests.push(fr.1) }
+    let done: Vec<Digest> = Vec.with_capacity(p.steps.len())
+    let main_outputs: Vec<str> = Vec.with_capacity(p.steps.len())
+    for x in p.steps {
+        done.push(inputs_digest(x, seen))
+        main_outputs.push(p.files[x.writes[0].to_u64()].clone())
+    }
+    let outlines = std.tasks.par_map_dynamic(main_outputs, 1) { path => outline_digest(path) }
+    State { plan: p.made, seen: move seen, dir_modified: move dir_modified, dir_changed: move dir_changed, folder_stamps: move folder_stamps, folder_digests: move folder_digests, done: move done, outlines: move outlines, clean: true }
 }
 
 /// Every name in a folder.
@@ -578,49 +746,173 @@ priv fn year() -> i32 needs { std.sys.Clock } {
     if std.time.civil_from_days((hours + 14) / 24).year == early { early } else { 0 }
 }
 
-/// Why the plan no longer holds, or nothing if it does. Brings `s` up to date with the disk, and
-/// notes the files that have changed in `changed`.
-priv fn still_holds(p: Plan, mut s: State, environment: Vec<str>, year: i32, mut changed: Vec<bool>) -> str needs { std.sys.Fs, std.tasks.Tasks } {
-    if p.year != 0 && p.year != year { return "the year has changed" }
-    if p.environment != relevant(environment, p.variables) { return "the environment is different" }
-    if p.commit != "" && commit(p.checkout, p.shared) != p.commit { return "another commit is checked out" }
-    let looks = look_at_all(p.files)
-    for i in 0..p.files.len() {
-        let was = s.seen[i]
-        let now = looks[i]
-        let role = p.roles[i]
-        changed.push(false)
-        if role == ABSENT { if !now.is_gone() { return "${p.files[i]} is new" }; continue }
-        if now.is_gone() {
-            if role != OURS { return "${p.files[i]} is gone" }
-            changed[i] = !was.is_gone()
-            s.seen[i] = NOTHING
-            continue
-        }
-        if was.same_stamp(now) { continue }
-        // written anew by another build, with the time of what it was copied from: MSBuild goes by that too
-        if role == OURS && was.modified == now.modified && was.len == now.len { now.digest = was.digest; s.seen[i] = now; continue }
-        if role == THERE { s.seen[i] = now; continue }
-        now.digest = if role == NAMES { names_digest(p.files[i]) } else { read_digest(p.files[i]) }
-        if now.digest != was.digest {
-            if role == STILL || role == NAMES { return "${p.files[i]} has changed" }
-            changed[i] = true
-        }
-        s.seen[i] = now
+@derive(Copy)
+priv struct FileDiff { d: u32, k: u32, i: u32, role: u8, now: Seen }
+
+@derive(Copy)
+priv struct FolderDiff { idx: u32, stamp: i64 }
+
+priv struct CheckHit { files: Vec<FileDiff>, folders: Vec<FolderDiff> }
+
+/// Checks one item of the unified parallel pass: either directory `idx < nd` or folder `idx - nd`.
+/// Only records entries whose stat differs from `seen` (empty on a no-op build -> zero heap allocs).
+priv fn check_item(w: Watch, seen: [Seen], dir_mod: [i64], dir_chg: [i64], folder_stamps: [i64], plan_made: i64, idx: u64) -> CheckHit needs { std.os.Libc, std.sys.Fs } {
+    let nd = w.dirs.len()
+    let files: Vec<FileDiff> = []
+    let folders: Vec<FolderDiff> = []
+    if idx >= nd {
+        let fi = idx - nd
+        let stamp = look(w.folders[fi]).modified
+        if stamp != folder_stamps[fi] { folders.push(FolderDiff { idx: fi.to_u32(), stamp }) }
+        return CheckHit { files: move files, folders: move folders }
     }
-    for i in 0..p.folders.len() {
-        let stamp = look(p.folders[i]).modified
-        if stamp == s.folder_stamps[i] { continue }
-        let below: Vec<str> = []
-        if listing(p.folders[i], p.filter, mut below) != s.folder_digests[i] { return "files were added or removed in ${p.folders[i]}" }
-        let settled = true
-        for b in below {
-            if p.folders.contains(b) { continue }
-            settled = false
-            if matters_below(b, p.filter) { return "$b is new" }
+    let d = idx
+    let from = w.dir_from[d].to_u64()
+    let to = w.dir_from[d + 1].to_u64()
+    let present = w.dir_present[d]
+    let has_absent = w.dir_has_absent[d]
+    let prev_mod = dir_mod[d]
+    let prev_chg = dir_chg[d]
+    // All entries are ABSENT: stat the directory once; if missing or unchanged and older than plan, all remain absent.
+    if present == 0 {
+        let ds = look(w.dirs[d])
+        if ds.is_gone() || prev_mod != 0 && ds.modified == prev_mod && ds.changed == prev_chg && ds.modified + 1_000_000_000 < plan_made {
+            return CheckHit { files: move files, folders: move folders }
         }
-        // a new folder is looked into each time, until there is something in it
-        if settled { s.folder_stamps[i] = stamp }
+    }
+    // Small directory with 1..3 present entries and no ABSENT entries: direct stat avoids open_dir + close overhead.
+    if !has_absent && present <= 3 {
+        let dir = w.dirs[d]
+        for k in from..to {
+            let i = w.entry_file[k].to_u64()
+            let was = seen[i]
+            let name = w.names[w.name_ends[k].to_u64()..w.name_ends[k + 1].to_u64()]
+            let path = if name == "." { dir.clone() } else if dir == "/" { "/$name" } else { "$dir/$name" }
+            let now = look(path)
+            if now.is_gone() || !was.same_stamp(now) {
+                files.push(FileDiff { d: d.to_u32(), k: k.to_u32(), i: i.to_u32(), role: w.entry_role[k], now })
+            }
+        }
+        return CheckHit { files: move files, folders: move folders }
+    }
+    let names_b: [u8] = w.names
+    match try std.os.DirFd.open_dir(w.dirs[d]) {
+        .Err(_) => {
+            for k in from..to {
+                let role = w.entry_role[k]
+                if role != ABSENT {
+                    files.push(FileDiff { d: d.to_u32(), k: k.to_u32(), i: w.entry_file[k], role, now: NOTHING })
+                }
+            }
+        }
+        .Ok(dfd) => {
+            let skip_absent = false
+            if has_absent && prev_mod != 0 {
+                if (try std.os.DirFd.fstatat_bytes(dfd, ".", 0)) is .Ok(cst) {
+                    let st = std.sys.stat_meta(cst)
+                    skip_absent = st.modified.ns == prev_mod && st.changed.ns == prev_chg && st.modified.ns + 1_000_000_000 < plan_made
+                }
+            }
+            for k in from..to {
+                let role = w.entry_role[k]
+                if role == ABSENT && skip_absent { continue }
+                let name = names_b[w.name_ends[k].to_u64()..w.name_ends[k + 1].to_u64()]
+                let now = match try std.os.DirFd.fstatat_bytes(dfd, name, 0) {
+                    .Ok(cst) => {
+                        let st = std.sys.stat_meta(cst)
+                        Seen { modified: st.modified.ns, changed: st.changed.ns, len: st.len, digest: UNREAD }
+                    }
+                    .Err(_) => NOTHING
+                }
+                if role == ABSENT {
+                    if !now.is_gone() { files.push(FileDiff { d: d.to_u32(), k: k.to_u32(), i: w.entry_file[k], role, now }) }
+                    continue
+                }
+                let i = w.entry_file[k].to_u64()
+                if now.is_gone() || !seen[i].same_stamp(now) {
+                    files.push(FileDiff { d: d.to_u32(), k: k.to_u32(), i: i.to_u32(), role, now })
+                }
+            }
+            std.os.DirFd.close_quiet(move dfd)
+        }
+    }
+    CheckHit { files: move files, folders: move folders }
+}
+
+/// Why the plan no longer holds, or nothing if it does. Brings `s` up to date with the disk,
+/// notes changed files in `changed`, sets `any_changed` if any file changed or is missing, and
+/// sets `state_dirty` if `s` was modified and needs saving.
+priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year: i32, mut changed: Vec<bool>, mut any_changed: bool, mut state_dirty: bool) -> str needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    if w.year != 0 && w.year != year { return "the year has changed" }
+    if w.environment != relevant_pairs(env_pairs, w.variables) { return "the environment is different" }
+    if w.commit != "" && commit(w.checkout, w.shared) != w.commit { return "another commit is checked out" }
+    let total = w.dirs.len() + w.folders.len()
+    let ids: Vec<u64> = Vec.with_capacity(total)
+    for idx in 0..total { ids.push(idx) }
+    let seen_v = s.seen.view_of()
+    let dm_v = s.dir_modified.view_of()
+    let dc_v = s.dir_changed.view_of()
+    let fs_v = s.folder_stamps.view_of()
+    let plan_made = s.plan
+    let hits = std.tasks.par_map_dynamic(ids, 8) { idx => check_item(w, seen_v, dm_v, dc_v, fs_v, plan_made, idx) }
+
+    any_changed = false
+    state_dirty = false
+    let has_file_diffs = false
+    for h in hits { if h.files.len() > 0 { has_file_diffs = true; break } }
+    if has_file_diffs {
+        changed = Vec.filled(w.file_count.to_u64(), false)
+        for h in hits {
+            for f in h.files {
+                let i = f.i.to_u64()
+                let role = f.role
+                let was = s.seen[i]
+                let now = f.now
+                if role == ABSENT {
+                    if !now.is_gone() { return "${watch_path(w, f.d.to_u64(), f.k.to_u64())} is new" }
+                    continue
+                }
+                if now.is_gone() {
+                    if role != OURS { return "${watch_path(w, f.d.to_u64(), f.k.to_u64())} is gone" }
+                    if !was.is_gone() { changed[i] = true; state_dirty = true }
+                    any_changed = true
+                    s.seen[i] = NOTHING
+                    continue
+                }
+                // written anew by another build, with the time of what it was copied from: MSBuild goes by that too
+                if role == OURS && was.modified == now.modified && was.len == now.len {
+                    now.digest = was.digest
+                    s.seen[i] = now
+                    state_dirty = true
+                    continue
+                }
+                if role == THERE { s.seen[i] = now; state_dirty = true; continue }
+                let path = watch_path(w, f.d.to_u64(), f.k.to_u64())
+                now.digest = if role == NAMES { names_digest(path) } else { read_digest(path) }
+                if now.digest != was.digest {
+                    if role == STILL || role == NAMES { return "$path has changed" }
+                    changed[i] = true
+                    any_changed = true
+                }
+                s.seen[i] = now
+                state_dirty = true
+            }
+        }
+    }
+    for h in hits {
+        for fd in h.folders {
+            let i = fd.idx.to_u64()
+            let below: Vec<str> = []
+            if listing(w.folders[i], w.filter, mut below) != s.folder_digests[i] { return "files were added or removed in ${w.folders[i]}" }
+            let settled = true
+            for b in below {
+                if w.folders.contains(b) { continue }
+                settled = false
+                if matters_below(b, w.filter) { return "$b is new" }
+            }
+            // a new folder is looked into each time, until there is something in it
+            if settled { s.folder_stamps[i] = fd.stamp; state_dirty = true }
+        }
     }
     ""
 }

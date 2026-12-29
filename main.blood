@@ -107,9 +107,19 @@ priv fn snippets(from: str, to: str) -> u8 needs { std.sys.Fs } fails { std.sys.
 priv const US: str = "Microsoft.CodeAnalysis.CSharp"
 
 /// Loads every reference into `w`.
-priv fn load_references(mut w: world.World, paths: Vec<str>, us: str, mut names: intern.Names) -> Vec<import.Loaded> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn load_references(mut w: world.World, paths: Vec<str>, us: str, mut names: intern.Names) -> Vec<import.Loaded> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let files: Vec<Vec<u8>> = []
-    for p in paths { files.push(std.sys.Fs.read(p)?) }
+    if paths.len() >= 4 && std.tasks.Tasks.width() > 1 {
+        let read = std.tasks.par_map(paths) { p => try std.sys.Fs.read(p) }
+        for r in move read {
+            match move r {
+                .Ok(b) => files.push(move b)
+                .Err(e) => fail e
+            }
+        }
+    } else {
+        for p in paths { files.push(std.sys.Fs.read(p)?) }
+    }
     let bad: Vec<str> = []
     let r = references_from(mut w, files, paths, us, mut names, mut bad)
     for x in bad { std.sys.Stdio.eprintln(x) }
@@ -134,7 +144,7 @@ priv fn references_from(mut w: world.World, files: Vec<Vec<u8>>, paths: Vec<str>
 }
 
 /// Writes the method bodies of the last assembly in the list as text.
-priv fn disassemble(paths: Vec<str>, to: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn disassemble(paths: Vec<str>, to: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let names = intern.Names.new()
     import.intern_known(mut names)
     let w = world.World.new()
@@ -147,20 +157,112 @@ priv fn disassemble(paths: Vec<str>, to: str) -> u8 needs { std.sys.Fs, std.sys.
     0
 }
 
-/// Declares the sources of the assembly called `us`.
-priv fn declared(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us: str, times: bool, mut f: find.Finder) -> code.Program needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv struct ParsedItem { index: u64, unit: code.Unit }
+priv struct ParseWorker { names: intern.Names, items: Vec<ParsedItem>, error: Option<std.sys.IoError> }
+priv struct Phase1Worker { w: Option<world.World>, ref_names: Option<intern.Names>, bad: Vec<str>, parse: ParseWorker }
+
+priv fn parse_worker(sources: [str], symbols: Vec<str>, next: std.sync.Atomic<u64>) -> ParseWorker needs { std.sys.Fs } {
     let names = intern.Names.new()
-    import.intern_known(mut names)
-    let w = world.World.new()
-    let _ = load_references(mut w, references, us, mut names)?
-    let units: Vec<code.Unit> = []
-    for p in sources {
-        let s = load(p)?
-        let t = lex.Tokens.new(s.len / 6 + 16)
-        lex.lex(s.bytes, s.len, symbols, mut names, mut t)
-        let tree = parse.parse(t)
-        units.push(code.Unit { path: p.clone(), text: s.bytes, tokens: move t, tree: move tree })
+    let items: Vec<ParsedItem> = []
+    let error: Option<std.sys.IoError> = .None
+    while true {
+        let idx = next.fetch_add(1, std.sync.Ordering.Relaxed)
+        if idx >= sources.len() { break }
+        let p = sources[idx]
+        match try load(p) {
+            .Ok(s) => {
+                let t = lex.Tokens.new(s.len / 6 + 16)
+                lex.lex(s.bytes, s.len, symbols, mut names, mut t)
+                let tree = parse.parse(t)
+                items.push(ParsedItem { index: idx, unit: code.Unit { path: p.clone(), text: s.bytes, tokens: move t, tree: move tree } })
+            }
+            .Err(e) => { error = .Some(e); break }
+        }
     }
+    ParseWorker { names: move names, items: move items, error: move error }
+}
+
+/// Declares the sources of the assembly called `us`.
+priv fn declared(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us: str, times: bool, parallel: bool, mut f: find.Finder) -> code.Program needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let tr0 = std.perf.now_ns()
+    let names = intern.Names.new()
+    let w = world.World.new()
+    let units: Vec<code.Unit> = []
+    let threads = if parallel { std.num.min(std.num.min(std.tasks.Tasks.width(), 8), sources.len()) } else { 1 }
+    if threads > 1 && sources.len() >= 8 {
+        // Read reference DLLs in parallel, then overlap reference import (worker 0) with source reading/lexing/parsing (all workers).
+        let ref_files: Vec<Vec<u8>> = []
+        if references.len() >= 4 {
+            let read = std.tasks.par_map(references) { p => try std.sys.Fs.read(p) }
+            for r in move read {
+                match move r {
+                    .Ok(b) => ref_files.push(move b)
+                    .Err(e) => fail e
+                }
+            }
+        } else {
+            for p in references { ref_files.push(std.sys.Fs.read(p)?) }
+        }
+        let next = std.sync.Atomic.new<u64>(0u64)
+        let ids: Vec<u64> = []
+        for i in 0..threads { ids.push(i) }
+        let workers = std.tasks.par_map_dynamic(ids, 1) { wid =>
+            if wid == 0 {
+                let rw = world.World.new()
+                let rn = intern.Names.new()
+                import.intern_known(mut rn)
+                let bad: Vec<str> = []
+                let _ = references_from(mut rw, ref_files, references, us, mut rn, mut bad)
+                let pw = parse_worker(sources, symbols, next)
+                Phase1Worker { w: .Some(rw), ref_names: .Some(rn), bad: move bad, parse: move pw }
+            } else {
+                let pw = parse_worker(sources, symbols, next)
+                Phase1Worker { w: .None, ref_names: .None, bad: [], parse: move pw }
+            }
+        }
+        for wk in workers { if wk.parse.error is .Some(e) { fail e.clone() } }
+        let bad_all: Vec<str> = []
+        let parse_workers: Vec<ParseWorker> = []
+        for wk in move workers {
+            if wk.w is .Some(rw) { w = move rw }
+            if wk.ref_names is .Some(rn) { names = move rn }
+            for x in wk.bad { bad_all.push(x.clone()) }
+            parse_workers.push(move wk.parse)
+        }
+        for x in bad_all { std.sys.Stdio.eprintln(x) }
+        let remaps: Vec<Vec<u32>> = []
+        for i in 0..parse_workers.len() { remaps.push(names.merge_from(mut parse_workers[i].names)) }
+        std.tasks.par_for_chunks_mut(mut parse_workers, 1) { wi, mut chunk =>
+            let map = remaps[wi]
+            for j in 0..chunk[0].items.len() {
+                let tn = chunk[0].items[j].unit.tokens.names.slice_mut(0, chunk[0].items[j].unit.tokens.names.len())
+                for k in 0..tn.len() {
+                    let id = tn[k]
+                    if id >= kind.KNOWN { tn[k] = map[id.to_u64()] }
+                }
+            }
+        }
+        let ordered: Vec<Option<code.Unit>> = []
+        for _ in 0..sources.len() { ordered.push(.None) }
+        for wk in move parse_workers {
+            for item in move wk.items { ordered[item.index] = .Some(item.unit) }
+        }
+        for slot in move ordered {
+            if slot is .Some(u) { units.push(move u) }
+        }
+    } else {
+        import.intern_known(mut names)
+        let _ = load_references(mut w, references, us, mut names)?
+        for p in sources {
+            let s = load(p)?
+            let t = lex.Tokens.new(s.len / 6 + 16)
+            lex.lex(s.bytes, s.len, symbols, mut names, mut t)
+            let tree = parse.parse(t)
+            units.push(code.Unit { path: p.clone(), text: s.bytes, tokens: move t, tree: move tree })
+        }
+    }
+    let tp1 = std.perf.now_ns()
+    if times { std.sys.Stdio.write_out("refs+parse ${(tp1 - tr0) / 1000} us\n")? }
     let slips: Vec<(u32, broken.Broken, str)> = []
     for i in 0..units.len() {
         let words = std.bytes.Bytes.new()
@@ -190,9 +292,9 @@ priv fn declared(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us:
 }
 
 /// Declares the sources and writes them in the format of `symbols`.
-priv fn declarations(references: Vec<str>, list: str, defines: str, to: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn declarations(references: Vec<str>, list: str, defines: str, to: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let f = find.Finder.new(types.Types.new())
-    let d = declared(references, std.sys.Fs.read_text(list)?.lines(), defines.split(";"), US, true, mut f)?
+    let d = declared(references, std.sys.Fs.read_text(list)?.lines(), defines.split(";"), US, true, true, mut f)?
     let b = bound.Body.new(move f)
     compile.prepare(mut d, mut b, defines.split(";"))
     let out = std.bytes.Bytes.with_capacity(1 << 20)
@@ -244,7 +346,7 @@ priv fn bodies(references: Vec<str>, list: str, defines: str, to: str, trace: bo
     let f = find.Finder.new(types.Types.new())
     // Tests say with a symbol that no name can be that nothing is known of null.
     for x in defines.split(";") { if x == "?-" { f.nullable = false } }
-    let d = declared(references, std.sys.Fs.read_text(list)?.lines(), defines.split(";"), US, true, mut f)?
+    let d = declared(references, std.sys.Fs.read_text(list)?.lines(), defines.split(";"), US, true, true, mut f)?
     let b = bound.Body.new(move f)
     let why = std.bytes.Bytes.with_capacity(1 << 20)
     compile.prepare(mut d, mut b, defines.split(";"))
@@ -264,23 +366,25 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std
     if args[0] == "snippets" { return snippets(args[1], args[2])? }
     let paths = std.sys.Fs.read_text(args[1])?.lines()
     if args[0] == "symbols" {
-        let names = intern.Names.new()
-        import.intern_known(mut names)
-        let t0 = std.perf.now_ns()
-        let w = world.World.new()
-        let _ = load_references(mut w, paths, "Microsoft.CodeAnalysis.CSharp", mut names)?
-        let t1 = std.perf.now_ns()
-        std.sys.Stdio.write_out("${(t1 - t0) / 1000} us: ${w.defs.len()} types, ${w.methods.len()} methods, ${w.fields.len()} fields, ${w.properties.len()} properties, ${w.types.all.len()} distinct types\n")?
-        if args[2] != "" {
-            let out = std.bytes.Bytes.with_capacity(1 << 20)
-            dump.definitions(w, w.types, names, 0, w.defs.len().to_u32(), mut out)
-            std.sys.Fs.write(args[2], std.bytes.Bytes.into_vec(move out))?
+        return provide { std.tasks.PoolTasks } {
+            let names = intern.Names.new()
+            import.intern_known(mut names)
+            let t0 = std.perf.now_ns()
+            let w = world.World.new()
+            let _ = load_references(mut w, paths, "Microsoft.CodeAnalysis.CSharp", mut names)?
+            let t1 = std.perf.now_ns()
+            std.sys.Stdio.write_out("${(t1 - t0) / 1000} us: ${w.defs.len()} types, ${w.methods.len()} methods, ${w.fields.len()} fields, ${w.properties.len()} properties, ${w.types.all.len()} distinct types\n")?
+            if args[2] != "" {
+                let out = std.bytes.Bytes.with_capacity(1 << 20)
+                dump.definitions(w, w.types, names, 0, w.defs.len().to_u32(), mut out)
+                std.sys.Fs.write(args[2], std.bytes.Bytes.into_vec(move out))?
+            }
+            0u8
         }
-        return 0
     }
-    if args[0] == "il" { return disassemble(paths, args[2])? }
+    if args[0] == "il" { return provide { std.tasks.PoolTasks } { disassemble(paths, args[2])? } }
     if args[0] == "bodies" { return provide { std.tasks.PoolTasks } { bodies(paths, args[2], args[3], args[4], args.len() > 5)? } }
-    if args[0] == "declare" { return declarations(paths, args[2], args[3], args[4])? }
+    if args[0] == "declare" { return provide { std.tasks.PoolTasks } { declarations(paths, args[2], args[3], args[4])? } }
     let symbols = args[2].split(";")
     let sources: Vec<Source> = []
     for p in paths { sources.push(load(p)?) }

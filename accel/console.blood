@@ -54,10 +54,41 @@ pub fn Console.flush(mut c: Console) needs { std.sys.Stdio } {
 }
 
 pub fn Console.begin(mut c: Console, p: Plan) needs { std.sys.Stdio } {
+    c.begin_restore()
+    c.warn(p, NONE)
+}
+
+priv fn Console.begin_restore(mut c: Console) needs { std.sys.Stdio } {
     if c.restores && !c.quiet {
         if c.terminal { c.line("Restore complete (${c.seconds()})") } else { c.line("  Determining projects to restore..."); c.line("  All projects are up-to-date for restore.") }
     }
-    c.warn(p, NONE)
+}
+
+/// Prints the exact output of a clean no-op build directly from `Watch`, without loading `Plan`.
+pub fn Console.noop(mut c: Console, w: Watch) needs { std.sys.Stdio } {
+    c.begin_restore()
+    c.warn_watch(w, NONE)
+    let said: Vec<bool> = Vec.filled(w.said.len(), false)
+    for i in 0..w.step_projects.len().to_u32() {
+        c.warn_watch(w, i)
+        for k in 0..w.said.len() {
+            if w.said_after[k] == i && !said[k] {
+                said[k] = true
+                c.said_parts(w.said[k], .Some((w.step_projects[i.to_u64()].clone(), w.step_frameworks[i.to_u64()].clone())))
+            }
+        }
+    }
+    for k in 0..w.said.len() { if !said[k] { c.said_parts(w.said[k], .None) } }
+    c.end()
+}
+
+priv fn Console.warn_watch(mut c: Console, w: Watch, i: u32) needs { std.sys.Stdio } {
+    for k in 0..w.warnings.len() {
+        if w.warned_by[k] != i { continue }
+        let msg = w.warnings[k].clone()
+        if c.terminal { c.line("    ${coloured(msg)}") } else { c.line(msg) }
+        c.warnings.push(move msg)
+    }
 }
 
 /// What MSBuild warns of when it comes to the project of step `i`. It does not come to those that
@@ -93,12 +124,23 @@ pub fn Console.compiled(mut c: Console, text: str, x: Step) needs { std.sys.Stdi
 
 /// What a project says when it is done, which is mostly `name -> what it made`.
 pub fn Console.said(mut c: Console, text: str, x: Option<Step>) needs { std.sys.Stdio } {
+    match x {
+        .Some(s) => c.said_parts(text, .Some((s.project.clone(), s.framework.clone())))
+        .None => c.said_parts(text, .None)
+    }
+}
+
+priv fn Console.said_parts(mut c: Console, text: str, x: Option<(str, str)>) needs { std.sys.Stdio } {
     if c.quiet { return }
     if !c.terminal { c.line("  $text"); return }
     let .Some((name, to)) = cut(text, " -> ") else { c.line("  $text"); return }
     let mine: Vec<str> = []
     let who = "  $name "
-    if x is .Some(s) { mine = c.pending.remove(label(s)) ?? Vec.new<str>(); who = named(s, to) }
+    if x is .Some((project, framework)) {
+        let lbl = if framework == "" { project.clone() } else { "$project::TargetFramework=$framework" }
+        mine = c.pending.remove(lbl) ?? Vec.new<str>()
+        who = named_parts(project, framework, to)
+    }
     let how = if mine.len() == 0 { "${GREEN}succeeded$PLAIN" } else { "${YELLOW}succeeded with ${mine.len()} warning(s)$PLAIN" }
     let shown = if to.starts_with("${c.folder}/") { to[c.folder.len() + 1..].clone() } else { to.clone() }
     c.line("$who$how (${c.seconds()}) → \u{1B}]8;;file://${std.path.parent(to) ?? "/"}\u{1B}\\$shown\u{1B}]8;;\u{1B}\\")
@@ -140,10 +182,12 @@ pub fn Console.seconds(c: Console) -> str {
 }
 
 /// The project of `x`, and its framework, which for a project with only one is in the path `to`.
-priv fn named(x: Step, to: str) -> str {
-    let framework = x.framework.clone()
+priv fn named(x: Step, to: str) -> str { named_parts(x.project, x.framework, to) }
+
+priv fn named_parts(project: str, framework0: str, to: str) -> str {
+    let framework = framework0.clone()
     if framework == "" { for part in to.split("/") { if part.len() > 5 && part.starts_with("net") && part.contains(".") && !part.ends_with(".dll") { framework = part.clone() } } }
-    let file = leaf(x.project)
+    let file = leaf(project)
     let name = file[0..file.len() - ending(file).len()].clone()
     if framework == "" { "  $name " } else { "  $name $CYAN$framework$PLAIN " }
 }

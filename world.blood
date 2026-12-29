@@ -299,6 +299,13 @@ pub struct World {
     /// What attributes say of where null goes, see `marks`.
     pub flows: Table
     pub flow_marks: Vec<marks.Mark>
+    /// Fast lookup from accessor method id to its owning property or event, or NONE.
+    pub accessor_property: Vec<u32>
+    pub accessor_event: Vec<u32>
+    /// `(def << 32 | name)` -> head index into `accessor_next` (or NONE), for O(1) `methods_named` on accessors.
+    pub accessor_heads: Table
+    /// `(method_id, next_index)` linked list of accessors with the same `(def, name)`.
+    pub accessor_next: Vec<(u32, u32)>
 }
 
 /// The parts are names: `text` is NONE without a message, `id` is 0 if the attribute gives no code of its own.
@@ -307,14 +314,15 @@ pub struct Old { pub text: u32, pub id: u32, pub is_error: bool, pub experimenta
 
 // ---- A hash table from u64 to u32 ----
 
-pub struct Table { keys: Vec<u64>, values: Vec<u32>, count: u64 }
+pub struct Table { keys: Vec<u64>, values: Vec<u32>, used: Vec<u32>, count: u64 }
 
-pub fn Table.new(size: u64) -> Table { Table { keys: Vec.filled(size, 0u64), values: Vec.filled(size, NONE), count: 0 } }
+pub fn Table.new(size: u64) -> Table { Table { keys: Vec.filled(size, 0u64), values: Vec.filled(size, NONE), used: [], count: 0 } }
 
 @inline @overflow(wrap)
 priv fn Table.slot(t: Table, key: u64) -> u64 {
     let mask = t.keys.len() - 1
-    let i = (key * 0x9E3779B97F4A7C15 >> 24) & mask
+    let h = (key ^ (key >> 33)) * 0xFF51AFD7ED558CCD
+    let i = (h ^ (h >> 33)) & mask
     while t.values[i] != NONE && t.keys[i] != key { i = (i + 1) & mask }
     i
 }
@@ -322,7 +330,12 @@ priv fn Table.slot(t: Table, key: u64) -> u64 {
 /// Forgets everything.
 pub fn Table.clear(mut t: Table) {
     if t.count == 0 { return }
-    for i in 0..t.values.len() { t.values[i] = NONE }
+    if t.used.len() == t.count {
+        for s in t.used { t.values[s.to_u64()] = NONE }
+    } else {
+        for i in 0..t.values.len() { t.values[i] = NONE }
+    }
+    t.used.clear()
     t.count = 0
 }
 
@@ -332,7 +345,10 @@ pub fn Table.get(t: Table, key: u64) -> u32 { t.values[t.slot(key)] }
 
 pub fn Table.set(mut t: Table, key: u64, value: u32) {
     let i = t.slot(key)
-    if t.values[i] == NONE { t.count += 1 }
+    if t.values[i] == NONE {
+        if t.used.len() == t.count && t.used.len() * 4 < t.values.len() { t.used.push(i.to_u32()) }
+        t.count += 1
+    }
     t.keys[i] = key
     t.values[i] = value
     if t.count * 2 > t.keys.len() {
@@ -413,7 +429,16 @@ pub fn World.new() -> World {
         conditional_types: [], assemblies: [], types: types.Types.new(), defs: [], methods: [], params: [], fields: [], properties: [], events: [], type_params: [],
         members: [], consts: [Const { ty: 0, bits: 0 }], text: [], decimals: [], spaces: [Space { parent: 0, name: 0 }],
         index: Table.new(1 << 16), friends: [], extensions: [], builders: [], added: [], added_order: [], files: [], known: [], takes: [0], said: Vec.filled(SAID_KINDS, []), note_bytes: [], old: Table.new(1 << 10), olds: [], flows: Table.new(1 << 12), flow_marks: [],
+        accessor_property: [], accessor_event: [], accessor_heads: Table.new(1 << 12), accessor_next: [],
     }
+}
+
+pub fn World.add_accessor(mut w: World, def: u32, name: u32, method: u32) {
+    let k = def.to_u64() << 32 | name.to_u64()
+    let prev = w.accessor_heads.get(k)
+    let id = w.accessor_next.len().to_u32()
+    w.accessor_next.push((method, prev))
+    w.accessor_heads.set(k, id)
 }
 
 @inline
