@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Writes errors.blood: what C# compilers can say, from Roslyn's ErrorCode.cs, ErrorFacts.cs and CSharpResources.resx.
-Usage: gen_errors.py ROSLYN > errors.blood"""
+"""Writes report/errors.blood: what C# compilers can say, from Roslyn's ErrorCode.cs, ErrorFacts.cs and CSharpResources.resx.
+Usage: gen_errors.py ROSLYN > report/errors.blood"""
 import re,sys,html
 import xml.etree.ElementTree as X
 R=sys.argv[1]+'/src/Compilers/CSharp/Portable/'

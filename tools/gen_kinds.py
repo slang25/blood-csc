@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generates kinds.blood and nodes.blood from Roslyn: kinds, operator tables and the token sets
-that LanguageParser.cs spells out as switch statements.  gen_kinds.py ROSLYN OUTDIR"""
+that LanguageParser.cs spells out as switch statements.  gen_kinds.py ROSLYN syntax"""
 import re,sys
 root,out_dir=sys.argv[1:3]
 base=root+'/src/Compilers/CSharp/Portable/'
