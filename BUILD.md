@@ -1,6 +1,6 @@
 # A fast `dotnet build`
 
-Status: 29 December 2026. **Milestone 1 is built**: a stand-in for `dotnet` in [accel](accel/README.md) that records and replays `dotnet build`. The rest is a proposal, backed by throwaway experiments in [tools/build](tools/build/README.md).
+Status: 29 December 2026. **Milestone 1 is built**: a stand-in for `dotnet` in [accel](accel/README.md) that records and replays `dotnet build`. The rest is a proposal, backed by throwaway experiments in [tools/build](tools/build/README.md). **What comes next was decided again on 29 December**: see [Next](#next-builds-that-are-not-edits).
 
 ## Milestone 1: the gate is met
 
@@ -26,9 +26,75 @@ Status: 29 December 2026. **Milestone 1 is built**: a stand-in for `dotnet` in [
 
 Medians on a shared machine with other work going on, so trust the ratios more than the times. The last row changes a generator, so everything that uses it has to be compiled again.
 
-**What is not faster:** the first build, a new commit or branch, an added or removed file, and a project or settings edit. Those are recorded again, which costs a little more than `dotnet build`: up to 35% in two repositories measured on a quiet machine, and two or three times as long in some runs on the busy one. Milestone 4 is about them.
+**What is not faster:** the first build, a new commit or branch, an added or removed file, and a project or settings edit. Those are recorded again, which costs a little more than `dotnet build`: up to 35% in two repositories measured on a quiet machine, and two or three times as long in some runs on the busy one. Milestones 2 and 5 are about them.
 
 **What is refused:** of 23 repositories tried, 10 are the ones above, 2 did not restore and 11 are left to MSBuild. Their reasons: running other programs, F#, packing during the build, rewriting their own sources, and packages with tasks we do not know (MarkdownSnippets, Grpc.Tools, BenchmarkDotNet, IgnoresAccessChecksToGenerator).
+
+## Next: builds that are not edits
+
+Measured on 29 December with the machine to itself, warm servers, one run each unless it says otherwise. NuGet's audit is off, because it now fails FusionCache.
+
+| `dotnet` / stand-in | NodaMoney (.NET 11) | JustSaying (.NET 10) | FusionCache (.NET 10) |
+|---|---|---|---|
+| Nothing changed | 1.31 s / 4 ms | 1.52 s / 4 ms | 1.74 s / 4 ms |
+| One method body | 1.95 s / 0.70 s | 1.75 s / 0.26 s | 3.20 s / 1.35 s |
+| New source file | 2.65 s / 2.47 s | 2.34 s / 2.48 s | 3.31 s / 3.45 s |
+| A comment in a project file | 1.86 s / 1.92 s | 1.74 s / 2.19 s | 3.29 s / 3.02 s |
+| A commit | 2.62 s / 2.63 s | 2.38 s / 2.48 s | 3.27 s / 3.30 s |
+| Fresh worktree | 3.33 s / 2.85 s | 3.11 s / 2.90 s | 5.62 s / 3.95 s |
+
+**The last four rows are the gap.** They are also what coding agents do all day.
+
+### 1. A fresh worktree takes over what another one built
+
+The same commit built by `dotnet` in two folders gives nearly the same tree: of NodaMoney's 4,202 files, 3,984 are identical. The others hold the folder's path, or a hash of something that does. So: clone the other worktree's output (reflinks), rewrite what holds the path, and compile only what cannot be rewritten. [adopt.py](tools/build/adopt.py) does this in Python:
+
+| | `dotnet build` | Clone and rewrite | Plus compiling what is refused | Assemblies moved |
+|---|---|---|---|---|
+| NodaMoney | 2.84 s | 0.33 s | about 0.03 s | 24 of 25 |
+| JustSaying | 2.39 s | 0.44 s | about 0.5 s | 21 of 28 |
+| FusionCache | 3.05 s | 0.20 s | about 0.5 s | 30 of 33 |
+
+- **All 75 moved assemblies and their PDBs are byte for byte what Roslyn wrote in the other folder.** That includes module ids, hashes, strong names, and PDBs embedded in compressed form.
+- **The other 11 were refused, none was wrong.** 8 have their own path in their code or attributes (`CallerFilePath`), 2 have `file`-local types, whose names hold a hash of the path, and 1 is a PE32+ file, which the experiment does not read.
+- **Compression has to be .NET's.** We call the native library that comes with the runtime, with the input cut into the same pieces as Roslyn's writer makes.
+- **An id travels.** A PDB lists the id of every reference, so moving one assembly changes the PDBs of those compiled against it.
+- **Not done:** MSBuild's own caches under `obj` still hold hashes of the old paths, so the first real `dotnet build` afterwards compiles again. Warnings are not repeated. An `AssemblyInfo.cs` with a long path in it breaks its lines elsewhere. The refused compiles were timed on their own, in another worktree. Only worktrees at the same commit were tried; a different one should be this plus a replay.
+- **Needs reflinks** (XFS, Btrfs, APFS, ReFS) to be this fast.
+
+Roslyn has an experimental cache for the same purpose, `UseRoslynCompilerCache`, and names agents in fresh worktrees as the reason. It still runs all of MSBuild, and by its own documentation maps paths and turns Source Link and the commit off, so its output is not that of a normal build.
+
+### 2. `dotnet run` and `dotnet test`
+
+Both are passed on today. For a console program on .NET 11, medians of 5:
+
+| | `dotnet run` | Replay, then start the program |
+|---|---|---|
+| Nothing changed | 626 ms | 27 ms |
+| After an edit | 675 ms | 41 ms |
+
+The program alone takes 26 ms. For JustSaying's unit tests, `dotnet test` took 3.7 s and the test program alone 2.0 s. `run` needs launch profiles, and `test` its own way of reporting, before either can be taken on.
+
+### 3. One edit should not compile 24 assemblies
+
+One method body in FusionCache compiles 24 of its 33 assemblies, 13 of them for `netstandard2.0`, where the SDK makes no reference assembly. The dependents come out the same but for the id in their PDB, which we can now write ourselves. We need to know that the public surface has not changed: ask Roslyn for a reference assembly as well (`/refout`). Not tried.
+
+Analyzers are not the cost here: without them the same edits took 1.10 s instead of 1.12 s, and 0.21 s instead of 0.24 s.
+
+### 4. Record less often
+
+- **Keep several plans,** chosen by the contents of the project files, so that switching back to a branch does not record again.
+- **A new file:** predict its place on the command line, but only where our rule gives the order that was recorded. That is the general idea: **a shortcut must first reproduce what MSBuild did in this repository.** Whether the order comes from sorting or from the file system is still open.
+- **A commit:** 22 of 38 reference assemblies came out exact when only the commit was replaced. No whole assembly has yet.
+- **Refuse a project, not a build.** 11 of 23 repositories are left to MSBuild altogether. Speed does nothing for them.
+
+### What Microsoft is doing
+
+| | State | For us |
+|---|---|---|
+| [Precompute](https://github.com/dotnet/msbuild/pull/15835) | Proposed. First version: tasks must be annotated, one process, no scheduler, no command line | The same split as our plan and replay. Take from it: a step is known by its definition and inputs, so a project edit that changes no step costs nothing. If its graph file ships, it could replace our recorder |
+| [Evaluation cache](https://github.com/dotnet/msbuild/issues/14234) | Prototype, in memory, in MSBuild Server | Their upper bound is 15 to 20% of a no-op build of OrchardCore; so far the total time is not measurably better |
+| Compiler output cache | Experimental. The compiler server in SDK 11.0.101 has it; the MSBuild property is newer | See above |
 
 ## The proposal in one paragraph
 
@@ -142,7 +208,7 @@ The 71 compiles in the three builds, all Debug:
 | Executable | 17 |
 | A generator that produces something | 14 |
 
-- **Debug builds come first.** `csc` now writes portable PDBs that are byte for byte Roslyn's, but only for optimised code, so it can still take none of these 71. Left on that point are unoptimised code (`/debug+`, `/optimize-`), `/embed`, `/sourcelink` and `/pathmap`. This moves milestone 9 of [DESIGN.md](DESIGN.md) ahead of the rest for this purpose.
+- **Debug builds come first,** in milestone 6. `csc` now writes portable PDBs that are byte for byte Roslyn's, but only for optimised code, so it can still take none of these 71. Left on that point are unoptimised code (`/debug+`, `/optimize-`), `/embed`, `/sourcelink` and `/pathmap`. That puts milestone 9 of [DESIGN.md](DESIGN.md) ahead of the rest for this purpose.
 - **Generators matter less than feared.** All 71 compiles pass analyzers to the compiler, but in 57 no generator wrote anything. We need a safe way to know that in advance.
 - **Missing diagnostics are the real obstacle.** `csc` accepts wrong code, so it cannot be the only compiler in a build yet. Nullable analysis and ref safety are done, but it still accepts 1,283 of the 8,958 snippets of Roslyn's tests with errors in bodies. Until that is closed, it could write the output at once while Roslyn checks the same code behind it, and the build only succeeds when both do.
 
@@ -160,11 +226,13 @@ The 71 compiles in the three builds, all Debug:
 | | Build | Continue only if |
 |---|---|---|
 | 1, built | Recorder and native driver, Roslyn's server for every compile, full validity checks | identical trees on 10 real repositories over a script of edits, commits and branch switches; no-op under 20 ms |
-| 2 | `csc`: unoptimised code, sources and Source Link in the PDB, reference assemblies, executables (portable PDBs: **done** for optimised code) | byte-identical to Roslyn on the compiles above |
-| 3 | `csc` in the driver, with Roslyn checking behind it | body edits at least 2x faster than milestone 1 on FusionCache |
-| 4 | Add and remove source files, new commits, web assets, without recording again | recording is needed only for project and package changes |
-| 5 | Native evaluation for `Microsoft.NET.Sdk` and `.Web`, .NET 10 and 11 | whole evaluations identical on the corpus; anything else refused |
-| 6 | Restore from a lock file; recorded plans that work on another machine | a clean CI build at least 2x faster |
+| 2 | A fresh worktree adopts the output of another, natively, MSBuild's caches included | on the 10 repositories: the same tree as `dotnet build`, and a real `dotnet build` afterwards compiles nothing; at least 3x faster |
+| 3 | `dotnet run` and `dotnet test` | same output and exit codes; 50 ms or less on top of the program |
+| 4 | Do not compile dependents whose references changed only inside | FusionCache's body edit at least 2x faster, trees identical |
+| 5 | Several plans; new files, project edits that change no step, commits; refuse projects rather than builds | recording only for real project and package changes; 18 of 23 repositories taken on |
+| 6 | `csc`: unoptimised code, sources and Source Link in the PDB, reference assemblies, executables; then in the driver, with Roslyn checking behind it | byte-identical to Roslyn on the compiles above; body edits at least 2x faster than milestone 4 |
+| 7 | Native evaluation for `Microsoft.NET.Sdk` and `.Web` | whole evaluations identical on the corpus; anything else refused |
+| 8 | Restore from a lock file; plans that work on another machine | a clean CI build at least 2x faster |
 
 Milestone 1 is worth having on its own, and tells us whether the rest is.
 

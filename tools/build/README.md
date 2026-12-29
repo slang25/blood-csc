@@ -15,3 +15,9 @@ Throwaway code behind the first numbers in [BUILD.md](../../BUILD.md). It checks
 - `evaluate.py FILE [-i] [-v N]`: a small MSBuild evaluator, scored against that. `-v` shows N differences.
 - `survey.py`: which MSBuild features the projects in `~/repos` use.
 - `uptodate.blood.txt`: the native up-to-date check.
+- `adopt.sh WORK REPO SOLUTION`: builds two worktrees, gives one the output of the other with `adopt.py`, and compares.
+- `adopt.py DONOR TARGET`: the above without the builds. Both must be at the same commit, on a file system with reflinks.
+- `reloc.py`: rewrites a compiled assembly and its PDB for another folder, byte for byte as Roslyn would have, or says why not.
+- `deflate.py`: compresses as .NET does, with the runtime's own library.
+- `scenarios.py REPO FILE SOLUTION`: times the everyday changes, by `dotnet` and by the stand-in.
+- `compare.py A B`: which files differ between two trees, by kind.
