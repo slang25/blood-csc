@@ -29,6 +29,10 @@ fn Walk.value(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
         bound.NOTHING => if n.c != 0 && n.ty == types.VOID { let _ = w.value(mut b, d, n.c); w.merge(); w.place = NONE; return 0 }
         bound.CALL => {
             let o = if n.flags & bound.GENERATED != 0 { comparison(b, d, n) } else { 0 }
+            if o == 0 && n.flags & bound.GENERATED != 0 && n.a == NONE && b.old_count(n.c) <= 2 && b.old_count(n.c) > 0 && is_operator(b, d, b.targets[n.b.to_u64()].method) {
+                if b.old_count(n.c) == 1 { return w.by_own(mut b, d, n.b, b.old_item(n.c, 0)) }
+                o = bound.ADD
+            }
             if o != 0 {
                 r = w.binary(mut b, d, id, bound.Node { op: bound.BINARY, mode: o, flags: 0, ty: n.ty, a: b.old_item(n.c, 0), b: b.old_item(n.c, 1), c: bound.ON_USER, value: n.b, syntax: n.syntax })
             } else if is_event_change(b, d, n) { w.changes_event(mut b, d, n); w.place = NONE; return 0 }
@@ -53,7 +57,7 @@ fn Walk.value(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
             let v = w.value(mut b, d, n.a)
             if n.mode == bound.NOT && n.op == bound.UNARY && n.ty == types.BOOL && b.old(n.a).ty == types.BOOL { if w.split { w.swap() } } else { w.merge() }
             r = w.plain(b, n.ty) << 2
-            if n.c == bound.ON_USER && n.op == bound.UNARY { r = w.outcome(mut b, d, b.targets[n.value.to_u64()].method, Called { me: w.plain(b, b.targets[n.value.to_u64()].owner), args: 0, never: false }, n.ty) }
+            if n.c == bound.ON_USER && n.op == bound.UNARY { r = w.by_own_of(mut b, d, n.value, n.a, v) }
             if n.op == bound.LIFTED_UNARY { r = w.fit(mut b, d, r >> 2, v & 3) }
         }
         bound.ASSIGN => { r = w.assign(mut b, d, id, n); place = w.place }
@@ -409,9 +413,7 @@ priv fn Walk.increment(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32,
     // Of numbers; what may be null stays so.
     if k.target == NONE { return w.fit(mut b, d, w.plain(b, n.ty), left & 3) }
     let t = b.targets[k.target.to_u64()]
-    let me = w.operator_owner(mut b, d, t.owner, left, left)
-    w.operand(mut b, d, k.target, 0, me, n.a, left, false)
-    let r = w.outcome(mut b, d, t.method, Called { me, args: 0, never: false }, types.ERROR)
+    let r = w.by_own_of(mut b, d, k.target, n.a, left)
     let to = w.said(mut b, d, left, false)
     if r >> 2 != 0 && to >> 2 != 0 {
         r = w.convert(mut b, d, Cast { id: NONE, operand: NONE, mode: bound.IDENTITY, said: to, legacy: false, who: NOBODY, top: false, rest: false, track: false, explicit: false, quiet: false, token: NONE, made: false }, r)
@@ -421,6 +423,27 @@ priv fn Walk.increment(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32,
     }
     let what = d.units[w.file.to_u64()].kind(n.syntax)
     if what == node.POST_INCREMENT_EXPRESSION || what == node.POST_DECREMENT_EXPRESSION { left } else { r }
+}
+
+/// Is it an operator that a type has, other than a conversion?
+priv fn is_operator(b: bound.Body, d: code.Program, method: u32) -> bool {
+    let m = b.method(d, method)
+    m.flags & (world.SPECIAL_NAME | world.STATIC) == world.SPECIAL_NAME | world.STATIC && std.bytes.starts_with(d.names.text(m.name), std.bytes.of_str("op_"))
+}
+
+/// `-x` by an operator of a type's own.
+priv fn Walk.by_own(mut w: Walk, mut b: bound.Body, d: code.Program, target: u32, a: u32) -> u32 {
+    let v = w.value(mut b, d, a)
+    w.merge()
+    w.by_own_of(mut b, d, target, a, v)
+}
+
+priv fn Walk.by_own_of(mut w: Walk, mut b: bound.Body, d: code.Program, target: u32, a: u32, v: u32) -> u32 {
+    let t = b.targets[target.to_u64()]
+    let me = w.operator_owner(mut b, d, t.owner, v, v)
+    w.operand(mut b, d, target, 0, me, a, v, false)
+    let never = v & 3 == 0 && w.marks_of(b, d, marks.RESULT, t.method) & marks.IF_NOT_NULL != 0
+    w.outcome(mut b, d, t.method, Called { me, args: 0, never }, types.ERROR)
 }
 
 /// The shape of the type that has an operator: that of an operand that is one.

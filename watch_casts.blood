@@ -255,19 +255,41 @@ priv fn Walk.by_operator(mut w: Walk, mut b: bound.Body, d: code.Program, c: Cas
     let t = b.targets[n.b.to_u64()]
     let first = b.old(n.a)
     let mode = if n.a != c.operand && first.op == bound.CONVERT { first.mode } else { bound.IDENTITY }
-    let v = w.convert(mut b, d, Cast { id: c.id, mode, said: w.plain(b, first.ty) << 2, explicit: false, track: false, ..c }, value)
-    let owner = w.plain(b, t.owner)
+    // The type that has the operator is that of the value, or what it becomes.
+    let owner: u32 = 0
+    if b.f.types.get(t.owner).count > 0 {
+        for x in [value >> 2, c.said >> 2] {
+            let s = x
+            if s != 0 && b.is_nullable(d, w.shapes.all[s.to_u64()].ty) && w.shapes.count(s) == 1 { s = w.shapes.arg(s, 0) >> 2 }
+            if s == 0 { continue }
+            let r = w.shapes.seen_as(mut b, d, mut w.notes, s, b.f.types.def(t.owner))
+            if r != 0 && same(b, w.shapes.all[r.to_u64()].ty, t.owner) { owner = r; break }
+        }
+    }
+    if owner == 0 { owner = w.plain(b, t.owner) }
     let g = w.shapes.given_by(b, d, owner)
     let form = w.shapes.of_method(mut b, d, mut w.notes, t.method, 1)
     let m = w.param_marks(b, d, t.method, 0)
     let param = wanted(w.shapes.put(mut b, d, mut w.notes, form, g), m)
+    let from = if same(b, w.shapes.ty(param), first.ty) { param >> 2 } else { w.plain(b, first.ty) }
+    let gives_form = w.shapes.of_method(mut b, d, mut w.notes, t.method, 0)
+    let given_back = w.shapes.put(mut b, d, mut w.notes, gives_form, g)
+    if c.rest && !c.explicit && c.who.how == AS_ARGUMENT && value >> 2 != 0 {
+        // Is there still an operator for it, with what is said inside?
+        let there = !same(b, w.shapes.ty(value), first.ty) && mode != bound.REFERENCE || w.shapes.converts(mut b, d, mut w.notes, value >> 2, from)
+        let back = !same(b, w.shapes.ty(given_back), w.shapes.ty(c.said)) || w.shapes.converts(mut b, d, mut w.notes, given_back >> 2, c.said >> 2)
+        if !there || !back {
+            let at = if b.old(c.id).flags & bound.EXPLICIT != 0 { b.old(c.id).syntax } else if c.operand != NONE { syntax_of(b, c.operand) } else { NONE }
+            w.differs_at(mut b, d, at, c.token, value >> 2, c.said >> 2, c.who)
+            return w.fit(mut b, d, c.said >> 2, shape.NOT_NULL)
+        }
+    }
+    let v = w.convert(mut b, d, Cast { id: c.id, mode, said: from << 2, explicit: false, track: false, ..c }, value)
     let lifted = v >> 2 != 0 && b.is_nullable(d, w.shapes.ty(v)) && !b.is_nullable(d, w.shapes.ty(param))
     let given = if lifted && w.shapes.count(v >> 2) == 1 { w.shapes.arg(v >> 2, 0) & ~3u32 } else { v }
     let _ = w.convert(mut b, d, Cast { id: NONE, operand: c.operand, mode: mode_between(b, d, w.shapes.ty(given), w.shapes.ty(param)), said: param, legacy: c.legacy, who: Asker { how: AS_ARGUMENT, target: n.b, i: 0, me: owner, args: 0 }, top: c.rest, rest: c.rest, track: false, explicit: false, quiet: c.quiet, token: NONE, made: false }, given)
     if !lifted && c.operand != NONE && w.forbids(mut b, d, v, m, b.old(c.operand).syntax) { w.learn(mut b, d, c.operand) }
-    let own = w.shapes.of_method(mut b, d, mut w.notes, t.method, 0)
-    let result = w.shapes.put(mut b, d, mut w.notes, own, g)
-    let r = w.value_of(mut b, d, result)
+    let r = w.value_of(mut b, d, given_back)
     let gives = w.marks_of(b, d, marks.RESULT, t.method)
     if lifted {
         // What comes of nothing is nothing.
