@@ -66,11 +66,17 @@ pub struct Good {
 /// What is in the file after a build in the other checkout.
 pub fn Good.moved(g: Good, way: Way) -> Vec<u8> fails { Stuck } {
     match g.kind {
-        SAME => { if way.is_in(g.data) { fail Stuck { why: "the path is in it" } }; way.recommitted(g.data) }
+        SAME => { if way.is_in(g.data) { fail Stuck { why: "the path is in it" } }; way.recommitted(g.data)? }
         COPIED | EMITTED => g.data.clone()
         PATHS => way.lines(g.data)?
         WIDE => way.wide_bytes(g.data)?
-        FRAGMENT => way.fragment(way.recommitted(g.data))?
+        FRAGMENT => {
+            let new = way.recommitted(g.data)?
+            // a line may end in the middle of the commit or the version, or in another place after it
+            let text = std.text.from_utf8_lossy(g.data)
+            let breaks = new.len() != g.data.len() || way.old != "" && text.contains(BROKEN) && way.recommitted(std.bytes.of_str(text.replace(BROKEN, "")))? != std.bytes.of_str(std.text.from_utf8_lossy(new).replace(BROKEN, ""))
+            way.fragment(if breaks { g.data.clone() } else { new })?
+        }
         HASH => {
             if g.from.len() != 2 { fail Stuck { why: "it is not known what it is a hash of" } }
             let b = std.bytes.Bytes.new()
@@ -127,7 +133,7 @@ pub fn Good.studied(mut g: Good, way: Way, hashes: Map<str, (str, bool)>, assets
     let nowhere = Way { from: way.from.clone(), to: way.from.clone() }
     if g.moved(nowhere)? != g.data { fail Stuck { why: "it cannot be made again as it is" } }
     let there = Good { path: "", kind: g.kind, data: g.moved(way)?, from: [] }
-    if g.kind != COPIED && (way.is_in(there.data) || way.old != "" && (Way { from: way.old.clone(), to: "" }).is_in(there.data)) { fail Stuck { why: "it still has the old place in it" } }
+    if g.kind != COPIED && (way.is_in(there.data) || way.old != "" && (Way { from: way.old.clone(), to: "" }).is_in(there.data) || way.is_dated(there.data)) { fail Stuck { why: "it still has the old place in it" } }
     if g.kind == PATHS || g.kind == WIDE || g.kind == FRAGMENT { if there.moved(way.back())? != g.data { fail Stuck { why: "it is not the same after moving it away and back" } } }
 }
 
@@ -318,11 +324,12 @@ priv fn entry_name(project: str) -> str {
 
 priv const BROKEN: str = "\" +\n    \""
 
-/// C# with the path in some of its strings. A string is broken after 81 characters and then after every 80,
+/// C# with the path, the commit or the version in some of its strings. A string is broken after 81 characters and then after every 80,
 /// if there are more to come, and one that is broken has brackets around it.
 priv fn Way.fragment(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } {
     let text = std.text.from_utf8_lossy(d)
-    if !text.replace(BROKEN, "").contains(w.from) { return d.to_vec() }
+    let whole = text.replace(BROKEN, "")
+    if !whole.contains(w.from) && !w.is_dated(std.bytes.of_str(whole)) { return d.to_vec() }
     let out = std.bytes.Bytes.with_capacity(d.len() + 1024)
     let at: u64 = 0
     while at < text.len() {
@@ -365,6 +372,12 @@ test "strings that are broken into lines" {
     let long = w.fragment(short)?
     assert std.text.from_utf8_lossy(long) == "[X((\"/home/someone/a/place/that/is/longer/01234567890123456789012345678901234567890123\" +\n    \"45678\"), \"b\")]\n"
     assert (w.back()).fragment(long)? == short
+    // one digit more, right where a line has to be broken
+    let v = Way { from: "/a", to: "/a", old: "0123456789", new: "9876543210", versions: [("1.2.3-alpha.0.9", "1.2.3-alpha.0.10")].to_vec() }
+    let g = Good { path: "", kind: FRAGMENT, data: std.bytes.of_str("[X(\"${"x".repeat(65)} 1.2.3-alpha.0.9\")]\n"), from: [] }
+    let longer = std.bytes.of_str("[X((\"${"x".repeat(65)} 1.2.3-alpha.0.1\" +\n    \"0\"))]\n")
+    assert g.moved(v)? == longer
+    assert (Good { path: "", kind: FRAGMENT, data: longer, from: [] }).moved(v.back())? == g.data
 }
 
 test "a file in which the order could change" {

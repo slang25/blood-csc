@@ -11,27 +11,130 @@ namespace accel
 pub struct Stuck { why: str }
 
 /// From one checkout to another: absolute paths without a slash at the end. And from one commit to another,
-/// in full, where the commit is written into what is built; nothing if it stays the same.
-pub struct Way { from: str, to: str, old: str = "", new: str = "" }
+/// in full, where the commit is written into what is built; nothing if it stays the same. With the commit,
+/// versions that are made from it can change.
+pub struct Way { from: str, to: str, old: str = "", new: str = "", versions: Vec<(str, str)> = Vec.new<(str, str)>() }
 
 /// The other way round.
-pub fn Way.back(w: Way) -> Way { Way { from: w.to.clone(), to: w.from.clone(), old: w.new.clone(), new: w.old.clone() } }
+pub fn Way.back(w: Way) -> Way {
+    let versions: Vec<(str, str)> = []
+    for v in w.versions { versions.push((v.1.clone(), v.0.clone())) }
+    Way { from: w.to.clone(), to: w.from.clone(), old: w.new.clone(), new: w.old.clone(), versions }
+}
 
 /// Only the change of commit.
-pub fn Way.only_commit(w: Way) -> Way { Way { from: w.from.clone(), to: w.from.clone(), old: w.old.clone(), new: w.new.clone() } }
+pub fn Way.only_commit(w: Way) -> Way { Way { from: w.from.clone(), to: w.from.clone(), old: w.old.clone(), new: w.new.clone(), versions: w.versions.clone() } }
 
-/// `d` with the other commit in it, in UTF-8 or UTF-16. It is as long as the old one, so nothing moves.
-pub fn Way.recommitted(w: Way, d: [u8]) -> Vec<u8> {
+/// `d` with the other commit in it, in UTF-8 or UTF-16, and with the other versions. A commit is as long as the
+/// old one, so nothing moves. A version of another length is only put into text.
+pub fn Way.recommitted(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } {
     let out = d.to_vec()
-    if w.old == "" || w.old == w.new { return out }
-    for (old, new) in [(std.bytes.of_str(w.old), std.bytes.of_str(w.new)), (wide(w.old), wide(w.new))] {
-        let i = std.bytes.find(d, 0, d.len(), old)
-        while i < d.len() {
-            for k in 0..new.len() { out[i + k] = new[k] }
-            i = std.bytes.find(d, i + old.len(), d.len(), old)
+    if w.old != "" && w.old != w.new {
+        for (old, new) in [(std.bytes.of_str(w.old), std.bytes.of_str(w.new)), (wide(w.old), wide(w.new))] {
+            let i = std.bytes.find(d, 0, d.len(), old)
+            while i < d.len() {
+                for k in 0..new.len() { out[i + k] = new[k] }
+                i = std.bytes.find(d, i + old.len(), d.len(), old)
+            }
         }
     }
+    if w.versions.len() == 0 { return out }
+    w.renumbered(w.renumbered(out, 1)?, 2)?
+}
+
+/// Where the first of the old versions is in `d`, from `at` on, and which: the longest, if one starts with another.
+priv fn next_version(d: [u8], at: u64, all: Vec<Vec<u8>>) -> (u64, u64) {
+    let first = d.len()
+    let which: u64 = 0
+    for k in 0..all.len() {
+        let i = std.bytes.find(d, at, d.len(), all[k])
+        if i < first || i == first && i < d.len() && all[k].len() > all[which].len() { first = i; which = k }
+    }
+    (first, which)
+}
+
+/// `d` with the other versions in it. `unit`: the bytes of a character. Refuses where it cannot be told whether
+/// it is the whole version that stands there.
+priv fn Way.renumbered(w: Way, d: [u8], unit: u64) -> Vec<u8> fails { Stuck } {
+    let olds: Vec<Vec<u8>> = []
+    let news: Vec<Vec<u8>> = []
+    for v in w.versions { olds.push(if unit == 1 { std.bytes.of_str(v.0) } else { wide(v.0) }); news.push(if unit == 1 { std.bytes.of_str(v.1) } else { wide(v.1) }) }
+    let (i, which) = next_version(d, 0, olds)
+    if i == d.len() { return d.to_vec() }
+    let is_text = std.bytes.find_byte(d, 0, d.len(), 0) == d.len()
+    let out = std.bytes.Bytes.with_capacity(d.len() + 64)
+    let at: u64 = 0
+    while i < d.len() {
+        let end = i + olds[which].len()
+        if i > 0 {
+            let c = d[i - 1]
+            // in an assembly the length of the text comes first, and that can look like a digit
+            let is_length = !is_text && unit == 1 && c.to_u64() >= olds[which].len() && c < 0x80 && i + c.to_u64() < d.len() && d[i + c.to_u64()] == 0
+            if unit == 2 { c = if i > 1 && d[i - 1] == 0 { d[i - 2] } else { 0 } }
+            if !is_length && (c >= '0' && c <= '9' || c == '.') { fail Stuck { why: "its version is part of a longer one" } }
+        }
+        if end < d.len() && (is_name(d[end]) && d[end] < 0x80 || d[end] == '.' && end + unit < d.len() && is_name(d[end + unit])) { fail Stuck { why: "its version is part of a longer one" } }
+        if !is_text && news[which].len() != olds[which].len() { fail Stuck { why: "its version is of another length" } }
+        out.push_bytes(d[at..i])
+        out.push_bytes(news[which])
+        at = end
+        let n = next_version(d, at, olds)
+        i = n.0
+        which = n.1
+    }
+    out.push_bytes(d[at..])
+    out.into_vec()
+}
+
+/// The version that Windows shows, `d`, with the other commit and versions in it. Every part starts with its own
+/// length, so a longer text changes the length of all that it is in.
+pub fn Way.version_info(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } {
+    let out: Vec<u8> = []
+    if d.len() > 0 { let _ = w.version_part(d, 0, mut out)? }
     out
+}
+
+/// The part at `at`, and all in it: a length, the length of its value, whether that is text, a name, and the value.
+priv fn Way.version_part(w: Way, d: [u8], at: u64, mut out: Vec<u8>) -> u64 fails { Stuck } {
+    let start = out.len()
+    let end = at + n16(d, at)?
+    let count = n16(d, at + 2)?
+    let is_text = n16(d, at + 4)? == 1
+    let i = at + 6
+    while n16(d, i)? != 0 { i += 2 }
+    i = aligned(i + 2, 4)
+    append(mut out, part(d, at, i - at)?)
+    if count > 0 && is_text {
+        let old = part(d, i, count * 2)?
+        let text: Vec<u8> = []
+        let is_plain = true
+        for k in 0..count { if old[2 * k + 1] != 0 { is_plain = false }; text.push(old[2 * k]) }
+        let new = if is_plain { wide(std.text.from_utf8_lossy(w.recommitted(text.view_of()[..count - 1])?)) } else { old[..old.len() - 2].to_vec() }
+        append(mut out, new)
+        out.push(0)
+        out.push(0)
+        put16(mut out, start + 2, new.len() / 2 + 1)?
+        i += count * 2
+    } else {
+        append(mut out, part(d, i, count)?)
+        i += count
+    }
+    while aligned(i, 4) < end {
+        i = aligned(i, 4)
+        let whole = aligned(out.len(), 4)
+        fill(mut out, whole)?
+        i = w.version_part(d, i, mut out)?
+    }
+    put16(mut out, start, out.len() - start)?
+    end
+}
+
+/// Whether the old commit or an old version is in the text `d`.
+pub fn Way.is_dated(w: Way, d: [u8]) -> bool {
+    if w.old == "" { return false }
+    if std.bytes.find(d, 0, d.len(), std.bytes.of_str(w.old)) < d.len() { return true }
+    for v in w.versions { if std.bytes.find(d, 0, d.len(), std.bytes.of_str(v.0)) < d.len() { return true } }
+    false
 }
 
 /// Whether the start of the commit stands somewhere without the rest of it, as in a short version.
@@ -83,7 +186,7 @@ priv fn wide(s: str) -> Vec<u8> {
 }
 
 /// `d` with every mention of the one folder made one of the other.
-pub fn Way.bytes(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } { w.recommitted(w.replaced(d, std.bytes.of_str(w.from), std.bytes.of_str(w.to), 1)?) }
+pub fn Way.bytes(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } { w.recommitted(w.replaced(d, std.bytes.of_str(w.from), std.bytes.of_str(w.to), 1)?)? }
 
 priv fn Way.replaced(w: Way, d: [u8], from: [u8], to: [u8], unit: u64) -> Vec<u8> fails { Stuck } {
     let i = w.next(d, 0, from, unit)?
@@ -120,7 +223,7 @@ pub fn Way.is_left(w: Way, d: [u8]) -> bool {
 }
 
 pub fn Way.text(w: Way, s: str) -> str fails { Stuck } {
-    if !s.contains(w.from) && (w.old == "" || !s.contains(w.old)) { return s.clone() }
+    if !s.contains(w.from) && !w.is_dated(std.bytes.of_str(s)) { return s.clone() }
     std.text.from_utf8_lossy(w.bytes(std.bytes.of_str(s))?)
 }
 
@@ -437,7 +540,6 @@ priv fn document(blobs: [u8], name: [u8]) -> Vec<u8> fails { Stuck } {
 /// have other contents.
 pub fn moved_debug(d: [u8], way: Way, known: Moved, edits: Edits, library: str) -> Vec<u8> needs { Zlib } fails { Stuck } {
     let edited: u64 = 0
-    let old_commit = std.bytes.of_str(way.old)
     let x = debug_of(d)?
     let heap = stream(x.t.streams, "#Blob")?
     let blobs = part(d, heap.at, heap.len)?
@@ -510,7 +612,7 @@ pub fn moved_debug(d: [u8], way: Way, known: Moved, edits: Edits, library: str) 
                 if small != (len == 0) { fail Stuck { why: "a source that is just long enough to be compressed" } }
                 new.push_u32_le(if small { 0 } else { other.len().to_u32() })
                 append(mut new, if small { other } else { packed_source(library, text, old[4..], other)? })
-            } else if way.old != "" && std.bytes.find(text, 0, text.len(), old_commit) < text.len() { fail Stuck { why: "a source that was generated has the commit in it" } }
+            } else if way.is_dated(text) { fail Stuck { why: "a source that was generated has the commit in it, or the version" } }
             else { new = old.to_vec() }
         } else { new = old.to_vec() }
         now.insert(at, h.add(new))
@@ -743,7 +845,7 @@ pub struct Tools {
 /// The assembly `d`, moved, given its moved debug file, also if that is inside it.
 pub fn moved_assembly(d: [u8], debug: [u8], x: Tools) -> Vec<u8> needs { Zlib } fails { Stuck } {
     let l = layout_of(d)?
-    let base = x.way.recommitted(d)
+    let base = x.way.recommitted(d)?
     let signed = false
     if l.signature_len > 0 {
         for c in part(d, l.signature, l.signature_len)? { if c != 0 { signed = true; break } }
@@ -920,7 +1022,7 @@ pub fn moved_reference(d: [u8], x: Tools) -> Vec<u8> needs { Zlib } fails { Stuc
     for n in x.renames.names.keys_view() { if std.bytes.find(d, 0, d.len(), n) < d.len() { return moved_assembly(d, [], x)? } }
     if x.way.old == "" { return d.to_vec() }
     let l = outer_layout(d)?
-    let out = x.way.recommitted(d)
+    let out = x.way.recommitted(d)?
     let first = l.optional + n16(d, l.pe + 20)?
     l.section_count = n16(d, l.pe + 6)?
     if first != l.sections { blank_out(mut out, n32(d, first + 20)?, 16)? }
