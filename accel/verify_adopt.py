@@ -3,21 +3,22 @@
 
     accel/verify_adopt.py FOLDER CLONE WORK [build arguments]
 
-FOLDER holds the stand-in (accel/build.sh). WORK is made if need be, and holds two worktrees of CLONE, `a`
-and `b`, and a cache of their own. `a` is built with the stand-in, which puts the build on the shelf. `b` is
-built with the real `dotnet`, cleaned, and built with the stand-in at the same path. Then every file, the
-text printed and the exit code are compared, and the real `dotnet` builds `b` once more: it should find
-nothing to compile, and change nothing. Set KEEP_TRUTH=1 to use the real build of `b` of an earlier run,
-and B=path to have `b` somewhere else.
+FOLDER holds the stand-in (accel/build.sh). WORK is made if need be, and holds two worktrees of CLONE,
+`one` and `other`, and a cache of their own. `one` is built with the stand-in, which puts the build on the
+shelf. `other` is built with the real `dotnet`, cleaned, and built with the stand-in at the same path. Then every file, the
+text printed and the exit code are compared, and the real `dotnet` builds `other` once more: it should find
+nothing to compile, and change nothing. Set KEEP_TRUTH=1 to use the real build of `other` of an
+earlier run, and OTHER=path to have it somewhere else. An assembly of a project that says
+`<Deterministic>false` is another every time, and is left out.
 """
-import hashlib, json, os, re, subprocess, sys, time
+import glob, hashlib, json, os, re, subprocess, sys, time
 
 # they hold the times of files; MSBuild makes them again when it next runs
 LEFT_OUT = (".AssemblyReference.cache", ".dswa.cache.json", ".GenerateResource.cache")
 
 tool, clone, work, *args = sys.argv[1:]
 tool, clone, work = map(os.path.abspath, (tool, clone, work))
-a, b = work + "/a", os.environ.get("B", work + "/b")
+a, b = work + "/one", os.environ.get("OTHER", work + "/other")
 os.makedirs(work, exist_ok=True)
 env = dict(os.environ, PATH=tool + ":" + os.environ["PATH"], XDG_CACHE_HOME=work + "/cache", BLOOD_DOTNET="explain")
 env.setdefault("NuGetAudit", "false")
@@ -59,8 +60,13 @@ def lines(text):
 
 def differ(x, y, what):
     bad = []
+    random = set()
+    for f in glob.glob(work + "/cache/blood-dotnet/*/recording"):
+        for l in open(f, encoding="utf-8"):
+            if l.startswith("command\t") and "/deterministic- " in l:
+                random.add(os.path.basename(re.search(r" /out:(\S+)", l)[1])[:-4])
     for p in sorted(x.keys() | y.keys()):
-        if x.get(p) != y.get(p) and not p.endswith(LEFT_OUT):
+        if x.get(p) != y.get(p) and not p.endswith(LEFT_OUT) and os.path.splitext(os.path.basename(p))[0] not in random:
             bad.append(("only in the first: " if p not in y else "only in the second: " if p not in x else "different: ") + p)
     print(f"  {what}: {len(x)} and {len(y)} files, {len(bad)} differences")
     for l in bad[:12]:

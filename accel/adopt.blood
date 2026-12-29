@@ -31,8 +31,10 @@ pub struct Donor {
     fixed: Vec<str>
     /// The compressor that each step's compiler used.
     libraries: Vec<str>
-    /// The projects that were restored.
+    /// What was said about restoring the projects, for a checkout where nothing was restored before.
     restored: Vec<str>
+    /// Folders with nothing in them.
+    empty: Vec<str>
     /// The files in the folders above the checkout that can have mattered.
     above: Vec<str>
     /// The project files look for files above the checkout by themselves.
@@ -162,6 +164,7 @@ priv fn try_step(x: Step, p: Plan, way: Way, found: Vec<str>) -> Tried needs { s
     let library: str = if found.len() > 0 { found[0].clone() } else { "" }
     let pdb: Vec<u8> = []
     for g in goods { if g.path.ends_with(".pdb") { pdb = g.data.clone() } else if g.path != goods[0].path && way.is_in(g.data) { fixed = "${leaf(g.path)} knows its path" } }
+    for a in x.args { if a.lower() == "/deterministic-" { fixed = "it is made another every time" } }
     if option_of(x.args, "/generatedfilesout:") != "" { fixed = "its generators write files" }
     let key = option_of(x.args, "/keyfile:")
     let key_data: Vec<u8> = if key == "" { [] } else { std.sys.Fs.read(absolute(std.path.parent(x.project) ?? "/", key)) ?? Vec.new<u8>() }
@@ -194,7 +197,7 @@ priv fn try_step(x: Step, p: Plan, way: Way, found: Vec<str>) -> Tried needs { s
 
 /// The files that a build made beside those of the plan's steps and copies, not yet looked into; or why
 /// they cannot all be told.
-priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64) -> (Vec<Good>, str) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64) -> (Vec<Good>, Vec<str>, str) needs { std.sys.Fs, std.tasks.Tasks } {
     let ours = Set.new<str>()
     for i in 0..p.files.len() { if p.roles[i] == OURS { ours.insert(p.files[i].clone()) } }
     let project_of = Map.new<str, str>()
@@ -204,23 +207,26 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64) -> (V
     let within = "$root/"
     for x in p.steps {
         let d = std.path.parent(p.files[x.writes[0].to_u64()]) ?? "/"
-        if !d.starts_with(within) { return ([], "it builds in $d, which is outside the checkout") }
+        if !d.starts_with(within) { return ([], [], "it builds in $d, which is outside the checkout") }
         made.insert(d.clone())
         project_of.insert(d.clone(), x.project.clone())
         for f in (std.sys.Fs.read_text("$d/${leaf(x.project)}.FileListAbsolute.txt") ?? "").lines() {
             let g = std.path.normalize(f)
-            if !g.starts_with(within) { return ([], "it makes $g, which is outside the checkout") }
+            if !g.starts_with(within) { return ([], [], "it makes $g, which is outside the checkout") }
             if !look(g).is_gone() { names.insert(g) }
         }
     }
     for f in p.files { if f.starts_with(within) && (f.ends_with(".nuget.g.props") || leaf(f) == "project.assets.json") { made.insert(std.path.parent(f) ?? "/") } }
     let folders = made.items_view().to_vec()
-    for o in ours.items_view() { let d = std.path.parent(o) ?? "/"; if !d.starts_with(within) { return ([], "it makes $o, which is outside the checkout") }; if !made.contains(d) { made.insert(d.clone()); folders.push(d) } }
+    for o in ours.items_view() { let d = std.path.parent(o) ?? "/"; if !d.starts_with(within) { return ([], [], "it makes $o, which is outside the checkout") }; if !made.contains(d) { made.insert(d.clone()); folders.push(d) } }
+    let empty: Vec<str> = []
     let k: u64 = 0
     while k < folders.len() {
         let d = folders[k].clone()
         k += 1
-        for e in std.sys.Fs.list(d) ?? Vec.new<std.sys.DirEntry>() {
+        let inside = std.sys.Fs.list(d) ?? Vec.new<std.sys.DirEntry>()
+        if inside.len() == 0 { empty.push(d.clone()) }
+        for e in inside {
             let f = "$d/${e.name}"
             if e.kind == std.sys.FileKind.Dir {
                 if !made.contains(f) && look(f).changed >= started { made.insert(f.clone()); folders.push(f) }
@@ -228,7 +234,7 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64) -> (V
             }
             if ours.contains(f) || names.contains(f) { continue }
             if kind_of(f) is .Some(kind) { if kind != SAME || look(f).changed >= started || project_of.contains(d) { names.insert(f) }; continue }
-            if look(f).changed >= started { return ([], "$f is of a kind that we do not know") }
+            if look(f).changed >= started { return ([], [], "$f is of a kind that we do not know") }
         }
     }
     let by_length = Map.new<u64, Vec<str>>()
@@ -245,12 +251,12 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64) -> (V
         if ours.contains(n) { continue }
         let kind = kind_of(n) ?? COPIED
         if kind == LEFT_OUT { continue }
-        let g = Good { path: n.clone(), kind, data: std.sys.Fs.read(n) ?? { return ([], "$n could not be read") }, from: [] }
+        let g = Good { path: n.clone(), kind, data: std.sys.Fs.read(n) ?? { return ([], [], "$n could not be read") }, from: [] }
         if kind == COPIED {
             let mine = digest(g.data)
             // any of those that are the same may be what it is a copy of
             for f in by_length.lookup(g.data.len()) ?? Vec.new<str>() { if f != n && read_digest(f) == mine { g.from.push(f.clone()) } }
-            if g.from.len() == 0 { return ([], "$n is of a kind that we do not know") }
+            if g.from.len() == 0 { return ([], [], "$n is of a kind that we do not know") }
         }
         all.push(move g)
     }
@@ -267,8 +273,8 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64) -> (V
         (move x, move why)
     }
     let good: Vec<Good> = []
-    for x in done { if x.1 != "" { return ([], x.1.clone()) }; good.push(x.0.clone()) }
-    (move good, "")
+    for x in done { if x.1 != "" { return ([], [], x.1.clone()) }; good.push(x.0.clone()) }
+    (move good, move empty, "")
 }
 
 /// Puts the build that was just recorded on the shelf. Says why not, if it cannot be.
@@ -294,7 +300,7 @@ priv fn donate(shelf: Shelf, name: str, at: Where, r: Recording, p: Plan, s: Sta
         for n in LOOKED_FOR { if leaf(f) == n { known = true } }
         if !known { return "it looks at $f, which is outside the checkout" }
     }
-    let (goods, why) = goods_of(p, s, r, root, started)
+    let (goods, empty, why) = goods_of(p, s, r, root, started)
     if why != "" { return why }
     let times: Vec<i64> = []
     let modes: Vec<u16> = []
@@ -306,10 +312,16 @@ priv fn donate(shelf: Shelf, name: str, at: Where, r: Recording, p: Plan, s: Sta
         if g.kind == RESTORED {
             let text = std.text.from_utf8_lossy(g.data)
             let i = next(text, "\"projectFilePath\": \"", 0) + 20
-            if i < text.len() { restored.push(text[i..next(text, "\"", i)].clone()) }
+            if i < text.len() { restored.push("Restored ${text[i..next(text, "\"", i)]} (in 1 ms).") }
         }
     }
     restored.sort()
+    // as it was said, unless some of it had been restored before
+    let said: Vec<str> = []
+    for x in r.said { if x.task == "RestoreTask" { said.push(x.text.clone()) } }
+    let restores: u64 = 0
+    for x in said { if x.starts_with("Restored ") { restores += 1 } }
+    if restores == restored.len() { restored = move said }
     let way = nowhere(root)
     let found = Map.new<str, Vec<str>>()
     for x in p.steps { if !found.contains(x.csc) { found.insert(x.csc.clone(), libraries(at.root, x.csc)) } }
@@ -322,7 +334,7 @@ priv fn donate(shelf: Shelf, name: str, at: Where, r: Recording, p: Plan, s: Sta
         used.push(t.library.clone())
         for g in t.goods { goods.push(g.clone()); times.push(0); modes.push((std.sys.Fs.stat(g.path) ?? { return "${g.path} is gone" }).mode & 0o777) }
     }
-    let d = Donor { format: FORMAT, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, libraries: move used, restored: move restored, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }
+    let d = Donor { format: FORMAT, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, libraries: move used, restored: move restored, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }
     let b: Vec<u8> = Vec.with_capacity<u8>(1 << 20)
     d.pack(mut b.items)
     if (try std.sys.Fs.make_dir_all(shelf.folder)) is .Err(_) || (try std.sys.Fs.write_atomic("${shelf.folder}/${shelf.commit}-$name", b)) is .Err(_) { return "it could not be written" }
@@ -474,6 +486,8 @@ priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32) -> Taken needs { 
     let within = "${d.root}/"
     let p = d.plan.clone()
     p.made = made
+    // caches that are not taken along; what is in them depends on nothing but the times of other files
+    for i in 0..p.files.len() { if kind_of(p.files[i]) is .Some(k) && k == LEFT_OUT { p.files[i] = "/"; p.roles[i] = THERE } }
     let is_own: Vec<bool> = Vec.with_capacity(p.files.len())
     for i in 0..p.files.len() {
         let f = p.files[i].clone()
@@ -607,6 +621,7 @@ priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks } fails 
     }
     order.sort_by { (a: (i64, u64), b: (i64, u64)) -> Ordering => a.0.cmp(b.0) }
     for f in folders.items_view() { std.sys.Fs.make_dir_all(f)? }
+    for f in d.empty { std.sys.Fs.make_dir_all(way.text(f)?)? }
     // after every source, and before now; the finest that .NET sees is 100 nanoseconds
     let step = (t.plan.made - t.newest) / (order.len().to_i64() + 2) / 100 * 100
     if step < 100 { fail Unfit { why: "the files here are too new" } }
@@ -696,13 +711,13 @@ priv fn take_over(kept: Kept, at: Where, ask: Asked, args: Vec<str>, t0: u64, ex
         let path = "${shelf.folder}/$n"
         let b = std.sys.Fs.read(path) ?? { continue }
         let t = try {
-            let r = bind.reader(b)?
+            let r = bind.reader_with_limit(b, b.len())?
             let d: Donor = bind.Pack.unpack(b, mut r)?
             fit(move d, shelf, at, year())?
         } catch {
             Unfit { why } => { if refused == "" { refused = why.clone() }; continue }
             Stuck { why } => { if refused == "" { refused = why.clone() }; continue }
-            _ => continue
+            _ => { if refused == "" { refused = "$path cannot be read" }; continue }
         }
         let t1 = std.perf.now_ns()
         if (try std.sys.Fs.write_atomic(marker, std.bytes.of_str(std.text.join(t.written, "\n")))) is .Err(_) { return .None }

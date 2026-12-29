@@ -30,7 +30,11 @@ priv fn Way.next(w: Way, d: [u8], at: u64, needle: [u8], unit: u64) -> u64 fails
         // "/a/b" is not in "/a/bc", nor in "/a/b.c", but it is in "in /a/b."
         let longer = end < d.len() && !is_mark(d, end) && (is_name(d[end]) || d[end] == '.' && end + unit < d.len() && is_name(d[end + unit]))
         if !longer {
-            if i >= unit && !(i >= 3 && is_mark(d, i - 3)) && (is_name(d[i - unit]) || d[i - unit] == '.') { fail Stuck { why: "the path stands right after other text" } }
+            // names and values can stand right after each other where they are put together to make a hash;
+            // but in "/b/a/c" there is no "/a/c"
+            let k = i
+            while k >= unit && !(k >= 3 && is_mark(d, k - 3)) && !(k == 2 && unit == 2 && d[0] == 0xFF && d[1] == 0xFE) && (is_name(d[k - unit]) || d[k - unit] == '.') { k -= unit }
+            if k < i && k >= unit && d[k - unit] == '/' { fail Stuck { why: "the path is part of a longer one" } }
             return i
         }
         i = std.bytes.find(d, end, d.len(), needle)
@@ -393,7 +397,7 @@ pub fn moved_debug(d: [u8], way: Way, known: Moved) -> Vec<u8> fails { Stuck } {
             for kind in columns {
                 let v = x.cells[c]
                 c += 1
-                if kind == 'b' { v = now.lookup(v) ?? NOT_YET; if v == NOT_YET { fail Stuck { why: "a table that names a part of a path" } } }
+                if kind == 'b' { v = now.lookup(v) ?? NOT_YET; if v == NOT_YET { fail Stuck { why: "its debug information has a folder's name in another place too" } } }
                 if x.t.width(kind, wide_blobs) == 4 { tables.push_u32_le(v) } else { tables.push_u16_le(v.to_u16()) }
             }
         }
