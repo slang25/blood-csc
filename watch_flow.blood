@@ -705,11 +705,23 @@ fn Walk.parameters(mut w: Walk, mut b: bound.Body, d: code.Program, function: u3
     for v in f.first..f.first + f.count {
         if v.to_u64() >= b.vars.len() || b.vars[v.to_u64()].ref_kind == world.OUT { continue }
         let s = w.var_slot(mut b, d, v)
+        let q = b.vars[v.to_u64()].syntax
+        if function != 0 && q != NONE && d.units[w.file.to_u64()].kind(q) == node.PARAMETER { w.default_of(mut b, d, w.slots[s.to_u64()].said, q) }
         w.put(s, w.slots[s.to_u64()].start)
         w.reset_inside(s)
         let said = w.slots[s.to_u64()].said
         if said >> 2 != 0 && is_open(b, d, w.shapes.ty(said)) { w.inherit_struct(mut b, d, w.shapes.ty(said), s, 0, false, s) }
     }
+}
+
+/// The default value of a parameter of a lambda or local function, if it is null.
+priv fn Walk.default_of(mut w: Walk, mut b: bound.Body, d: code.Program, said: u32, id: u32) {
+    let u = d.units[w.file.to_u64()]
+    let init = u.find(id, node.EQUALS_VALUE_CLAUSE)
+    if init == NONE { return }
+    let at = u.kid(init, 0)
+    while u.kind(at) == node.PARENTHESIZED_EXPRESSION || u.kind(at) == node.CAST_EXPRESSION { at = u.kid(at, u.kids(at).len() - 1) }
+    match u.kind(at) { node.NULL_LITERAL_EXPRESSION | node.DEFAULT_LITERAL_EXPRESSION | node.DEFAULT_EXPRESSION => w.starts_with(mut b, d, said, u.kid(init, 0), id), _ => () }
 }
 
 fn Walk.local_at(w: Walk, b: bound.Body, syntax: u32) -> u32 {

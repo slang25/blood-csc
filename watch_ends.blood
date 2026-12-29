@@ -60,7 +60,8 @@ fn Walk.reads(mut w: Walk, mut b: bound.Body, d: code.Program, file: u32) {
     for c in u.tokens.cautions { w.on.push((c.0, if c.1 == 2 { d.nullable } else { c.1 == 1 })) }
 }
 
-priv fn Walk.run(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, body: u32) {
+/// Forgets the last body, and finds what binding left of this one.
+priv fn Walk.prepares(mut w: Walk, mut b: bound.Body, d: code.Program) {
     if !w.has_notes { w.notes = notes.Notes.new(d); w.has_notes = true }
     w.on_file = NONE
     w.reads(mut b, d, b.at.file)
@@ -78,6 +79,10 @@ priv fn Walk.run(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, body:
     w.marks.clear()
     w.locals.clear()
     w.hushed = 0
+}
+
+priv fn Walk.run(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, body: u32) {
+    w.prepares(mut b, d)
     let m = b.method(d, b.home)
     let is_ctor = b.me.is_ctor || b.me.is_cctor
     w.is_ctor = is_ctor
@@ -347,10 +352,62 @@ pub fn bound.Body.watch_type(mut b: bound.Body, d: code.Program, def: u32) {
     let starts = false
     for m in d.w.named(def, import.name_of(import.CCTOR)) { if world.member_kind(m) == world.METHODS { starts = true } }
     if !starts { b.watch_statics(d, def) }
+    b.watch_attributes(d, def)
     let w = b.walks.pop() catch { _ => Walk.new() }
     w.begins(mut b, d, def)
     w.agrees_all(mut b, d, def)
     b.at.method = NONE
+    b.walks.push(w)
+}
+
+/// The default value of parameter `i` of a method is null: the value is at `syntax`, or NONE if an attribute of the parameter `whole` says it.
+pub fn bound.Body.watch_default(mut b: bound.Body, d: code.Program, method: u32, i: u32, syntax: u32, whole: u32) {
+    let at = b.at
+    let w = b.walks.pop() catch { _ => Walk.new() }
+    w.begins(mut b, d, at.def)
+    b.at.method = method
+    w.reads(mut b, d, at.file)
+    let said = wanted(w.method_said(mut b, d, method, i + 1, 0, 0), w.param_marks(b, d, method, i))
+    w.starts_with(mut b, d, said, syntax, whole)
+    b.at = at
+    b.walks.push(w)
+}
+
+/// A parameter that says `said` is null if nothing is given.
+fn Walk.starts_with(mut w: Walk, mut b: bound.Body, d: code.Program, said: u32, syntax: u32, whole: u32) {
+    if said >> 2 == 0 || w.traits(mut b, d, w.shapes.ty(said)) & shape.VALUE != 0 { return }
+    let at = syntax
+    let u = d.units[w.file.to_u64()]
+    while at != NONE && u.kind(at) == node.PARENTHESIZED_EXPRESSION { at = u.kid(at, 0) }
+    if at != NONE && u.kind(at) == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION { return }
+    if w.refuses(mut b, d, said, w.fit(mut b, d, said >> 2, shape.MAYBE_DEFAULT) & 3) { w.tell(mut b, d, if at != NONE && u.kind(at) != node.NULL_LITERAL_EXPRESSION && !b.is_reference(d, w.shapes.ty(said)) { err.NULL_REFERENCE_ASSIGNMENT } else { err.NULL_AS_NON_NULLABLE }, if syntax == NONE { whole } else { syntax }, []) }
+}
+
+/// What an attribute gives to its constructor.
+pub fn bound.Body.watch_attribute(mut b: bound.Body, d: code.Program, e: u32) {
+    b.remember()
+    let at = b.at
+    let w = b.walks.pop() catch { _ => Walk.new() }
+    w.prepares(mut b, d)
+    w.now = State.new()
+    let _ = w.value(mut b, d, e)
+    b.at = at
+    b.walks.push(w)
+}
+
+/// What it gives to the member `of` (OF_FIELD or OF_PROPERTY) of the type `ty`.
+pub fn bound.Body.watch_attribute_member(mut b: bound.Body, d: code.Program, e: u32, is_field: bool, of: u32, ty: u32) {
+    b.remember()
+    let at = b.at
+    let w = b.walks.pop() catch { _ => Walk.new() }
+    w.prepares(mut b, d)
+    w.now = State.new()
+    let kind = if is_field { OF_FIELD } else { OF_PROPERTY }
+    let v = w.value(mut b, d, e)
+    w.merge()
+    let said = wanted(w.member_said(mut b, d, kind, of, w.plain(b, ty)), w.member_marks(b, d, kind, of))
+    w.assigns(mut b, d, e, said, v, false, NOBODY, syntax_of(b, e), NONE)
+    b.at = at
     b.walks.push(w)
 }
 
