@@ -546,7 +546,10 @@ priv fn bound.Body.constant_field(mut b: bound.Body, d: code.Program, index: u32
     let ty = b.f.types.subst(f.ty, b.f.types.subst_of(owner))
     // The members of an enum are numbers to one another.
     if f.owner == b.at.def && b.def(d, f.owner).kind == world.ENUM { ty = b.under(d, ty) }
-    b.known_constant(d, f.value, ty, id)
+    let e = b.known_constant(d, f.value, ty, id)
+    // What may be null goes by what the field says, not by its value.
+    if b.past.wary && d.w.consts[f.value.to_u64()].ty == types.NULL { b.nodes[e.to_u64()].a = index + 1; b.nodes[e.to_u64()].c = owner }
+    e
 }
 
 /// The value `value` of the program's constants as a literal of type `ty`.
@@ -622,6 +625,8 @@ pub fn bound.Body.member_of(mut b: bound.Body, d: code.Program, left: u32, left_
             return b.add(bound.GROUP, types.ERROR, NONE, b.groups.len().to_u32() - 1, 0, id)
         }
         if h.kind == look.NOTHING { return b.no_member_named(d, NONE, n.a, name, arity, invoked, id) }
+        // For those that are not generic it is of no use, unless what they extend is.
+        if b.past.wary && h.kind != world.TYPES && (b.f.types.get(n.a).count > 0 || h.kind == world.METHODS || b.f.types.get(h.owner).count > 0) && b.f.types.def(n.a) != types.NO_DEF && (b.f.types.get(n.a).count > 0 || b.f.types.def(n.a) >= d.first) { b.cue(past.THROUGH, id, left, 0) }
         return b.hit(d, h, NONE, name, args, arity, 0, n.a, id)
     }
     if n.op == bound.GROUP || n.op == bound.LAMBDA || n.ty == types.ERROR || n.ty == types.NULL || n.ty == types.VOID { return if n.op == bound.BAD { b.hush(id) } else if n.op == bound.TUPLE && b.tells() { let u = d.units[b.at.file.to_u64()]; b.err(d, err.NO_SUCH_MEMBER, u.last_name(id), [b.shown(d, left), b.short_name(d, name)]) } else if n.op == bound.GROUP && b.tells() { b.not_a_receiver(d, left, id) } else if n.ty == types.VOID && b.tells() && d.units[b.at.file.to_u64()].kind(id) == node.SIMPLE_MEMBER_ACCESS_EXPRESSION { b.err_at(d, err.BAD_UNARY_OP, d.units[b.at.file.to_u64()].node(id).main, id, [".", b.shown(d, left)]) } else if n.op == bound.DEFAULT_LITERAL || n.op == bound.NAMELESS_NEW || n.op == bound.COLLECTION { b.untyped(d, left) } else { b.err(d, err.BAD_UNARY_OP, id, [".", b.shown(d, left)]) } }
@@ -889,7 +894,7 @@ pub fn bound.Body.fold_conversion(mut b: bound.Body, d: code.Program, e: u32, ki
             }
             b.constant(to, target, fold.convert(from, v.bits, target), syntax)
         }
-        bound.REFERENCE | bound.REFERENCE_EXPLICIT => if v.ty == types.NULL { b.null(to, syntax) } else { NONE }
+        bound.REFERENCE | bound.REFERENCE_EXPLICIT => if v.ty == types.NULL { let x = b.null(to, syntax); b.nodes[x.to_u64()].a = n.a; b.nodes[x.to_u64()].c = n.c; x } else { NONE }
         _ => NONE
     }
 }
@@ -916,7 +921,7 @@ priv fn label_of(u: code.Unit, k: u32) -> u32 {
     let inner = u.kids(k)
     let e = inner[inner.len() - 1]
     if inner.len() == 2 { return u.name(u.kid(inner[0], 0)) }
-    let label = if u.kind(e) == node.IDENTIFIER_NAME { u.name(e) } else if u.kind(e) == node.SIMPLE_MEMBER_ACCESS_EXPRESSION { u.name(u.kid(e, 1)) } else { 0 }
+    let label = anonymous.name_in(u, e)
     if label >= import.name_of(import.ITEM_1) && label <= import.name_of(import.REST) { 0 } else { label }
 }
 

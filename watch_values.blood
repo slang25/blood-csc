@@ -195,6 +195,13 @@ priv fn Walk.literal(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n
         return w.plain(b, n.ty) << 2
     }
     if n.ty == types.ERROR || n.ty == types.NULL { return shape.MAYBE_DEFAULT }
+    if n.a != 0 {
+        // A constant field.
+        let owner = w.static_owner(mut b, d, NONE, n.c, n.syntax)
+        let said = w.member_said(mut b, d, OF_FIELD, n.a - 1, owner)
+        let v = w.value_of(mut b, d, said)
+        return w.plain(b, n.ty) << 2 | v & 3
+    }
     let u = d.units[w.file.to_u64()]
     if n.syntax.to_u64() < u.tree.nodes.len() {
         let at = inside_parentheses(u, n.syntax)
@@ -256,7 +263,7 @@ fn Walk.member(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: boun
         let _ = w.derefs(mut b, d, n.a, v, kind == OF_PROPERTY && is_value_property(b, d, of))
         me = w.seen(mut b, d, v >> 2, owner)
         if v >> 2 == 0 { me = w.plain(b, owner) }
-    } else { me = w.static_owner(mut b, d, n.a, owner) }
+    } else { me = w.static_owner(mut b, d, n.a, owner, n.syntax) }
     if n.op == bound.PROPERTY && b.old_count(n.c) > 0 && accessor != NONE {
         let handed: Vec<Handed> = []
         let _ = w.arguments(mut b, d, id, bound.Node { a: NONE, ..n }, bound.Target { method: accessor, args: 0, ..t }, me, mut handed)
@@ -473,7 +480,7 @@ priv fn Walk.operand(mut w: Walk, mut b: bound.Body, d: code.Program, target: u3
     let p = peel(b, id, false)
     if said >> 2 == 0 || lifted && w.traits(mut b, d, w.shapes.ty(said)) & shape.VALUE != 0 { return }
     let v = value
-    let who = Asker { how: AS_ARGUMENT, target, i, me, args: 0 }
+    let who = Asker { how: AS_ARGUMENT, method: t.method, i, me, args: 0 }
     let r = w.convert(mut b, d, Cast { id: p.id, operand: p.operand, mode: if p.user != NONE { mode_between(b, d, w.shapes.ty(v), w.shapes.ty(said)) } else { p.mode }, said, legacy: false, who, top: true, rest: true, track: false, explicit: false, quiet: false, token: NONE, made: false }, v)
     if w.forbids(mut b, d, r, m, syntax_of(b, id)) { w.learn(mut b, d, p.operand) }
     if m != 0 { w.learn_after(mut b, d, p.operand, m) }
@@ -1081,7 +1088,7 @@ priv fn Walk.parts(mut w: Walk, mut b: bound.Body, d: code.Program, targets: u32
             if from != NONE {
                 let pm = w.param_marks(b, d, t.method, 0)
                 let to = wanted(w.method_said(mut b, d, t.method, 1, owner, args), pm)
-                w.assigns(mut b, d, from, to, value, false, Asker { how: AS_ARGUMENT, target: s.target, i: 0, me: owner, args }, syntax_of(b, from), NONE)
+                w.assigns(mut b, d, from, to, value, false, Asker { how: AS_ARGUMENT, method: b.targets[s.target.to_u64()].method, i: 0, me: owner, args }, syntax_of(b, from), NONE)
             }
         } else {
             if from != NONE { let _ = w.derefs(mut b, d, from, value, false) }
@@ -1143,7 +1150,7 @@ priv fn Walk.parts(mut w: Walk, mut b: bound.Body, d: code.Program, targets: u32
                     w.assigns(mut b, d, NONE, to, r, legacy, NOBODY, where_, NONE)
                     if by_method {
                         if part_said >> 2 != 0 && (mode != bound.IDENTITY && mode != bound.REFERENCE || !w.shapes.converts(mut b, d, mut w.notes, part_said >> 2, to >> 2)) {
-                            let who = Asker { how: AS_ARGUMENT, target: s.target, i: i + first, me: owner, args }
+                            let who = Asker { how: AS_ARGUMENT, method: b.targets[s.target.to_u64()].method, i: i + first, me: owner, args }
                             let what = w.parameter_text(mut b, d, who)
                             let of = w.callee_text(mut b, d, who)
                             w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_ARGUMENT_FOR_OUTPUT, where_, [w.shape_text(b, d, to >> 2), w.shape_text(b, d, part_said >> 2), what, of])

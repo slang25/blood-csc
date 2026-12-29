@@ -210,6 +210,7 @@ fn Walk.may_become(mut w: Walk, mut b: bound.Body, d: code.Program, from: u32, t
     if !explicit { return fits }
     let x = w.shapes.all[from.to_u64()].ty
     let y = w.shapes.all[to.to_u64()].ty
+    if b.f.types.def(x) != types.NO_DEF && b.f.types.def(x) == b.f.types.def(y) && b.is_delegate(d, x) { return w.delegate_casts(mut b, d, from, to) }
     if fits && (x == y || mode != bound.REFERENCE_EXPLICIT) { return true }
     let array = b.f.types.kind(x) == types.SZ_ARRAY || b.f.types.kind(x) == types.MD_ARRAY
     if array && b.f.types.kind(x) == b.f.types.kind(y) {
@@ -238,6 +239,20 @@ fn Walk.may_become(mut w: Walk, mut b: bound.Body, d: code.Program, from: u32, t
     // What implements or extends it may fit.
     if b.is_interface(d, x) { return b.is_interface(d, y) || !is_sealed(b, d, y) }
     b.is_interface(d, y) && !is_sealed(b, d, x)
+}
+
+/// A cast between two of the same delegate: what goes in may be any reference, what comes out what casts.
+priv fn Walk.delegate_casts(mut w: Walk, mut b: bound.Body, d: code.Program, from: u32, to: u32) -> bool {
+    let def = b.def(d, b.f.types.def(w.shapes.all[from.to_u64()].ty))
+    for i in 0..w.shapes.count(from) {
+        let a = w.shapes.arg(from, i)
+        let c = w.shapes.arg(to, i)
+        let how = b.type_param_row(d, def.type_params + i).flags & 3
+        if a == c || how == 2 { continue }
+        if how == 1 { if w.may_become(mut b, d, a >> 2, c >> 2, bound.REFERENCE_EXPLICIT, true) { continue }; return false }
+        if !w.shapes.identical(mut b, d, mut w.notes, a >> 2, c >> 2) || !w.shapes.same_outside(mut b, d, mut w.notes, a, c) { return false }
+    }
+    true
 }
 
 /// The conversions to spans: from arrays and other spans.
@@ -303,7 +318,7 @@ priv fn Walk.by_operator(mut w: Walk, mut b: bound.Body, d: code.Program, c: Cas
     let v = w.convert(mut b, d, Cast { id: c.id, mode, said: from << 2, explicit: false, track: false, ..c }, value)
     let lifted = v >> 2 != 0 && b.is_nullable(d, w.shapes.ty(v)) && !b.is_nullable(d, w.shapes.ty(param))
     let given = if lifted && w.shapes.count(v >> 2) == 1 { w.shapes.arg(v >> 2, 0) & ~3u32 } else { v }
-    let _ = w.convert(mut b, d, Cast { id: NONE, operand: c.operand, mode: mode_between(b, d, w.shapes.ty(given), w.shapes.ty(param)), said: param, legacy: c.legacy, who: Asker { how: AS_ARGUMENT, target: n.b, i: 0, me: owner, args: 0 }, top: c.rest, rest: c.rest, track: false, explicit: false, quiet: c.quiet, token: NONE, made: false }, given)
+    let _ = w.convert(mut b, d, Cast { id: NONE, operand: c.operand, mode: mode_between(b, d, w.shapes.ty(given), w.shapes.ty(param)), said: param, legacy: c.legacy, who: Asker { how: AS_ARGUMENT, method: b.targets[n.b.to_u64()].method, i: 0, me: owner, args: 0 }, top: c.rest, rest: c.rest, track: false, explicit: false, quiet: c.quiet, token: NONE, made: false }, given)
     if !lifted && c.operand != NONE && w.forbids(mut b, d, v, m, b.old(c.operand).syntax) { w.learn(mut b, d, c.operand) }
     let r = w.value_of(mut b, d, given_back)
     let gives = w.marks_of(b, d, marks.RESULT, t.method)

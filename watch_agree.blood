@@ -40,6 +40,7 @@ fn Walk.agrees_all(mut w: Walk, mut b: bound.Body, d: code.Program, def: u32) {
         if e.method >= world.MADE || e.target >= world.MADE { continue }
         let m = d.w.method(e.method)
         if m.marks & world.SYNTHESIZED != 0 || m.node == NONE || !b.cares(d, m.file) { continue }
+        w.specifies(mut b, d, e.method, e.ty)
         if m.marks & world.ACCESSOR != 0 && d.w.property_of(e.method) == NONE {
             let i = d.w.event_of(e.method)
             if i != NONE && d.w.events[i.to_u64()].adder == e.method { let y = d.w.events[i.to_u64()]; w.event_agrees(mut b, d, i, d.w.event_of(e.target), e.ty, EXPLICITLY, Place { file: y.file, token: name_token(d, y.file, y.node), node: NONE }) }
@@ -139,7 +140,8 @@ priv fn Walk.seen_exactly(mut w: Walk, mut b: bound.Body, d: code.Program, at: u
 priv fn Walk.event_agrees(mut w: Walk, mut b: bound.Body, d: code.Program, mine: u32, other: u32, at: u32, how: u8, p: Place) {
     if other == NONE || p.token == NONE && p.node == NONE { return }
     if b.at.method != NONE { b.at.method = NONE; w.shapes.elsewhere() }
-    let me = w.seen_exactly(mut b, d, at)
+    if how == EXPLICITLY { w.reads(mut b, d, p.file) }
+    let me = if how == EXPLICITLY { w.interface_said(mut b, d, d.w.events[mine.to_u64()].adder, at) } else { w.seen_exactly(mut b, d, at) }
     let to = w.member_said(mut b, d, OF_EVENT, other, me)
     let own = w.seen(mut b, d, w.this_shape(mut b, d), d.w.def(d.w.events[mine.to_u64()].owner).this)
     let said = w.member_said(mut b, d, OF_EVENT, mine, own)
@@ -198,6 +200,48 @@ fn Walk.unlike(mut w: Walk, mut b: bound.Body, d: code.Program, mine: [Side], ot
     r
 }
 
+/// The name before a member that says of which interface it is, or NONE.
+priv fn specifier(d: code.Program, method: u32) -> u32 {
+    let m = d.w.method(method)
+    let id = m.node
+    if m.marks & world.ACCESSOR != 0 {
+        let p = d.w.property_of(method)
+        let e = if p == NONE { d.w.event_of(method) } else { NONE }
+        id = if p != NONE { d.w.properties[p.to_u64()].node } else if e != NONE { d.w.events[e.to_u64()].node } else { NONE }
+    }
+    if id == NONE { return NONE }
+    let u = d.units[m.file.to_u64()]
+    let k = u.find(id, node.EXPLICIT_INTERFACE_SPECIFIER)
+    if k == NONE { NONE } else { u.kid(k, 0) }
+}
+
+/// The interface `at` as it is written before the member that stands for one of it.
+priv fn Walk.interface_said(mut w: Walk, mut b: bound.Body, d: code.Program, method: u32, at: u32) -> u32 {
+    let id = if b.f.types.get(at).count == 0 { NONE } else { specifier(d, method) }
+    if id == NONE { return w.seen_exactly(mut b, d, at) }
+    w.hushed += 1
+    let r = w.written(mut b, d, id, at) >> 2
+    w.hushed -= 1
+    r
+}
+
+/// Tells if the interface of an explicit member is not written as the type has it.
+priv fn Walk.specifies(mut w: Walk, mut b: bound.Body, d: code.Program, method: u32, at: u32) {
+    if b.f.types.get(at).count == 0 { return }
+    let p = if d.w.method(method).marks & world.ACCESSOR != 0 { d.w.property_of(method) } else { NONE }
+    if p != NONE && d.w.properties[p.to_u64()].getter != NONE && d.w.properties[p.to_u64()].getter != method { return }
+    if p == NONE && d.w.method(method).marks & world.ACCESSOR != 0 { let e = d.w.event_of(method); if e == NONE || d.w.events[e.to_u64()].adder != method { return } }
+    let id = specifier(d, method)
+    if id == NONE { return }
+    w.reads(mut b, d, d.w.method(method).file)
+    let said = w.interface_said(mut b, d, method, at)
+    // The type may have it more than once.
+    let all: Vec<u32> = []
+    w.shapes.gather(mut b, d, mut w.notes, w.this_shape(mut b, d), b.f.types.def(at), mut all)
+    for x in all { if same(b, w.shapes.all[x.to_u64()].ty, at) && w.shapes.identical(mut b, d, mut w.notes, said, x) { return } }
+    if all.len() > 0 { w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_EXPLICITLY_IMPLEMENTED_INTERFACE, id, []) }
+}
+
 /// Compares a method with the one it stands for, which is in the type `at`.
 fn Walk.agrees(mut w: Walk, mut b: bound.Body, d: code.Program, mine: u32, other: u32, at: u32, how: u8, p: Place) {
     if p.token == NONE && p.node == NONE { return }
@@ -205,7 +249,8 @@ fn Walk.agrees(mut w: Walk, mut b: bound.Body, d: code.Program, mine: u32, other
     let o = d.w.method(other)
     if m.count != o.count { return }
     if b.at.method != mine { b.at.method = mine; w.shapes.elsewhere() }
-    let me = w.seen_exactly(mut b, d, at)
+    if how == EXPLICITLY { w.reads(mut b, d, m.file) }
+    let me = if how == EXPLICITLY { w.interface_said(mut b, d, mine, at) } else { w.seen_exactly(mut b, d, at) }
     let own = w.seen(mut b, d, w.this_shape(mut b, d), d.w.def(m.owner).this)
     if w.marks_of(b, d, marks.METHOD, other) & marks.DOES_NOT_RETURN != 0 && w.marks_of(b, d, marks.METHOD, mine) & marks.DOES_NOT_RETURN == 0 {
         let q = place_of(d, mine)
@@ -240,7 +285,7 @@ fn Walk.agrees(mut w: Walk, mut b: bound.Body, d: code.Program, mine: u32, other
             IMPLEMENTS => if inside { err.TOP_LEVEL_NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_ON_IMPLICIT_IMPLEMENTATION } else { err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_ON_IMPLICIT_IMPLEMENTATION }
             _ => if inside { err.TOP_LEVEL_NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_ON_EXPLICIT_IMPLEMENTATION } else { err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_ON_EXPLICIT_IMPLEMENTATION }
         }
-        w.disagrees(mut b, d, code, b.short_name(d, own_sides[x / 2].name), mine, own, other, me, how, p)
+        w.disagrees(mut b, d, code, b.escaped_name(d, own_sides[x / 2].name), mine, own, other, me, how, p)
     }
 }
 

@@ -4,14 +4,14 @@ namespace say
 const NONE: u32 = 0xFFFFFFFF
 
 /// Where type parameters get their names from, and what stands for them: `owner` has the arguments of the type
-/// (0 if they stand for themselves), `args` those of the method.
+/// (0 if they stand for themselves), `args` those of the method. `bare`: a type inside another goes by its own name.
 @derive(Copy)
-struct Inside { def: u32, method: u32, owner: u32, args: u32, out_def: u32, out_method: u32 }
+struct Inside { def: u32, method: u32, owner: u32, args: u32, out_def: u32, out_method: u32, bare: bool }
 
 /// Around what has the arguments.
 fn Inside.outside(x: Inside) -> Inside { Inside { def: x.out_def, method: x.out_method, owner: 0, args: 0, ..x } }
 
-fn around(c: code.Context) -> Inside { Inside { def: c.def, method: c.method, owner: 0, args: 0, out_def: c.def, out_method: c.method } }
+fn around(c: code.Context) -> Inside { Inside { def: c.def, method: c.method, owner: 0, args: 0, out_def: c.def, out_method: c.method, bare: false } }
 priv fn bound.Body.around(b: bound.Body) -> Inside { around(b.at) }
 
 priv fn text_of(move out: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str_lossy(move out) }
@@ -220,7 +220,7 @@ priv fn find.Finder.put_anonymous(f: find.Finder, d: code.Program, ty: u32, x: I
 /// A definition, with the arguments that the type `ty` has for it.
 priv fn find.Finder.put_def(f: find.Finder, d: code.Program, ty: u32, def: u32, x: Inside, mut out: std.bytes.Bytes) {
     let k = d.w.any_def(f.types, def)
-    if k.outer != NONE { f.put_def(d, ty, k.outer, x, mut out); out.push_byte('.') }
+    if k.outer != NONE { if !x.bare { f.put_def(d, ty, k.outer, x, mut out); out.push_byte('.') } }
     else if k.space != 0 { out.push_byte(diag.SPACE); d.w.show_space(d.names, k.space, mut out); out.push_byte('.'); out.push_byte(diag.END) }
     f.put_name(d, k.name, mut out)
     if k.arity == k.outer_arity { return }
@@ -246,6 +246,13 @@ pub fn bound.Body.space_name(b: bound.Body, d: code.Program, space: u32) -> str 
 pub fn bound.Body.short_name(b: bound.Body, d: code.Program, name: u32) -> str {
     let out = std.bytes.Bytes.new()
     out.push_bytes(world.any_name(d.names, b.f.types, name))
+    text_of(move out)
+}
+
+/// The same as it is written: with `@` if it is a word of the language.
+pub fn bound.Body.escaped_name(b: bound.Body, d: code.Program, name: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    b.f.put_name(d, name, mut out)
     text_of(move out)
 }
 
@@ -592,7 +599,7 @@ priv fn find.Finder.put_bare(f: find.Finder, d: code.Program, s: shape.Shapes, m
 
 priv fn find.Finder.put_shape_def(f: find.Finder, d: code.Program, s: shape.Shapes, me: u32, def: u32, x: Inside, stars: bool, mut out: std.bytes.Bytes) {
     let k = d.w.any_def(f.types, def)
-    if k.outer != NONE { f.put_shape_def(d, s, me, k.outer, x, stars, mut out); out.push_byte('.') }
+    if k.outer != NONE { if !x.bare { f.put_shape_def(d, s, me, k.outer, x, stars, mut out); out.push_byte('.') } }
     else if k.space != 0 { out.push_byte(diag.SPACE); d.w.show_space(d.names, k.space, mut out); out.push_byte('.'); out.push_byte(diag.END) }
     f.put_name(d, k.name, mut out)
     if k.arity == k.outer_arity { return }
@@ -665,10 +672,10 @@ priv fn bound.Body.method_in_full(mut b: bound.Body, mut s: shape.Shapes, mut n:
     let out = std.bytes.Bytes.new()
     let m = b.method(d, method)
     let around = b.around()
-    let x = Inside { def: if me == 0 { m.owner } else { around.def }, method: if args == 0 { method } else { around.method }, ..around }
+    let x = Inside { def: if me == 0 { m.owner } else { around.def }, method: if args == 0 && (me == 0 || accessor || m.arity > m.outer_arity) { method } else { around.method }, bare: true, ..around }
     let def = b.def(d, m.owner)
     let own = s.all[me.to_u64()].ty == def.this
-    if own { x.def = m.owner }
+    if own && accessor { x.def = m.owner }
     let given = shape.Given { owner: if own { 0 } else { me }, args, class: def.type_params, own: m.type_params }
     let name = world.any_name(d.names, b.f.types, m.name).to_vec()
     let is_ctor = m.name == import.name_of(import.CTOR)
@@ -676,6 +683,8 @@ priv fn bound.Body.method_in_full(mut b: bound.Body, mut s: shape.Shapes, mut n:
     let property = if m.marks & world.ACCESSOR != 0 && method < world.MADE { d.w.property_of(method) } else { NONE }
     let result = if accessor && m.ret == types.VOID { 0 } else if property != NONE { s.of_property(mut b, d, mut n, property) } else if m.ret == types.VOID { 0 } else { s.of_method(mut b, d, mut n, method, 0) }
     if (own || me == 0) && args == 0 { } else if result != 0 { result = s.put(mut b, d, mut n, result, given) }
+    let always = def.marks & world.READONLY != 0 || m.owner == NONE || method >= world.MADE
+    if !always && (if property == NONE { m.marks & world.READONLY != 0 } else { d.is_readonly_property(property) }) { out.push_str("readonly ") }
     if !is_ctor && !turns {
         if m.ret_ref == world.IN || m.ret_ref == world.REF_READONLY { out.push_str("ref readonly ") } else if m.ret_ref != 0 { out.push_str("ref ") }
         if result == 0 { out.push_str("void") } else { b.f.put_shape(d, s, result, x, false, mut out) }
@@ -732,9 +741,60 @@ priv fn bound.Body.default_text(b: bound.Body, d: code.Program, q: world.Param) 
     }
     if v.ty == types.DECIMAL { return decimal.text(d.w.decimals[v.bits]) }
     match v.ty {
-        types.NULL => if b.is_reference(d, q.ty) || b.is_nullable(d, q.ty) { "null" } else { let out = std.bytes.Bytes.new(); out.push_str("default("); b.f.put_type(d, q.ty, b.around(), mut out); out.push_str(")"); text_of(move out) }
+        types.NULL => if b.is_reference(d, q.ty) || b.is_nullable(d, q.ty) { "null" } else { let out = std.bytes.Bytes.new(); out.push_str("default("); b.f.put_type(d, q.ty, Inside { bare: true, ..b.around() }, mut out); out.push_str(")"); text_of(move out) }
         types.BOOL => if v.bits != 0 { "true" } else { "false" }
         types.CHAR => "'${b.value_text(v)}'"
-        _ => b.value_text(v)
+        _ => {
+            let ty = b.strip_nullable(d, q.ty)
+            if b.is_enum(d, ty) { b.enum_text(d, ty, v) } else { b.value_text(v) }
+        }
     }
+}
+
+/// `E.A`, `E.A | E.B` or `(E)7`: a value of an enum.
+priv fn bound.Body.enum_text(b: bound.Body, d: code.Program, ty: u32, v: world.Const) -> str {
+    let def = b.f.types.def(ty)
+    let x = b.def(d, def)
+    // From the highest value down, by name where they are the same.
+    let all: Vec<(u64, u32)> = []
+    for m in d.w.members_of(def) {
+        if world.member_kind(m) != world.FIELDS { continue }
+        let f = d.w.fields[world.member_index(m).to_u64()]
+        if f.flags & world.LITERAL == 0 || f.value == 0 { continue }
+        let bits = d.w.consts[f.value.to_u64()].bits
+        let at = all.len()
+        all.push((bits, f.name))
+        while at > 0 && (all[at - 1].0 < bits || all[at - 1].0 == bits && is_before(d.names.text(f.name), d.names.text(all[at - 1].1))) { all[at] = all[at - 1]; at -= 1 }
+        all[at] = (bits, f.name)
+    }
+    let used: Vec<u32> = []
+    let left = v.bits
+    let whole = def < d.first && x.marks & world.FLAGS != 0
+    if def >= d.first { for p in d.parts_of(def) { let u = d.units[p.file.to_u64()]; for l in u.kids(p.node) { if u.kind(l) == node.ATTRIBUTE_LIST { for a in u.kids(l) { if u.kind(a) == node.ATTRIBUTE && std.slice.eq(declare.attribute_name(u, a), "Flags") { whole = true } } } } } }
+    if whole && left != 0 {
+        for e in all { if e.0 != 0 && left & e.0 == e.0 { used.push(e.1); left -= e.0; if left == 0 { break } } }
+        if left != 0 { used.clear() }
+    } else { for e in all { if e.0 == v.bits { used.push(e.1); break } } }
+    let out = std.bytes.Bytes.new()
+    let inside = Inside { bare: true, ..b.around() }
+    for i in 0..used.len() {
+        if i > 0 { out.push_str(" | ") }
+        b.f.put_type(d, ty, inside, mut out)
+        out.push_byte('.')
+        b.f.put_name(d, used[used.len() - 1 - i], mut out)
+    }
+    if used.len() == 0 { out.push_byte('('); b.f.put_type(d, ty, inside, mut out); out.push_byte(')'); out.push_str(b.value_text(v)) }
+    text_of(move out)
+}
+
+priv fn is_before(p: [u8], q: [u8]) -> bool {
+    for i in 0..std.num.min(p.len(), q.len()) { if p[i] != q[i] { return p[i] < q[i] } }
+    p.len() < q.len()
+}
+
+/// Are all its accessors marked `readonly`?
+priv fn code.Program.is_readonly_property(d: code.Program, property: u32) -> bool {
+    let p = d.w.properties[property.to_u64()]
+    for m in [p.getter, p.setter] { if m != NONE && d.w.method(m).marks & world.READONLY == 0 { return false } }
+    p.getter != NONE || p.setter != NONE
 }

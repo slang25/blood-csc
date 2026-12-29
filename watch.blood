@@ -962,9 +962,9 @@ const IN_LOOP: u8 = 3
 
 /// Who asks for a value: a parameter `i` of a target, for messages.
 @derive(Copy)
-struct Asker { how: u8, target: u32, i: u32, me: u32, args: u32 }
-const NOBODY: Asker = Asker { how: PLAINLY, target: NONE, i: 0, me: 0, args: 0 }
-const RESULT: Asker = Asker { how: AS_RESULT, target: NONE, i: 0, me: 0, args: 0 }
+struct Asker { how: u8, method: u32, i: u32, me: u32, args: u32 }
+const NOBODY: Asker = Asker { how: PLAINLY, method: NONE, i: 0, me: 0, args: 0 }
+const RESULT: Asker = Asker { how: AS_RESULT, method: NONE, i: 0, me: 0, args: 0 }
 
 /// Must a value that may be null not get to where `said` is said?
 fn Walk.refuses(mut w: Walk, mut b: bound.Body, d: code.Program, said: u32, state: u32) -> bool {
@@ -999,14 +999,14 @@ fn syntax_of(b: bound.Body, id: u32) -> u32 {
 }
 
 fn Walk.parameter_text(mut w: Walk, mut b: bound.Body, d: code.Program, who: Asker) -> str {
-    if who.target == NONE { return "" }
-    let m = b.method(d, b.targets[who.target.to_u64()].method)
-    if who.i >= m.count { "" } else { b.short_name(d, b.param(d, m, who.i).name) }
+    if who.method == NONE { return "" }
+    let m = b.method(d, who.method)
+    if who.i >= m.count { "" } else { b.escaped_name(d, b.param(d, m, who.i).name) }
 }
 
 fn Walk.callee_text(mut w: Walk, mut b: bound.Body, d: code.Program, who: Asker) -> str {
-    if who.target == NONE { return "" }
-    b.whole_method_name(mut w.shapes, mut w.notes, d, b.targets[who.target.to_u64()].method, who.me, who.args)
+    if who.method == NONE { return "" }
+    b.whole_method_name(mut w.shapes, mut w.notes, d, who.method, who.me, who.args)
 }
 
 /// The name of a type with what it says inside.
@@ -1046,7 +1046,16 @@ fn Walk.forbids(mut w: Walk, mut b: bound.Body, d: code.Program, value: u32, m: 
 /// Tells if something is asked of a value that may be null. False if it surely is not.
 fn Walk.derefs(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, value: u32, values_too: bool) -> bool {
     if id == NONE || !w.now.live { return false }
-    if value & 3 == shape.NOT_NULL { if w.is_suppressed(b, d, id) { w.learn(mut b, d, id) }; return false }
+    if value & 3 == shape.NOT_NULL {
+        let e = id
+        while !w.is_suppressed(b, d, e) {
+            let n = b.old(e)
+            if n.op != bound.CONVERT || n.mode == bound.USER || n.mode == bound.USER_EXPLICIT { return false }
+            e = n.a
+        }
+        w.learn(mut b, d, id)
+        return false
+    }
     let code = err.NULL_REFERENCE_RECEIVER
     if value >> 2 != 0 {
         let ty = w.shapes.ty(value)

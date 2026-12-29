@@ -8,9 +8,9 @@ a=argparse.ArgumentParser();a.add_argument('dir');a.add_argument('csc');a.add_ar
 def read(lines):
     r={};cur=None
     for l in lines:
-        if l[:1]=='#': p=l.split();cur=(p[1],[]);r[int(p[0][1:])]=cur
+        if re.match(r'#\d',l): p=l.split();cur=(p[1],[]);r[int(p[0][1:])]=cur
         elif l[:1]=='@' or not l.strip(): cur=None
-        elif cur is not None: p=l.rstrip('\n').split(' ',5);cur[1].append((p[0],p[1],int(p[2]),int(p[3]),int(p[4]),p[5] if len(p)>5 else ''))
+        elif cur is not None and re.match(r'(CS|SYSLIB|[A-Z]+)\d+ [EWIH] ',l): p=l.rstrip('\n').split(' ',5);cur[1].append((p[0],p[1],int(p[2]),int(p[3]),int(p[4]),p[5] if len(p)>5 else ''))
     return r
 gold=read(open(a.dir+('/roslyn-nullable.txt' if a.nullable else '/roslyn.txt'),encoding='utf-8',newline='\n'))
 pick=[i for i in sorted(gold) if gold[i][0] in a.s]
@@ -26,7 +26,7 @@ def run(part):
             try: p=subprocess.run([a.csc,'diagnose',a.pack,a.dir+'/refs.txt',f.name,'nullable' if a.nullable else '-'],capture_output=True,timeout=6+len(part)/20);o,e=p.stdout,p.stderr
             except subprocess.TimeoutExpired as x: o,e=x.stdout or b'',b'timeout'
         o=o.decode(errors='replace').split('\n');text+=o
-        begun=[int(l[1:]) for l in o if l[:1]=='@'];done={int(l[1:].split()[0]) for l in o if l[:1]=='#'}
+        begun=[int(l[1:]) for l in o if l[:1]=='@'];done={int(l[1:].split()[0]) for l in o if re.match(r'#\d',l)}
         if not begun: bad[part[0]]='nothing: '+e.decode(errors='replace')[:200];part=part[1:];continue
         last=begun[-1]
         if last not in done: bad[last]=e.decode(errors='replace')

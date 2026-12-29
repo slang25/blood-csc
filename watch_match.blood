@@ -9,7 +9,7 @@ struct Arm { pat: u32, when: u32 }
 struct Here { state: State, other: State, split: bool, believed: bool }
 
 /// A walk along a graph. `slots` and `forms` (the shapes) are by canonical id of the values in it.
-priv struct Way { slots: Vec<u32>, forms: Vec<u32>, root: u32, value: u32, syntax: u32, parts: Vec<u64>, has_when: bool, when: State }
+priv struct Way { slots: Vec<u32>, forms: Vec<u32>, root: u32, value: u32, syntax: u32, parts: Vec<u64>, has_when: bool, when: State, other: State, split: bool }
 
 /// The slot of what is matched.
 priv fn Walk.input_slot(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
@@ -26,7 +26,7 @@ fn Walk.matches(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, ty: u3
     if slot != 0 { for a in arms { w.learn_pattern(mut b, d, slot, ty, a.pat) } }
     let v = w.value(mut b, d, id)
     if ty != types.BOOL { w.merge() }
-    let r = w.along(mut b, d, id, ty, v, arms, syntax, whole, false, State.new())
+    let r = w.along(mut b, d, id, ty, v, arms, syntax, whole, false, false, State.new(), State.new())
     let out: Vec<State> = []
     for h in r { out.push(h.state.clone()) }
     out
@@ -41,10 +41,13 @@ fn Walk.is_pattern(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: 
     while b.pat_at(pat).kind == pattern.NOT { negated = !negated; pat = b.pat_at(pat).a }
     let v = w.value(mut b, d, n.a)
     let has = w.skips && skipping(b, n.a) != NONE
-    let when = if has { w.takes_skipped() } else { State.new() }
+    let split = has && w.skipped_split
+    let other = if split { std.mem.replace(mut w.skipped_no, State.new()) } else { State.new() }
+    let when = if has { std.mem.replace(mut w.skipped, State.new()) } else { State.new() }
+    w.skipped_split = false
     w.skips = false
     if b.old(n.a).ty != types.BOOL { w.merge() }
-    let r = w.along(mut b, d, n.a, b.old(n.a).ty, v, [Arm { pat, when: NONE }], n.syntax, false, has, move when)
+    let r = w.along(mut b, d, n.a, b.old(n.a).ty, v, [Arm { pat, when: NONE }], n.syntax, false, has, split, move when, move other)
     let yes = r[0].state.clone()
     let no = r[1].state.clone()
     if negated { w.forked(move no, move yes) } else { w.forked(move yes, move no) }
@@ -109,7 +112,7 @@ priv fn Walk.pattern_slot(mut w: Walk, mut b: bound.Body, d: code.Program, membe
 
 priv fn dead_end() -> Here { Here { state: State { live: false, safe: false, count: 1, low: 0, more: [] }, other: State.new(), split: false, believed: false } }
 
-priv fn Walk.along(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, ty: u32, value: u32, arms: Vec<Arm>, syntax: u32, whole: bool, has_when: bool, move when: State) -> Vec<Here> {
+priv fn Walk.along(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, ty: u32, value: u32, arms: Vec<Arm>, syntax: u32, whole: bool, has_when: bool, when_split: bool, move when: State, move other: State) -> Vec<Here> {
     let out: Vec<Here> = []
     for _ in 0..arms.len() + 1 { out.push(dead_end()) }
     let last = arms.len().to_u32()
@@ -127,7 +130,7 @@ priv fn Walk.along(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, ty:
     }
     if !b.stop { g.build(mut b, d, last, syntax) }
     if b.stop { b.dags.push(g); return out }
-    let y = Way { slots: [], forms: [], root: 0, value: id, syntax, parts: [], has_when, when }
+    let y = Way { slots: [], forms: [], root: 0, value: id, syntax, parts: [], has_when, when, other, split: when_split }
     y.root = w.input_slot(mut b, d, id)
     let form = value >> 2
     if form == 0 || !same(b, w.shapes.all[form.to_u64()].ty, ty) { form = w.plain(b, ty) }
@@ -202,7 +205,7 @@ priv fn Walk.along(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, ty:
                     }
                     dag.IS_VALUE => {
                         let from = g.temps[t.input.to_u64()].source
-                        if y.has_when && from != NONE && g.evals[from.to_u64()].kind == dag.CAST && g.temps[g.evals[from.to_u64()].input.to_u64()].source == NONE { yes = y.when.clone(); no = y.when.clone() }
+                        if y.has_when && from != NONE && g.evals[from.to_u64()].kind == dag.CAST && g.temps[g.evals[from.to_u64()].input.to_u64()].source == NONE { yes = y.when.clone(); no = if y.split { y.other.clone() } else { y.when.clone() } }
                         else { w.not_null(mut b, d, y, mut yes, slot) }
                         let c = b.values[t.value.to_u64()]
                         if c.ty == types.BOOL && c.bits == 0 { std.mem.swap(mut yes, mut no) }
@@ -257,7 +260,7 @@ priv fn Walk.goes_on(mut w: Walk, mut at: Vec<u32>, mut here: Vec<Here>, to: u32
 
 /// The value in a slot is not null, nor is then the expression that it is of.
 priv fn Walk.not_null(mut w: Walk, mut b: bound.Body, d: code.Program, y: Way, mut s: State, slot: u32) {
-    if y.has_when && slot == y.root { s = y.when.clone() }
+    if y.has_when && slot == y.root { s = y.when.clone(); if y.split { let other = y.other.clone(); let _ = s.join(mut other, w.slots) } }
     s.set(w.slots, slot, shape.NOT_NULL)
     for p in y.parts {
         if (p >> 32).to_u32() != slot { continue }

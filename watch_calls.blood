@@ -34,8 +34,18 @@ fn Walk.seen(mut w: Walk, mut b: bound.Body, d: code.Program, me: u32, owner: u3
 }
 
 /// The type at `id` (a TYPE node, or NONE for the one around) that a static member is in.
-fn Walk.static_owner(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, owner: u32) -> u32 {
+/// `syntax` names the member, or calls it.
+fn Walk.static_owner(mut w: Walk, mut b: bound.Body, d: code.Program, id0: u32, owner: u32, syntax: u32) -> u32 {
     if b.f.types.get(owner).count == 0 { return w.plain(b, owner) }
+    let id = id0
+    if id == NONE && syntax.to_u64() < d.units[w.file.to_u64()].tree.nodes.len() {
+        let u = d.units[w.file.to_u64()]
+        let c = w.cue(b, past.THROUGH, if u.kind(syntax) == node.INVOCATION_EXPRESSION { u.kid(syntax, 0) } else { syntax })
+        if c.node != NONE && b.old(c.node).syntax != NONE && b.old(c.node).syntax.to_u64() < u.tree.nodes.len() {
+            let said = w.written(mut b, d, b.old(c.node).syntax, b.old(c.node).a)
+            return w.seen(mut b, d, said >> 2, owner)
+        }
+    }
     if id != NONE && b.old(id).op == bound.TYPE && b.old(id).syntax != NONE {
         let ty = b.old(id).a
         let u = d.units[w.file.to_u64()]
@@ -63,14 +73,22 @@ fn Walk.call(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     if instance {
         v = w.value(mut b, d, n.a)
         w.merge()
+        if is_from_clause(b, d.units[w.file.to_u64()], n, 0) { v = v & ~3u32 }
         let boxed = v >> 2 != 0 && b.is_nullable(d, w.shapes.ty(v)) && b.def(d, m.owner).kind == world.CLASS
         let _ = w.derefs(mut b, d, n.a, v, boxed || is_getter_of_value(b, d, t.method))
     }
-    let me = if instance { w.seen(mut b, d, v >> 2, t.owner) } else if m.flags & world.STATIC != 0 { w.static_owner(mut b, d, n.a, t.owner) } else { w.this_owner(mut b, d, t.owner) }
+    let me = if instance { w.seen(mut b, d, v >> 2, t.owner) } else if m.flags & world.STATIC != 0 { w.static_owner(mut b, d, n.a, t.owner, n.syntax) } else { w.this_owner(mut b, d, t.owner) }
     let handed: Vec<Handed> = []
     let r = w.arguments(mut b, d, id, n, t, me, mut handed)
     if m.ret == types.BOOL { w.learn_equals(mut b, d, n, t, v, handed) }
     w.outcome(mut b, d, t.method, r, n.ty)
+}
+
+/// Is it what a clause of a query calls something on? What clauses give counts as not null, all but what `Cast` is called on.
+fn is_from_clause(b: bound.Body, u: code.Unit, n: bound.Node, first: u32) -> bool {
+    if n.syntax.to_u64() >= u.tree.nodes.len() { return false }
+    let k = u.kind(n.syntax)
+    k >= node.FROM_CLAUSE && k <= node.GROUP_CLAUSE && b.old_count(n.c) > first
 }
 
 fn Walk.this_owner(mut w: Walk, mut b: bound.Body, d: code.Program, owner: u32) -> u32 {
@@ -176,6 +194,7 @@ fn Walk.arguments(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: b
         let silent = !first && b.old(a).syntax == n.syntax && b.old(a).op != bound.THIS && b.old(a).op != bound.PLACEHOLDER && b.old(a).op != bound.RECEIVER
         let said = if t.args == 0 && b.old(peel(b, a, false).operand).op == bound.TUPLE { w.method_said(mut b, d, t.method, i + 1, me, 0) } else { 0 }
         let h = w.hand(mut b, d, a, i, b.old_ref(n.c, k), w.param_marks(b, d, t.method, i), false, silent, said, mut starts)
+        if k == 0 && n.a == NONE && is_from_clause(b, d.units[w.file.to_u64()], n, 1) { h.value = h.value & ~3u32 }
         handed.push(h)
     }
     let args: u32 = 0
@@ -193,7 +212,7 @@ fn Walk.arguments(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: b
         let h = handed[k]
         let said = w.param_said(mut b, d, t.method, h, me, args)
         let pm = if h.item { 0 } else { w.param_marks(b, d, t.method, h.param) }
-        let who = Asker { how: AS_ARGUMENT, target: n.b, i: h.param, me, args }
+        let who = Asker { how: AS_ARGUMENT, method: t.method, i: h.param, me, args }
         if h.silent { w.hushed += 1 }
         if h.ref_kind == world.REF {
             if !w.is_suppressed(b, d, h.id) {
@@ -242,7 +261,7 @@ fn Walk.arguments(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: b
             if !null { state |= h.value & 3 }
             v = w.fit(mut b, d, said >> 2, state)
         }
-        w.comes_out(mut b, d, h, said, v, pm, Asker { how: AS_ARGUMENT, target: n.b, i: h.param, me, args })
+        w.comes_out(mut b, d, h, said, v, pm, Asker { how: AS_ARGUMENT, method: t.method, i: h.param, me, args })
     }
     if w.marks_of(b, d, marks.METHOD, t.method) & marks.DOES_NOT_RETURN != 0 { w.dies() }
     w.members_after(mut b, d, n.a, t.method)
@@ -670,11 +689,13 @@ priv fn Walk.settle(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Ta
                 r = w.shapes.merge(mut b, d, r >> 2, l.said >> 2, how) << 2 | shape.both(r & 3, l.said & 3, how)
             }
         }
-        // One of another type that was given up for this one still says whether it may be null.
+        // One of another type that was given up for this one still says whether it may be null, unless that was exact.
         let null_too = null[i.to_u64()]
+        let exact = false
+        for l in limits { if l.param == i && l.how == shape.EXACTLY { exact = true } }
         for l in limits {
             if l.param != i { continue }
-            if l.how == NULLISH { null_too = true } else if r != NONE && l.how != shape.EXACTLY && !same(b, w.shapes.ty(l.said), ty) { r = r & ~3u32 | shape.both(r & 3, l.said & 3, l.how) }
+            if l.how == NULLISH { null_too = true } else if r != NONE && !exact && !same(b, w.shapes.ty(l.said), ty) { r = r & ~3u32 | shape.both(r & 3, l.said & 3, l.how) }
         }
         if r == NONE { r = w.plain(b, ty) << 2 } else { r = w.shapes.dressed(b.f.types, r >> 2, ty) << 2 | r & 3 }
         if null_too && w.traits(mut b, d, ty) & shape.VALUE == 0 { r = r & ~3u32 | shape.MAYBE }
@@ -939,7 +960,7 @@ fn Walk.delegate(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, aim: 
     let inv = d.invoke_of(b.f.types.def(w.shapes.ty(to)))
     if inv == NONE { return to & ~3u32 }
     let extra: u32 = if n.flags & bound.EXTENSION != 0 { 1 } else { 0 }
-    let owner = if m.flags & world.STATIC != 0 { w.static_owner(mut b, d, n.a, t.owner) } else { w.seen(mut b, d, me, t.owner) }
+    let owner = if m.flags & world.STATIC != 0 { w.static_owner(mut b, d, n.a, t.owner, n.syntax) } else { w.seen(mut b, d, me, t.owner) }
     let args: u32 = 0
     if t.args != 0 {
         let written = at
@@ -970,9 +991,9 @@ fn Walk.delegate(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, aim: 
     }
     let theirs = w.invoked(mut b, d, inv, to)
     for k in w.unlike(mut b, d, mine, theirs) {
-        let of = w.callee_text(mut b, d, Asker { how: AS_ARGUMENT, target: n.b, i: 0, me: owner, args })
+        let of = w.callee_text(mut b, d, Asker { how: AS_ARGUMENT, method: b.targets[n.b.to_u64()].method, i: 0, me: owner, args })
         if k < 2 { w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_RETURN_TYPE_OF_TARGET_DELEGATE, at, [of, w.shape_text(b, d, to >> 2)]) }
-        else { w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_OF_TARGET_DELEGATE, at, [b.short_name(d, mine[k / 2].name), of, w.shape_text(b, d, to >> 2)]) }
+        else { w.tell(mut b, d, err.NULLABILITY_MISMATCH_IN_PARAMETER_TYPE_OF_TARGET_DELEGATE, at, [b.escaped_name(d, mine[k / 2].name), of, w.shape_text(b, d, to >> 2)]) }
     }
     to & ~3u32
 }
