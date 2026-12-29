@@ -443,6 +443,7 @@ pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 
     let r = b.whole(d, body, before)
     if b.clashes.len() > 0 { b.tell_clashes(d) }
     if body != NONE && m.file != d.made.file { b.follow(d, id, body) }
+    if b.me.is_readonly && b.careful { b.tell_copies(d) }
     if b.past.probed != NONE {
         if !b.stop && !b.failed && b.untold.len() == 0 { b.watch_forgiving(d, id, body) }
         b.stop = true
@@ -709,4 +710,26 @@ priv fn chained(mut b: bound.Body, d: code.Program, m: world.Method, this_init: 
     if b.stop { return NONE }
     b.cue(past.CHAINED, syntax, c, 0)
     b.effect(b.lower(d, c, false), syntax)
+}
+
+/// Calls of members that may change `this` from one that may not, which work on a copy.
+priv fn bound.Body.tell_copies(mut b: bound.Body, d: code.Program) {
+    let u = d.units[b.at.file.to_u64()]
+    let told: Vec<(u32, u32)> = []
+    for i in 0..b.nodes.len() {
+        let n = b.nodes[i]
+        if n.op != bound.CALL && n.op != bound.PROPERTY || n.a == NONE { continue }
+        let on = b.nodes[n.a.to_u64()]
+        if on.op != bound.THIS || on.syntax == NONE { continue }
+        let t = b.targets[n.b.to_u64()]
+        let method = t.method
+        if n.op == bound.PROPERTY { method = d.w.any_property(b.f.types, t.method).getter }
+        if method == NONE || method >= world.MADE || b.is_readonly_call(d, method) || d.w.method(method).owner != b.at.def || d.w.method(method).flags & world.STATIC != 0 { continue }
+        let known = false
+        for x in told { if x.0 == on.syntax && x.1 == method { known = true } }
+        if known { continue }
+        told.push((on.syntax, method))
+        let at = d.span(b.at.file, on.syntax)
+        b.f.log.add(err.IMPLICIT_COPY_IN_READ_ONLY_MEMBER, b.at.file, at.start, at.end, [b.method_name(d, method, t.owner, 0), "this"])
+    }
 }

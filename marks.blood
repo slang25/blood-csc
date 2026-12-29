@@ -106,6 +106,40 @@ pub fn written(d: code.Program, u: code.Unit, id: u32, target: str, wanted: u32,
     r
 }
 
+/// What `[MemberNotNull]` and `[MemberNotNullWhen]` on `id` name that is no field or property of the type: the attribute and the name.
+pub fn bad_members(d: code.Program, u: code.Unit, id: u32, def: u32) -> Vec<(u32, str)> {
+    let r: Vec<(u32, str)> = []
+    if def == world.NONE || def >= world.MADE { return r }
+    for l in u.kids(id) {
+        if u.kind(l) != node.ATTRIBUTE_LIST { break }
+        for a in u.kids(l) {
+            if u.kind(a) != node.ATTRIBUTE || u.kids(a).len() < 2 { continue }
+            let name = declare.attribute_name(u, a)
+            if !std.slice.eq(name, "MemberNotNull") && !std.slice.eq(name, "MemberNotNullWhen") { continue }
+            let said: Vec<str> = []
+            texts_in(u, u.kid(a, 1), mut said)
+            for t in said {
+                let n = d.names.find(std.bytes.of_str(t))
+                let found = false
+                if n != world.NONE { for x in d.w.named(def, n) { if world.member_kind(x) == world.FIELDS || world.member_kind(x) == world.PROPERTIES { found = true } } }
+                if !found { r.push((a, t.clone())) }
+            }
+        }
+    }
+    r
+}
+
+priv fn texts_in(u: code.Unit, id: u32, mut out: Vec<str>) {
+    match u.kind(id) {
+        node.STRING_LITERAL_EXPRESSION => { let t = u.token_text(u.node(id).main); if t.len() > 2 { out.push(t[1..t.len() - 1].to_str() ?? "") } }
+        node.INVOCATION_EXPRESSION => {
+            let n = u.node(u.kid(u.kid(id, 1), 0))
+            out.push(u.token_text(n.end - 1).to_str() ?? "")
+        }
+        _ => for k in u.kids(id) { texts_in(u, k, mut out) }
+    }
+}
+
 /// The names that an argument has as strings or in `nameof`.
 priv fn names_in(d: code.Program, u: code.Unit, id: u32, mut out: Vec<u32>) {
     match u.kind(id) {

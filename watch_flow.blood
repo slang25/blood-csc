@@ -472,7 +472,8 @@ fn Walk.waits(w: Walk, b: bound.Body) -> bool { b.functions[w.function.to_u64()]
 /// The parameter of the current function with this name, or NONE.
 fn Walk.parameter_named(w: Walk, b: bound.Body, d: code.Program, name: u32) -> u32 {
     let f = b.functions[w.function.to_u64()]
-    for i in f.first..f.first + f.count { if i.to_u64() < b.vars.len() && b.vars[i.to_u64()].name == name { return i } }
+    let count = if w.function == 0 { b.method(d, b.home).count } else { f.count }
+    for i in f.first..f.first + count { if i.to_u64() < b.vars.len() && b.vars[i.to_u64()].name == name { return i } }
     NONE
 }
 
@@ -770,6 +771,11 @@ fn has_variable(b: bound.Body, f: u32, v: u32) -> bool {
 /// The slot that one is in in the end.
 fn Walk.root(w: Walk, slot: u32) -> u32 { let s = slot; while w.slots[s.to_u64()].within != 0 { s = w.slots[s.to_u64()].within }; s }
 
+/// Attributes of a function that name a member which is not there.
+fn Walk.names_no_member(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) {
+    for x in marks.bad_members(d, d.units[w.file.to_u64()], id, b.at.def) { w.tell(mut b, d, err.MEMBER_NOT_NULL_BAD_MEMBER, x.0, [x.1.clone()]) }
+}
+
 fn Walk.local_function(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
     let f = w.local_at(b, id)
     if f == NONE { return }
@@ -788,6 +794,7 @@ fn Walk.local_function(mut w: Walk, u: code.Unit, mut b: bound.Body, d: code.Pro
     }
     w.locals[i].visited = true
     let x = w.enters(mut b, f)
+    w.names_no_member(mut b, d, id)
     w.body = id
     w.now = start
     w.result_of(mut b, d, b.functions[f.to_u64()].method, b.functions[f.to_u64()].waits)

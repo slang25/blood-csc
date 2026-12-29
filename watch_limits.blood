@@ -245,7 +245,20 @@ fn Walk.breaks_in_members(mut w: Walk, mut b: bound.Body, d: code.Program, def: 
     for p in parts {
         if d.units[p.file.to_u64()].find(p.node, node.BASE_LIST) == NONE || x.kind == world.ENUM { continue }
         if !b.cares(d, p.file) { return }
-        for s in w.shapes.inherited(mut b, d, mut w.notes, def) { w.break_all(mut b, d, s, Place { file: p.file, token: d.units[p.file.to_u64()].node(p.node).main, node: NONE }) }
+        let all = w.shapes.inherited(mut b, d, mut w.notes, def)
+        let token = d.units[p.file.to_u64()].node(p.node).main
+        for s in all { w.break_all(mut b, d, s, Place { file: p.file, token, node: NONE }) }
+        // The same interface more than once, which says different things of null.
+        w.reads(mut b, d, p.file)
+        for i in 1..all.len() {
+            let ty = w.shapes.all[all[i].to_u64()].ty
+            if !b.is_interface(d, ty) { continue }
+            for k in 0..i {
+                if w.shapes.all[all[k].to_u64()].ty != ty { continue }
+                if !w.shapes.identical(mut b, d, mut w.notes, all[k], all[i]) { w.tell_token(mut b, d, err.DUPLICATE_INTERFACE_WITH_NULLABILITY_MISMATCH_IN_BASE_LIST, token, [w.shape_text(b, d, all[i]), b.type_name(d, x.this)]) }
+                break
+            }
+        }
         return
     }
 }
