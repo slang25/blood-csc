@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares the stand-in's `dotnet test` with the real one.
 
-    accel/verify_test.py <folder with the stand-in> [SDK version ...] [--only vstest|mtp|talk|pipe|terminal] [--no-terminal] [-v]
+    accel/verify_test.py <folder with the stand-in> [SDK version ...] [--only vstest|mtp|talk|pipe|terminal] [--no-terminal] [--no-pipe] [-v]
 
 Makes small solutions under ~/.cache/blood-verify-test, each twice, makes the same edits to both, and
 tests one with the real `dotnet` and the other with the stand-in: with VSTest and with
@@ -47,6 +47,11 @@ hi start pass skip end | --minimum-expected-tests 3
 hi start skip end
 hi start pass file end
 hi start pass busy end
+hi start pass busy wait=700 fail wait=600 end
+hi start pass busies=3 wait=1300 skip state=9
+hi start pass busies=60 wait=700 state=9
+hi start found wait=700 state=9 | --list-tests
+hi start pass busy wait=700 end | --no-progress
 hi devops tell start pass end
 hi tell unknown start pass end
 hi unknown help
@@ -109,14 +114,15 @@ def proj(frameworks, packages, extra=""):
         + "".join(f'<PackageReference Include="{n}" Version="{v}" />' for n, v in packages) + ('<ProjectReference Include="../lib/Lib.csproj" />' if packages else "") + "</ItemGroup></Project>\n"
 
 
-def screen(b):
-    """What stays on a terminal of what was written to it."""
-    lines = [""]; r = c = i = 0; s = b.decode("utf8", "replace")
+def screen(b, colours=False):
+    """What stays on a terminal of what was written to it. `colours`: with the codes for colours and links before each letter."""
+    lines = [["$"], []]; r = 1; c = i = 0; s = b.decode("utf8", "replace"); before = ""
     code = re.compile(r"\x1b\[([?\d;]*)([A-Za-z])|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[=>]")
     while i < len(s):
         m = code.match(s, i)
         if m:
             i = m.end(); k = m.group(2)
+            if colours and (k == "m" or m.group().startswith("\x1b]8")): before += m.group().replace("\x1b", "~")
             if not k: continue
             n = int(m.group(1)) if m.group(1).isdigit() else 0 if k in "JK" else 1
             if k in "AF": r = max(0, r - n)
@@ -125,17 +131,17 @@ def screen(b):
             if k == "C": c += n
             if k == "D": c = max(0, c - n)
             if k == "G": c = n - 1
-            while len(lines) <= r: lines.append("")
-            if k == "K": lines[r] = lines[r][:c] if n == 0 else ""
+            while len(lines) <= r: lines.append([])
+            if k == "K": lines[r] = lines[r][:c] if n == 0 else []
             if k == "J": lines[r] = lines[r][:c]; del lines[r + 1:]
             continue
         ch = s[i]; i += 1
         if ch == "\r": c = 0
         elif ch == "\n":
             r += 1; c = 0
-            if len(lines) <= r: lines.append("")
-        elif ch >= " " or ch == "\t": l = lines[r].ljust(c); lines[r] = l[:c] + ch + l[c + 1:]; c += 1
-    return "\n".join(l.rstrip() for l in lines)
+            if len(lines) <= r: lines.append([])
+        elif ch >= " " or ch == "\t": l = lines[r] + [" "] * (c - len(lines[r])); l[c:c + 1] = [before + ch]; before = ""; lines[r] = l; c += 1
+    return "\n".join("".join(l).rstrip() for l in lines)
 
 
 def plain(s, root, exact=False):
@@ -213,7 +219,7 @@ class Pair:
                 except OSError: break
                 if not x: break
                 b += x
-            os.close(m); code, out = p.wait(), screen(b)
+            os.close(m); code, out = p.wait(), screen(b, s.runner == "talk")
         err.seek(0); said = err.read().decode("utf8", "replace").split("\n")
         how = [l for l in said if l.startswith("accel: ")]
         files = {}
@@ -292,7 +298,7 @@ class Pair:
 
 
 PARTS = 7
-jobs = [(v, r, t, p) for v in versions for r in ("vstest", "mtp", "talk") for t in (False, True) if not ("--no-terminal" in sys.argv and t) for p in (range(1, PARTS + 1) if r == "talk" else [0]) if only in (None, r, "terminal" if t else "pipe")]
+jobs = [(v, r, t, p) for v in versions for r in ("vstest", "mtp", "talk") for t in (False, True) if not ("--no-terminal" in sys.argv and t or "--no-pipe" in sys.argv and not t) for p in (range(1, PARTS + 1) if r == "talk" else [0]) if only in (None, r, "terminal" if t else "pipe")]
 # another language, or a computer that builds for others, prints other things
 for v in ("CI", "TF_BUILD", "GITHUB_ACTIONS", "DOTNET_CLI_UI_LANGUAGE", "MSBUILDTERMINALLOGGER", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"): os.environ.pop(v, None)
 bad = count = 0; ways = collections.Counter()

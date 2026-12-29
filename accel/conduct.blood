@@ -186,8 +186,9 @@ priv fn write_out(fd: i32, s: str) needs { std.os.Libc, std.sys.Clock } { write_
 
 priv fn print_page(mut h: Hall) needs { std.os.Libc, std.sys.Clock } {
     if h.report.page.out == "" { return }
-    write_out(1, h.report.page.out)
+    let text = with_bar(mut h.report, h.report.page.out.clone(), std.sys.Clock.now())
     h.report.page.out = ""
+    write_out(1, text)
 }
 
 /// Whether a variable is set to something.
@@ -284,13 +285,21 @@ priv fn conduct(job: Job) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process
     let look = if !plain && ci { Look.Simple } else { Look.Plain }
     let now = std.sys.Clock.now()
     for s in job.settings { let line = "Using launch settings from $s...\n"; write_out(if ten { 1 } else { 2 }, line) }
-    let report = Report { page: page_of(look, job.here), ten, listing: job.wants.listing, names_passed: job.wants.output == "detailed", names_skipped: job.wants.output != "minimal", retry: false, minimum: job.wants.minimum ?? 0, cancelled: false, since: now, count: 0, assemblies: [], silent: [], artifacts: [], bar: no_bar() }
+    let report = Report { page: page_of(look, job.here), ten, listing: job.wants.listing, names_passed: job.wants.output == "detailed", names_skipped: job.wants.output != "minimal", retry: false, minimum: job.wants.minimum ?? 0, cancelled: false, since: now, assemblies: [], silent: [], artifacts: [], bar: no_bar() }
     let poll = std.sys.Poll.open() ?? { let _ = try std.sys.Signals.close(move ears); return 1 }
     let lanes = if job.wants.lanes > 0 { job.wants.lanes } else { std.os.cpu_count() }
     let h = Hall { ten, report: move report, groups: groups_of(job.suites), next_group: 0, playing: [], talks: [], runtime: runtime_of(job.dotnet, job.sdk), system: system_name(), result: .None, poll: move poll, job: job.clone() }
     if std.sys.Signals.poll_fd(ears) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut h.poll, fd, std.sys.Token { raw: EAR }, std.sys.Interest.of(.Readable)) }
 
+    let screen = std.sys.Stdio.is_tty(1)
+    if screen && look != Look.Simple {
+        h.report.page.look = if plain { Look.Named } else { Look.Full }
+        h.report.bar.shown = !plain && !job.wants.still
+    }
+    if h.report.bar.shown { measure(mut h.report.bar); write_out(1, "\u{1B}]9;4;3;\u{1B}\\\u{1B}[?25l") }
+
     for _ in 0..lanes { start_group(mut h) }
+    let next = now + BEAT
     let events: Vec<std.sys.PollEvent> = []
     let died: Option<u8> = .None
     while died is .None {
@@ -302,6 +311,14 @@ priv fn conduct(job: Job) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process
             if p.ended is .Some(_) { let left = if p.until > at { p.until - at } else { 0 }; wait = .Some(if wait is .Some(w) && w < left { w } else { left }) }
         }
         if !going { break }
+        if h.report.bar.shown {
+            if at >= next {
+                next = at + BEAT
+                measure(mut h.report.bar)
+                write_out(1, with_bar(mut h.report, "", at))
+            }
+            wait = .Some(if wait is .Some(w) && w < next - at { w } else { next - at })
+        }
         let _ = try std.sys.Poll.wait(mut h.poll, mut events, wait)
         // what they print goes before what they tell, and that before their end
         for kind in [OUT, ERR, DOOR, SIDE_DOOR, TALK, END, EAR] {
@@ -337,6 +354,7 @@ priv fn conduct(job: Job) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process
         let c = h.result ?? ZERO_TESTS
         if c == 0 && h.report.silent.len() > 0 { c = 1 }
         if c == 0 { if job.wants.minimum is .Some(m) { if total(h.report) < m { c = TOO_FEW } } else if !ten && total(h.report) == 0 { c = ZERO_TESTS } }
+        bar_down(mut h, true)
         report_all(mut h.report, c, std.sys.Clock.now())
         print_page(mut h)
         code = (c % 256).to_u8()
@@ -344,6 +362,22 @@ priv fn conduct(job: Job) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process
     let _ = try std.sys.Poll.close(mut h.poll)
     let _ = try std.sys.Signals.close(move ears)
     code
+}
+
+/// How often to show anew what is running.
+priv const BEAT: u64 = 500_000_000
+
+priv fn measure(mut b: Bar) needs { std.os.Libc } {
+    let size = std.os.term_winsize(1) ?? { return }
+    b.width = if size.cols == 0 { 80 } else { size.cols.to_u64() }
+    b.height = if size.rows == 0 { 24 } else { size.rows.to_u64() }
+}
+
+/// Leaves the terminal as it was, though not without the last lines if we end before our time.
+priv fn bar_down(mut h: Hall, wipe: bool) needs { std.os.Libc, std.sys.Clock } {
+    if !h.report.bar.shown { return }
+    write_out(1, "${if wipe { wiped(mut h.report.bar) } else { "" }}\u{1B}]9;4;0;\u{1B}\\\u{1B}[?25h")
+    h.report.bar.shown = false
 }
 
 /// Starts the first program of the next group, if there is one.
@@ -491,7 +525,7 @@ priv fn write_bytes(fd: i32, b: [u8]) needs { std.os.Libc, std.sys.Clock } {
 priv const UNREADABLE: str = "a message cannot be read"
 
 /// Acts on a message. The answer, if it is not the usual one.
-priv fn answer_to(mut h: Hall, t: u64, id: u64, b: [u8]) -> std.Result<Option<Vec<u8>>, str> needs { std.sys.Clock, std.sys.Process } {
+priv fn answer_to(mut h: Hall, t: u64, id: u64, b: [u8]) -> std.Result<Option<Vec<u8>>, str> needs { std.sys.Clock, std.sys.Process, std.os.Libc } {
     let i = h.talks[t].playing
     if id == 9 { return .Ok(.Some(greeted(mut h, t, i, b)?)) }
     if id == 3 { return .Err("System.InvalidOperationException: An unexpected help-related message was received when `--help` wasn't used.") }
@@ -534,6 +568,8 @@ priv fn answer_to(mut h: Hall, t: u64, id: u64, b: [u8]) -> std.Result<Option<Ve
                     if !h.ten && (is_blank(told.uid) || is_blank(told.name)) { return .Err(missing(if is_blank(told.uid) { "Uid" } else { "DisplayName" }, if which == 3 { "SuccessfulTestResultMessage" } else { "FailedTestResultMessage" })) }
                     if told.state < PASSED || told.state > CANCELLED { return .Err("System.ArgumentOutOfRangeException: Invalid test state value ${told.state} (Parameter 'testState')") }
                     report_ended(mut h.report, a, instance, told)
+                    // the lines below then go where the SDK has them
+                    if h.report.bar.shown && h.report.page.out != "" && !h.report.page.out.ends_with("\n") { print_page(mut h) }
                 }
             }
         }
@@ -685,6 +721,7 @@ priv fn remove_pipes(p: Playing) needs { std.sys.Fs } { for f in [p.path.clone()
 /// The SDK would break down now, and so do we, though we do not have its stack to show.
 priv fn crash(mut h: Hall, why: str) -> u8 needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.os.Libc, std.sys.Clock } {
     print_page(mut h)
+    bar_down(mut h, false)
     write_out(2, "Process terminated.\n$why\n")
     for p in h.playing { if !p.over { remove_pipes(p) } }
     die_by(6)
@@ -694,8 +731,9 @@ priv fn crash(mut h: Hall, why: str) -> u8 needs { std.sys.Fs, std.sys.ProcSys, 
 priv fn heed(mut h: Hall, ears: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Fs, std.sys.Signals, std.sys.ProcSys, std.sys.Process, std.os.Libc, std.sys.Clock } {
     while true {
         let s = (std.sys.Signals.try_recv(ears) ?? .None) ?? { return .None }
-        if s == std.sys.Signal.Term { for p in h.playing { if !p.over { remove_pipes(p) } }; return .Some(143) }
+        if s == std.sys.Signal.Term { bar_down(mut h, false); for p in h.playing { if !p.over { remove_pipes(p) } }; return .Some(143) }
         if h.report.cancelled {
+            bar_down(mut h, false)
             for p in h.playing { if !p.over { kill_tree(p.pid); remove_pipes(p) } }
             return .Some(3)
         }
@@ -706,6 +744,7 @@ priv fn heed(mut h: Hall, ears: std.sys.SignalWatcher) -> Option<u8> needs { std
         put_line(mut h.report.page, "")
         if h.ten {
             print_page(mut h)
+            bar_down(mut h, false)
             for p in h.playing { if !p.over { remove_pipes(p) } }
             return .Some(die_by(if s == std.sys.Signal.Quit { 3 } else { 2 }))
         }

@@ -34,11 +34,10 @@ priv struct Found { name: str, file: str, line: u64 }
 priv struct Tally { passed: u64, skipped: u64, failed: u64, attempt: u64, attempts: u64 }
 
 /// A test that is running.
-priv struct Busy { id: u64, key: str, name: str, since: u64 }
+priv struct Busy { key: str, name: str, since: u64 }
 
 /// One test program.
 priv struct Assembly {
-    id: u64
     dll: str
     framework: Option<str>
     arch: Option<str>
@@ -61,8 +60,6 @@ priv struct Assembly {
     found: Vec<Found>
     well: bool
     code: i32
-    /// Changes whenever there is something new to show.
-    version: u64
     busy: Vec<Busy>
     done: Set<str>
 }
@@ -82,8 +79,6 @@ priv struct Report {
     minimum: u64
     cancelled: bool
     since: u64
-    /// For `id` and `version`.
-    count: u64
     assemblies: Vec<Assembly>
     silent: Vec<Silent>
     /// The test and the file.
@@ -110,11 +105,11 @@ priv fn assembly_at(r: Report, execution: str) -> Option<u64> {
 /// A process of a test program has introduced itself. `attempt`: zero if it did not say.
 priv fn report_started(mut r: Report, dll: str, framework: Option<str>, arch: Option<str>, execution: str, instance: str, attempt: u64, now: u64) {
     if assembly_at(r, execution) is .None {
-        r.count += 1
         r.assemblies.push(Assembly {
-            id: r.count, dll: dll.clone(), framework: framework.clone(), arch: arch.clone(), execution: execution.clone(), since: now, took: .None, passed: 0, skipped: 0, failed: 0, retried_failures: 0, extra_runs: 0,
-            retried: Set.new<str>(), failed_before: [], tallies: Map.new<str, Tally>(), attempts: Map.new<str, u64>(), tries: 0, found: [], well: false, code: 0, version: 0, busy: [], done: Set.new<str>()
+            dll: dll.clone(), framework: framework.clone(), arch: arch.clone(), execution: execution.clone(), since: now, took: .None, passed: 0, skipped: 0, failed: 0, retried_failures: 0, extra_runs: 0,
+            retried: Set.new<str>(), failed_before: [], tallies: Map.new<str, Tally>(), attempts: Map.new<str, u64>(), tries: 0, found: [], well: false, code: 0, busy: [], done: Set.new<str>()
         })
+        take_slot(mut r.bar, r.assemblies.len() - 1)
     }
     let i = assembly_at(r, execution) ?? { return }
     if !r.assemblies[i].attempts.contains(instance) {
@@ -173,8 +168,6 @@ priv fn report_ended(mut r: Report, i: u64, instance: str, t: Told) {
     r.assemblies[i].busy.retain { b => b.key != key }
     if !r.ten { let _ = r.assemblies[i].done.insert(move key) }
     tally(mut r.assemblies[i], t, attempt)
-    r.count += 1
-    r.assemblies[i].version = r.count
     if t.state == PASSED && !r.names_passed || t.state == SKIPPED && !r.names_skipped { return }
 
     let shown = if r.ten { r.assemblies[i].tries } else { attempt }
@@ -282,6 +275,7 @@ priv fn shortened(s: str) -> str {
 
 /// The test program at `i` has ended.
 priv fn report_finished(mut r: Report, i: u64, code: i32, out: str, err: str, now: u64) {
+    free_slot(mut r.bar, i)
     r.assemblies[i].code = code
     r.assemblies[i].well = (code == 0 || !r.ten && code == ZERO_TESTS) && r.assemblies[i].failed == 0
     r.assemblies[i].took = .Some(now - r.assemblies[i].since)
@@ -307,8 +301,7 @@ priv fn report_busy(mut r: Report, i: u64, instance: str, uid: str, name: str, n
     let key = "$instance\0$uid"
     if r.assemblies[i].done.contains(key) { return }
     for b in r.assemblies[i].busy { if b.key == key { return } }
-    r.count += 1
-    r.assemblies[i].busy.push(Busy { id: r.count, key, name: name.clone(), since: now })
+    r.assemblies[i].busy.push(Busy { key, name: name.clone(), since: now })
 }
 
 /// How many tests there were.
@@ -493,25 +486,8 @@ priv fn compare_paths(a: str, b: str) -> std.Ordering {
 }
 
 
-/// A line at the end of a terminal, as it was last shown.
-priv struct Row { id: u64, version: u64, span: u64 }
-
-/// The lines at the end of a terminal that show what is running.
-priv struct Bar {
-    shown: bool
-    width: u64
-    height: u64
-    /// By the place that a test program has among those that run at once.
-    slots: Vec<Option<u64>>
-    rows: Vec<Row>
-    /// The size when they were shown.
-    old: (u64, u64)
-}
-
-priv fn no_bar() -> Bar { Bar { shown: false, width: 0, height: 0, slots: [], rows: [], old: (0, 0) } }
-
 test "what is said of a run" {
-    let r = Report { page: page_of(.Plain, "/w"), ten: false, listing: false, names_passed: false, names_skipped: true, retry: false, minimum: 0, cancelled: false, since: 0, count: 0, assemblies: [], silent: [], artifacts: [], bar: no_bar() }
+    let r = Report { page: page_of(.Plain, "/w"), ten: false, listing: false, names_passed: false, names_skipped: true, retry: false, minimum: 0, cancelled: false, since: 0, assemblies: [], silent: [], artifacts: [], bar: no_bar() }
     report_started(mut r, "/w/A.dll", .Some("net11.0"), .Some("x64"), "e", "i", 0, 0)
     let t = Told { uid: "1", name: "One", state: PASSED, took: .Some(1_000_000), reason: "", faults: [], out: "", err: "", expected: "", actual: "" }
     report_ended(mut r, 0, "i", t)
@@ -543,7 +519,7 @@ test "what is said of a run" {
 }
 
 test "a test that passes at the second attempt" {
-    let r = Report { page: page_of(.Plain, "/w"), ten: false, listing: false, names_passed: false, names_skipped: true, retry: false, minimum: 0, cancelled: false, since: 0, count: 0, assemblies: [], silent: [], artifacts: [], bar: no_bar() }
+    let r = Report { page: page_of(.Plain, "/w"), ten: false, listing: false, names_passed: false, names_skipped: true, retry: false, minimum: 0, cancelled: false, since: 0, assemblies: [], silent: [], artifacts: [], bar: no_bar() }
     report_started(mut r, "/w/A.dll", .None, .None, "e", "i", 1, 0)
     let t = Told { uid: "1", name: "One", state: FAILED, took: .None, reason: "", faults: [], out: "", err: "", expected: "", actual: "" }
     report_ended(mut r, 0, "i", t)

@@ -51,6 +51,7 @@ foreach (var what in (Environment.GetEnvironmentVariable("SAY") ?? "").Split(' '
         case "found": Send(5, Fields(Text(1, execution), Text(2, instance), List(3, Fields(Text(1, "u1"), Text(2, "A.B")), Fields(Text(1, "u2"), Text(2, "A.C(x: \"1\n2\")"), Text(3, "/a/b.cs"), Field(4, BitConverter.GetBytes(12)))))); break;
         case "file": Send(7, Fields(Text(1, execution), Text(2, instance), List(3, Fields(Text(1, "/tmp/a.trx"), Text(2, "trx")), Fields(Text(1, Environment.CurrentDirectory + "/b.log"), Text(4, "u"), Text(5, "one test"))))); break;
         case "busy": Send(10, Fields(Text(1, execution), Text(2, instance), List(3, Fields(Text(1, "b"), Text(2, "is busy"))))); break;
+        case "busies": Send(10, Fields(Text(1, execution), Text(2, instance), List(3, [.. Enumerable.Range(0, int.Parse(what[7..])).Select(i => Fields(Text(1, "b" + i), Text(2, i == 1 ? "a long name" + new string('x', 200) + "end" : "is busy")))]))); break;
         case "devops": Send(11, Fields(Text(1, execution), Text(2, instance), Text(3, "##[group]x"))); break;
         case "tell": foreach (var level in new byte[] { 0, 1, 2, 7 }) Send(12, Fields(Text(1, execution), Text(2, instance), Field(3, [level]), Text(4, $"level {level}\nmore"))); break;
         case "unknown": seen.AppendLine("unknown " + Convert.ToHexString(Send(77, [1, 2, 3]))); break;
