@@ -298,6 +298,7 @@ pub fn bound.Body.statements(mut b: bound.Body, d: code.Program, ids: [u32], mut
         if u.kind(id) == node.LOCAL_DECLARATION_STATEMENT && (u.token(u.node(id).first) == kind.USING_KW || u.token(u.node(id).first + 1) == kind.USING_KW) {
             let waits = u.token(u.node(id).first) == kind.C_AWAIT
             let made = b.declarations(d, u.find(id, node.VARIABLE_DECLARATION))
+            for m in made { b.vars[m.var.to_u64()].held = bound.BY_USING }
             let rest: Vec<u32> = []
             b.statements(d, ids[i + 1..ids.len()], mut rest)
             if b.over() || b.failed { return }
@@ -474,8 +475,17 @@ priv fn bound.Body.result(mut b: bound.Body, d: code.Program, e: u32, id: u32) -
         return b.add(bound.RETURN, 0, NONE, 0, 0, id)
     }
     if b.me.ret == types.VOID { return b.returns_nothing(d, e, id) }
-    if u.kind(e) == node.REF_EXPRESSION {
+    let by_ref = u.kind(e) == node.REF_EXPRESSION
+    if by_ref != (b.me.ret_ref != 0) && u.kind(e) != node.THROW_EXPRESSION && b.tells() {
+        let _ = b.expr(d, if by_ref { u.kid(e, 0) } else { e })
+        if b.over() { return b.bad(id) }
+        let code = if by_ref { err.MUST_NOT_HAVE_REF_RETURN } else { err.MUST_HAVE_REF_RETURN }
+        return if e == id { b.err(d, code, id, []) } else { b.err_at(d, code, u.node(id).first, id, []) }
+    }
+    if by_ref {
         let x = b.expr(d, u.kid(e, 0))
+        if b.stop || !b.settable(d, x, if b.me.ret_ref == world.REF { settable.GIVE } else { settable.PASS_ANY }, u.kid(e, 0)) { return b.bad(id) }
+        if b.f.types.plain(b.ty(x)) != b.f.types.plain(b.me.ret) { return b.err(d, err.REF_RETURN_MUST_HAVE_IDENTITY_CONVERSION, u.kid(e, 0), [b.type_name(d, b.me.ret)]) }
         return b.add_as(bound.RETURN, b.me.ret_ref, 0, 0, b.lower(d, x, true), 0, 0, id)
     }
     let x = b.expr_as(d, e, b.me.ret)
@@ -569,6 +579,7 @@ priv fn bound.Body.declarations(mut b: bound.Body, d: code.Program, id: u32) -> 
             continue
         }
         b.vars[v.to_u64()].ref_kind = how
+        if how != 0 && !b.settable(d, x, if how == world.REF { settable.PASS } else { settable.PASS_ANY }, e) { continue }
         let y = b.lower(d, x, true)
         if b.stop { continue }
         let s = b.set(v, y, k)
@@ -840,6 +851,7 @@ priv fn bound.Body.foreach(mut b: bound.Body, d: code.Program, id: u32, mut out:
     if !apart {
         v = b.declare(u.name(id), ty, id)
         b.vars[v.to_u64()].ref_kind = how
+        b.vars[v.to_u64()].held = bound.BY_FOREACH
     }
     let on_break = b.label()
     let on_continue = b.label()
@@ -870,7 +882,8 @@ priv fn bound.Body.foreach_nothing(mut b: bound.Body, d: code.Program, id: u32) 
     if u.kind(id) != node.FOR_EACH_VARIABLE_STATEMENT {
         let ty = b.maybe_var(d, lambda.unwrapped(u, kids[0]))
         let _ = b.over()
-        let _ = b.declare(u.name(id), ty, id)
+        let v = b.declare(u.name(id), ty, id)
+        b.vars[v.to_u64()].held = bound.BY_FOREACH
     } else { b.declare_unknown(d, kids[0]) }
     let all: Vec<u32> = []
     b.looped(d, kids[2], b.label(), b.label(), mut all)
@@ -1246,6 +1259,7 @@ priv fn bound.Body.using(mut b: bound.Body, d: code.Program, id: u32, mut out: V
     if u.kind(kids[0]) == node.VARIABLE_DECLARATION {
         let made = b.declarations(d, kids[0])
         if b.over() { return }
+        for m in made { b.vars[m.var.to_u64()].held = bound.BY_USING }
         let body: Vec<u32> = []
         b.embedded(d, kids[1], mut body)
         let locals = b.close(s)

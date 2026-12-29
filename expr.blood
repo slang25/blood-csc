@@ -218,6 +218,7 @@ pub fn bound.Body.settle(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
     let n = b.node(e)
     match n.op {
         bound.TYPE | bound.SPACE => b.not_a_value(d, e)
+        bound.EVENT => { let _ = b.settable(d, e, settable.SET, n.syntax); e }
         bound.INTERPOLATED | bound.CONDITIONAL | bound.SWITCH_VALUE | bound.TUPLE => e
         bound.BAD => e
         bound.GROUP | bound.LAMBDA => e
@@ -331,7 +332,7 @@ pub fn bound.Body.simple_name(mut b: bound.Body, d: code.Program, id: u32, invok
             let e = b.kept_parameter(d, name, id)
             if e != NONE { return e }
         }
-        if d.primary_parameter(def, name) { return b.give_up("primary constructor parameter", id) }
+        if d.primary_parameter(def, name) { return b.err(d, err.INVALID_PRIMARY_CONSTRUCTOR_PARAMETER_REFERENCE, id, [b.short_name(d, name)]) }
         def = x.outer
     }
     // Types and namespaces cannot be called, so a call looks past them.
@@ -381,8 +382,26 @@ priv fn bound.Body.through_statics(mut b: bound.Body, d: code.Program, name: u32
 
 /// The field that keeps a parameter of the primary constructor, or NONE.
 priv fn bound.Body.kept_parameter(mut b: bound.Body, d: code.Program, name: u32, id: u32) -> u32 {
-    for x in d.captured { if x.def == b.at.def && x.name == name { return b.field(d, x.field, b.me.ty, id) } }
+    for x in d.captured {
+        if x.def != b.at.def || x.name != name { continue }
+        if b.tells() && !b.may_keep(d, x.field, name, id) { return b.bad(id) }
+        return b.field(d, x.field, b.me.ty, id)
+    }
     NONE
+}
+
+/// Says what is wrong with using a parameter of the primary constructor elsewhere.
+priv fn bound.Body.may_keep(mut b: bound.Body, d: code.Program, field: u32, name: u32, id: u32) -> bool {
+    let f = b.field_row(d, field)
+    let u = d.units[b.at.file.to_u64()]
+    if b.me.is_static || b.me.is_ctor && b.home != NONE && u.kind(b.method(d, b.home).node) == node.CONSTRUCTOR_DECLARATION { let _ = b.err(d, err.INVALID_PRIMARY_CONSTRUCTOR_PARAMETER_REFERENCE, id, [b.short_name(d, name)]); return false }
+    let u = d.units[f.file.to_u64()]
+    for i in u.after_attributes(f.node)..u.node(f.node).main {
+        let k = u.token(i)
+        if k == kind.REF_KW || k == kind.OUT_KW || k == kind.IN_KW { let _ = b.err(d, err.UNSUPPORTED_PRIMARY_CONSTRUCTOR_PARAMETER_CAPTURING_REF, id, [b.short_name(d, name)]); return false }
+        if k != kind.C_SCOPED && k != kind.THIS_KW && k != kind.READONLY_KW { break }
+    }
+    true
 }
 
 /// Is `name` a parameter of the primary constructor of a source type?
@@ -479,7 +498,7 @@ priv fn bound.Body.hit(mut b: bound.Body, d: code.Program, h: look.Hit, me: u32,
             let fixed = b.method(d, e.adder).flags & world.STATIC != 0
             let on = if fixed { b.on_param(d, b.method(d, e.adder), ty, id) } else { NONE }
             // Inside its type an event is the field behind it, except for `+=` and `-=`.
-            if b.s.raw_event != id && e.field != NONE { return b.field_of(d, if fixed { NONE } else { me }, e.field, h.owner, id) }
+            if b.s.raw_event != id && e.field != NONE && (!b.tells() || b.accessible(d, 1, e.owner)) { return b.field_of(d, if fixed { NONE } else { me }, e.field, h.owner, id) }
             b.targets.push(bound.Target { method: h.index, owner: h.owner, args: 0, ret: t, ret_ref: 0 })
             b.add(bound.EVENT, t, if fixed { on } else { me }, b.targets.len().to_u32() - 1, 0, id)
         }
@@ -1029,6 +1048,7 @@ priv fn bound.Body.coalesce_assignment(mut b: bound.Body, d: code.Program, id: u
     let u = d.units[b.at.file.to_u64()]
     let kids = u.kids(id)
     let x = b.value(d, kids[0])
+    if !b.stop { let _ = b.settable(d, x, settable.COMPOUND, kids[0]) }
     let y = b.expr(d, kids[1])
     if b.stop { return b.bad(id) }
     let left = b.ty(x)

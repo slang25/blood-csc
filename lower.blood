@@ -159,7 +159,7 @@ priv fn bound.Body.lower_node(mut b: bound.Body, d: code.Program, id: u32, n: bo
         bound.SWITCH_VALUE => b.decide_value(d, id)
         bound.DISCARD => id
         bound.BAD => id
-        bound.EVENT => b.give_up("event as a value", n.syntax)
+        bound.EVENT => { let _ = b.settable(d, id, settable.SET, n.syntax); id }
         bound.LAMBDA | bound.GROUP => b.wrong("method group as a value", n.syntax)
         bound.TYPE => if b.is_type_param(n.a) { id } else { b.wrong("type as a value", n.syntax) }
         bound.NAMELESS_NEW | bound.DEFAULT_LITERAL | bound.SPACE => b.wrong("no value, op ${n.op}", n.syntax)
@@ -292,7 +292,7 @@ pub fn bound.Body.mark_by_value(mut b: bound.Body, d: code.Program, id: u32) {
     let x = b.node(n.a)
     let by_value = match x.op {
         bound.FIELD => x.flags & bound.BY_VALUE != 0
-        bound.LOCAL => b.vars[x.a.to_u64()].fixed && b.vars[x.a.to_u64()].ref_kind == 0
+        bound.LOCAL => b.vars[x.a.to_u64()].held != 0 && b.vars[x.a.to_u64()].ref_kind == 0
         _ => false
     }
     if by_value { b.nodes[id.to_u64()].flags |= bound.BY_VALUE }
@@ -755,16 +755,7 @@ pub fn bound.Body.assign_to(mut b: bound.Body, d: code.Program, x: u32, y: u32, 
     let t = b.targets[n.b.to_u64()]
     let s = b.accessor(d, t.method, t.owner, false)
     if s.method == NONE {
-        let p = d.w.properties[t.method.to_u64()]
-        let owner = t.owner
-        if p.field == NONE {
-            // The property found is the one first declared; an override in this type has the field.
-            for m in d.w.named(b.at.def, p.name) {
-                if world.member_kind(m) != world.PROPERTIES { continue }
-                let q = d.w.properties[world.member_index(m).to_u64()]
-                if q.field != NONE && q.count == 0 && q.marks & world.EXPLICIT == 0 { p = q; owner = b.def(d, b.at.def).this }
-            }
-        }
+        let (p, owner) = b.own_storage(d, t)
         if p.field == NONE { return b.wrong("no setter", syntax) }
         let f = b.field_of(d, n.a, p.field, owner, syntax)
         return b.assign(f, y, false, syntax)

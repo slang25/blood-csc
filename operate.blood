@@ -638,7 +638,7 @@ pub fn bound.Body.assignment(mut b: bound.Body, d: code.Program, id: u32) -> u32
     let right = u.kid(id, 1)
     if u.kind(left) == node.TUPLE_EXPRESSION || u.kind(left) == node.DECLARATION_EXPRESSION { return b.deconstruction(d, left, right, NONE, b.s.plain != id, id) }
     let x = b.expr(d, left)
-    if b.stop { return b.bad(id) }
+    if b.stop || !b.settable(d, x, if u.kind(right) == node.REF_EXPRESSION { settable.REFER } else { settable.SET }, left) { return b.rest_of(d, right, id) }
     if b.op(x) == bound.DISCARD {
         let y = b.value(d, right)
         if b.stop { return b.bad(id) }
@@ -649,7 +649,15 @@ pub fn bound.Body.assignment(mut b: bound.Body, d: code.Program, id: u32) -> u32
     if b.ty(x) == types.DYNAMIC { return b.give_up("dynamic", id) }
     let by_ref = u.kind(right) == node.REF_EXPRESSION
     let y = b.expr_as(d, right, b.ty(x))
+    if by_ref && !b.stop && !b.settable(d, y, b.taken_as(d, x), u.kid(right, 0)) { return b.bad(id) }
     b.add_as(bound.ASSIGN, 0, if by_ref { bound.BY_REF } else { 0 }, b.ty(x), x, y, 0, id)
+}
+
+/// Looks at the right side of an assignment whose left side is wrong.
+@cold
+priv fn bound.Body.rest_of(mut b: bound.Body, d: code.Program, right: u32, id: u32) -> u32 {
+    if !b.over() { let _ = b.expr(d, right) }
+    b.hush(id)
 }
 
 /// A stand-in for a value that lowering puts in later.
@@ -664,7 +672,7 @@ pub fn bound.Body.compound(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     b.s.raw_event = if o == bound.ADD || o == bound.SUB { u.kid(id, 0) } else { NONE }
     let x = b.expr(d, u.kid(id, 0))
     b.s.raw_event = NONE
-    if b.stop { return b.bad(id) }
+    if b.stop { return b.rest_of(d, u.kid(id, 1), id) }
     if b.op(x) == bound.EVENT {
         let y = b.expr_as(d, u.kid(id, 1), b.ty(x))
         if b.stop { return b.bad(id) }
@@ -675,6 +683,7 @@ pub fn bound.Body.compound(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
         if b.node(x).a != NONE && b.op(b.node(x).a) == bound.BASE { b.nodes[r.to_u64()].flags |= bound.NOT_VIRTUAL }
         return r
     }
+    if !b.settable(d, x, settable.COMPOUND, u.kid(id, 0)) { return b.rest_of(d, u.kid(id, 1), id) }
     let y = b.value(d, u.kid(id, 1))
     if b.stop { return b.bad(id) }
     let ty = b.ty(x)
@@ -725,7 +734,7 @@ priv fn bound.Body.cast_quietly(mut b: bound.Body, d: code.Program, e: u32, to: 
 pub fn bound.Body.increment(mut b: bound.Body, d: code.Program, o: u8, id: u32) -> u32 {
     let u = d.units[b.at.file.to_u64()]
     let x = b.value(d, u.kid(id, 0))
-    if b.stop { return b.bad(id) }
+    if b.stop || !b.settable(d, x, settable.COUNT, u.kid(id, 0)) { return b.bad(id) }
     let ty = b.ty(x)
     if ty == types.DYNAMIC { return b.give_up("dynamic", id) }
     if b.assigns_itself(d, ty) { return b.give_up("operator that changes its operand", id) }

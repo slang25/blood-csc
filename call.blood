@@ -45,7 +45,9 @@ pub fn bound.Body.argument(mut b: bound.Body, d: code.Program, id: u32) -> Arg {
     let name: u32 = if kids.len() == 2 { u.name(u.kid(kids[0], 0)) } else { 0 }
     let how: u8 = match u.token(u.node(id).main) { kind.REF_KW => world.REF, kind.OUT_KW => world.OUT, kind.IN_KW => world.IN, _ => 0 }
     if u.kind(e) == node.DECLARATION_EXPRESSION { return Arg { node: b.declared_out(d, e), ref_kind: how, name, syntax: e } }
-    Arg { node: b.value(d, e), ref_kind: how, name, syntax: e }
+    let x = b.value(d, e)
+    if !b.stop && (how == world.REF || how == world.OUT) { let _ = b.settable(d, x, settable.PASS, e) }
+    Arg { node: x, ref_kind: how, name, syntax: e }
 }
 
 /// `out var x`, `out T x` or `out var _`.
@@ -970,7 +972,7 @@ pub fn bound.Body.create(mut b: bound.Body, d: code.Program, ty: u32, list: u32,
 /// Adds an object or collection initializer.
 priv fn bound.Body.initialized(mut b: bound.Body, d: code.Program, e: u32, init: u32, id: u32) -> u32 {
     if init == NONE || b.stop { return e }
-    let x = b.initializer(d, b.ty(e), init)
+    let x = b.initializer(d, b.ty(e), init, settable.START)
     b.nodes[e.to_u64()].a = x
     b.remember_initializer(e, x)
     e
@@ -987,12 +989,12 @@ pub fn bound.Body.with_changes(mut b: bound.Body, d: code.Program, id: u32) -> u
         clone = b.clone_method(d, b.ty(e))
         if clone == NONE { return b.give_up("with on this type", id) }
     }
-    let init = b.initializer(d, b.ty(e), kids[kids.len() - 1])
+    let init = b.initializer(d, b.ty(e), kids[kids.len() - 1], settable.START)
     b.add(bound.WITH, b.ty(e), e, init, clone, id)
 }
 
 /// `{ A = 1, [2] = 3, B = { ... } }` or `{ 1, 2 }`: a list of assignments and calls on PLACEHOLDER.
-priv fn bound.Body.initializer(mut b: bound.Body, d: code.Program, ty: u32, id: u32) -> u32 {
+priv fn bound.Body.initializer(mut b: bound.Body, d: code.Program, ty: u32, id: u32, how: u8) -> u32 {
     let u = d.units[b.at.file.to_u64()]
     let parts: Vec<u32> = []
     for k in u.kids(id) {
@@ -1020,9 +1022,10 @@ priv fn bound.Body.initializer(mut b: bound.Body, d: code.Program, ty: u32, id: 
         let target = if u.kind(left) == node.IMPLICIT_ELEMENT_ACCESS { b.index(d, me, u.kid(left, 0), left) } else { b.member_of(d, me, left, u.name(left), 0, 0, false, left) }
         if b.stop { return b.bad(id) }
         if u.kind(right) == node.OBJECT_INITIALIZER_EXPRESSION || u.kind(right) == node.COLLECTION_INITIALIZER_EXPRESSION {
-            let inner = b.initializer(d, b.ty(target), right)
+            let inner = b.initializer(d, b.ty(target), right, settable.SET)
             parts.push(b.add(bound.ASSIGN, b.ty(target), target, inner, 0, k))
         } else {
+            if !b.settable(d, target, how, left) { return b.bad(id) }
             let x = b.expr_as(d, right, b.ty(target))
             parts.push(b.add(bound.ASSIGN, b.ty(target), target, x, 0, k))
         }
