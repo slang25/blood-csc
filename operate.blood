@@ -90,6 +90,11 @@ pub fn bound.Body.operate(mut b: bound.Body, d: code.Program, o: u8, left: u32, 
     let c = b.select(d, o, x, y)
     if b.stop { return b.bad(id) }
     if !c.found { return b.no_operator(d, o, x, y, id) }
+    if c.kind == bound.ON_NULL && b.tells() {
+        // `x == null`, where `x` was made from something that is not.
+        let one = if b.is_null(y) { x } else { y }
+        if b.always_there(d, one) { b.note(d, err.NUB_EXPR_IS_CONST_BOOL, id, [if o == bound.NE { "true" } else { "false" }, b.type_name(d, b.strip_nullable(d, b.ty(one))), b.type_name(d, b.ty(one))]) }
+    }
     if c.kind == bound.ON_NULL { return b.add_as(bound.BINARY, o, 0, types.BOOL, x, y, c.kind, id) }
     let p = b.to(d, x, c.left, b.node(x).syntax)
     let q = b.to(d, y, c.right, b.node(y).syntax)
@@ -101,8 +106,39 @@ pub fn bound.Body.operate(mut b: bound.Body, d: code.Program, o: u8, left: u32, 
     b.operation(d, o, c, p, q, id)
 }
 
+/// Is this `T?` surely null?
+priv fn bound.Body.never_there(b: bound.Body, d: code.Program, e: u32) -> bool {
+    let n = b.node(e)
+    if n.op == bound.CONVERT && b.is_nullable(d, b.ty(n.a)) { return b.never_there(d, n.a) }
+    b.is_nullable(d, n.ty) && (n.op == bound.DEFAULT || b.is_null(e))
+}
+
+/// Was this `T?` made from a `T`?
+priv fn bound.Body.always_there(b: bound.Body, d: code.Program, e: u32) -> bool {
+    let n = b.node(e)
+    if n.op != bound.CONVERT || !b.is_nullable(d, n.ty) || n.mode != bound.NULLABLE && n.mode != bound.IDENTITY { return false }
+    if b.is_nullable(d, b.ty(n.a)) { b.always_there(d, n.a) } else { b.op(n.a) != bound.LITERAL || !b.is_null(n.a) }
+}
+
+/// Warns of operators on null whose result is always the same.
+priv fn bound.Body.with_nothing(mut b: bound.Body, d: code.Program, o: u8, c: Choice, x: u32, y: u32, id: u32) {
+    let p = b.never_there(d, x)
+    let q = b.never_there(d, y)
+    if !p && !q { return }
+    let at = if q { y } else { x }
+    while b.op(at) == bound.CONVERT && b.is_nullable(d, b.ty(b.node(at).a)) { at = b.node(at).a }
+    let none = b.type_name(d, b.ty(at))
+    if is_equality(o) {
+        let other = if q { x } else { y }
+        if p && q || !b.always_there(d, other) { return }
+        b.note(d, if c.method != NONE { err.NUB_EXPR_IS_CONST_BOOL2 } else { err.NUB_EXPR_IS_CONST_BOOL }, id, [if o == bound.NE { "true" } else { "false" }, b.type_name(d, b.strip_nullable(d, b.ty(other))), none])
+    } else if is_comparison(o) { b.note(d, err.CMP_ALWAYS_FALSE, id, [none]) }
+    else if b.strip_nullable(d, c.ret) != types.BOOL || o != bound.AND && o != bound.OR { b.note(d, err.ALWAYS_NULL, id, [b.type_name(d, c.ret)]) }
+}
+
 /// The node for an operator whose operands are converted.
 priv fn bound.Body.operation(mut b: bound.Body, d: code.Program, o: u8, c: Choice, x: u32, y: u32, id: u32) -> u32 {
+    if c.lifted && b.tells() { b.with_nothing(d, o, c, x, y, id) }
     let flags = b.checks(o, c.kind)
     if c.method != NONE {
         let m = b.method(d, c.method)

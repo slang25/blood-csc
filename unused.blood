@@ -1,0 +1,129 @@
+/// Private fields that nobody reads or sets. Every worker notes what the bodies it compiles do; once all
+/// are done, the notes of all together tell which fields are left.
+namespace unused
+
+const NONE: u32 = 0xFFFFFFFF
+pub const READ: u8 = 1
+pub const WRITTEN: u8 = 2
+/// The initializer was looked at.
+pub const INITIALIZED: u8 = 4
+
+pub fn bound.Body.use_field(mut b: bound.Body, d: code.Program, field: u32, how: u8) {
+    if field < d.source.field || field.to_u64() >= d.w.fields.len() { return }
+    if b.uses.len() == 0 { b.uses = Vec.filled(d.w.fields.len() - d.source.field.to_u64(), 0u8) }
+    b.uses[(field - d.source.field).to_u64()] |= how
+}
+
+pub fn bound.Body.used_as(b: bound.Body, d: code.Program, field: u32, how: u8) -> bool {
+    b.uses.len() > 0 && field >= d.source.field && field.to_u64() < d.w.fields.len() && b.uses[(field - d.source.field).to_u64()] & how != 0
+}
+
+/// Takes over the notes of another worker.
+pub fn bound.Body.use_too(mut b: bound.Body, other: Vec<u8>) {
+    if b.uses.len() == 0 { b.uses = other.clone(); return }
+    for i in 0..other.len() { b.uses[i] |= other[i] }
+}
+
+/// Is it the field behind an event?
+pub fn is_event(d: code.Program, field: u32) -> bool {
+    for e in d.w.named(d.w.field(field).owner, d.w.field(field).name) { if world.member_kind(e) == world.EVENTS { return true } }
+    false
+}
+
+priv const PRIVATE: u8 = 0
+priv const INTERNAL: u8 = 1
+priv const PUBLIC: u8 = 2
+
+/// Who can reach a type, with the types around it.
+priv fn reach(w: world.World, def: u32) -> u8 {
+    let r = PUBLIC
+    let at = def
+    while at != NONE {
+        let x = w.def(at)
+        if x.outer == NONE { if x.flags & 7 != 1 { r = INTERNAL } }
+        else { match x.flags & 7 { 3 => return PRIVATE, 5 => r = INTERNAL, _ => {} } }
+        at = x.outer
+    }
+    r
+}
+
+/// Has a type or an assembly an attribute of one of these names? `from` are the children to look at.
+priv fn has_attribute(u: code.Unit, from: [u32], names: [str]) -> bool {
+    for l in from {
+        if u.kind(l) != node.ATTRIBUTE_LIST { continue }
+        for a in u.kids(l) {
+            if u.kind(a) != node.ATTRIBUTE { continue }
+            for n in names { if std.slice.eq(declare.attribute_name(u, a), std.bytes.of_str(n)) { return true } }
+        }
+    }
+    false
+}
+
+/// Do attributes in the source set a field or property called `name`?
+priv fn set_by_attribute(d: code.Program, name: u32) -> bool {
+    for u in d.units {
+        for i in 0..u.tree.nodes.len().to_u32() { if u.kind(i) == node.ATTRIBUTE_ARGUMENT && u.kind(u.kid(i, 0)) == node.NAME_EQUALS && u.name(u.kid(i, 0)) == name { return true } }
+    }
+    false
+}
+
+/// What a field without a value has, as a warning puts it.
+priv fn nothing(b: bound.Body, d: code.Program, ty: u32) -> str {
+    if b.is_reference(d, ty) { return "null" }
+    match ty {
+        types.BOOL => "false"
+        types.SBYTE | types.BYTE | types.SHORT | types.USHORT | types.INT | types.UINT | types.LONG | types.ULONG | types.FLOAT | types.DOUBLE | types.DECIMAL => "0"
+        _ => ""
+    }
+}
+
+/// Tells about the fields that are left.
+pub fn bound.Body.tell_unused(mut b: bound.Body, d: code.Program) {
+    let friends: u8 = 2
+    // A parameter that an extern method changes may change all of its fields.
+    let last = NONE
+    let skipped = false
+    let level = PUBLIC
+    for i in d.source.field..d.w.fields.len().to_u32() {
+        let f = d.w.field(i)
+        if f.owner == NONE || f.file == NONE || f.file == d.made.file || f.flags & world.LITERAL != 0 || f.marks & world.CONST_DECIMAL != 0 || f.node == NONE { continue }
+        let used = if b.uses.len() == 0 { 0u8 } else { b.uses[(i - d.source.field).to_u64()] }
+        if used & (READ | WRITTEN) == READ | WRITTEN { continue }
+        let text = d.names.text(f.name)
+        if text.len() > 0 && text[0] == '<' { continue }
+        let u = d.units[f.file.to_u64()]
+        if u.kind(f.node) != node.VARIABLE_DECLARATOR || f.marks & world.FIXED_BUFFER != 0 || u.find(f.node, node.BRACKETED_ARGUMENT_LIST) != NONE { continue }
+        if f.owner != last {
+            last = f.owner
+            b.at.def = f.owner
+            level = reach(d.w, f.owner)
+            skipped = false
+            for p in d.parts_of(f.owner) { let v = d.units[p.file.to_u64()]; if has_attribute(v, v.kids(p.node), ["StructLayout", "ExtendedLayout", "InlineArray"]) { skipped = true } }
+        }
+        if skipped { continue }
+        let hidden = f.flags & world.ACCESS == 1
+        let token = u.node(f.node).main
+        let from = u.tokens.starts[token.to_u64()]
+        let to = u.tokens.ends[token.to_u64()]
+        if used & WRITTEN != 0 {
+            if hidden { b.f.log.add(err.UNREFERENCED_FIELD_ASSG, f.file, from, to, [b.field_name(d, i, d.w.def(f.owner).this)]) }
+            continue
+        }
+        if !hidden && level != PRIVATE {
+            if f.flags & world.ACCESS != 3 && level != INTERNAL { continue }
+            if friends == 2 {
+                friends = 0
+                for v in d.units { if v.tree.nodes.len() > 0 && has_attribute(v, v.kids(v.tree.nodes.len().to_u32() - 1), ["InternalsVisibleTo"]) { friends = 1 } }
+            }
+            if friends == 1 { continue }
+        }
+        let name = b.field_name(d, i, d.w.def(f.owner).this)
+        if hidden && used & READ == 0 {
+            b.f.log.add(if is_event(d, i) { err.UNREFERENCED_EVENT } else { err.UNREFERENCED_FIELD }, f.file, from, to, [name])
+            continue
+        }
+        if !hidden && set_by_attribute(d, f.name) || is_event(d, i) { continue }
+        if b.f.types.kind(f.ty) == types.BYREF { b.f.log.add(err.UNASSIGNED_INTERNAL_REF_FIELD, f.file, from, to, [name]) }
+        else { b.f.log.add(err.UNASSIGNED_INTERNAL_FIELD, f.file, from, to, [name, nothing(b, d, f.ty)]) }
+    }
+}

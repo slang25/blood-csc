@@ -1,0 +1,748 @@
+/// What is wrong with declarations, apart from names that do not exist: members that clash, modifiers that
+/// do not go together, and overrides and implementations that are missing or have nothing to be for.
+namespace legal
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// Looks at everything the source declares.
+pub fn bound.Body.check_declarations(mut b: bound.Body, d: code.Program) {
+    b.careful = true
+    for i in 0..d.units.len().to_u32() { if i != d.made.file { b.strays(d, i) } }
+    for t in d.first..d.w.defs.len().to_u32() {
+        let parts = d.parts_of(t).to_vec()
+        if parts.len() == 0 || parts[0].file == d.made.file || d.w.def(t).marks & world.EXTENSION != 0 && d.units[parts[0].file.to_u64()].kind(parts[0].node) == node.EXTENSION_BLOCK_DECLARATION { continue }
+        if d.units[parts[0].file.to_u64()].kind(parts[0].node) == node.UNION_DECLARATION { b.f.error(d, parts[0].file, parts[0].node, "not supported yet: union types"); continue }
+        b.type_checks(d, t, parts)
+    }
+    b.at = code.Context { file: 0, scope: 0, def: NONE, method: NONE }
+    b.careful = false
+    b.stop = false
+    b.failed = false
+}
+
+/// Says something about a token of the current file.
+priv fn bound.Body.tell_token(mut b: bound.Body, d: code.Program, code: u16, token: u32, parts: [str]) {
+    let t = d.units[b.at.file.to_u64()].tokens
+    b.f.log.add(code, b.at.file, t.starts[token.to_u64()], t.ends[token.to_u64()], parts)
+}
+
+priv fn bound.Body.tell_node(mut b: bound.Body, d: code.Program, code: u16, id: u32, parts: [str]) {
+    let at = d.span(b.at.file, id)
+    b.f.log.add(code, b.at.file, at.start, at.end, parts)
+}
+
+/// Members outside of any type, and attributes of the assembly.
+priv fn bound.Body.strays(mut b: bound.Body, d: code.Program, file: u32) {
+    let u = d.units[file.to_u64()]
+    if u.tree.nodes.len() == 0 { return }
+    b.at = code.Context { file, scope: file_scope(d, file), def: NONE, method: NONE }
+    let all: Vec<u32> = [u.tree.nodes.len().to_u32() - 1]
+    let i: u64 = 0
+    while i < all.len() {
+        let top = i == 0
+        for k in u.kids(all[i]) {
+            match u.kind(k) {
+                node.NAMESPACE_DECLARATION | node.FILE_SCOPED_NAMESPACE_DECLARATION => all.push(k)
+                node.ATTRIBUTE_LIST => b.attribute_names(d, k)
+                node.FIELD_DECLARATION | node.EVENT_FIELD_DECLARATION | node.EVENT_DECLARATION | node.PROPERTY_DECLARATION | node.INDEXER_DECLARATION | node.CONSTRUCTOR_DECLARATION | node.DESTRUCTOR_DECLARATION | node.OPERATOR_DECLARATION
+                | node.CONVERSION_OPERATOR_DECLARATION | node.METHOD_DECLARATION => b.tell_token(d, if top { err.COMPILATION_UNIT_UNEXPECTED } else { err.NAMESPACE_UNEXPECTED }, name_of(u, k), [])
+                _ => {}
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn file_scope(d: code.Program, file: u32) -> u32 {
+    for i in 0..d.scopes.len() { if d.scopes[i].file == file && d.scopes[i].parent == NONE { return i.to_u32() } }
+    0
+}
+
+/// The token of a member's name.
+priv fn name_of(u: code.Unit, id: u32) -> u32 {
+    match u.kind(id) {
+        node.FIELD_DECLARATION | node.EVENT_FIELD_DECLARATION => { let v = u.find(id, node.VARIABLE_DECLARATION); if v == NONE { u.node(id).main } else { u.node(u.kid(v, 1)).main } }
+        _ => u.node(id).main
+    }
+}
+
+// ---- Attributes ----
+
+/// Tells about attributes that do not exist.
+priv fn bound.Body.attribute_names(mut b: bound.Body, d: code.Program, list: u32) {
+    let u = d.units[b.at.file.to_u64()]
+    for a in u.kids(list).to_vec() {
+        if u.kind(a) != node.ATTRIBUTE { continue }
+        let said = b.f.log.all.len()
+        let ty = write.attribute_type(mut b, d, b.at, a)
+        if ty != 0 { b.reserved(d, ty, a) }
+        if ty != 0 || b.f.log.all.len() != said { b.f.need = NONE; continue }
+        b.f.need = NONE
+        let name = u.kid(a, 0)
+        let last = u.last_name(name)
+        let text = b.short_name(d, u.name(last))
+        if last == name {
+            b.tell_node(d, err.SINGLE_TYPE_NAME_NOT_FOUND, last, ["${text}Attribute"])
+            b.tell_node(d, err.SINGLE_TYPE_NAME_NOT_FOUND, last, [text])
+            continue
+        }
+        let left = b.f.space_or_type(d, b.at, u.kid(name, 0), true)
+        if left.ty != 0 || left.space == NONE { continue }
+        let space = b.space_name(d, left.space)
+        b.tell_node(d, err.DOTTED_TYPE_NAME_NOT_FOUND_IN_NS, last, ["${text}Attribute", space.clone()])
+        b.tell_node(d, err.DOTTED_TYPE_NAME_NOT_FOUND_IN_NS, last, [text, space])
+    }
+}
+
+/// Attributes that only the compiler may put somewhere.
+priv fn bound.Body.reserved(mut b: bound.Body, d: code.Program, ty: u32, id: u32) {
+    let def = b.f.types.def(ty)
+    if def == types.NO_DEF || def >= world.MADE { return }
+    let full = b.type_name(d, ty)
+    let start = "System.Runtime.CompilerServices."
+    if !std.bytes.starts_with(std.bytes.of_str(full), std.bytes.of_str(start)) { return }
+    let name = d.names.text(d.w.def(def).name)
+    for n in ["IsReadOnlyAttribute", "RequiresLocationAttribute", "IsByRefLikeAttribute", "IsUnmanagedAttribute", "NullableAttribute", "NullableContextAttribute", "NullablePublicOnlyAttribute", "NativeIntegerAttribute", "RefSafetyRulesAttribute", "ExtensionMarkerAttribute"] {
+        if std.slice.eq(name, std.bytes.of_str(n)) { b.tell_node(d, err.EXPLICIT_RESERVED_ATTR, id, [full]); return }
+    }
+    if std.slice.eq(name, std.bytes.of_str("ExtensionAttribute")) { b.tell_node(d, err.EXPLICIT_EXTENSION, id, []) }
+    else if std.slice.eq(name, std.bytes.of_str("DynamicAttribute")) { b.tell_node(d, err.EXPLICIT_DYNAMIC_ATTR, id, []) }
+    else if std.slice.eq(name, std.bytes.of_str("TupleElementNamesAttribute")) { b.tell_node(d, err.EXPLICIT_TUPLE_ELEMENT_NAMES_ATTRIBUTE, id, []) }
+    else if std.slice.eq(name, std.bytes.of_str("RequiredMemberAttribute")) { b.tell_node(d, err.EXPLICIT_REQUIRED_MEMBER, id, []) }
+    else if std.slice.eq(name, std.bytes.of_str("ScopedRefAttribute")) { b.tell_node(d, err.EXPLICIT_SCOPED_REF, id, []) }
+}
+
+/// `required` things must be there for everybody who can see the type.
+priv fn bound.Body.required_check(mut b: bound.Body, d: code.Program, row: (u32, u32), x: world.Def, token: u32, readonly: bool) {
+    if row.1 == NONE { return }
+    let flags: u32 = 0
+    if row.0 == world.FIELDS { flags = d.w.field(row.1).flags }
+    else {
+        let s = d.w.properties[row.1.to_u64()].setter
+        if s == NONE { b.tell_token(d, err.REQUIRED_MEMBER_MUST_BE_SETTABLE, token, [b.row_name(d, row, x.this)]); return }
+        flags = d.w.method(s).flags
+    }
+    let own: u32 = match flags & world.ACCESS { 6 => 2, 3 | 5 => 1, _ => 0 }
+    if own < reach(d, b.at.def) { b.tell_token(d, err.REQUIRED_MEMBER_CANNOT_BE_LESS_VISIBLE_THAN_CONTAINING_TYPE, token, [b.row_name(d, row, x.this), b.type_name(d, x.this)]) }
+    else if readonly { b.tell_token(d, err.REQUIRED_MEMBER_MUST_BE_SETTABLE, token, [b.row_name(d, row, x.this)]) }
+}
+
+/// The attributes in a declaration, except those of types in it and of what is in bodies.
+priv fn bound.Body.attributes_in(mut b: bound.Body, d: code.Program, id: u32) {
+    let u = d.units[b.at.file.to_u64()]
+    for k in u.kids(id).to_vec() {
+        match u.kind(k) {
+            node.ATTRIBUTE_LIST => b.attribute_names(d, k)
+            node.PARAMETER_LIST | node.BRACKETED_PARAMETER_LIST | node.PARAMETER | node.TYPE_PARAMETER_LIST | node.TYPE_PARAMETER | node.ACCESSOR_LIST | node.GET_ACCESSOR_DECLARATION | node.SET_ACCESSOR_DECLARATION | node.INIT_ACCESSOR_DECLARATION
+            | node.ADD_ACCESSOR_DECLARATION | node.REMOVE_ACCESSOR_DECLARATION => b.attributes_in(d, k)
+            _ => {}
+        }
+    }
+}
+
+// ---- Types ----
+
+priv fn bound.Body.type_checks(mut b: bound.Body, d: code.Program, t: u32, parts: Vec<code.Part>) {
+    let x = d.w.def(t)
+    let mods: u32 = 0
+    let partial: u64 = 0
+    for p in parts { mods |= p.mods; if p.mods & code.PARTIAL != 0 { partial += 1 } }
+    let name = d.names.text(x.name)
+    if name.len() == 0 || name[0] == '<' { return }
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let u = d.units[p.file.to_u64()]
+        let main = u.node(p.node).main
+        b.at = code.Context { file: p.file, scope: p.scope, def: x.outer, method: NONE }
+        b.attributes_in(d, p.node)
+        let k = u.kind(p.node)
+        let _ = b.bad_flags(d, b.misplaced(d, p.node, p.mods, k != node.ENUM_DECLARATION && k != node.DELEGATE_DECLARATION), type_flags_allowed(k, x.outer != NONE), main)
+        if x.outer == NONE && p.mods & (code.PRIVATE | code.PROTECTED) != 0 { b.tell_token(d, err.NO_NAMESPACE_PRIVATE, main, []) }
+        if i == 0 { continue }
+        if partial == 0 {
+            if x.outer == NONE { b.tell_token(d, err.DUPLICATE_NAME_IN_NS, main, [b.short_name(d, x.name), if x.space == 0 { "<global namespace>" } else { b.space_name(d, x.space) }]) }
+            else { b.tell_token(d, err.DUPLICATE_NAME_IN_CLASS, main, [b.type_name(d, d.w.def(x.outer).this), b.short_name(d, x.name)]) }
+        }
+    }
+    if partial > 0 && partial < parts.len() {
+        for p in parts { if p.mods & code.PARTIAL == 0 { b.at.file = p.file; b.tell_token(d, err.MISSING_PARTIAL, d.units[p.file.to_u64()].node(p.node).main, [b.short_name(d, x.name)]) } }
+    }
+    // Without `partial` the others are types of their own, which are not looked at.
+    if partial == 0 && parts.len() > 1 { return }
+    let first = parts[0]
+    b.at = code.Context { file: first.file, scope: first.scope, def: t, method: NONE }
+    let main = d.units[first.file.to_u64()].node(first.node).main
+    if x.kind == world.CLASS {
+        if mods & code.ABSTRACT != 0 && mods & (code.SEALED | code.STATIC) != 0 { b.tell_token(d, err.ABSTRACT_SEALED_STATIC, main, [b.type_name(d, x.this)]) }
+        else if mods & code.SEALED != 0 && mods & code.STATIC != 0 { b.tell_token(d, err.SEALED_STATIC_CLASS, main, [b.type_name(d, x.this)]) }
+        let base = if x.base == 0 { types.NO_DEF } else { b.f.types.def(x.base) }
+        if base != types.NO_DEF && base < world.MADE && d.w.def(base).flags & world.TYPE_SEALED != 0 && d.w.def(base).kind == world.CLASS && mods & code.STATIC == 0 {
+            let l = d.units[first.file.to_u64()].find(first.node, node.BASE_LIST)
+            if l != NONE { b.tell_node(d, err.CANT_DERIVE_FROM_SEALED_TYPE, base_type(d.units[first.file.to_u64()], d.units[first.file.to_u64()].kid(l, 0)), [b.type_name(d, x.this), b.type_name(d, x.base)]) }
+        }
+    }
+    b.clashes_of_names(d, t)
+    for p in parts {
+        let u = d.units[p.file.to_u64()]
+        b.at = code.Context { file: p.file, scope: p.scope, def: t, method: NONE }
+        if u.kind(p.node) == node.ENUM_DECLARATION || u.kind(p.node) == node.DELEGATE_DECLARATION { continue }
+        for k in u.kids(p.node).to_vec() { b.member_checks(d, k, mods, x) }
+    }
+    b.at = code.Context { file: first.file, scope: first.scope, def: t, method: NONE }
+    if x.kind == world.CLASS || x.kind == world.STRUCT {
+        if x.kind == world.CLASS && mods & (code.ABSTRACT | code.STATIC) == 0 && d.based[(t - d.first).to_u64()] != code.BROKEN_BASE { b.left_abstract(d, t, main) }
+        b.not_implemented(d, t, parts)
+    }
+}
+
+/// The type in an entry of a base list.
+priv fn base_type(u: code.Unit, id: u32) -> u32 { if u.kids(id).len() > 0 && (u.kind(id) == node.SIMPLE_BASE_TYPE || u.kind(id) == node.PRIMARY_CONSTRUCTOR_BASE_TYPE) { u.kid(id, 0) } else { id } }
+
+priv fn type_flags_allowed(k: u16, nested: bool) -> u32 {
+    let all = code.ACCESS | code.UNSAFE | code.FILE | (if nested { code.NEW } else { 0 })
+    match k {
+        node.CLASS_DECLARATION => all | code.ABSTRACT | code.SEALED | code.STATIC | code.PARTIAL
+        node.RECORD_DECLARATION => all | code.ABSTRACT | code.SEALED | code.PARTIAL
+        node.STRUCT_DECLARATION => all | code.READONLY | code.REF | code.PARTIAL
+        node.RECORD_STRUCT_DECLARATION => all | code.READONLY | code.PARTIAL
+        node.INTERFACE_DECLARATION => all | code.PARTIAL
+        node.DELEGATE_DECLARATION => all
+        _ => all & ~code.UNSAFE
+    }
+}
+
+/// In the order in which they are told about.
+priv const FLAGS: [(u32, str); 18] = [
+    (code.ABSTRACT, "abstract"), (code.SEALED, "sealed"), (code.STATIC, "static"), (code.NEW, "new"), (code.PUBLIC, "public"), (code.PROTECTED, "protected"), (code.INTERNAL, "internal"), (code.PRIVATE, "private"), (code.READONLY, "readonly"),
+    (code.CONST, "const"), (code.VOLATILE, "volatile"), (code.EXTERN, "extern"), (code.PARTIAL, "partial"), (code.UNSAFE, "unsafe"), (code.FIXED, "fixed"), (code.VIRTUAL, "virtual"), (code.OVERRIDE, "override"), (code.ASYNC, "async"),
+]
+
+/// Tells about modifiers that this kind of declaration does not have; returns the others.
+/// `partial` belongs before `class`, `struct`, `interface`, `record` or the type of a member, if it can be there at all.
+priv fn bound.Body.misplaced(mut b: bound.Body, d: code.Program, id: u32, mods: u32, may: bool) -> u32 {
+    if mods & code.PARTIAL == 0 { return mods }
+    let u = d.units[b.at.file.to_u64()]
+    let at = u.after_attributes(id)
+    while u.token(at) != kind.C_PARTIAL { at += 1 }
+    let next = u.token(at + 1)
+    if next == kind.C_ASYNC { next = u.token(at + 2) }
+    let last = match next {
+        kind.PUBLIC_KW | kind.PRIVATE_KW | kind.PROTECTED_KW | kind.INTERNAL_KW | kind.STATIC_KW | kind.ABSTRACT_KW | kind.SEALED_KW | kind.VIRTUAL_KW | kind.OVERRIDE_KW | kind.NEW_KW | kind.EXTERN_KW | kind.READONLY_KW | kind.UNSAFE_KW => false
+        _ => true
+    }
+    if may && last { return mods }
+    b.tell_token(d, err.PARTIAL_MISPLACED, at, [])
+    mods & ~code.PARTIAL
+}
+
+priv fn bound.Body.bad_flags(mut b: bound.Body, d: code.Program, mods: u32, allowed: u32, token: u32) -> u32 {
+    let bad = mods & ~allowed
+    if bad == 0 { return mods }
+    for f in FLAGS { if bad & f.0 != 0 { b.tell_token(d, err.BAD_MEMBER_FLAG, token, [f.1.clone()]) } }
+    if bad & code.REF != 0 { b.tell_token(d, err.BAD_MEMBER_FLAG, token, ["ref"]) }
+    if bad & code.REQUIRED != 0 { b.tell_token(d, err.BAD_MEMBER_FLAG, token, ["required"]) }
+    mods & allowed
+}
+
+// ---- Members ----
+
+priv fn has_body(u: code.Unit, id: u32) -> bool { u.find(id, node.BLOCK) != NONE || u.find(id, node.ARROW_EXPRESSION_CLAUSE) != NONE }
+
+priv fn member_flags_allowed(k: u16, x: world.Def, explicit: bool, is_static: bool, is_const: bool) -> u32 {
+    let inside = x.kind == world.INTERFACE
+    let own = if x.kind == world.STRUCT { code.READONLY } else { 0u32 }
+    if explicit { return code.EXTERN | code.UNSAFE | code.ASYNC | code.PARTIAL | code.ABSTRACT | code.STATIC | own }
+    let full = code.ACCESS | code.NEW | code.SEALED | code.ABSTRACT | code.STATIC | code.VIRTUAL | code.EXTERN | code.UNSAFE | code.PARTIAL | own | (if inside { 0 } else { code.OVERRIDE })
+    match k {
+        node.METHOD_DECLARATION => full | code.ASYNC
+        node.PROPERTY_DECLARATION => if inside { full } else { full | code.REQUIRED }
+        node.EVENT_DECLARATION | node.EVENT_FIELD_DECLARATION => full
+        node.INDEXER_DECLARATION => full & ~code.STATIC
+        node.FIELD_DECLARATION => if is_const { code.ACCESS | code.NEW | code.CONST | code.UNSAFE } else { code.ACCESS | code.NEW | code.STATIC | code.READONLY | code.VOLATILE | code.UNSAFE | code.REQUIRED | code.FIXED }
+        node.CONSTRUCTOR_DECLARATION => if is_static { code.STATIC | code.EXTERN | code.UNSAFE | code.ACCESS } else { code.ACCESS | code.EXTERN | code.UNSAFE | code.PARTIAL }
+        node.DESTRUCTOR_DECLARATION => code.EXTERN | code.UNSAFE
+        node.OPERATOR_DECLARATION | node.CONVERSION_OPERATOR_DECLARATION => code.ACCESS | code.STATIC | code.EXTERN | code.UNSAFE | code.ABSTRACT | code.VIRTUAL | code.SEALED | code.NEW | code.READONLY | code.OVERRIDE
+        _ => 0xFFFFFFFF
+    }
+}
+
+/// What was made of a member: its kind and row, or NONE.
+priv fn row_of(d: code.Program, def: u32, file: u32, id: u32) -> (u32, u32) {
+    // The field behind a property or an event comes from the same place.
+    let field = (0u32, NONE)
+    for m in d.w.members_of(def) {
+        let i = world.member_index(m)
+        let k = world.member_kind(m)
+        let at = match k {
+            world.METHODS => (d.w.method(i).file, d.w.method(i).node)
+            world.PROPERTIES => (d.w.properties[i.to_u64()].file, d.w.properties[i.to_u64()].node)
+            world.EVENTS => (d.w.events[i.to_u64()].file, d.w.events[i.to_u64()].node)
+            _ => (d.w.field(i).file, d.w.field(i).node)
+        }
+        if at.0 == file && at.1 == id && !(k == world.METHODS && d.w.method(i).marks & (world.SYNTHESIZED | world.IMPLICIT | world.PROBE) != 0) { if k != world.FIELDS { return (k, i) }; field = (k, i) }
+    }
+    field
+}
+
+priv fn bound.Body.row_name(b: bound.Body, d: code.Program, r: (u32, u32), owner: u32) -> str {
+    match r.0 {
+        world.METHODS => b.method_name(d, r.1, owner, 0)
+        world.PROPERTIES => b.property_name(d, r.1, owner)
+        world.EVENTS => b.event_name(d, r.1, owner)
+        _ => b.field_name(d, r.1, owner)
+    }
+}
+
+priv fn bound.Body.member_checks(mut b: bound.Body, d: code.Program, id: u32, outer_mods: u32, x: world.Def) {
+    let u = d.units[b.at.file.to_u64()]
+    let k = u.kind(id)
+    match k {
+        node.METHOD_DECLARATION | node.PROPERTY_DECLARATION | node.EVENT_DECLARATION | node.EVENT_FIELD_DECLARATION | node.INDEXER_DECLARATION | node.FIELD_DECLARATION | node.CONSTRUCTOR_DECLARATION | node.DESTRUCTOR_DECLARATION
+        | node.OPERATOR_DECLARATION | node.CONVERSION_OPERATOR_DECLARATION => {}
+        _ => return
+    }
+    b.attributes_in(d, id)
+    let all = u.modifiers(id)
+    let name = name_of(u, id)
+    let specifier = u.find(id, node.EXPLICIT_INTERFACE_SPECIFIER)
+    let explicit = specifier != NONE
+    if all & code.PARTIAL != 0 && k != node.METHOD_DECLARATION && k != node.FIELD_DECLARATION && k != node.DESTRUCTOR_DECLARATION && k != node.OPERATOR_DECLARATION && k != node.CONVERSION_OPERATOR_DECLARATION {
+        b.f.error(d, b.at.file, id, "not supported yet: partial members that are not methods")
+        return
+    }
+    let mods = b.bad_flags(d, b.misplaced(d, id, all, k == node.METHOD_DECLARATION), member_flags_allowed(k, x, explicit, all & code.STATIC != 0, all & code.CONST != 0), name)
+    let list = u.find(id, node.VARIABLE_DECLARATION)
+    let fields: Vec<u32> = []
+    if list != NONE { for i in 1..u.kids(list).len() { fields.push(u.kid(list, i)) } }
+    let row = row_of(d, b.at.def, b.at.file, if fields.len() > 0 { fields[0] } else { id })
+    let is_static = mods & (code.STATIC | code.CONST) != 0
+    let sealed = x.kind == world.STRUCT || outer_mods & (code.SEALED | code.STATIC) != 0
+    let inside = x.kind == world.INTERFACE
+    if outer_mods & code.STATIC != 0 && x.kind == world.CLASS && !is_static {
+        if k == node.CONSTRUCTOR_DECLARATION { b.tell_token(d, err.CONSTRUCTOR_IN_STATIC_CLASS, name, []) }
+        else if k != node.OPERATOR_DECLARATION && k != node.CONVERSION_OPERATOR_DECLARATION && k != node.DESTRUCTOR_DECLARATION && row.1 != NONE {
+            if fields.len() == 0 { b.tell_token(d, err.INSTANCE_MEMBER_IN_STATIC_CLASS, name, [b.row_name(d, row, x.this)]) }
+            for v in fields { let r = row_of(d, b.at.def, b.at.file, v); if r.1 != NONE { b.tell_token(d, err.INSTANCE_MEMBER_IN_STATIC_CLASS, u.node(v).main, [b.row_name(d, r, x.this)]) } }
+        }
+    }
+    if mods & code.REQUIRED != 0 {
+        if fields.len() == 0 { b.required_check(d, row, x, name, false) }
+        else { for v in fields { b.required_check(d, row_of(d, b.at.def, b.at.file, v), x, u.node(v).main, mods & code.READONLY != 0) } }
+    }
+    if k == node.FIELD_DECLARATION {
+        if mods & code.CONST != 0 { for v in fields { if u.find(v, node.EQUALS_VALUE_CLAUSE) == NONE { b.tell_token(d, err.CONST_VALUE_REQUIRED, u.node(v).main, []) } } }
+        for v in fields { let r = row_of(d, b.at.def, b.at.file, v); if r.1 != NONE && r.0 == world.FIELDS { b.less_visible(d, d.w.field(r.1).ty, d.w.field(r.1).flags, x, err.BAD_VIS_FIELD_TYPE, u.node(v).main, b.row_name(d, r, x.this)) } }
+        return
+    }
+    if row.1 == NONE { return }
+    let what = b.row_name(d, row, x.this)
+    if k == node.CONSTRUCTOR_DECLARATION && mods & code.STATIC != 0 {
+        if mods & code.ACCESS != 0 { b.tell_token(d, err.STATIC_CONSTRUCTOR_WITH_ACCESS_MODIFIERS, name, [what.clone()]) }
+        if u.kids(u.find(id, node.PARAMETER_LIST)).len() > 0 { b.tell_token(d, err.STATIC_CONST_PARAM, name, [what.clone()]) }
+    }
+    if explicit { b.explicit_check(d, id, specifier, row, name, what) }
+    let plain = k == node.METHOD_DECLARATION || k == node.PROPERTY_DECLARATION || k == node.INDEXER_DECLARATION || k == node.EVENT_DECLARATION || k == node.EVENT_FIELD_DECLARATION
+    if plain && !explicit {
+        // One thing is said of what does not go together.
+        let shy = mods & code.ACCESS == code.PRIVATE || mods & code.ACCESS == 0 && !inside
+        if mods & code.STATIC != 0 && mods & code.OVERRIDE != 0 { b.tell_token(d, err.STATIC_NOT_VIRTUAL, name, ["override"]) }
+        else if !inside && mods & code.STATIC != 0 && mods & (code.VIRTUAL | code.ABSTRACT) != 0 { b.tell_token(d, err.STATIC_NOT_VIRTUAL, name, [if mods & code.VIRTUAL != 0 { "virtual" } else { "abstract" }]) }
+        else if shy && mods & (code.VIRTUAL | code.ABSTRACT | code.OVERRIDE) != 0 { b.tell_token(d, err.VIRTUAL_PRIVATE, name, [what.clone()]) }
+        else if mods & code.OVERRIDE != 0 && mods & (code.NEW | code.VIRTUAL) != 0 { b.tell_token(d, err.OVERRIDE_NOT_NEW, name, [what.clone()]) }
+        else if !inside && mods & code.SEALED != 0 && mods & code.OVERRIDE == 0 { b.tell_token(d, err.SEALED_NON_OVERRIDE, name, [what.clone()]) }
+        else if mods & code.ABSTRACT != 0 && mods & code.VIRTUAL != 0 { b.tell_token(d, err.ABSTRACT_NOT_VIRTUAL, name, [match k { node.METHOD_DECLARATION => "method", node.PROPERTY_DECLARATION => "property", node.INDEXER_DECLARATION => "indexer", _ => "event" }, what.clone()]) }
+        else if mods & code.VIRTUAL != 0 && sealed { b.tell_token(d, err.NEW_VIRTUAL_IN_SEALED, name, [what.clone(), b.type_name(d, x.this)]) }
+        else if mods & code.ABSTRACT != 0 && mods & code.EXTERN != 0 { b.tell_token(d, err.ABSTRACT_AND_EXTERN, name, [what.clone()]) }
+        else if mods & code.ABSTRACT != 0 && !inside && outer_mods & code.ABSTRACT == 0 && k != node.PROPERTY_DECLARATION && k != node.INDEXER_DECLARATION && (x.kind == world.CLASS || x.kind == world.STRUCT) {
+            b.tell_token(d, err.ABSTRACT_IN_CONCRETE_CLASS, name, [what.clone(), b.type_name(d, x.this)])
+        }
+        if mods & code.OVERRIDE != 0 && mods & code.STATIC == 0 { if d.based[(b.at.def - d.first).to_u64()] != code.BROKEN_BASE { b.override_check(d, row, name, x) } }
+    }
+    let accessors = u.find(id, node.ACCESSOR_LIST)
+    if row.0 == world.METHODS {
+        let body = has_body(u, id)
+        if k == node.CONSTRUCTOR_DECLARATION && mods & code.EXTERN != 0 && body { b.tell_token(d, err.EXTERN_HAS_BODY, name, [what.clone()]) }
+        else if body && mods & code.ABSTRACT != 0 { b.tell_token(d, err.ABSTRACT_HAS_BODY, name, [what.clone()]) }
+        else if body && mods & code.EXTERN != 0 { b.tell_token(d, err.EXTERN_HAS_BODY, name, [what.clone()]) }
+        else if !body && mods & (code.ABSTRACT | code.EXTERN | code.PARTIAL) == 0 && (!inside || explicit || mods & (code.STATIC | code.PRIVATE | code.SEALED | code.VIRTUAL) != 0) { b.tell_token(d, err.CONCRETE_MISSING_BODY, name, [what.clone()]) }
+        let m = d.w.method(row.1)
+        if mods & code.PARTIAL != 0 { b.partial_check(d, id, row.1, mods, outer_mods, name, what) }
+        let operator = k == node.OPERATOR_DECLARATION || k == node.CONVERSION_OPERATOR_DECLARATION
+        if !explicit && k != node.DESTRUCTOR_DECLARATION {
+            if k != node.CONSTRUCTOR_DECLARATION { b.less_visible(d, m.ret, m.flags, x, if operator { err.BAD_VIS_OP_RETURN } else { err.BAD_VIS_RETURN_TYPE }, name, what) }
+            for i in 0..m.count { b.less_visible(d, d.w.param(m, i).ty, m.flags, x, if operator { err.BAD_VIS_OP_PARAM } else { err.BAD_VIS_PARAM_TYPE }, name, what) }
+        }
+    } else if accessors != NONE && row.0 == world.PROPERTIES {
+        let p = d.w.properties[row.1.to_u64()]
+        for a in u.kids(accessors) {
+            let m = if u.kind(a) == node.GET_ACCESSOR_DECLARATION { p.getter } else { p.setter }
+            if m == NONE { continue }
+            let token = u.node(a).main
+            if mods & code.ABSTRACT != 0 && !inside && outer_mods & code.ABSTRACT == 0 { b.tell_token(d, err.ABSTRACT_IN_CONCRETE_CLASS, token, [b.method_name(d, m, x.this, 0), b.type_name(d, x.this)]) }
+            else if mods & code.ABSTRACT != 0 && has_body(u, a) { b.tell_token(d, err.ABSTRACT_HAS_BODY, token, [b.method_name(d, m, x.this, 0)]) }
+            else if mods & code.EXTERN != 0 && has_body(u, a) { b.tell_token(d, err.EXTERN_HAS_BODY, token, [b.method_name(d, m, x.this, 0)]) }
+            else if k == node.INDEXER_DECLARATION && !inside && !has_body(u, a) && mods & (code.ABSTRACT | code.EXTERN | code.PARTIAL) == 0 { b.tell_token(d, err.CONCRETE_MISSING_BODY, token, [b.method_name(d, m, x.this, 0)]) }
+        }
+    }
+    if row.0 == world.PROPERTIES && !explicit {
+        let p = d.w.properties[row.1.to_u64()]
+        b.less_visible(d, p.ty, p.flags, x, if k == node.INDEXER_DECLARATION { err.BAD_VIS_INDEXER_RETURN } else { err.BAD_VIS_PROPERTY_TYPE }, name, what)
+        if k == node.INDEXER_DECLARATION {
+            let m = d.w.method(if p.getter != NONE { p.getter } else { p.setter })
+            for i in 0..p.count { b.less_visible(d, d.w.param(m, i).ty, p.flags, x, err.BAD_VIS_INDEXER_PARAM, name, what) }
+        }
+    }
+}
+
+priv fn bound.Body.partial_check(mut b: bound.Body, d: code.Program, id: u32, method: u32, mods: u32, outer_mods: u32, name: u32, what: str) {
+    if outer_mods & code.PARTIAL == 0 { b.tell_token(d, err.PARTIAL_MEMBER_ONLY_IN_PARTIAL_CLASS, name, []); return }
+    let m = d.w.method(method)
+    let both = false
+    for h in d.halves { if h.method == method { both = true } }
+    if both { return }
+    let loud = mods & (code.ACCESS | code.VIRTUAL | code.OVERRIDE | code.SEALED | code.NEW | code.EXTERN) != 0
+    if m.marks & world.HAS_BODY != 0 { b.tell_token(d, err.PARTIAL_METHOD_MUST_HAVE_LATENT, name, [what.clone()]); return }
+    if mods & code.EXTERN != 0 { return }
+    if loud { b.tell_token(d, err.PARTIAL_METHOD_WITH_ACCESSIBILITY_MODS_MUST_HAVE_IMPLEMENTATION, name, [what.clone()]) }
+    else if m.ret != types.VOID { b.tell_token(d, err.PARTIAL_METHOD_WITH_NON_VOID_RETURN_MUST_HAVE_ACCESS_MODS, name, [what.clone()]) }
+}
+
+// ---- Who sees what ----
+
+/// 2 if everybody does, 1 if only we do, 0 if only the types around it.
+priv fn reach(d: code.Program, def: u32) -> u32 {
+    let r: u32 = 2
+    let at = def
+    while at != NONE && at < world.MADE {
+        let x = d.w.def(at)
+        let own: u32 = if x.outer == NONE { if x.flags & 7 == 1 { 2 } else { 1 } } else { match x.flags & 7 { 3 => 0, 5 | 6 => 1, _ => 2 } }
+        r = std.num.min(r, own)
+        at = x.outer
+    }
+    r
+}
+
+priv fn bound.Body.type_reach(b: bound.Body, d: code.Program, ty: u32) -> u32 {
+    let t = b.f.types.get(ty)
+    match t.kind {
+        types.NAMED => {
+            let r = if t.of >= world.MADE || d.w.def(t.of).image != d.image { 2 } else { reach(d, t.of) }
+            for i in 0..t.count { r = std.num.min(r, b.type_reach(d, b.f.types.arg(ty, i))) }
+            r
+        }
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER | types.BYREF => b.type_reach(d, t.of)
+        _ => 2
+    }
+}
+
+/// Tells if a member can be seen where its type `ty` cannot.
+priv fn bound.Body.less_visible(mut b: bound.Body, d: code.Program, ty: u32, flags: u32, x: world.Def, code: u16, name: u32, what: str) {
+    let own: u32 = match flags & world.ACCESS { 1 => 0, 2 | 3 => 1, _ => 2 }
+    if ty == types.ERROR { return }
+    if b.type_reach(d, ty) < std.num.min(own, reach(d, b.at.def)) { b.tell_token(d, code, name, [what.clone(), b.type_name(d, ty)]) }
+}
+
+// ---- Names that are taken ----
+
+priv fn bound.Body.clashes_of_names(mut b: bound.Body, d: code.Program, def: u32) {
+    let x = d.w.def(def)
+    let all: Vec<(u32, u64, u64)> = []
+    for m in d.w.members_of(def) {
+        let i = world.member_index(m)
+        let k = world.member_kind(m)
+        if k == world.METHODS {
+            let y = d.w.method(i)
+            if y.marks & (world.SYNTHESIZED | world.IMPLICIT | world.PROBE | world.SHELL | world.EXPLICIT | world.ACCESSOR | world.ADDED) != 0 || y.file == NONE || y.file == d.made.file { continue }
+            all.push((y.name, y.file.to_u64() << 32 | y.node.to_u64(), m))
+        } else {
+            let at = match k {
+                world.PROPERTIES => { let p = d.w.properties[i.to_u64()]; if p.marks & (world.EXPLICIT | world.SYNTHESIZED | world.EXTENSION) != 0 || p.count > 0 { continue }; (p.name, p.file, p.node) }
+                world.EVENTS => { let e = d.w.events[i.to_u64()]; if e.marks & world.EXPLICIT != 0 { continue }; (e.name, e.file, e.node) }
+                _ => {
+                    let f = d.w.field(i)
+                    let text = d.names.text(f.name)
+                    if f.file == NONE || text.len() == 0 || text[0] == '<' { continue }
+                    let event = false
+                    for e in d.w.named(def, f.name) { if world.member_kind(e) == world.EVENTS && d.w.events[world.member_index(e).to_u64()].field == i { event = true } }
+                    if event { continue }
+                    (f.name, f.file, f.node)
+                }
+            }
+            if at.1 == NONE || at.1 == d.made.file { continue }
+            all.push((at.0, at.1.to_u64() << 32 | at.2.to_u64(), m))
+        }
+    }
+    std.slice.sort(mut all)
+    let i: u64 = 0
+    while i < all.len() {
+        let end = i + 1
+        while end < all.len() && all[end].0 == all[i].0 { end += 1 }
+        let text = d.names.text(all[i].0)
+        if x.kind != world.INTERFACE && x.kind != world.ENUM && x.kind != world.DELEGATE && all[i].0 == x.name {
+            for j in i..end { let at = all[j].1; b.at.file = (at >> 32).to_u32(); b.tell_token(d, err.MEMBER_NAME_SAME_AS_TYPE, name_of(d.units[b.at.file.to_u64()], (at & 0xFFFFFFFF).to_u32()), [b.short_name(d, x.name)]) }
+        }
+        let _ = text
+        for j in i + 1..end {
+            let me = world.member_index(all[j].2)
+            let method = world.member_kind(all[j].2) == world.METHODS
+            b.at.file = (all[j].1 >> 32).to_u32()
+            let token = name_of(d.units[b.at.file.to_u64()], (all[j].1 & 0xFFFFFFFF).to_u32())
+            for h in i..j {
+                let it = world.member_index(all[h].2)
+                if method && world.member_kind(all[h].2) == world.METHODS {
+                    let m = d.w.method(me)
+                    let o = d.w.method(it)
+                    if m.count != o.count || m.arity != o.arity || (m.flags ^ o.flags) & 0 != 0 { continue }
+                    if !d.w.same_params(mut b.f.types, m, o, types.Subst { class_at: 0, class_count: 0, method_at: 0, method_count: 0 }) { continue }
+                    let sign = d.names.text(m.name)
+                    if std.bytes.starts_with(sign, std.bytes.of_str("op_Implicit")) || std.bytes.starts_with(sign, std.bytes.of_str("op_Explicit")) { if b.f.types.plain(m.ret) != b.f.types.plain(o.ret) { continue } }
+                    if m.marks & world.VARARG != o.marks & world.VARARG { continue }
+                    let ways = false
+                    for q in 0..m.count { if d.w.param(m, q).ref_kind != d.w.param(o, q).ref_kind { ways = true } }
+                    if ways { continue }
+                    let shown = if m.name == import.name_of(import.CTOR) || m.name == import.name_of(import.CCTOR) { b.short_name(d, x.name) } else { b.simple_name_of(d, me, x.this) }
+                    b.tell_token(d, err.MEMBER_ALREADY_EXISTS, token, [shown, b.type_name(d, x.this)])
+                    break
+                }
+                if world.member_kind(all[h].2) == world.METHODS && method { continue }
+                b.tell_token(d, err.DUPLICATE_NAME_IN_CLASS, token, [b.type_name(d, x.this), b.short_name(d, all[j].0)])
+                break
+            }
+        }
+        i = end
+    }
+    // Types in it with the name of a member.
+    for t in d.first..d.w.defs.len().to_u32() {
+        if d.w.def(t).outer != def { continue }
+        for a in all {
+            if a.0 != d.w.def(t).name || d.w.def(t).arity > x.arity { continue }
+            let p = d.parts_of(t)
+            if p.len() == 0 { break }
+            let at = p[0].file.to_u64() << 32 | p[0].node.to_u64()
+            let later = std.num.max(at, a.1)
+            b.at.file = (later >> 32).to_u32()
+            b.tell_token(d, err.DUPLICATE_NAME_IN_CLASS, name_of(d.units[b.at.file.to_u64()], (later & 0xFFFFFFFF).to_u32()), [b.type_name(d, x.this), b.short_name(d, a.0)])
+            break
+        }
+    }
+}
+
+/// `M`, `operator +`: a method's name without its type and parameters.
+priv fn bound.Body.simple_name_of(b: bound.Body, d: code.Program, method: u32, owner: u32) -> str {
+    let full = std.bytes.of_str(b.method_name(d, method, owner, 0))
+    let before = std.bytes.of_str(b.type_name(d, owner)).len() + 1
+    let end = before
+    while end < full.len() && full[end] != '(' && full[end] != '<' { end += 1 }
+    if before >= full.len() { return "" }
+    // Of operators this may be a part of the sign.
+    if std.bytes.starts_with(full[before..], std.bytes.of_str("operator ")) { end = before + 9; while end < full.len() && full[end] != '(' { end += 1 } }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(full[before..end])
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---- Overriding and implementing ----
+
+priv fn bound.Body.override_check(mut b: bound.Body, d: code.Program, row: (u32, u32), name: u32, x: world.Def) {
+    let two: Vec<u32> = match row.0 {
+        world.METHODS => [row.1].to_vec()
+        world.PROPERTIES => [d.w.properties[row.1.to_u64()].getter, d.w.properties[row.1.to_u64()].setter].to_vec()
+        _ => [d.w.events[row.1.to_u64()].adder].to_vec()
+    }
+    let found = find.Slot { method: NONE, ty: 0 }
+    let mine = NONE
+    for m in two { if m != NONE && found.method == NONE { found = d.w.overridden(mut b.f.types, m); mine = m } }
+    let what = b.row_name(d, row, x.this)
+    if found.method == NONE {
+        // Something like it may be there that cannot be overridden.
+        for m in two {
+            if m == NONE { continue }
+            let me = d.w.method(m)
+            let at = d.w.base_of(mut b.f.types, x.this)
+            while at != 0 {
+                for i in d.w.methods_named(b.f.types.def(at), me) {
+                    let o = d.w.method(i)
+                    if o.count != me.count || o.arity != me.arity || o.flags & 7 == 1 || !d.w.same_params(mut b.f.types, me, o, b.f.types.subst_of(at)) { continue }
+                    b.tell_token(d, err.CANT_OVERRIDE_NON_VIRTUAL, name, [what, b.whole_name(d, i, at)])
+                    return
+                }
+                at = d.w.base_of(mut b.f.types, at)
+            }
+        }
+        for m in two { if m != NONE { let y = d.w.method(m); for i in 0..y.count { if b.is_broken(d.w.param(y, i).ty) { return } } } }
+        b.tell_token(d, err.OVERRIDE_NOT_EXPECTED, name, [what])
+        return
+    }
+    let m = d.w.method(mine)
+    let o = d.w.method(found.method)
+    let theirs = b.whole_name(d, found.method, found.ty)
+    if o.flags & world.FINAL != 0 { b.tell_token(d, err.CANT_OVERRIDE_SEALED, name, [what, theirs]); return }
+    let foreign = d.w.def(o.owner).image != d.image && !d.w.friends[d.w.def(o.owner).image.to_u64()]
+    let wants = if o.flags & 7 == 5 && foreign { 4u32 } else { o.flags & 7 }
+    if row.0 == world.METHODS && m.flags & 7 != wants { b.tell_token(d, err.CANT_CHANGE_ACCESS_ON_OVERRIDE, name, [what, match wants { 6 => "public", 4 => "protected", 3 => "internal", 5 => "protected internal", 2 => "private protected", _ => "private" }, theirs]); return }
+    if row.0 != world.METHODS || m.marks & world.COVARIANT != 0 { return }
+    let s = b.f.types.subst_of(found.ty)
+    let own: Vec<u32> = []
+    for i in 0..m.arity { own.push(b.f.types.wrap(types.MVAR, i)) }
+    let ret = b.f.types.subst(o.ret, s)
+    if b.f.types.plain(ret) != b.f.types.plain(m.ret) && !(b.is_reference(d, m.ret) && b.is_reference(d, ret)) { b.tell_token(d, err.CANT_CHANGE_RETURN_TYPE_ON_OVERRIDE, name, [what, theirs, b.type_name(d, ret)]) }
+}
+
+/// The name of a method or of what an accessor belongs to.
+priv fn bound.Body.whole_name(b: bound.Body, d: code.Program, method: u32, owner: u32) -> str {
+    if d.w.method(method).marks & world.ACCESSOR != 0 {
+        let p = d.w.property_of(method)
+        if p != NONE { return b.property_name(d, p, owner) }
+    }
+    for i in 0..d.w.events.len() { let e = d.w.events[i]; if e.adder == method || e.remover == method { return b.event_name(d, i.to_u32(), owner) } }
+    b.method_name(d, method, owner, 0)
+}
+
+/// Abstract members of the types above that no type below them overrides.
+priv fn bound.Body.left_abstract(mut b: bound.Body, d: code.Program, def: u32, name: u32) {
+    let x = d.w.def(def)
+    let any = false
+    let at = d.w.base_of(mut b.f.types, x.this)
+    while at != 0 { if b.f.types.def(at) >= world.MADE { return }; if d.w.def(b.f.types.def(at)).flags & world.TYPE_ABSTRACT != 0 { any = true }; at = d.w.base_of(mut b.f.types, at) }
+    if !any { return }
+    let done: Vec<u32> = []
+    at = x.this
+    while at != 0 {
+        let t = b.f.types.def(at)
+        for m in d.w.members_of(t).to_vec() {
+            let i = world.member_index(m).to_u64()
+            let all: Vec<u32> = match world.member_kind(m) {
+                world.METHODS => if d.w.method(i.to_u32()).marks & world.ACCESSOR != 0 { [] } else { [i.to_u32()].to_vec() }
+                world.PROPERTIES => [d.w.properties[i].getter, d.w.properties[i].setter].to_vec()
+                world.EVENTS => [d.w.events[i].adder].to_vec()
+                _ => []
+            }
+            for k in all {
+                if k == NONE { continue }
+                let y = d.w.method(k)
+                if y.flags & world.VIRTUAL == 0 || y.flags & world.STATIC != 0 { continue }
+                let known = false
+                for z in done { if z == k { known = true } }
+                if y.flags & world.ABSTRACT != 0 && !known && t != def {
+                    b.tell_token(d, err.UNIMPLEMENTED_ABSTRACT_METHOD, name, [b.type_name(d, x.this), if world.member_kind(m) == world.EVENTS { b.event_name(d, i.to_u32(), at) } else { b.method_name(d, k, at, 0) }])
+                }
+                let o = d.w.overridden(mut b.f.types, k)
+                if o.method != NONE && (y.flags & world.NEW_SLOT == 0 || y.marks & world.OVERRIDE != 0) { done.push(o.method) }
+            }
+        }
+        at = d.w.base_of(mut b.f.types, at)
+    }
+}
+
+/// Does something stand for the member `target` of the interface `at`?
+priv fn bound.Body.stands(mut b: bound.Body, d: code.Program, def: u32, at: u32, target: u32) -> bool {
+    let o = d.w.method(target)
+    if o.flags & world.ABSTRACT == 0 { return true }
+    let plain = b.f.types.plain(at)
+    let cur = d.w.def(def).this
+    let s = b.f.types.subst_of(at)
+    while cur != 0 {
+        let c = b.f.types.def(cur)
+        if c >= world.MADE { return true }
+        let mine = b.f.types.subst_of(cur)
+        if c < d.first { if b.lists_interface(d, cur, plain) { return true } }
+        else { for e in d.explicit[(c - d.first).to_u64()].clone() { if e.target == target && b.f.types.plain(b.f.types.subst(e.ty, mine)) == plain { return true } } }
+        for k in d.w.methods_named(c, o) {
+            let y = d.w.method(k)
+            if y.flags & 7 != 6 || y.flags & world.STATIC != o.flags & world.STATIC || y.count != o.count || y.arity != o.arity || y.marks & world.EXPLICIT != 0 { continue }
+            if b.same_shape(d, y, mine, o, s) { return true }
+        }
+        cur = d.w.base_of(mut b.f.types, cur)
+    }
+    // An interface below it may do it.
+    for t in b.interfaces_in(d, d.w.def(def).this) {
+        let i = b.f.types.def(t)
+        if i < d.first || i >= world.MADE { if i < d.first && b.f.types.plain(t) != plain { for z in d.w.members_of(i) { if world.member_kind(z) == world.METHODS && d.w.method(world.member_index(z)).marks & world.EXPLICIT == 0 && d.w.method(world.member_index(z)).flags & (world.FINAL | 7) == world.FINAL | 1 { return true } } }; continue }
+        for e in d.explicit[(i - d.first).to_u64()].clone() { if e.target == target { return true } }
+    }
+    false
+}
+
+/// The interfaces that a type names, with those they have in turn.
+priv fn bound.Body.interfaces_in(mut b: bound.Body, d: code.Program, ty: u32) -> Vec<u32> {
+    let r: Vec<u32> = []
+    let i = b.f.types.def(ty)
+    if i == types.NO_DEF || i >= world.MADE { return r }
+    let x = d.w.def(i)
+    let s = b.f.types.subst_of(ty)
+    for k in 0..x.interface_count { r.push(b.f.types.subst(b.f.types.lists[(x.interfaces + k).to_u64()], s)) }
+    r
+}
+
+/// The entry of the base list by which a type has an interface.
+priv fn bound.Body.entry_for(mut b: bound.Body, d: code.Program, def: u32, parts: Vec<code.Part>, plain: u32) -> (u32, u32) {
+    for pass in 0..2u32 {
+        for p in parts {
+            let u = d.units[p.file.to_u64()]
+            let list = u.find(p.node, node.BASE_LIST)
+            if list == NONE { continue }
+            for k in u.kids(list).to_vec() {
+                let at = base_type(u, k)
+                let t = b.f.ty(d, code.Context { file: p.file, scope: p.scope, def, method: NONE }, at)
+                if t == types.ERROR || b.f.types.def(t) == types.NO_DEF { continue }
+                if b.f.types.plain(t) == plain { return (p.file, at) }
+                if pass == 1 { for i in b.interfaces_in(d, t) { if b.f.types.plain(i) == plain { return (p.file, at) } } }
+            }
+        }
+    }
+    (NONE, 0)
+}
+
+priv fn bound.Body.not_implemented(mut b: bound.Body, d: code.Program, def: u32, parts: Vec<code.Part>) {
+    let x = d.w.def(def)
+    if x.interface_count == 0 { return }
+    let me = b.type_name(d, x.this)
+    for t in b.interfaces_in(d, x.this) {
+        let i = b.f.types.def(t)
+        if i == types.NO_DEF || i >= world.MADE { continue }
+        for m in d.w.members_of(i).to_vec() {
+            let k = world.member_index(m)
+            let left: Vec<str> = []
+            match world.member_kind(m) {
+                world.METHODS => if d.w.method(k).marks & (world.ACCESSOR | world.SYNTHESIZED) == 0 && !b.stands(d, def, t, k) { left.push(b.method_name(d, k, t, 0)) }
+                world.PROPERTIES => {
+                    let p = d.w.properties[k.to_u64()]
+                    let get = p.getter == NONE || b.stands(d, def, t, p.getter)
+                    let set = p.setter == NONE || b.stands(d, def, t, p.setter)
+                    if get && set { continue }
+                    if (get && p.getter != NONE) || (set && p.setter != NONE) { left.push(b.method_name(d, if get { p.setter } else { p.getter }, t, 0)) } else { left.push(b.property_name(d, k, t)) }
+                }
+                world.EVENTS => if !b.stands(d, def, t, d.w.events[k.to_u64()].adder) { left.push(b.event_name(d, k, t)) }
+                _ => {}
+            }
+            if left.len() == 0 { continue }
+            let at = b.entry_for(d, def, parts, b.f.types.plain(t))
+            if at.0 == NONE { continue }
+            b.at.file = at.0
+            for n in left { b.tell_node(d, err.UNIMPLEMENTED_INTERFACE_MEMBER, at.1, [me.clone(), n.clone()]) }
+        }
+    }
+}
+
+priv fn bound.Body.explicit_check(mut b: bound.Body, d: code.Program, id: u32, specifier: u32, row: (u32, u32), name: u32, what: str) {
+    let u = d.units[b.at.file.to_u64()]
+    let of = u.kid(specifier, 0)
+    let said = b.f.log.all.len()
+    let t = b.f.ty(d, b.at, of)
+    if t == types.ERROR || b.f.log.all.len() != said { b.f.log.all.truncate(said); return }
+    let i = b.f.types.def(t)
+    if i == types.NO_DEF || i >= world.MADE { return }
+    if d.w.def(i).kind != world.INTERFACE { b.tell_node(d, err.EXPLICIT_INTERFACE_IMPLEMENTATION_NOT_INTERFACE, of, [b.type_name(d, t)]); return }
+    let listed = b.at.def != NONE && d.w.def(b.at.def).kind == world.INTERFACE
+    let x = d.w.def(b.at.def)
+    for k in b.interfaces_in(d, x.this) { if b.f.types.plain(k) == b.f.types.plain(t) { listed = true } }
+    if !listed || d.w.def(b.at.def).kind == world.INTERFACE && b.f.types.plain(t) == b.f.types.plain(x.this) { b.tell_node(d, err.CLASS_DOESNT_IMPLEMENT_INTERFACE, of, [what.clone(), b.type_name(d, t)]); return }
+    let mine: Vec<u32> = match row.0 {
+        world.METHODS => [row.1].to_vec()
+        world.PROPERTIES => [d.w.properties[row.1.to_u64()].getter, d.w.properties[row.1.to_u64()].setter].to_vec()
+        _ => [d.w.events[row.1.to_u64()].adder].to_vec()
+    }
+    for e in d.explicit[(b.at.def - d.first).to_u64()] { for m in mine { if m == e.method { return } } }
+    b.tell_token(d, err.INTERFACE_MEMBER_NOT_FOUND, name, [what.clone()])
+    let _ = id
+}

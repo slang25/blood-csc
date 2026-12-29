@@ -2,7 +2,7 @@
 """Compares what `csc diagnose` says about snippets with Roslyn (tools/oracle/Diagnostics).
 Usage: score.py DIR CSC PACK [-n COUNT] [-s STAGES] [-c CODE,..] [-i INDEX,..] [--nullable] [-v KIND [-k N]]
 DIR has refs.txt and roslyn.txt. -n: an even sample of that many (default 6000; 0 all). -c: only snippets where Roslyn says one of these.
--v: show examples of one kind: crash, false (we say what Roslyn does not), missed, moved, text, accepted, refused."""
+-v: show examples of these kinds, with -w only those for these codes: crash, false (we say what Roslyn does not), missed, moved, text, accepted, refused."""
 import sys,argparse,collections,subprocess,concurrent.futures,os,re,tempfile
 a=argparse.ArgumentParser();a.add_argument('dir');a.add_argument('csc');a.add_argument('pack');a.add_argument('-n',type=int,default=6000);a.add_argument('-s',default='BD');a.add_argument('-c');a.add_argument('-i');a.add_argument('--nullable',action='store_true');a.add_argument('-v');a.add_argument('-k',type=int,default=5);a.add_argument('-j',type=int,default=12);a.add_argument('-w',help='code to look at');a.add_argument('--codes',type=int,default=25);a=a.parse_args()
 def read(lines):
@@ -23,7 +23,7 @@ def run(part):
     while part:
         with tempfile.NamedTemporaryFile('w',suffix='.lst') as f:
             f.write('\n'.join(map(str,part))+'\n');f.flush()
-            try: p=subprocess.run([a.csc,'diagnose',a.pack,a.dir+'/refs.txt',f.name,'nullable' if a.nullable else '-'],capture_output=True,timeout=20+len(part));o,e=p.stdout,p.stderr
+            try: p=subprocess.run([a.csc,'diagnose',a.pack,a.dir+'/refs.txt',f.name,'nullable' if a.nullable else '-'],capture_output=True,timeout=6+len(part)/20);o,e=p.stdout,p.stderr
             except subprocess.TimeoutExpired as x: o,e=x.stdout or b'',b'timeout'
         o=o.decode(errors='replace').split('\n');text+=o
         begun=[int(l[1:]) for l in o if l[:1]=='@'];done={int(l[1:].split()[0]) for l in o if l[:1]=='#'}
@@ -41,7 +41,7 @@ text=lambda i:src[at[i][0]:at[i][0]+at[i][1]]
 kinds=collections.defaultdict(list);same=collections.Counter();codes=collections.defaultdict(collections.Counter);tot=collections.Counter()
 for i in pick:
     st,g=gold[i];tot[st]+=1
-    if i in crash: kinds['crash'].append((i,crash[i][-300:]));continue
+    if i in crash: kinds['crash'].append((i,crash[i]));continue
     ms,m=out.get(i,('?',[]))
     gk=collections.Counter(x[:5] for x in g);mk=collections.Counter(x[:5] for x in m)
     ge=any(x[1]=='E' for x in g);me=any(x[1]=='E' for x in m)
@@ -67,8 +67,14 @@ if not a.v:
     print('code      same  moved missed false')
     for c,v in sorted(codes.items(),key=lambda x:-(x[1]['missed']+x[1]['false']+x[1]['moved']))[:a.codes]: print(f"{c:8} {v['same']:5} {v['moved']:6} {v['missed']:6} {v['false']:5}")
 else:
-    l=[x for x in kinds[a.v] if not a.w or a.w in (x[2] if len(x)>2 else x[1])];l.sort(key=lambda x:at[x[0]][1])
-    if a.v in('refused','crash'):
-        c=collections.Counter(re.sub(r"\d+","N",x[1])[-90 if a.v=='crash' else 0:][:110] for x in l)
-        for k,n in c.most_common(30): print(n,k)
-    for x in l[:a.k]: print('-----',x[0],x[1]);print(text(x[0])[:700].decode(errors='replace'))
+    for v in a.v.split(','):
+      for w in (a.w or '').split(','):
+        if a.w or ',' in a.v: print('=====',v,w)
+        l=[x for x in kinds[v] if not w or w in (x[2] if len(x)>2 else x[1])];l.sort(key=lambda x:at[x[0]][1])
+        if v in('refused','crash'):
+            short=lambda t:re.sub(r"\d+","N",t)[:110]
+            def frames(t):
+                m=re.search(r'trap: [^\n]*',t);return short((m.group(0)[6:] if m else 'no trap')[:75])+' | '+' < '.join([re.sub(r'^csc_','',n) for n in re.findall(r'([\w.]+) \(0x',t) if not n.startswith('std')][:3])
+            c=collections.Counter(frames(x[1]) if v=='crash' else short(x[1]) for x in l)
+            for k,n in c.most_common(30): print(n,k)
+        for x in l[:a.k]: print('-----',x[0],frames(x[1]) if v=='crash' else x[1]);print(text(x[0])[:700].decode(errors='replace'))

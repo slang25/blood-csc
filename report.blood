@@ -2,9 +2,9 @@
 namespace csc
 
 /// `path(line,column): error CS0029: text`
-priv fn line_of(d: code.Program, l: diag.Log, i: u64) -> str {
+priv fn line_of(d: code.Program, l: diag.Log, i: u64, is_error: bool) -> str {
     let x = l.all[i]
-    let how = if diag.level(x.code) == 0 { "error" } else { "warning" }
+    let how = if is_error { "error" } else { "warning" }
     let what = if x.code == 0 { "" } else { " ${diag.id_of(x.code)}" }
     if x.file.to_u64() >= d.units.len() { return "$how$what: ${l.texts[x.text.to_u64()]}" }
     let u = d.units[x.file.to_u64()]
@@ -58,14 +58,19 @@ priv fn diagnose_one(files: Vec<Vec<u8>>, paths: Vec<str>, move text: Vec<u8>, l
     units.push(generated.unit(none, mut names, w, units))
     let f = find.Finder.new(std.mem.replace(mut w.types, types.Types.new()))
     f.nullable = nullable
+    f.log.plain(units[0], 0)
     let d = declare.run(move w, move names, move units, mut f)
-    if f.log.has_errors() { return shown(mut f.log, d, index, "D") }
     let b = bound.Body.new(move f)
+    d.explicit = b.all_explicit(d)
+    b.check_declarations(d)
+    if b.f.log.has_errors() { return shown(mut b.f.log, d, index, "D") }
     compile.prepare(mut d, mut b, none)
     d.explicit = b.all_explicit(d)
     let log = std.mem.replace(mut b.f.log, diag.Log.new())
     if log.has_errors() { return shown(mut log, d, index, "D") }
-    for p in compile.one_by_one(d, b.f.types) { log.join(p.b.f.log) }
+    for p in compile.one_by_one(d, b.f.types) { log.join(p.b.f.log); b.use_too(p.b.uses) }
+    b.tell_unused(d)
+    log.join(b.f.log)
     shown(mut log, d, index, "B")
 }
 

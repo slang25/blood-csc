@@ -336,7 +336,8 @@ priv fn code.Program.usings(mut d: code.Program, mut f: find.Finder) {
                 if round == 0 {
                     // Not `this` scope's own usings: they cannot see each other.
                     let found = d.space_or_type(mut f, context, last, false)
-                    if found.space == world.NONE { f.error(d, file, k, "unknown namespace"); continue }
+                    if found.ty != 0 { let what = f.type_name(d, context, found.ty); f.tell(d, context, err.BAD_USING_NAMESPACE, last, [what]); continue }
+                    if found.space == world.NONE { f.unknown(d, context, last); f.need = world.NONE; continue }
                     if everywhere { global_spaces.push(found.space) } else { d.scopes[s].spaces.push(found.space) }
                 } else if is_static {
                     let ty = d.ty(mut f, context, last)
@@ -375,6 +376,9 @@ priv fn code.Program.bases(mut d: code.Program, mut f: find.Finder, def: u32) {
     }
     let under: u32 = if x.kind == world.ENUM { types.INT } else { 0 }
     let interfaces: Vec<u32> = []
+    // Is something wrong with the base type? Then what is missing from it is not worth a word.
+    let broken = false
+    let named = false
     let parts = d.parts_of(def).to_vec()
     for p in parts {
         let u = d.units[p.file.to_u64()]
@@ -385,11 +389,25 @@ priv fn code.Program.bases(mut d: code.Program, mut f: find.Finder, def: u32) {
         let kids = u.kids(list).to_vec()
         for k in kids {
             let ty = d.ty(mut f, c, d.units[p.file.to_u64()].kid(k, 0))
-            if ty == 0 { continue }
+            if ty == 0 { broken = true; continue }
             if x.kind == world.ENUM { under = ty; continue }
             let of = f.types.def(ty)
-            if of != types.NO_DEF && d.w.def(of).kind != world.INTERFACE { base = ty }
-            else { d.add_interface(mut f, ty, mut interfaces) }
+            let at = d.units[p.file.to_u64()].kid(k, 0)
+            if f.types.kind(ty) == types.VAR || f.types.kind(ty) == types.MVAR { let what = f.type_name(d, c, ty); f.tell(d, c, err.DERIVING_FROM_A_TY_VAR, at, [what]); broken = true; continue }
+            if of == types.NO_DEF || x.kind != world.CLASS && d.w.def(of).kind != world.INTERFACE {
+                let what = f.type_name(d, c, ty)
+                f.tell(d, c, err.NON_INTERFACE_IN_INTERFACE_LIST, at, [what])
+                broken = true
+                continue
+            }
+            if d.w.def(of).kind == world.INTERFACE { d.add_interface(mut f, ty, mut interfaces); continue }
+            if named {
+                if base != ty { let me = f.type_name(d, c, x.this); let one = f.type_name(d, c, base); let two = f.type_name(d, c, ty); f.tell(d, c, err.NO_MULTIPLE_INHERITANCE, at, [me, one, two]) }
+                continue
+            }
+            if k != kids[0] { let what = f.type_name(d, c, ty); f.tell(d, c, err.BASE_CLASS_MUST_BE_FIRST, at, [what]) }
+            named = true
+            base = ty
         }
     }
     if parts.len() > 0 && record.is_record(d.units[parts[0].file.to_u64()].kind(parts[0].node)) {
@@ -399,13 +417,70 @@ priv fn code.Program.bases(mut d: code.Program, mut f: find.Finder, def: u32) {
             d.add_interface(mut f, ty, mut interfaces)
         }
     }
+    if named && d.goes_round(mut f, def, base) { base = types.OBJECT; broken = true }
+    if x.kind == world.INTERFACE { d.interfaces_go_round(mut f, def, mut interfaces) }
     d.w.defs[def.to_u64()].base = base
     d.w.defs[def.to_u64()].under = under
     for t in interfaces { f.types.stack.push(t) }
     let at = f.types.keep(interfaces.len().to_u32())
     d.w.defs[def.to_u64()].interfaces = at
     d.w.defs[def.to_u64()].interface_count = interfaces.len().to_u32()
-    d.based[i] = 2
+    d.based[i] = if broken { code.BROKEN_BASE } else { 2 }
+}
+
+/// Is `def` among its own base types? Says so of all that are in the circle.
+priv fn code.Program.goes_round(mut d: code.Program, mut f: find.Finder, def: u32, base: u32) -> bool {
+    let ring: Vec<u32> = [def]
+    let at = base
+    while at != 0 {
+        let k = f.types.def(at)
+        if k == def { break }
+        if k == types.NO_DEF || d.w.def(k).image != d.image { return false }
+        for r in ring { if r == k { return false } }
+        ring.push(k)
+        at = d.w.def(k).base
+    }
+    if at == 0 { return false }
+    for r in ring {
+        let parts = d.parts_of(r).to_vec()
+        if parts.len() == 0 { continue }
+        let c = code.Context { file: parts[0].file, scope: parts[0].scope, def: r, method: world.NONE }
+        let to = f.type_name(d, c, if r == def { base } else { d.w.def(r).base })
+        let me = f.type_name(d, c, d.w.def(r).this)
+        let u = d.units[c.file.to_u64()]
+        let t = u.node(parts[0].node).main.to_u64()
+        f.log.add(err.CIRCULAR_BASE, c.file, u.tokens.starts[t], u.tokens.ends[t], [to, me])
+        d.based[(r - d.first).to_u64()] = code.BROKEN_BASE
+    }
+    true
+}
+
+/// Takes interfaces that have `def` in turn from its list, and says so.
+priv fn code.Program.interfaces_go_round(mut d: code.Program, mut f: find.Finder, def: u32, mut all: Vec<u32>) {
+    let round = false
+    for t in all { if f.types.def(t) == def { round = true } }
+    if !round { return }
+    let kept: Vec<u32> = []
+    for t in all {
+        let k = f.types.def(t)
+        let back = k == def
+        if k != types.NO_DEF && !back { for i in 0..d.w.def(k).interface_count { if f.types.def(f.types.lists[(d.w.def(k).interfaces + i).to_u64()]) == def { back = true } } }
+        if !back { kept.push(t); continue }
+        // The other one is told of too.
+        for two in [(def, t), (k, d.w.def(def).this)] {
+            if k == def && two.1 != t || d.w.def(two.0).image != d.image { continue }
+            let parts = d.parts_of(two.0).to_vec()
+            if parts.len() == 0 { continue }
+            let c = code.Context { file: parts[0].file, scope: parts[0].scope, def: two.0, method: world.NONE }
+            let to = f.type_name(d, c, two.1)
+            let me = f.type_name(d, c, d.w.def(two.0).this)
+            let u = d.units[c.file.to_u64()]
+            let n = u.node(parts[0].node).main.to_u64()
+            f.log.add(err.CYCLE_IN_INTERFACE_INHERITANCE, c.file, u.tokens.starts[n], u.tokens.ends[n], [me, to])
+        }
+    }
+    all.truncate(0)
+    for t in kept { all.push(t) }
 }
 
 /// Adds an interface and those it stands for, in the order Roslyn writes them.
@@ -1084,7 +1159,7 @@ priv fn code.Program.property(mut d: code.Program, mut f: find.Finder, c: code.C
         for l in u.kids(id) {
             if u.kind(l) != node.ATTRIBUTE_LIST { break }
             for a in u.kids(l) {
-                if u.kind(a) == node.ATTRIBUTE && std.slice.eq(attribute_name(u, a), "IndexerName") {
+                if u.kind(a) == node.ATTRIBUTE && std.slice.eq(attribute_name(u, a), "IndexerName") && u.kids(a).len() > 1 && u.kids(u.kid(a, 1)).len() > 0 && u.kind(u.kid(u.kid(u.kid(a, 1), 0), 0)) == node.STRING_LITERAL_EXPRESSION {
                     let e = u.token_text(u.node(u.kid(u.kid(u.kid(a, 1), 0), 0)).main)
                     plain = import.add_name(mut d.names, e[1..e.len() - 1])
                 }

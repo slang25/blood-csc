@@ -107,6 +107,19 @@ priv fn next(x: u64) -> u64 { x + 1 }
 priv fn evaluate(mut d: code.Program, mut b: bound.Body, index: u32) {
     let f = d.w.field(index)
     if f.value != 0 { return }
+    if b.working.contains(index) {
+        let u = d.units[f.file.to_u64()]
+        let t = u.node(f.node).main.to_u64()
+        b.f.log.add(err.CIRC_CONST_VALUE, f.file, u.tokens.starts[t], u.tokens.ends[t], [b.field_name(d, index, d.w.def(f.owner).this)])
+        d.w.fields[index.to_u64()].value = d.w.add_const(b.under(d, f.ty), 0)
+        return
+    }
+    b.working.push(index)
+    work_out(mut d, mut b, index, f)
+    b.working.truncate(b.working.len() - 1)
+}
+
+priv fn work_out(mut d: code.Program, mut b: bound.Body, index: u32, f: world.Field) {
     let u = d.units[f.file.to_u64()]
     let init = u.find(f.node, node.EQUALS_VALUE_CLAUSE)
     let under = b.under(d, f.ty)
@@ -280,6 +293,7 @@ pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 
         let call = chained(mut b, d, m, init, base)
         if b.stop { return NONE }
         if call != NONE { before.push(call) }
+        if primary && b.careful { unread(mut b, d, m, id) }
     }
     let body = NONE
     if m.marks & world.IMPLICIT == 0 && !primary {
@@ -347,6 +361,23 @@ priv fn parameters(mut b: bound.Body, d: code.Program, m: world.Method, id: u32)
     }
 }
 
+/// Warns of parameters of a primary constructor that nothing reads.
+priv fn unread(mut b: bound.Body, d: code.Program, m: world.Method, id: u32) {
+    if b.failed || b.untold.len() > 0 { return }
+    let u = d.units[m.file.to_u64()]
+    let kids = u.kids(id)
+    for i in 0..m.count {
+        let q = d.w.param(m, i)
+        if q.ref_kind == world.OUT || i.to_u64() >= kids.len() { continue }
+        let used = false
+        for c in d.captured { if c.def == m.owner && c.name == q.name { used = true } }
+        for n in b.nodes { if n.op == bound.PARAM && n.a == b.functions[0].first + i { used = true; break } }
+        if used { continue }
+        let token = u.node(kids[i.to_u64()]).main.to_u64()
+        b.f.log.add(if d.is_record_def(m.owner) { err.UNREAD_RECORD_PARAMETER } else { err.UNREAD_PRIMARY_CONSTRUCTOR_PARAMETER }, m.file, u.tokens.starts[token], u.tokens.ends[token], [b.short_name(d, q.name)])
+    }
+}
+
 /// `add` and `remove` of an event without accessors: tries to exchange the field until nobody else has.
 priv fn bound.Body.event_accessor(mut b: bound.Body, d: code.Program, m: world.Method, index: u32, id: u32) -> u32 {
     let e = d.w.events[0]
@@ -389,6 +420,7 @@ priv fn bound.Body.finalize(mut b: bound.Body, d: code.Program, body: u32, id: u
 
 /// `get;` and `set;`
 priv fn automatic(mut b: bound.Body, d: code.Program, m: world.Method, id: u32) -> u32 {
+    if b.s.backing == NONE { return b.give_up("partial property", id) }
     let f = b.field(d, b.s.backing, b.me.ty, id)
     if m.ret != types.VOID {
         let r = b.add(bound.RETURN, 0, f, 0, 0, id)
@@ -432,10 +464,13 @@ priv fn fields(mut b: bound.Body, d: code.Program, all: Fields, m: world.Method,
         if u.kind(e) == node.DEFAULT_LITERAL_EXPRESSION && !b.is_reference(d, f.ty) && b.primitive(d, f.ty) != types.NINT && b.primitive(d, f.ty) != types.NUINT && b.op(b.default_of(d, f.ty, e)) == bound.DEFAULT { told = true }
         let s = b.open()
         let x = if u.kind(e) == node.ARRAY_INITIALIZER_EXPRESSION { b.new_array(d, f.ty, [], e, e) } else { b.expr_as(d, e, f.ty) }
-        if b.stop { return told }
+        if b.stop { for j in i..all.to[k] { b.use_field(d, j, unused.READ | unused.WRITTEN) }; return told }
+        if !b.used_as(d, i, unused.INITIALIZED) && f.file != d.made.file { b.follow_field(d, i, init) }
+        // What is known of its syntax would be taken for that of the body, which may be in another file.
+        b.facts.clear()
         if !b.is_default_value(x) { told = true }
         let y = b.lower(d, x, true)
-        if b.stop { return told }
+        if b.stop { for j in i..all.to[k] { b.use_field(d, j, unused.READ | unused.WRITTEN) }; return told }
         for v in b.s.extra { b.s.locals.push(v) }
         b.s.extra.clear()
         let locals = b.close(s)

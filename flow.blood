@@ -16,6 +16,8 @@ pub const NEVER: u8 = 3
 pub const FULL: u8 = 4
 /// A call that a Conditional attribute drops.
 pub const DROPPED: u8 = 5
+/// It stands for the field `value` of the source.
+pub const FIELD: u8 = 6
 
 @derive(Copy)
 pub struct Fact { pub syntax: u32, pub what: u8, pub value: u32 }
@@ -338,6 +340,68 @@ priv fn Flow.read(mut p: Flow, u: code.Unit, b: bound.Body, d: code.Program, slo
     p.tell(u, if s.field != NONE { err.USE_DEF_VIOLATION_FIELD } else if v.kind == PARAMETER && v.ref_kind == world.OUT { err.USE_DEF_VIOLATION_OUT } else { err.USE_DEF_VIOLATION }, id, name)
 }
 
+/// The field of the source that is meant at `id`, or NONE.
+priv fn Flow.field_at(p: Flow, b: bound.Body, id: u32) -> u32 {
+    let f = p.fact(id)
+    if f == NONE || b.facts[f.to_u64()].what != FIELD { NONE } else { b.facts[f.to_u64()].value }
+}
+
+/// Does `id` get at a field of a struct, so that what is done to it is done to the struct too?
+priv fn Flow.in_struct(p: Flow, u: code.Unit, b: bound.Body, d: code.Program, id: u32) -> bool {
+    if u.kind(id) != node.SIMPLE_MEMBER_ACCESS_EXPRESSION { return false }
+    let f = p.field_at(b, id)
+    f != NONE && d.w.field(f).flags & world.STATIC == 0 && d.w.def(d.w.field(f).owner).kind == world.STRUCT
+}
+
+/// A field is set to `value`, see `assign`.
+priv fn Flow.write_field(p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32, value: u32, by_ref: bool) {
+    let at = id
+    let whole = by_ref
+    while true {
+        while u.kind(at) == node.PARENTHESIZED_EXPRESSION || u.kind(at) == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION { at = u.kid(at, 0) }
+        // `c ? ref x : ref y`
+        if u.kind(at) == node.CONDITIONAL_EXPRESSION { for i in 1..u.kids(at).len() { let e = u.kid(at, i); if u.kind(e) == node.REF_EXPRESSION { p.write_field(u, mut b, d, u.kid(e, 0), NONE, false) } }; return }
+        let f = p.field_at(b, at)
+        if f == NONE { return }
+        let ty = d.w.field(f).ty
+        let how = if value == NONE || p.counts(u, b, d, ty, value) { unused.READ } else { 0u8 }
+        if whole || b.f.types.kind(ty) != types.BYREF { how |= unused.WRITTEN }
+        b.use_field(d, f, how)
+        if !p.in_struct(u, b, d, at) { return }
+        at = u.kid(at, 0)
+        whole = false
+    }
+}
+
+/// Something is asked of what is in a field, at `id`: `field.M`, `field[i]`. A struct may change by that.
+priv fn Flow.touch(p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    let e = u.kid(id, 0)
+    while u.kind(e) == node.PARENTHESIZED_EXPRESSION || u.kind(e) == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION { e = u.kid(e, 0) }
+    let f = p.field_at(b, e)
+    if f == NONE { return }
+    let ty = d.w.field(f).ty
+    let i = b.f.types.def(ty)
+    if i == types.NO_DEF || i >= world.MADE { return }
+    let x = d.w.def(i)
+    if x.kind != world.STRUCT || x.marks & world.READONLY != 0 || ty >= types.BOOL && ty <= types.DOUBLE || ty == types.DECIMAL || ty == types.DATE_TIME || b.is_nullable(d, ty) { return }
+    let changes = u.kind(id) == node.ELEMENT_ACCESS_EXPRESSION
+    if !changes {
+        for m in d.w.named(i, u.name(u.kid(id, 1))) {
+            let k = world.member_index(m)
+            let all: Vec<u32> = match world.member_kind(m) { world.METHODS => [k].to_vec(), world.PROPERTIES => [d.w.properties[k.to_u64()].getter, d.w.properties[k.to_u64()].setter].to_vec(), _ => [] }
+            for q in all { if q != NONE && d.w.method(q).flags & world.STATIC == 0 && d.w.method(q).marks & world.READONLY == 0 { changes = true } }
+        }
+    }
+    if changes { p.write_field(u, mut b, d, e, NONE, false) }
+}
+
+/// Visits a value, or the place that `ref x` hands out: that may be read and set by whoever gets it.
+priv fn Flow.given(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
+    if u.kind(id) != node.REF_EXPRESSION { p.value(u, mut b, d, id); return }
+    p.value(u, mut b, d, u.kid(id, 0))
+    p.write_field(u, mut b, d, u.kid(id, 0), NONE, false)
+}
+
 /// The slot that an expression stands for, or 0: a variable or a field in one.
 priv fn Flow.place(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     match u.kind(id) {
@@ -519,7 +583,16 @@ priv fn Flow.visit(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program
     match k {
         node.IDENTIFIER_NAME | node.GENERIC_NAME => {
             let i = p.find(u.name(id))
-            if i == NONE { return }
+            if i == NONE {
+                let f = p.field_at(b, id)
+                if f != NONE { b.use_field(d, f, unused.READ) }
+                // It may not have been looked at, for what is wrong around it.
+                else if (b.failed || b.stop) && b.at.def < world.MADE {
+                    for m in d.w.named(b.at.def, u.name(id)) { if world.member_kind(m) == world.FIELDS { b.use_field(d, world.member_index(m), unused.READ | unused.WRITTEN) } }
+                }
+                p.by_constant(u, b, id)
+                return
+            }
             let n = p.names[i.to_u64()]
             if n.kind == FUNCTION { p.use_function(u, b, d, n.index, id, false); return }
             if k == node.GENERIC_NAME { return }
@@ -529,7 +602,8 @@ priv fn Flow.visit(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program
         }
         node.TRUE_LITERAL_EXPRESSION | node.FALSE_LITERAL_EXPRESSION => p.by_constant(u, b, id)
         node.NUMERIC_LITERAL_EXPRESSION | node.STRING_LITERAL_EXPRESSION | node.CHARACTER_LITERAL_EXPRESSION | node.NULL_LITERAL_EXPRESSION | node.DEFAULT_LITERAL_EXPRESSION | node.UTF8_STRING_LITERAL_EXPRESSION => {}
-        node.THIS_EXPRESSION | node.BASE_EXPRESSION | node.FIELD_EXPRESSION | node.TYPE_OF_EXPRESSION | node.SIZE_OF_EXPRESSION | node.DEFAULT_EXPRESSION | node.PREDEFINED_TYPE | node.NULLABLE_TYPE | node.MEMBER_BINDING_EXPRESSION => {}
+        node.THIS_EXPRESSION | node.BASE_EXPRESSION | node.FIELD_EXPRESSION | node.TYPE_OF_EXPRESSION | node.SIZE_OF_EXPRESSION | node.DEFAULT_EXPRESSION | node.PREDEFINED_TYPE | node.NULLABLE_TYPE => {}
+        node.MEMBER_BINDING_EXPRESSION => { let f = p.field_at(b, id); if f != NONE { b.use_field(d, f, unused.READ) } }
         node.ALIAS_QUALIFIED_NAME | node.QUALIFIED_NAME | node.TUPLE_TYPE | node.POINTER_TYPE | node.FUNCTION_POINTER_TYPE | node.OMITTED_ARRAY_SIZE_EXPRESSION | node.DECLARATION_EXPRESSION | node.ARG_LIST_EXPRESSION => {}
         node.ATTRIBUTE_LIST | node.NAME_COLON | node.NAME_EQUALS | node.INTERPOLATED_STRING_TEXT | node.INTERPOLATION_FORMAT_CLAUSE | node.IMPLICIT_ELEMENT_ACCESS => {}
         node.PARENTHESIZED_EXPRESSION | node.CHECKED_EXPRESSION | node.UNCHECKED_EXPRESSION | node.SUPPRESS_NULLABLE_WARNING_EXPRESSION => p.visit(u, mut b, d, u.kid(id, 0))
@@ -548,6 +622,12 @@ priv fn Flow.visit(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program
                 p.variables[p.slots[s.to_u64()].of.to_u64()].used = true
                 p.read(u, b, d, s, id, false)
             } else { p.value(u, mut b, d, u.kid(id, 0)) }
+            let f = p.field_at(b, id)
+            if f != NONE { b.use_field(d, f, unused.READ) }
+            else if k == node.SIMPLE_MEMBER_ACCESS_EXPRESSION && s == 0 { p.touch(u, mut b, d, id) }
+            if f == NONE && (b.failed || b.stop) && b.at.def < world.MADE {
+                for m in d.w.named(b.at.def, u.name(u.kid(id, 1))) { if world.member_kind(m) == world.FIELDS { b.use_field(d, world.member_index(m), unused.READ) } }
+            }
             p.by_constant(u, b, id)
         }
         node.SIMPLE_ASSIGNMENT_EXPRESSION => {
@@ -611,7 +691,7 @@ priv fn Flow.visit(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program
         node.SWITCH_EXPRESSION => p.switch_value(u, mut b, d, id)
         node.THROW_EXPRESSION => { p.value(u, mut b, d, u.kid(id, 0)); p.now = p.now.nowhere() }
         node.INVOCATION_EXPRESSION => p.call(u, mut b, d, id)
-        node.ELEMENT_ACCESS_EXPRESSION => { p.value(u, mut b, d, u.kid(id, 0)); p.arguments(u, mut b, d, u.kid(id, 1)) }
+        node.ELEMENT_ACCESS_EXPRESSION => { p.value(u, mut b, d, u.kid(id, 0)); p.arguments(u, mut b, d, u.kid(id, 1)); p.touch(u, mut b, d, id) }
         node.ELEMENT_BINDING_EXPRESSION => p.arguments(u, mut b, d, u.kid(id, 0))
         node.ARGUMENT_LIST | node.BRACKETED_ARGUMENT_LIST | node.TUPLE_EXPRESSION => p.arguments(u, mut b, d, id)
         node.OBJECT_CREATION_EXPRESSION => for i in 1..u.kids(id).len() { p.value(u, mut b, d, u.kid(id, i)) }
@@ -621,7 +701,10 @@ priv fn Flow.visit(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program
             p.target(u, mut b, d, e)
             let s = p.place(u, mut b, d, e)
             if s != 0 { p.variables[p.slots[s.to_u64()].of.to_u64()].used = true; p.assign(u, mut b, d, e, NONE, false) }
-            else if u.kind(e) == node.IDENTIFIER_NAME || u.kind(e) == node.GENERIC_NAME { p.value(u, mut b, d, e) }
+            else {
+                if u.kind(e) == node.IDENTIFIER_NAME || u.kind(e) == node.GENERIC_NAME { p.value(u, mut b, d, e) }
+                p.write_field(u, mut b, d, e, NONE, false)
+            }
         }
         node.PARENTHESIZED_LAMBDA_EXPRESSION | node.SIMPLE_LAMBDA_EXPRESSION | node.ANONYMOUS_METHOD_EXPRESSION => p.lambda(u, mut b, d, id)
         node.QUERY_EXPRESSION => { p.values(u, mut b, d, u.kid(id, 0)); p.query(u, mut b, d, u.kid(id, 1)) }
@@ -725,6 +808,8 @@ priv fn Flow.call(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program,
     if k == node.IDENTIFIER_NAME && u.token(u.node(what).main) == kind.C_NAMEOF && p.find(u.name(what)) == NONE || f != NONE && b.facts[f.to_u64()].what == DROPPED {
         let kept = p.now.clone()
         p.now = p.now.nowhere()
+        let i = if k == node.IDENTIFIER_NAME || k == node.GENERIC_NAME { p.find(u.name(what)) } else { NONE }
+        if i != NONE && p.names[i.to_u64()].kind == FUNCTION { p.use_function(u, b, d, p.names[i.to_u64()].index, id, false) }
         if k != node.IDENTIFIER_NAME { p.value(u, mut b, d, what) }
         p.arguments(u, mut b, d, u.kid(id, 1))
         p.now = kept
@@ -748,6 +833,7 @@ priv fn Flow.members(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Progr
         if u.kind(k) != node.SIMPLE_ASSIGNMENT_EXPRESSION { p.value(u, mut b, d, k); continue }
         let left = u.kid(k, 0)
         if u.kind(left) == node.IMPLICIT_ELEMENT_ACCESS { p.arguments(u, mut b, d, u.kid(left, 0)) }
+        else { let f = p.field_at(b, left); if f != NONE && !unused.is_event(d, f) { b.use_field(d, f, unused.WRITTEN) } }
         p.value(u, mut b, d, u.kid(k, 1))
     }
 }
@@ -755,12 +841,13 @@ priv fn Flow.members(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Progr
 /// Looks at something that is about to be set: it need not have a value.
 priv fn Flow.target(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
     match u.kind(id) {
-        node.IDENTIFIER_NAME | node.DECLARATION_EXPRESSION => {}
+        node.IDENTIFIER_NAME | node.DECLARATION_EXPRESSION | node.MEMBER_BINDING_EXPRESSION => {}
         node.PARENTHESIZED_EXPRESSION | node.SUPPRESS_NULLABLE_WARNING_EXPRESSION => p.target(u, mut b, d, u.kid(id, 0))
         node.SIMPLE_MEMBER_ACCESS_EXPRESSION => if p.place(u, mut b, d, id) == 0 {
             // A field of a struct can be set by itself, however deep.
             let e = u.kid(id, 0)
-            if p.place(u, mut b, d, e) == 0 || !p.has_field(u, mut b, d, id) { p.value(u, mut b, d, e) }
+            if p.place(u, mut b, d, e) == 0 && p.in_struct(u, b, d, id) { p.target(u, mut b, d, e) }
+            else if p.place(u, mut b, d, e) == 0 || !p.has_field(u, mut b, d, id) { p.value(u, mut b, d, e) }
         }
         node.TUPLE_EXPRESSION => for a in u.kids(id) { p.target(u, mut b, d, u.kid(a, u.kids(a).len() - 1)) }
         _ => p.value(u, mut b, d, id)
@@ -782,13 +869,16 @@ priv fn Flow.assign(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Progra
         node.PARENTHESIZED_EXPRESSION | node.SUPPRESS_NULLABLE_WARNING_EXPRESSION => p.assign(u, mut b, d, u.kid(id, 0), value, by_ref)
         node.IDENTIFIER_NAME => {
             let v = p.variable(u, id)
-            if v == NONE { return }
+            if v == NONE { p.write_field(u, mut b, d, id, value, by_ref); return }
             let x = p.variables[v.to_u64()]
             if x.kind == LOCAL && x.ref_kind != 0 && !by_ref { p.value(u, mut b, d, id); return }
             p.give(u, mut b, d, v, value)
         }
+        node.MEMBER_BINDING_EXPRESSION => p.write_field(u, mut b, d, id, value, by_ref)
         node.SIMPLE_MEMBER_ACCESS_EXPRESSION => {
             let s = p.place(u, mut b, d, id)
+            if s == 0 && p.field_at(b, id) == NONE { p.touch(u, mut b, d, id) }
+            p.write_field(u, mut b, d, id, value, by_ref)
             if s == 0 { return }
             p.set(mut b, d, s, true)
             let v = p.slots[s.to_u64()].of.to_u64()
@@ -796,6 +886,7 @@ priv fn Flow.assign(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Progra
             p.variables[v].written = true
         }
         node.TUPLE_EXPRESSION => for a in u.kids(id) { p.assign(u, mut b, d, u.kid(a, u.kids(a).len() - 1), NONE, by_ref) }
+        node.CONDITIONAL_EXPRESSION => p.write_field(u, mut b, d, id, NONE, false)
         node.DECLARATION_EXPRESSION => p.give_each(u, mut b, d, u.kid(id, 1))
         node.DECLARATION_PATTERN | node.SINGLE_VARIABLE_DESIGNATION => p.give_each(u, mut b, d, id)
         _ => {}
@@ -836,7 +927,8 @@ priv fn Flow.is_pattern(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Pr
     }
     p.matched(u, mut b, d, pat)
     let f = p.fact(id)
-    if f != NONE {
+    if fits_all(u, pat) { p.now = p.yes.clone(); p.split = false; p.fork(); p.no = p.now.nowhere() }
+    else if f != NONE {
         match b.facts[f.to_u64()].what {
             ALWAYS => { p.now = p.yes.clone(); p.split = false; p.fork(); p.no = p.now.nowhere() }
             NEVER => { p.now = p.no.clone(); p.split = false; p.fork(); p.yes = p.now.nowhere() }
@@ -886,6 +978,8 @@ priv fn Flow.fits_null(p: Flow, u: code.Unit, b: bound.Body, id: u32) -> bool {
         _ => false
     }
 }
+
+priv fn fits_all(u: code.Unit, id: u32) -> bool { let k = u.kind(id); k == node.VAR_PATTERN && u.kind(u.kid(id, 0)) == node.SINGLE_VARIABLE_DESIGNATION || k == node.DISCARD_PATTERN }
 
 /// Does a pattern ask for `true` or for `false`?
 priv fn Flow.asks(p: Flow, u: code.Unit, b: bound.Body, id: u32) -> u8 {
@@ -997,9 +1091,16 @@ priv fn Flow.parameters(mut p: Flow, u: code.Unit, list: u32, is_static: bool) {
             match u.token(at) { kind.OUT_KW => how = world.OUT, kind.REF_KW => how = world.REF, kind.IN_KW => how = world.IN, kind.THIS_KW | kind.C_SCOPED | kind.READONLY_KW | kind.PARAMS_KW => {}, _ => break }
             at += 1
         }
+        for c in u.kids(k) { if u.kind(c) == node.ATTRIBUTE_LIST || u.kind(c) == node.EQUALS_VALUE_CLAUSE { p.mention(u, c) } }
         let v = p.declare(u.name(k), k, PARAMETER, how != world.OUT)
         p.variables[v.to_u64()].ref_kind = how
     }
+}
+
+/// Whatever is named in `id` is used.
+priv fn Flow.mention(mut p: Flow, u: code.Unit, id: u32) {
+    if u.kind(id) == node.IDENTIFIER_NAME { let v = p.variable(u, id); if v != NONE { p.variables[v.to_u64()].used = true } }
+    for k in u.kids(id) { p.mention(u, k) }
 }
 
 priv fn Flow.lambda(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
@@ -1022,7 +1123,7 @@ priv fn Flow.lambda(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Progra
     let w = p.shut()
     for i in 0..kids.len() - 1 { if u.kind(kids[i]) == node.PARAMETER { p.parameters(u, id, false); break } else if u.kind(kids[i]) == node.PARAMETER_LIST { p.parameters(u, kids[i], false) } }
     let body = kids[kids.len() - 1]
-    if u.kind(body) == node.BLOCK { p.block(u, mut b, d, body) } else { p.declares(u, body); p.value(u, mut b, d, if u.kind(body) == node.REF_EXPRESSION { u.kid(body, 0) } else { body }) }
+    if u.kind(body) == node.BLOCK { p.block(u, mut b, d, body) } else { p.declares(u, body); p.given(u, mut b, d, body) }
     p.leave(u, f, id, NONE)
     p.back(u, f, NONE, w)
     p.names.truncate(names)
@@ -1076,7 +1177,7 @@ priv fn Flow.local_function(mut p: Flow, u: code.Unit, mut b: bound.Body, d: cod
     if body != NONE { p.block(u, mut b, d, body); live = p.now.live }
     else {
         body = u.find(id, node.ARROW_EXPRESSION_CLAUSE)
-        if body != NONE { p.declares(u, body); let e = u.kid(body, 0); p.value(u, mut b, d, if u.kind(e) == node.REF_EXPRESSION { u.kid(e, 0) } else { e }) }
+        if body != NONE { p.declares(u, body); p.given(u, mut b, d, u.kid(body, 0)) }
     }
     p.leave(u, f, id, u.node(id).main)
     p.back(u, f, NONE, w)
@@ -1229,7 +1330,7 @@ priv fn Flow.declaration(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.P
         let init = u.find(kids[i], node.EQUALS_VALUE_CLAUSE)
         if init == NONE { continue }
         let e = u.kid(init, 0)
-        p.value(u, mut b, d, if u.kind(e) == node.REF_EXPRESSION { u.kid(e, 0) } else { e })
+        p.given(u, mut b, d, e)
         let v = p.at[(kids[i] - p.first).to_u64()]
         if v != NONE { p.give(u, mut b, d, v, if u.kind(e) == node.REF_EXPRESSION { NONE } else { e }) }
     }
@@ -1237,6 +1338,7 @@ priv fn Flow.declaration(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.P
 
 priv fn Flow.statement(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program, id: u32) {
     let k = u.kind(id)
+    if u.kids(id).len() > 0 && u.kind(u.kid(id, 0)) == node.ATTRIBUTE_LIST && k != node.LOCAL_FUNCTION_STATEMENT { return }
     match k {
         node.BLOCK => { p.block(u, mut b, d, id); return }
         node.UNSAFE_STATEMENT | node.CHECKED_STATEMENT | node.UNCHECKED_STATEMENT => { p.statement(u, mut b, d, u.kid(id, 0)); return }
@@ -1295,7 +1397,7 @@ priv fn Flow.statement(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Pro
             p.after(move end, id)
         }
         node.RETURN_STATEMENT => {
-            if u.kids(id).len() > 0 { let e = u.kid(id, 0); p.value(u, mut b, d, if u.kind(e) == node.REF_EXPRESSION { u.kid(e, 0) } else { e }) }
+            if u.kids(id).len() > 0 { p.given(u, mut b, d, u.kid(id, 0)) }
             p.jump(RETURN, id, false)
         }
         node.YIELD_RETURN_STATEMENT => p.value(u, mut b, d, u.kid(id, 0))
@@ -1578,6 +1680,16 @@ priv fn start_of(u: code.Unit, id: u32) -> u32 {
     at
 }
 
+/// The same for the initializer of a field, which is `init`.
+pub fn bound.Body.follow_field(mut b: bound.Body, d: code.Program, field: u32, init: u32) {
+    let p = std.mem.replace(mut b.flow, Flow.new())
+    let u = d.units[b.at.file.to_u64()]
+    let e = u.kid(init, 0)
+    p.run(mut b, d, init, e)
+    b.use_field(d, field, unused.INITIALIZED | unused.WRITTEN | if p.counts(u, b, d, d.w.field(field).ty, if u.kind(e) == node.REF_EXPRESSION { NONE } else { e }) { unused.READ } else { 0u8 })
+    b.flow = p
+}
+
 /// Goes over the body of the method `b` is at and tells what is wrong. `id` is its declaration, `body` a block or `=>` clause.
 pub fn bound.Body.follow(mut b: bound.Body, d: code.Program, id: u32, body: u32) {
     let p = std.mem.replace(mut b.flow, Flow.new())
@@ -1641,7 +1753,7 @@ priv fn Flow.round(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program
     let w = p.shut()
     for k in u.kids(id) { if u.kind(k) == node.BASE_CONSTRUCTOR_INITIALIZER || u.kind(k) == node.THIS_CONSTRUCTOR_INITIALIZER { p.declares(u, k); p.arguments(u, mut b, d, u.kid(k, 0)) } }
     if u.kind(body) == node.BLOCK { p.block(u, mut b, d, body); live = p.now.live }
-    else { p.declares(u, body); let e = if u.kind(body) == node.ARROW_EXPRESSION_CLAUSE { u.kid(body, 0) } else { body }; p.value(u, mut b, d, if u.kind(e) == node.REF_EXPRESSION { u.kid(e, 0) } else { e }) }
+    else { p.declares(u, body); let e = if u.kind(body) == node.ARROW_EXPRESSION_CLAUSE { u.kid(body, 0) } else { body }; p.given(u, mut b, d, e) }
     let name = name_token(u, id)
     p.leave(u, 0, id, name)
     p.back(u, 0, NONE, w)

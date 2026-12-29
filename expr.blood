@@ -161,6 +161,10 @@ priv fn bound.Body.expr_here(mut b: bound.Body, d: code.Program, id: u32) -> u32
             let e = b.expr(d, u.kid(id, 0))
             // What it is converted to says which method.
             if b.op(e) == bound.GROUP { return e }
+            match b.op(e) {
+                bound.LITERAL | bound.LAMBDA | bound.NEW | bound.BINARY | bound.UNARY | bound.THROW_VALUE | bound.DEFAULT_LITERAL | bound.COLLECTION => if !b.stop { return b.err(d, err.INVALID_ADDR_OP, bare(d.units[b.at.file.to_u64()], u.kid(id, 0)), []) }
+                _ => {}
+            }
             let ty = b.f.types.wrap(types.POINTER, b.ty(e))
             b.add(bound.ADDRESS_OF, ty, e, 0, 0, id)
         }
@@ -171,6 +175,13 @@ priv fn bound.Body.expr_here(mut b: bound.Body, d: code.Program, id: u32) -> u32
 
 /// The type a definition's member belongs to, for library members.
 pub fn bound.Body.def_type(b: bound.Body, d: code.Program, method: u32) -> u32 { if method == NONE { 0 } else { b.def(d, b.method(d, method).owner).this } }
+
+/// What is in parentheses, or before a `!`.
+priv fn bare(u: code.Unit, id: u32) -> u32 {
+    let at = id
+    while u.kind(at) == node.PARENTHESIZED_EXPRESSION || u.kind(at) == node.SUPPRESS_NULLABLE_WARNING_EXPRESSION { at = u.kid(at, 0) }
+    at
+}
 
 pub fn bound.Body.bad(mut b: bound.Body, id: u32) -> u32 { b.add(bound.BAD, types.ERROR, 0, 0, 0, id) }
 
@@ -326,7 +337,7 @@ pub fn bound.Body.simple_name(mut b: bound.Body, d: code.Program, id: u32, invok
     // Types and namespaces cannot be called, so a call looks past them.
     if invoked { let e = b.through_statics(d, name, args, arity, true, id); if e != NONE || b.stop { return e } }
     let g = b.f.simple(d, code.Context { file: b.at.file, scope: b.at.scope, def: NONE, method: NONE }, name, if args == 0 { [] } else { b.f.types.listed(args) }, true)
-    if g.ty != 0 { return b.add(bound.TYPE, types.ERROR, g.ty, 0, 0, id) }
+    if g.ty != 0 { b.f.eclipse(d, b.at, g.ty, name, id); return b.add(bound.TYPE, types.ERROR, g.ty, 0, 0, id) }
     if g.space != NONE { return b.add(bound.SPACE, types.ERROR, g.space, 0, 0, id) }
     if !invoked { let e = b.through_statics(d, name, args, arity, false, id); if e != NONE || b.stop { return e } }
     if arity == 0 {
@@ -482,8 +493,10 @@ pub fn bound.Body.field(mut b: bound.Body, d: code.Program, index: u32, owner: u
 }
 
 pub fn bound.Body.field_of(mut b: bound.Body, d: code.Program, me: u32, index: u32, owner: u32, id: u32) -> u32 {
+    if b.field_row(d, index).marks & world.FIXED_BUFFER != 0 { return b.give_up("fixed buffer", id) }
     let ty = b.f.types.subst(b.field_row(d, index).ty, b.f.types.subst_of(owner))
     if b.f.types.kind(ty) == types.BYREF { ty = b.f.types.get(ty).of }
+    if index >= d.source.field && index < world.MADE { b.facts.push(flow.Fact { syntax: id, what: flow.FIELD, value: index }) }
     b.add(bound.FIELD, ty, me, index, owner, id)
 }
 
@@ -558,7 +571,7 @@ pub fn bound.Body.member_of(mut b: bound.Body, d: code.Program, left: u32, left_
     let n = b.node(left)
     if n.op == bound.SPACE {
         let g = b.f.inside(d, b.at, find.Found { ty: 0, space: n.a }, name, if args == 0 { [] } else { b.f.types.listed(args) })
-        if g.ty != 0 { return b.add(bound.TYPE, types.ERROR, g.ty, 0, 0, id) }
+        if g.ty != 0 { b.f.eclipse(d, b.at, g.ty, name, d.units[b.at.file.to_u64()].last_name(id)); return b.add(bound.TYPE, types.ERROR, g.ty, 0, 0, id) }
         if g.space != NONE { return b.add(bound.SPACE, types.ERROR, g.space, 0, 0, id) }
         return if b.tells() { b.err(d, err.DOTTED_TYPE_NAME_NOT_FOUND_IN_NS, d.units[b.at.file.to_u64()].last_name(id), [b.short_name(d, name), b.space_name(d, n.a)]) } else { b.wrong("unknown name in namespace", id) }
     }
@@ -861,12 +874,29 @@ priv fn bound.Body.with_labels(mut b: bound.Body, d: code.Program, ty: u32, name
 }
 
 /// Converts the elements of a tuple literal.
+/// Warns of names in a tuple that what it becomes does not have.
+priv fn bound.Body.lost_names(mut b: bound.Body, d: code.Program, id: u32, to: u32) {
+    let u = d.units[b.at.file.to_u64()]
+    if u.kind(id) != node.TUPLE_EXPRESSION { return }
+    let labels = b.f.types.get(to).labels
+    let kids = u.kids(id)
+    if kids.len().to_u32() != b.f.types.get(to).count { return }
+    for i in 0..kids.len() {
+        let c = u.kid(kids[i], 0)
+        if u.kind(c) != node.NAME_COLON { continue }
+        let name = u.name(c)
+        if labels != 0 && b.f.types.lists[labels.to_u64() + i] == name { continue }
+        b.note(d, err.TUPLE_LITERAL_NAME_MISMATCH, kids[i], [b.short_name(d, name), b.type_name(d, to)])
+    }
+}
+
 pub fn bound.Body.convert_tuple(mut b: bound.Body, d: code.Program, e: u32, to: u32, cast: bool, syntax: u32) -> u32 {
     let target = b.strip_nullable(d, to)
     let count = b.count(b.node(e).a)
     if !b.is_tuple(d, target) { return b.wrong("tuple to something else", syntax) }
     if count > 7 { return b.give_up("long tuple", syntax) }
     let parts: Vec<u32> = []
+    if b.tells() { b.lost_names(d, b.node(e).syntax, target) }
     for i in 0..count {
         let x = b.item(b.node(e).a, i)
         let ty = b.f.types.arg(target, i)

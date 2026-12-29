@@ -147,7 +147,7 @@ priv fn disassemble(paths: Vec<str>, to: str) -> u8 needs { std.sys.Fs, std.sys.
 }
 
 /// Declares the sources of the assembly called `us`.
-priv fn declared(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us: str, mut f: find.Finder) -> code.Program needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn declared(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us: str, times: bool, mut f: find.Finder) -> code.Program needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let names = intern.Names.new()
     import.intern_known(mut names)
     let w = world.World.new()
@@ -160,21 +160,25 @@ priv fn declared(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us:
         let tree = parse.parse(t)
         units.push(code.Unit { path: p.clone(), text: s.bytes, tokens: move t, tree: move tree })
     }
+    let broken: Vec<(u32, u32, u32)> = []
+    for i in 0..units.len() { let e = units[i].tree.error; if e != parse.NO_ERROR { broken.push((i.to_u32(), units[i].tokens.starts[e.to_u64()], units[i].tokens.ends[e.to_u64()])) } }
+    // A program that cannot be read says nothing of what it declares.
+    if broken.len() > 0 { let none = lex.Tokens.new(1); lex.lex([], 0, [], mut names, mut none); for i in 0..units.len() { units[i].tree = parse.parse(none) } }
     units.push(generated.unit(symbols, mut names, w, units))
     let t0 = std.perf.now_ns()
     f = find.Finder { nullable: f.nullable, ..find.Finder.new(std.mem.replace(mut w.types, types.Types.new())) }
     let d = declare.run(move w, move names, move units, mut f)
+    for x in broken { f.log.add(0, x.0, x.1, x.2, ["syntax error"]) }
     let t1 = std.perf.now_ns()
-    for i in 0..f.log.all.len() { if i < 40 { std.sys.Stdio.eprintln(line_of(d, f.log, i)) } }
     let first = d.source
-    std.sys.Stdio.write_out("${(t1 - t0) / 1000} us, ${f.log.all.len()} errors: ${d.w.defs.len() - d.first.to_u64()} types, ${d.w.methods.len() - first.method.to_u64()} methods\n")?
+    if times { std.sys.Stdio.write_out("${(t1 - t0) / 1000} us, ${f.log.all.len()} errors: ${d.w.defs.len() - d.first.to_u64()} types, ${d.w.methods.len() - first.method.to_u64()} methods\n")? }
     d
 }
 
 /// Declares the sources and writes them in the format of `symbols`.
 priv fn declarations(references: Vec<str>, list: str, defines: str, to: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let f = find.Finder.new(types.Types.new())
-    let d = declared(references, std.sys.Fs.read_text(list)?.lines(), defines.split(";"), US, mut f)?
+    let d = declared(references, std.sys.Fs.read_text(list)?.lines(), defines.split(";"), US, true, mut f)?
     let b = bound.Body.new(move f)
     compile.prepare(mut d, mut b, defines.split(";"))
     let out = std.bytes.Bytes.with_capacity(1 << 20)
@@ -184,7 +188,7 @@ priv fn declarations(references: Vec<str>, list: str, defines: str, to: str) -> 
 }
 
 /// Compiles every method body; `why` tells why others were given up.
-priv fn compile_all(mut d: code.Program, mut b: bound.Body, defines: Vec<str>, threads: u64, trace: bool, mut why: std.bytes.Bytes) -> write.Bodies needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn compile_all(mut d: code.Program, mut b: bound.Body, defines: Vec<str>, threads: u64, trace: bool, times: bool, mut why: std.bytes.Bytes) -> write.Bodies needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let t0 = std.perf.now_ns()
     compile.prepare(mut d, mut b, defines)
     d.explicit = b.all_explicit(d)
@@ -218,7 +222,7 @@ priv fn compile_all(mut d: code.Program, mut b: bound.Body, defines: Vec<str>, t
     }
     let t3 = std.perf.now_ns()
     why.push_bytes(tally.why.view_of())
-    std.sys.Stdio.write_out("constants ${(t1 - t0) / 1000} us, $unknown unknown; ${kept.all.len()} bodies, ${tally.given_up} given up; binding ${tally.binding / 1000} us, emitting ${tally.emitting / 1000} us, on ${parts.len()} threads ${(t2 - t1) / 1000} us, merging ${(t3 - t2) / 1000} us\n")?
+    if times { std.sys.Stdio.write_out("constants ${(t1 - t0) / 1000} us, $unknown unknown; ${kept.all.len()} bodies, ${tally.given_up} given up; binding ${tally.binding / 1000} us, emitting ${tally.emitting / 1000} us, on ${parts.len()} threads ${(t2 - t1) / 1000} us, merging ${(t3 - t2) / 1000} us\n")? }
     kept
 }
 
@@ -228,10 +232,10 @@ priv fn bodies(references: Vec<str>, list: str, defines: str, to: str, trace: bo
     let f = find.Finder.new(types.Types.new())
     // Tests say with a symbol that no name can be that nothing is known of null.
     for x in defines.split(";") { if x == "?-" { f.nullable = false } }
-    let d = declared(references, std.sys.Fs.read_text(list)?.lines(), defines.split(";"), US, mut f)?
+    let d = declared(references, std.sys.Fs.read_text(list)?.lines(), defines.split(";"), US, true, mut f)?
     let b = bound.Body.new(move f)
     let why = std.bytes.Bytes.with_capacity(1 << 20)
-    let kept = compile_all(mut d, mut b, defines.split(";"), std.tasks.Tasks.width(), trace, mut why)?
+    let kept = compile_all(mut d, mut b, defines.split(";"), std.tasks.Tasks.width(), trace, true, mut why)?
     let out = std.bytes.Bytes.with_capacity(1 << 26)
     for i in 0..kept.all.len() { dis.body(b, d, kept, i, mut out) }
     std.sys.Fs.write(to, std.bytes.Bytes.into_vec(move out))?
