@@ -106,6 +106,23 @@ public sealed class Recorder : ILogger
         }
     }
 
+    /// <summary>The items of a parameter, each followed by U+2028; each with its version and whether it is published, after U+2029.</summary>
+    static string Joined(TaskParameterEventArgs p, bool whole)
+    {
+        var all = new StringBuilder();
+        foreach (var o in p.Items)
+        {
+            if (o is ITaskItem i)
+            {
+                all.Append(i.ItemSpec);
+                if (whole) all.Append('\u2029').Append(i.GetMetadata("Version")).Append('\u2029').Append(i.GetMetadata("Publish"));
+            }
+            else all.Append(o);
+            all.Append('\u2028');
+        }
+        return all.ToString();
+    }
+
     static string Text(BuildWarningEventArgs w)
     {
         var at = string.IsNullOrEmpty(w.File) ? "MSBUILD" : w.File;
@@ -119,6 +136,9 @@ public sealed class Recorder : ILogger
         if (p.Kind != TaskParameterMessageKind.TaskInput || p.Items == null) return;
         var task = Task(c);
         var dir = ProjectDir(c);
+        // what MSBuild's caches are hashes of: whole, as the order and the spelling count
+        if (task == "Hash" && p.ParameterName == "ItemsToHash") Say("hash", Joined(p, false));
+        if (task == "ResolvePackageAssets") Say("asset", $"{c!.NodeId}:{c.TaskId}", p.ParameterName ?? "", Joined(p, true));
         foreach (var o in p.Items)
         {
             if (o is not ITaskItem i || i.ItemSpec.Length is 0 or > 4096 || i.ItemSpec.IndexOf('\n') >= 0) continue;

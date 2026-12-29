@@ -1,0 +1,739 @@
+/// Takes over what another checkout of the same repository has built, such as another worktree.
+///
+/// After a build has been recorded, what it made is put on a shelf: the plan, and every file that came out,
+/// except copies. In a checkout that was never built, the newest of those is taken from the shelf, moved to
+/// the new place, and replayed. Most assemblies are then moved by `relocate.blood`, and the compiler only does
+/// those that cannot be, and those whose sources are different here.
+///
+/// Two rules keep it honest. Before something goes on the shelf, everything in it has been made again from
+/// what we think it is made of, and came out the same; a file that did not, or of a kind we do not know, keeps
+/// the whole build off the shelf. And whatever the build read has to be the same in the new place, or to be
+/// something that only a compiler reads.
+namespace accel
+
+/// Builds of one kind that are kept on the shelf.
+priv const ON_SHELF: u64 = 4
+
+/// One build of one checkout.
+@derive(bind.Pack)
+pub struct Donor {
+    format: u64
+    /// The checkout it was made in.
+    root: str
+    commit: str
+    plan: Plan
+    state: State
+    goods: Vec<Good>
+    /// When each was written, and its permissions.
+    times: Vec<i64>
+    modes: Vec<u16>
+    /// Why each step can only be compiled, or nothing if its output can be moved.
+    fixed: Vec<str>
+    /// The compressor that each step's compiler used.
+    libraries: Vec<str>
+    /// The projects that were restored.
+    restored: Vec<str>
+    /// The files in the folders above the checkout that can have mattered.
+    above: Vec<str>
+    /// The project files look for files above the checkout by themselves.
+    looks_up: bool
+    /// Texts that the project files look for in paths.
+    literals: Vec<str>
+}
+
+/// Where the builds are that a checkout could take over.
+priv struct Shelf { folder: str, root: str, common: str, commit: str }
+
+/// `args`: what was asked for. `tool`: which version of this program this is.
+priv fn shelf_of(cache: str, at: Where, args: Vec<str>, tool: str) -> Option<Shelf> needs { std.sys.Fs } {
+    let (mine, common) = repository(at.folder)
+    if common == "" { return .None }
+    let root = checkout_root(at.folder)
+    let below: str = if at.folder == root { "" } else { at.folder[root.len()..].clone() }
+    let what = "${at.dotnet}\n$common\n$below\n$tool\n${std.text.join(args, "\n").replace(root, "<root>")}"
+    let id = digest(std.bytes.of_str(what))
+    .Some(Shelf { folder: "$cache/shelf/${id.a}-${id.b}", root, common: common.clone(), commit: commit(mine, common) })
+}
+
+/// Paths are looked for in files and command lines, so one that could be written in several ways there is no good.
+priv fn is_plain_path(p: str) -> bool {
+    for c in std.bytes.of_str(p) { if !is_word(c) && c != '/' && c != '.' && c != '+' && c != '-' && c != '~' && c != '=' { return false } }
+    p.len() > 1
+}
+
+/// A place that is not there, to try moving things to. Its length and its letters are unlike those of any real one.
+priv fn nowhere(root: str) -> Way { Way { from: root.clone(), to: "/Blood/no.such-place/${leaf(root).len()}/a+b" } }
+
+/// Whether `path` and the checkout are in the same folder of the home folder: then a project could have come
+/// to it by `../..`, and would mean another file elsewhere.
+priv fn is_near(path: str, root: str, home: str) -> bool {
+    let base = if root.starts_with("$home/") { home.clone() } else { "" }
+    if !path.starts_with("$base/") { return false }
+    let top = root[base.len() + 1..next(root, "/", base.len() + 1)].clone()
+    // of a checkout right in the home folder, everything there but the settings of programs
+    let beside = (std.path.parent(root) ?? "") == home && !path.starts_with("$home/.")
+    beside || path == "$base/$top" || path.starts_with("$base/$top/")
+}
+
+/// The files in folders above `root` that can matter to a build in it.
+priv fn above_of(root: str, looks_up: bool) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    let d = std.path.parent(root) ?? "/"
+    let own = (std.sys.Fs.read_text("$root/.editorconfig") ?? "").lower().replace(" ", "").replace("\r", "")
+    let stops = own.starts_with("root=true\n") || own.contains("\nroot=true\n") || own.starts_with("\u{FEFF}root=true\n")
+    while true {
+        for n in LOOKED_FOR {
+            let f = if d == "/" { "/$n" } else { "$d/$n" }
+            let counts = match n {
+                // the repository is found in the checkout itself
+                ".git" | ".gitignore" => false
+                ".editorconfig" => !stops
+                // only the nearest is used
+                "Directory.Build.props" | "Directory.Build.targets" | "Directory.Build.rsp" | "Directory.Packages.props" | "Directory.Solution.props" | "Directory.Solution.targets" | "global.json" => looks_up || look("$root/$n").is_gone()
+                _ => true
+            }
+            if counts && !look(f).is_gone() { all.push(f) }
+        }
+        if d == "/" { break }
+        d = std.path.parent(d) ?? "/"
+    }
+    all
+}
+
+/// Notes the texts that a project file looks for in paths: where one is in the path of only one of two
+/// checkouts, a condition can come out differently. An empty one stands for something that always can.
+priv fn note_literals(text: str, mut to: Vec<str>) {
+    for call in [".Contains(", ".StartsWith(", ".EndsWith(", ".IndexOf(", ".LastIndexOf(", ".Replace(", ".Split(", ".Substring(", "IsMatch("] {
+        let i = next(text, call, 0)
+        while i < text.len() {
+            let from = i
+            while from > 0 && is_word(text.byte(from - 1)) { from -= 1 }
+            let of = text[from..i].lower()
+            let is_path = of == ""
+            for w in ["dir", "path", "root", "folder", "file"] { if of.contains(w) { is_path = true } }
+            if is_path {
+                let a = argument(text, i + call.len())
+                let one = a.split(",")[0].trim()
+                let is_number = one != ""
+                for c in std.bytes.of_str(one) { if c < '0' || c > '9' { is_number = false } }
+                if call == ".Substring(" { if is_number && one != "0" { to.push("") } }
+                // the same slash either way
+                else if !one.contains("$$(") && one != "\\" && one != "/" { to.push(one.replace("\\", "/")) }
+                else if one == "/" && (call == ".Split(" || call == ".IndexOf(") { to.push("") }
+            }
+            i = next(text, call, i + call.len())
+        }
+    }
+}
+
+/// Generators whose sources we have compared between checkouts. Others could make something of the path that
+/// does not show, such as a hash.
+priv const GENERATORS: [str; 6] = ["PolySharp.SourceGenerators", "CsvHelper.Generators", "Microsoft.Extensions.Logging.Generators", "MemoryPack.Generator", "InterfaceStubGeneratorV2", "Microsoft.AspNetCore.App.SourceGenerators"]
+
+/// The generator that made the source `name` in a debug file, if one did and we do not know it.
+priv fn unstudied(name: str, root: str) -> str needs { std.sys.Fs } {
+    let path = if name.starts_with("/_/") { "$root/${name[3..]}" } else { name.clone() }
+    if !look(path).is_gone() { return "" }
+    let parts = path.split("/")
+    if parts.len() < 3 { return name.clone() }
+    let g = parts[parts.len() - 3].clone()
+    for k in GENERATORS { if k == g { return "" } }
+    g
+}
+
+/// What is known of one step's output.
+priv struct Tried { fixed: str, library: str, goods: Vec<Good>, why: str }
+
+/// The value of the option `name` in a compiler's arguments.
+priv fn option_of(args: Vec<str>, name: str) -> str {
+    for a in args { if a.lower().starts_with(name) { return a[name.len()..].clone().replace("\"", "") } }
+    ""
+}
+
+/// Reads what step `x` made, and tries to move it away and back.
+priv fn try_step(x: Step, p: Plan, way: Way, found: Vec<str>) -> Tried needs { std.sys.Fs, Zlib } {
+    let goods: Vec<Good> = []
+    for w in x.writes {
+        let f = p.files[w.to_u64()].clone()
+        let data = std.sys.Fs.read(f) ?? { return Tried { fixed: "", library: "", goods: [], why: "$f could not be read" } }
+        goods.push(Good { path: f, kind: COMPILED, data, from: [] })
+    }
+    let fixed = ""
+    let library: str = if found.len() > 0 { found[0].clone() } else { "" }
+    let pdb: Vec<u8> = []
+    for g in goods { if g.path.ends_with(".pdb") { pdb = g.data.clone() } else if g.path != goods[0].path && way.is_in(g.data) { fixed = "${leaf(g.path)} knows its path" } }
+    if option_of(x.args, "/generatedfilesout:") != "" { fixed = "its generators write files" }
+    let key = option_of(x.args, "/keyfile:")
+    let key_data: Vec<u8> = if key == "" { [] } else { std.sys.Fs.read(absolute(std.path.parent(x.project) ?? "/", key)) ?? Vec.new<u8>() }
+    if fixed == "" {
+        fixed = "it does not come out the same"
+        let d: [u8] = goods[0].data
+        for l in found {
+            let why = try {
+                let inside = embedded(d, l)?
+                let debug: [u8] = if inside.len() > 0 { inside } else { pdb }
+                let no = rooted(d, debug, way, l)?
+                if no == "" && debug.len() > 0 { for n in documents(debug)? { let g = unstudied(n, way.from); if g != "" { no = "it has sources from $g, which we have not studied"; break } } }
+                if no == "" {
+                    let none = Moved.new()
+                    let there = Tools { way: way.clone(), library: l.clone(), key: key_data.clone() }
+                    let back = Tools { way: way.back(), library: l.clone(), key: key_data.clone() }
+                    let debug_there: Vec<u8> = if debug.len() > 0 { moved_debug(debug, way, none)? } else { [] }
+                    let debug_back: Vec<u8> = if debug.len() > 0 { moved_debug(debug_there, way.back(), none)? } else { [] }
+                    let again = moved_assembly(moved_assembly(d, debug_there, there)?, debug_back, back)?
+                    if again != goods[0].data || pdb.len() > 0 && debug_back != pdb { "it does not come out the same" } else { "" }
+                } else { no }
+            } catch { Stuck { why } => why.clone() }
+            fixed = why.clone()
+            library = l.clone()
+            if why != "it does not come out the same" { break }
+        }
+    }
+    Tried { fixed, library, goods: move goods, why: "" }
+}
+
+/// The files that a build made beside those of the plan's steps and copies, not yet looked into; or why
+/// they cannot all be told.
+priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64) -> (Vec<Good>, str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let ours = Set.new<str>()
+    for i in 0..p.files.len() { if p.roles[i] == OURS { ours.insert(p.files[i].clone()) } }
+    let project_of = Map.new<str, str>()
+    // where to look: the folders that MSBuild made for each project
+    let made = Set.new<str>()
+    let names = Set.new<str>()
+    let within = "$root/"
+    for x in p.steps {
+        let d = std.path.parent(p.files[x.writes[0].to_u64()]) ?? "/"
+        if !d.starts_with(within) { return ([], "it builds in $d, which is outside the checkout") }
+        made.insert(d.clone())
+        project_of.insert(d.clone(), x.project.clone())
+        for f in (std.sys.Fs.read_text("$d/${leaf(x.project)}.FileListAbsolute.txt") ?? "").lines() {
+            let g = std.path.normalize(f)
+            if !g.starts_with(within) { return ([], "it makes $g, which is outside the checkout") }
+            if !look(g).is_gone() { names.insert(g) }
+        }
+    }
+    for f in p.files { if f.starts_with(within) && (f.ends_with(".nuget.g.props") || leaf(f) == "project.assets.json") { made.insert(std.path.parent(f) ?? "/") } }
+    let folders = made.items_view().to_vec()
+    for o in ours.items_view() { let d = std.path.parent(o) ?? "/"; if !d.starts_with(within) { return ([], "it makes $o, which is outside the checkout") }; if !made.contains(d) { made.insert(d.clone()); folders.push(d) } }
+    let k: u64 = 0
+    while k < folders.len() {
+        let d = folders[k].clone()
+        k += 1
+        for e in std.sys.Fs.list(d) ?? Vec.new<std.sys.DirEntry>() {
+            let f = "$d/${e.name}"
+            if e.kind == std.sys.FileKind.Dir {
+                if !made.contains(f) && look(f).changed >= started { made.insert(f.clone()); folders.push(f) }
+                continue
+            }
+            if ours.contains(f) || names.contains(f) { continue }
+            if kind_of(f) is .Some(kind) { if kind != SAME || look(f).changed >= started || project_of.contains(d) { names.insert(f) }; continue }
+            if look(f).changed >= started { return ([], "$f is of a kind that we do not know") }
+        }
+    }
+    let by_length = Map.new<u64, Vec<str>>()
+    for i in 0..p.files.len() {
+        if p.roles[i] != STILL && p.roles[i] != INPUT || names.contains(p.files[i]) { continue }
+        let n = s.seen[i].len
+        let same = by_length.remove(n) ?? Vec.new<str>()
+        same.push(p.files[i].clone())
+        by_length.insert(n, move same)
+    }
+    for n in names.items_view() { if (kind_of(n) ?? COPIED) == SAME { let k = look(n).len; let same = by_length.remove(k) ?? Vec.new<str>(); same.push(n.clone()); by_length.insert(k, move same) } }
+    let all: Vec<Good> = []
+    for n in names.items_view() {
+        if ours.contains(n) { continue }
+        let kind = kind_of(n) ?? COPIED
+        if kind == LEFT_OUT { continue }
+        let g = Good { path: n.clone(), kind, data: std.sys.Fs.read(n) ?? { return ([], "$n could not be read") }, from: [] }
+        if kind == COPIED {
+            let mine = digest(g.data)
+            // any of those that are the same may be what it is a copy of
+            for f in by_length.lookup(g.data.len()) ?? Vec.new<str>() { if f != n && read_digest(f) == mine { g.from.push(f.clone()) } }
+            if g.from.len() == 0 { return ([], "$n is of a kind that we do not know") }
+        }
+        all.push(move g)
+    }
+    // what the hashes are of
+    let hashes = by_hash(r.hashed)
+    let assets = by_cache(r.assets)
+    let specs = Map.new<str, str>()
+    for g in all { if g.path.ends_with(".nuget.dgspec.json") { let d = std.path.parent(g.path) ?? "/"; specs.insert(d.clone(), if specs.contains(d) { "" } else { std.text.from_utf8_lossy(g.data) }) } }
+    let way = nowhere(root)
+    let done = std.tasks.par_map_dynamic(all, 8) { g =>
+        let x = g.clone()
+        let d = std.path.parent(x.path) ?? "/"
+        let why = try { x.studied(way, hashes, assets, specs.lookup(d) ?? "", project_of.lookup(d) ?? "")?; "" } catch { Stuck { why } => "${x.path}: $why" }
+        (move x, move why)
+    }
+    let good: Vec<Good> = []
+    for x in done { if x.1 != "" { return ([], x.1.clone()) }; good.push(x.0.clone()) }
+    (move good, "")
+}
+
+/// Puts the build that was just recorded on the shelf. Says why not, if it cannot be.
+priv fn donate(shelf: Shelf, name: str, at: Where, r: Recording, p: Plan, s: State, started: i64) -> str needs { std.sys.Fs, std.tasks.Tasks, Zlib } {
+    if p.refused != "" { return "it cannot be replayed" }
+    if !is_plain_path(shelf.root) { return "the path of the checkout has unusual letters in it" }
+    let root = shelf.root.clone()
+    let within = "$root/"
+    let literals: Vec<str> = []
+    let looks_up = false
+    for i in 0..p.files.len() {
+        let f = p.files[i].clone()
+        if f.starts_with(within) {
+            if p.roles[i] == STILL && (is_project(f) || f.ends_with(".props") || f.ends_with(".targets")) {
+                let text = std.sys.Fs.read_text(f) ?? ""
+                note_literals(text, mut literals)
+                if text.contains("FileAbove(") { looks_up = true }
+            }
+            continue
+        }
+        if f == "/" || at.is_foreign(f) || f.starts_with("${shelf.common}/") || !is_near(f, root, at.home) { continue }
+        let known = false
+        for n in LOOKED_FOR { if leaf(f) == n { known = true } }
+        if !known { return "it looks at $f, which is outside the checkout" }
+    }
+    let (goods, why) = goods_of(p, s, r, root, started)
+    if why != "" { return why }
+    let times: Vec<i64> = []
+    let modes: Vec<u16> = []
+    let restored: Vec<str> = []
+    for g in goods {
+        let st = std.sys.Fs.stat(g.path) ?? { return "${g.path} is gone" }
+        times.push(st.modified.ns)
+        modes.push(st.mode & 0o777)
+        if g.kind == RESTORED {
+            let text = std.text.from_utf8_lossy(g.data)
+            let i = next(text, "\"projectFilePath\": \"", 0) + 20
+            if i < text.len() { restored.push(text[i..next(text, "\"", i)].clone()) }
+        }
+    }
+    restored.sort()
+    let way = nowhere(root)
+    let found = Map.new<str, Vec<str>>()
+    for x in p.steps { if !found.contains(x.csc) { found.insert(x.csc.clone(), libraries(at.root, x.csc)) } }
+    let tried = std.tasks.par_map_dynamic(p.steps, 1) { x => try_step(x, p, way, found.lookup(x.csc) ?? Vec.new<str>()) }
+    let fixed: Vec<str> = []
+    let used: Vec<str> = []
+    for t in tried {
+        if t.why != "" { return t.why.clone() }
+        fixed.push(t.fixed.clone())
+        used.push(t.library.clone())
+        for g in t.goods { goods.push(g.clone()); times.push(0); modes.push((std.sys.Fs.stat(g.path) ?? { return "${g.path} is gone" }).mode & 0o777) }
+    }
+    let d = Donor { format: FORMAT, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, libraries: move used, restored: move restored, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }
+    let b: Vec<u8> = Vec.with_capacity<u8>(1 << 20)
+    d.pack(mut b.items)
+    if (try std.sys.Fs.make_dir_all(shelf.folder)) is .Err(_) || (try std.sys.Fs.write_atomic("${shelf.folder}/${shelf.commit}-$name", b)) is .Err(_) { return "it could not be written" }
+    let all = on_shelf(shelf)
+    for i in ON_SHELF..std.num.max(all.len(), ON_SHELF) { let _ = try std.sys.Fs.remove("${shelf.folder}/${all[i]}") }
+    ""
+}
+
+/// The names of the builds on the shelf: the newest first.
+priv fn on_shelf(shelf: Shelf) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<(i64, str)> = []
+    for e in std.sys.Fs.list(shelf.folder) ?? Vec.new<std.sys.DirEntry>() { if !e.name.starts_with(".") { all.push((look("${shelf.folder}/${e.name}").modified, e.name.clone())) } }
+    all.sort_by { (a: (i64, str), b: (i64, str)) -> Ordering => b.0.cmp(a.0) }
+    let names: Vec<str> = []
+    for x in all { names.push(x.1.clone()) }
+    names
+}
+
+/// What is needed to carry out the plan of a build that was taken over.
+pub struct Hand {
+    donor: Option<Donor>
+    way: Way
+    ids: Moved
+    /// For each file of the plan, whether it is what it was in the other checkout but for the path: 1 yes, 2 no,
+    /// 0 not known yet.
+    same: Vec<u8>
+    /// The number of each compiled file among the donor's.
+    good: Map<u32, u64>
+    /// What each copy is a copy of.
+    source: Map<u32, u32>
+    /// Why each step can only be compiled, or nothing.
+    fixed: Vec<str>
+    /// Assemblies that did not have to be compiled.
+    moved: u64
+}
+
+/// For a plan of this checkout's own.
+pub fn Hand.none() -> Hand { Hand { donor: .None, way: Way { from: "", to: "" }, ids: Moved.new(), same: [], good: Map.new<u32, u64>(), source: Map.new<u32, u32>(), fixed: [], moved: 0 } }
+
+/// Whether the file `f` is the same as in the other checkout, but for the path.
+fn Hand.is_same(mut h: Hand, f: u32, p: Plan) -> bool needs { std.sys.Fs } {
+    if h.source.lookup(f) is .Some(from) { return h.is_same(from, p) }
+    let v = h.same[f.to_u64()]
+    if v != 0 { return v == 1 }
+    let .Some(d) = h.donor else { return false }
+    let ok = false
+    if h.good.lookup(f) is .Some(g) {
+        // compiled here: a reference to it means the same if only its id is another
+        let now = std.sys.Fs.read(p.files[f.to_u64()]) ?? Vec.new<u8>()
+        if now == d.goods[g].data { ok = true }
+        else if d.goods[g].path.ends_with(".dll") || d.goods[g].path.ends_with(".exe") {
+            ok = try { let same = shape(d.goods[g].data)? == shape(now)?; if same { h.ids.ids.insert(identity(d.goods[g].data)?, identity(now)?) }; same } catch { _ => false }
+        }
+    }
+    h.same[f.to_u64()] = if ok { 1 } else { 2 }
+    ok
+}
+
+fn Hand.can_move(mut h: Hand, i: u32, p: Plan) -> bool needs { std.sys.Fs } {
+    let .Some(d) = h.donor else { return false }
+    if h.fixed[i.to_u64()] != "" || d.state.told[i.to_u64()] == "?" { return false }
+    for x in p.steps[i.to_u64()].reads { if !h.is_same(x, p) { return false } }
+    true
+}
+
+/// One step whose output was moved: the ids of its assembly before and after, or why it was not.
+priv struct Shifted { old: Vec<u8>, new: Vec<u8>, why: str }
+
+/// Writes what step `i` makes, from what it made in the other checkout.
+fn Hand.move_step(h: Hand, i: u32, p: Plan) -> Shifted needs { std.sys.Fs, Zlib } {
+    let .Some(d) = h.donor else { return Shifted { old: [], new: [], why: "there is nothing to move" } }
+    let x = p.steps[i.to_u64()].clone()
+    let library = d.libraries[i.to_u64()].clone()
+    let main = h.good.lookup(x.writes[0]) ?? { return Shifted { old: [], new: [], why: "it is not there" } }
+    let key = option_of(x.args, "/keyfile:")
+    let key_data: Vec<u8> = if key == "" { [] } else { std.sys.Fs.read(absolute(std.path.parent(x.project) ?? "/", key)) ?? Vec.new<u8>() }
+    try {
+        let debug = embedded(d.goods[main].data, library)?
+        for w in x.writes { let g = h.good.lookup(w) ?? main; if d.goods[g].path.ends_with(".pdb") { debug = d.goods[g].data.clone() } }
+        let new_debug: Vec<u8> = if debug.len() > 0 { moved_debug(debug, h.way, h.ids)? } else { [] }
+        let new = moved_assembly(d.goods[main].data, new_debug, Tools { way: h.way.clone(), library, key: key_data })?
+        let id = identity(new)?
+        // the assembly last, as it stands for the rest
+        for w in x.writes.view_of()[1..] {
+            let g = h.good.lookup(w) ?? main
+            let to = p.files[w.to_u64()].clone()
+            write_new(to, if to.ends_with(".pdb") { new_debug.view_of() } else { d.goods[g].data.view_of() }, d.modes[g])?
+        }
+        write_new(p.files[x.writes[0].to_u64()], new, d.modes[main])?
+        Shifted { old: identity(d.goods[main].data)?, new: move id, why: "" }
+    } catch {
+        Stuck { why } => Shifted { old: [], new: [], why: why.clone() }
+        std.sys.IoError { path, .. } => Shifted { old: [], new: [], why: "$path could not be written" }
+    }
+}
+
+/// Moves the output of every step that is ready and can be moved, and of those that then become ready. Leaves
+/// the others for the compiler. Says what went wrong, if anything.
+fn Hand.wave(mut h: Hand, mut w: Work, p: Plan, mut s: State, mut changed: Vec<bool>, mut said: Vec<bool>, mut out: Console) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Zlib } {
+    if h.donor is .None { return "" }
+    while true {
+        let now: Vec<u32> = []
+        let rest: Vec<u32> = []
+        for i in w.ready.clone() { if h.can_move(i, p) { now.push(i) } else { rest.push(i) } }
+        if now.len() == 0 { return "" }
+        w.ready = move rest
+        let made = std.tasks.par_map_dynamic(now, 1) { i => h.move_step(i, p) }
+        for k in 0..now.len() {
+            let i = now[k]
+            if made[k].why != "" {
+                h.fixed[i.to_u64()] = made[k].why.clone()
+                w.ready.push(i)
+                continue
+            }
+            if h.ids.ids.lookup(made[k].old) is .None { h.ids.ids.insert(made[k].old.clone(), made[k].new.clone()) }
+            for x in p.steps[i.to_u64()].writes { h.same[x.to_u64()] = 1 }
+            h.moved += 1
+            out.warn(p, i)
+            let lost = w.compiled(i, inputs_digest(p.steps[i.to_u64()], s.seen), Reply { ok: true, declined: false, code: 0, text: s.told[i.to_u64()].clone() }, p, mut s, mut changed, mut said, mut out)
+            if lost != "" { return lost }
+        }
+    }
+    ""
+}
+
+/// What is taken from the shelf for this checkout, ready to be replayed.
+priv struct Taken { plan: Plan, state: State, hand: Hand, written: Vec<str>, newest: i64 }
+
+/// Why a build could not be taken over.
+priv struct Unfit { why: str }
+
+/// The plan of `d` for the checkout `shelf` is for, and what is to be written there. Nothing is written yet.
+priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32) -> Taken needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { Unfit, Stuck } {
+    let way = Way { from: d.root.clone(), to: shelf.root.clone() }
+    let made = std.sys.Clock.wall().ns
+    if d.format != FORMAT || d.plan.format != FORMAT { fail Unfit { why: "it is of another version" } }
+    if !is_plain_path(shelf.root) { fail Unfit { why: "the path of this checkout has unusual letters in it" } }
+    if d.plan.year != 0 && d.plan.year != year { fail Unfit { why: "the year has changed" } }
+    if relevant(at.environment, d.plan.variables) != d.plan.environment { fail Unfit { why: "the environment is different" } }
+    if d.plan.commit != "" && d.plan.commit != shelf.commit { fail Unfit { why: "it is of another commit, which is written into it" } }
+    for l in d.literals {
+        let small = l.lower()
+        if small == "" || way.from.lower().contains(small) != way.to.lower().contains(small) { fail Unfit { why: "a project file looks for \"$l\" in a path" } }
+    }
+    if above_of(shelf.root, d.looks_up) != d.above { fail Unfit { why: "there are other files above this checkout" } }
+
+    // the plan, for here
+    let common = "${shelf.common}/"
+    let within = "${d.root}/"
+    let p = d.plan.clone()
+    p.made = made
+    let is_own: Vec<bool> = Vec.with_capacity(p.files.len())
+    for i in 0..p.files.len() {
+        let f = p.files[i].clone()
+        let own = f.starts_with(within) && !f.starts_with(common) || f == d.root
+        is_own.push(own)
+        if own { p.files[i] = "${shelf.root}${f[d.root.len()..]}" }
+    }
+    for x in mut p.steps {
+        x.project = way.text(x.project)?
+        for a in mut x.args { a = way.text(a)? }
+    }
+    for f in mut p.folders { f = way.text(f)? }
+    for f in mut p.filter.homes { f = way.text(f)? }
+    for f in mut p.said { f = way.text(f)? }
+    for f in mut p.warnings { f = way.text(f)? }
+    if p.checkout != "" { p.checkout = (repository(shelf.root)).0 }
+    // the order of files in a command line comes from sorting their paths, mostly
+    for i in 0..p.steps.len() { keeps_order(std.bytes.of_str(std.text.join(d.plan.steps[i].args, "\n")), std.bytes.of_str(std.text.join(p.steps[i].args, "\n")), "\n")? }
+
+    // what the build made, and has to make again
+    let good = Map.new<u32, u64>()
+    let index = Map.new<str, u32>()
+    for i in 0..p.files.len() { if !index.contains(p.files[i]) { index.insert(p.files[i].clone(), i.to_u32()) } }
+    let comes = Set.new<str>()
+    let written: Vec<str> = []
+    for g in 0..d.goods.len() {
+        let to = "${shelf.root}${d.goods[g].path[d.root.len()..]}"
+        if d.goods[g].kind == COMPILED { if index.lookup(to) is .Some(i) { good.insert(i, g) } }
+        comes.insert(to.clone())
+        written.push(to)
+    }
+    for i in 0..p.files.len() { if p.roles[i] == OURS && !comes.contains(p.files[i]) { comes.insert(p.files[i].clone()); written.push(p.files[i].clone()) } }
+
+    // what is here has to be what was there
+    let git = "${shelf.root}/.git"
+    let ids: Vec<u64> = []
+    for i in 0..p.files.len() { ids.push(i) }
+    let was = d.state.seen.view_of()
+    let files = p.files.view_of()
+    let roles = p.roles.clone()
+    let own_v = is_own.view_of()
+    let now = std.tasks.par_map_dynamic(ids, 32) { i =>
+        let v = look(files[i])
+        if v.is_gone() || roles[i] == THERE || roles[i] == ABSENT || roles[i] == OURS { return v }
+        if roles[i] == NAMES { v.digest = names_digest(files[i]) }
+        else if !own_v[i] && v.same_stamp(was[i]) { v.digest = was[i].digest }
+        else { v.digest = read_digest(files[i]) }
+        v
+    }
+    let same: Vec<u8> = Vec.filled(files.len(), 1u8)
+    let newest: i64 = 0
+    for i in 0..files.len() {
+        let f = files[i]
+        if f == "/" { continue }
+        if f == git { p.roles[i] = if (std.sys.Fs.read_text(git) ?? "") == "" { THERE } else { STILL }; if p.roles[i] == STILL { now[i].digest = read_digest(git) }; continue }
+        if comes.contains(f) {
+            if !now[i].is_gone() { fail Unfit { why: "$f is there already" } }
+            same[i] = 0
+            continue
+        }
+        if own_v[i] && now[i].modified > newest { newest = now[i].modified }
+        match roles[i] {
+            ABSENT => { if !now[i].is_gone() { fail Unfit { why: "$f is only here" } } }
+            THERE => { if now[i].is_gone() { fail Unfit { why: "$f is not here" } } }
+            _ => {
+                if now[i].is_gone() { fail Unfit { why: "$f is not here" } }
+                if now[i].digest == was[i].digest { continue }
+                if roles[i] == INPUT && own_v[i] { same[i] = 2; continue }
+                fail Unfit { why: "$f is different" }
+            }
+        }
+    }
+    if newest >= made { fail Unfit { why: "there are files here from the future" } }
+    for g in d.goods {
+        if g.kind != COPIED { continue }
+        for x in g.from { let from = way.text(x)?; if index.lookup(from) is .Some(i) { if same[i.to_u64()] == 2 { fail Unfit { why: "$from is copied, and different" } } } }
+    }
+    let stamps: Vec<i64> = []
+    for k in 0..p.folders.len() {
+        let none: Vec<str> = []
+        stamps.push(look(p.folders[k]).modified)
+        if listing(p.folders[k], p.filter, mut none) != d.state.folder_digests[k] { fail Unfit { why: "there are other files in ${p.folders[k]}" } }
+    }
+
+    // files that must not turn up in the folders above this checkout
+    let m = Making { plan: move p, index: Map.new<str, u32>() }
+    for x in index.keys_view() { m.index.insert(x.clone(), index.lookup(x) ?? 0) }
+    let up = std.path.parent(shelf.root) ?? "/"
+    while true {
+        for n in LOOKED_FOR { m.either(if up == "/" { "/$n" } else { "$up/$n" }) }
+        if up == "/" { break }
+        up = std.path.parent(up) ?? "/"
+    }
+    let Making { plan: whole, .. } = move m
+    for i in now.len()..whole.files.len() { let v = look(whole.files[i]); if whole.roles[i] == STILL { v.digest = read_digest(whole.files[i]) }; now.push(v); same.push(1) }
+
+    let source = Map.new<u32, u32>()
+    for v in whole.moves { source.insert(v.to, v.from) }
+    let told: Vec<str> = []
+    for t in d.state.told { told.push(way.text(t)?) }
+    let none: Vec<Digest> = Vec.filled(whole.steps.len(), GONE)
+    let s = State { plan: made, seen: move now, dir_modified: [], dir_changed: [], folder_stamps: move stamps, folder_digests: d.state.folder_digests.clone(), done: move none, outlines: d.state.outlines.clone(), told: move told, clean: false }
+    for i in 0..whole.files.len() { if whole.roles[i] == OURS { s.seen[i] = NOTHING } }
+    let fixed = d.fixed.clone()
+    Taken { plan: move whole, state: move s, hand: Hand { donor: .Some(move d), fixed: move fixed, way, ids: Moved.new(), same: move same, good: move good, source: move source, moved: 0 }, written: move written, newest }
+}
+
+/// Writes a file that is not there yet.
+priv fn write_new(path: str, data: [u8], mode: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode.to_u32())?
+    let done = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close(move fd)?
+    done?
+}
+
+/// One file that was written: where it stands in the plan, what is there now, and whether it is what it was.
+priv struct Laid { file: u32, now: Seen, same: bool, why: str }
+
+/// Writes everything that no compiler makes: MSBuild's own files, in the order in which they were made, as
+/// MSBuild goes by that, and then the copies of files that are not compiled.
+priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks } fails { Unfit, Stuck, std.sys.IoError } {
+    let .Some(d) = t.hand.donor else { return }
+    let way = t.hand.way
+    let index = Map.new<str, u32>()
+    for i in 0..t.plan.files.len() { index.insert(t.plan.files[i].clone(), i.to_u32()) }
+    let order: Vec<(i64, u64)> = []
+    let folders = Set.new<str>()
+    for g in 0..d.goods.len() {
+        folders.insert(std.path.parent(way.text(d.goods[g].path)?) ?? "/")
+        if d.goods[g].kind != COMPILED { order.push((d.times[g], g)) }
+    }
+    order.sort_by { (a: (i64, u64), b: (i64, u64)) -> Ordering => a.0.cmp(b.0) }
+    for f in folders.items_view() { std.sys.Fs.make_dir_all(f)? }
+    // after every source, and before now; the finest that .NET sees is 100 nanoseconds
+    let step = (t.plan.made - t.newest) / (order.len().to_i64() + 2) / 100 * 100
+    if step < 100 { fail Unfit { why: "the files here are too new" } }
+    let step = if step > 1_000_000 { 1_000_000 } else { step }
+    let from = (t.plan.made - step * (order.len().to_i64() + 1)) / 100 * 100
+    let work: Vec<(u64, i64)> = []
+    let rank: i64 = 0
+    for k in 0..order.len() {
+        if k > 0 && order[k].0 != order[k - 1].0 { rank += 1 }
+        work.push((order[k].1, from + rank * step))
+    }
+    let seen = t.state.seen.view_of()
+    let laid = std.tasks.par_map_dynamic(work, 8) { x =>
+        let g = d.goods[x.0]
+        try {
+            let data = g.moved(way)?
+            let to = way.text(g.path)?
+            let same = data == g.data || g.path.ends_with(".editorconfig") || g.path.ends_with(".sourcelink.json")
+            write_new(to, data, d.modes[x.0])?
+            let time = x.1
+            if g.kind == COPIED { if index.lookup(way.text(g.from[0])?) is .Some(i) { if !seen[i.to_u64()].is_gone() { time = seen[i.to_u64()].modified } } }
+            let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: time } }
+            std.sys.Fs.set_times(to, at, at)?
+            let now = look(to)
+            now.digest = digest(data)
+            Laid { file: index.lookup(to) ?? NONE, now, same, why: "" }
+        } catch {
+            Stuck { why } => Laid { file: NONE, now: NOTHING, same: false, why: "${g.path}: $why" }
+            std.sys.IoError { path, .. } => Laid { file: NONE, now: NOTHING, same: false, why: "$path could not be written" }
+        }
+    }
+    for l in laid {
+        if l.why != "" { fail Unfit { why: l.why.clone() } }
+        if l.file == NONE { continue }
+        t.state.seen[l.file.to_u64()] = l.now
+        t.hand.same[l.file.to_u64()] = if l.same { 1 } else { 2 }
+    }
+
+    let targets = Set.new<u32>()
+    for v in t.plan.moves { targets.insert(v.to) }
+    let first: Vec<Move> = []
+    let into = Set.new<str>()
+    for v in t.plan.moves {
+        into.insert(std.path.parent(t.plan.files[v.to.to_u64()]) ?? "/")
+        if v.step != NONE || targets.contains(v.from) { continue }
+        first.push(v)
+    }
+    for f in into.items_view() { std.sys.Fs.make_dir_all(f)? }
+    let files = t.plan.files.view_of()
+    let after = t.state.seen.view_of()
+    let copied = std.tasks.par_map_dynamic(first, 16) { v =>
+        let to = files[v.to.to_u64()]
+        try {
+            let was = after[v.from.to_u64()]
+            let _ = std.sys.Fs.copy_file_with(files[v.from.to_u64()], to, std.sys.CopyOptions {})?
+            let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: was.modified } }
+            std.sys.Fs.set_times(to, at, at)?
+            let now = look(to)
+            now.digest = was.digest
+            Laid { file: v.to, now, same: true, why: "" }
+        } catch { std.sys.IoError { path, .. } => Laid { file: v.to, now: NOTHING, same: false, why: "$path could not be copied" } }
+    }
+    for l in copied {
+        if l.why != "" { fail Unfit { why: l.why.clone() } }
+        t.state.seen[l.file.to_u64()] = l.now
+    }
+}
+
+/// Removes what an adoption wrote that did not come to its end.
+priv fn undo(marker: str) needs { std.sys.Fs } {
+    if look(marker).is_gone() { return }
+    for f in (std.sys.Fs.read_text(marker) ?? "").lines() { let _ = try std.sys.Fs.remove(f) }
+    let _ = try std.sys.Fs.remove(marker)
+}
+
+/// Does a build that is new here by taking over one from the shelf. Nothing if there is none that fits, with
+/// the reason in `why`.
+priv fn take_over(kept: Kept, at: Where, ask: Asked, args: Vec<str>, t0: u64, explain: bool, mut why: str) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Zlib } {
+    let marker = "${kept.folder}/adopting"
+    undo(marker)
+    let .Some(shelf) = shelf_of(at.cache, at, args, at.tool) else { return .None }
+    let names = on_shelf(shelf)
+    // those of the same commit first
+    names.sort_by { (a: str, b: str) -> Ordering => b.starts_with(shelf.commit).cmp(a.starts_with(shelf.commit)) }
+    let refused = ""
+    for n in names {
+        let path = "${shelf.folder}/$n"
+        let b = std.sys.Fs.read(path) ?? { continue }
+        let t = try {
+            let r = bind.reader(b)?
+            let d: Donor = bind.Pack.unpack(b, mut r)?
+            fit(move d, shelf, at, year())?
+        } catch {
+            Unfit { why } => { if refused == "" { refused = why.clone() }; continue }
+            Stuck { why } => { if refused == "" { refused = why.clone() }; continue }
+            _ => continue
+        }
+        let t1 = std.perf.now_ns()
+        if (try std.sys.Fs.write_atomic(marker, std.bytes.of_str(std.text.join(t.written, "\n")))) is .Err(_) { return .None }
+        let lost = try { t.lay_out()?; "" } catch {
+            Unfit { why } => why.clone()
+            Stuck { why } => why.clone()
+            std.sys.IoError { path, .. } => "$path could not be written"
+        }
+        if lost != "" { undo(marker); refused = lost.clone(); break }
+        let t2 = std.perf.now_ns()
+        let _ = try std.sys.Fs.set_times(path, .Now, .Now)
+        let Taken { plan, state, hand, .. } = move t
+        let out = Console.new(ask.quiet, ask.restores, prints_for_terminal(), at.folder, t0)
+        if hand.donor is .Some(d) { for p in d.restored { out.restored.push(p.replace(hand.way.from, hand.way.to)) } }
+        out.begin(plan)
+        let changed: Vec<bool> = Vec.filled(plan.files.len(), false)
+        let ended = try { replay(plan, mut state, mut changed, mut out, mut hand)? } catch { e => Ended.Lost { why: "${e.path}: ${e.kind.message()}" } }
+        if ended is .Lost { why: l } { undo(marker); refused = l.clone(); break }
+        state.clean = ended is .Built
+        let w = watch_of(plan)
+        state.dir_modified = Vec.filled(w.dirs.len(), 0i64)
+        state.dir_changed = Vec.filled(w.dirs.len(), 0i64)
+        kept.keep(plan, w, state)
+        let _ = try std.sys.Fs.remove(marker)
+        out.end()
+        if explain {
+            std.sys.Stdio.eprintln("accel: took over the build in ${hand.way.from} in ${(std.perf.now_ns() - t0) / 1_000_000} ms, of which ${(t1 - t0) / 1_000_000} ms looking and ${(t2 - t1) / 1_000_000} ms writing: ${hand.moved} assemblies moved, ${plan.steps.len() - hand.moved} compiled")
+            for i in 0..plan.steps.len() { if hand.fixed[i] != "" { std.sys.Stdio.eprintln("accel: compiled ${label(plan.steps[i])}, because ${hand.fixed[i]}") } }
+        }
+        return .Some(if state.clean { 0 } else { 1 })
+    }
+    if refused != "" { why = "$why, and a build of another checkout cannot be taken over: $refused" }
+    .None
+}

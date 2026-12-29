@@ -40,6 +40,12 @@ pub struct Recording {
     /// The project that each came from, or `NOWHERE` if it came before the project's references were
     /// built, and so comes even when one of those has errors.
     warned: Vec<u64>
+    /// The compiler's own, as it writes them, for each project instance.
+    compiler_warned: Map<u64, str>
+    /// What each `Hash` task made a hash of: items, each with U+2028 after it.
+    hashed: Vec<str>
+    /// The parameters of each `ResolvePackageAssets` task; see `caches.blood`.
+    assets: Map<str, Map<str, str>>
 }
 
 /// No project instance.
@@ -71,7 +77,7 @@ priv fn number_bytes(b: [u8]) -> u64 {
 priv fn recording(text: str) -> Recording { recording_bytes(std.bytes.of_str(text)) }
 
 priv fn recording_bytes(data: [u8]) -> Recording {
-    let r = Recording { user: "", succeeded: false, projects: Map.new<u64, Project>(), imports: [], unimported: [], kinds: [], ran: [], copied: [], skipped: [], given: [], said: [], warnings: [], warned: [] }
+    let r = Recording { user: "", succeeded: false, projects: Map.new<u64, Project>(), imports: [], unimported: [], kinds: [], ran: [], copied: [], skipped: [], given: [], said: [], warnings: [], warned: [], compiler_warned: Map.new<u64, str>(), hashed: [], assets: Map.new<str, Map<str, str>>() }
     let pos: u64 = 0
     let len = data.len()
     let starts: [u64; 8] = [0u64; 8]
@@ -125,12 +131,25 @@ priv fn recording_bytes(data: [u8]) -> Recording {
                 r.said.push(Said { project: number_bytes(data[starts[1]..ends[1]]), task: unescaped_bytes(data[starts[2]..ends[2]]), text: unescaped_bytes(data[starts[3]..ends[3]]) })
             }
             'w' if n == 6 && std.slice.eq(tag, "warning") => {
-                if !std.slice.eq(data[starts[2]..ends[2]], "Csc") {
+                if std.slice.eq(data[starts[2]..ends[2]], "Csc") {
+                    let pid = number_bytes(data[starts[1]..ends[1]])
+                    let all = r.compiler_warned.remove(pid) ?? ""
+                    r.compiler_warned.insert(pid, "$all${unescaped_bytes(data[starts[3]..ends[3]])}\n")
+                } else {
                     let pid = number_bytes(data[starts[1]..ends[1]])
                     let framework = if r.projects.lookup(pid) is .Some(p) { p.framework.clone() } else { "" }
                     r.warned.push(if std.slice.eq(data[starts[5]..ends[5]], "early") { NOWHERE } else { pid })
                     r.warnings.push(with_project(unescaped_bytes(data[starts[3]..ends[3]]), unescaped_bytes(data[starts[4]..ends[4]]), framework))
                 }
+            }
+            'h' if n == 2 && std.slice.eq(tag, "hash") => {
+                r.hashed.push(unescaped_bytes(data[starts[1]..ends[1]]))
+            }
+            'a' if n == 4 && std.slice.eq(tag, "asset") => {
+                let of = unescaped_bytes(data[starts[1]..ends[1]])
+                let all = r.assets.remove(of) ?? Map.new<str, str>()
+                all.insert(unescaped_bytes(data[starts[2]..ends[2]]), unescaped_bytes(data[starts[3]..ends[3]]))
+                r.assets.insert(move of, move all)
             }
             'u' if n == 2 && std.slice.eq(tag, "user") => {
                 r.user = unescaped_bytes(data[starts[1]..ends[1]])
@@ -158,6 +177,7 @@ test "facts" {
     assert r.succeeded && r.user == "me"
     assert (r.projects.get(7)?).framework == "net8.0"
     assert r.copied[0].text == "C \"x\ty\\z"
+    assert r.compiler_warned.get(7)? == "no\n"
     assert r.warned == [7u64, NOWHERE, 7, 9].to_vec()
     assert r.warnings == ["yes [/a/b.csproj::TargetFramework=net8.0]", "too", "/p : warning [TargetFramework=net8.0]", "/p(1): warning"].to_vec()
 }

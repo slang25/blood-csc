@@ -18,6 +18,9 @@ pub fn Way.back(w: Way) -> Way { Way { from: w.to.clone(), to: w.from.clone() } 
 
 priv fn is_name(c: u8) -> bool { is_word(c) || c == '-' || c >= 0x80 }
 
+/// Whether U+2028 or U+2029 is at `at`, with which the recorder keeps things apart.
+priv fn is_mark(d: [u8], at: u64) -> bool { at + 3 <= d.len() && d[at] == 0xE2 && d[at + 1] == 0x80 && (d[at + 2] == 0xA8 || d[at + 2] == 0xA9) }
+
 /// Where the folder `w.from` is next named in `d`, from `at` on, or the length of `d`. `unit`: the bytes
 /// of a character, 2 in UTF-16.
 priv fn Way.next(w: Way, d: [u8], at: u64, needle: [u8], unit: u64) -> u64 fails { Stuck } {
@@ -25,9 +28,9 @@ priv fn Way.next(w: Way, d: [u8], at: u64, needle: [u8], unit: u64) -> u64 fails
     while i < d.len() {
         let end = i + needle.len()
         // "/a/b" is not in "/a/bc", nor in "/a/b.c", but it is in "in /a/b."
-        let longer = end < d.len() && (is_name(d[end]) || d[end] == '.' && end + unit < d.len() && is_name(d[end + unit]))
+        let longer = end < d.len() && !is_mark(d, end) && (is_name(d[end]) || d[end] == '.' && end + unit < d.len() && is_name(d[end + unit]))
         if !longer {
-            if i >= unit && (is_name(d[i - unit]) || d[i - unit] == '.') { fail Stuck { why: "the path stands right after other text" } }
+            if i >= unit && !(i >= 3 && is_mark(d, i - 3)) && (is_name(d[i - unit]) || d[i - unit] == '.') { fail Stuck { why: "the path stands right after other text" } }
             return i
         }
         i = std.bytes.find(d, end, d.len(), needle)
@@ -509,19 +512,65 @@ fn Layout.at(l: Layout, address: u64) -> u64 fails { Stuck } {
     address - l.text_va + l.text_at
 }
 
-/// How a debug file names the assembly `d`. A reference assembly has a section `.mvid` before the first.
-pub fn identity(d: [u8]) -> Vec<u8> fails { Stuck } {
+/// The layout as far as every assembly has it. A reference assembly has a section `.mvid` before the others.
+priv fn outer_layout(d: [u8]) -> Layout fails { Stuck } {
     let pe = n32(d, 0x3C)?
     let o = pe + 24
     let first = o + n16(d, pe + 20)?
     let sections = first + if part(d, first, 5)? == std.bytes.of_str(".mvid").view_of() { 40 } else { 0 }
     let l = Layout { pe, optional: o, directories: o + if n16(d, o)? == 0x10B { 96 } else { 112 }, sections, section_count: 0, has_stub: false, text_len: n32(d, sections + 8)?, text_va: n32(d, sections + 12)?, text_raw: n32(d, sections + 16)?, text_at: n32(d, sections + 20)?, debug: 0, debug_len: 0, metadata: 0, signature: 0, signature_len: 0 }
-    let m = l.at(n32(d, l.at(n32(d, l.directories + 112)?)? + 8)?)?
-    let r = (part(d, pe + 8, 4)?).to_vec()
-    append(mut r, part(d, o + 56, 4)?)
-    append(mut r, part(d, (stream(streams(d, m)?, "#GUID")?).at, 16)?)
+    l.metadata = l.at(n32(d, l.at(n32(d, l.directories + 112)?)? + 8)?)?
+    l
+}
+
+/// How a debug file names the assembly `d`.
+pub fn identity(d: [u8]) -> Vec<u8> fails { Stuck } {
+    let l = outer_layout(d)?
+    let r = (part(d, l.pe + 8, 4)?).to_vec()
+    append(mut r, part(d, l.optional + 56, 4)?)
+    append(mut r, part(d, (stream(streams(d, l.metadata)?, "#GUID")?).at, 16)?)
     r
 }
+
+/// The assembly `d` without its id, its signature, the place of its debug file, and the hashes in the names
+/// of types that are local to a file. When two are the same in this, compiling against the one is the same as
+/// compiling against the other.
+priv fn shape(d: [u8]) -> Vec<u8> fails { Stuck } {
+    let l = outer_layout(d)?
+    let r = d.to_vec()
+    put32(mut r, l.pe + 8, 0)?
+    put32(mut r, l.optional + 64, 0)?
+    put_all(mut r, (stream(streams(d, l.metadata)?, "#GUID")?).at, [0u8; 16])?
+    let first = l.optional + n16(d, l.pe + 20)?
+    if first != l.sections { blank_out(mut r, n32(d, first + 20)?, n32(d, first + 16)?)? }
+    let cor = l.at(n32(d, l.directories + 112)?)?
+    let signed = n32(d, cor + 36)?
+    if signed > 0 { blank_out(mut r, l.at(n32(d, cor + 32)?)?, signed)? }
+    let debug = n32(d, l.directories + 48)?
+    if debug != 0 {
+        let from = l.at(debug)?
+        for k in 0..n32(d, l.directories + 52)? / 28 {
+            put32(mut r, from + 28 * k + 4, 0)?
+            let len = n32(d, from + 28 * k + 16)?
+            if len > 0 { blank_out(mut r, n32(d, from + 28 * k + 24)?, len)? }
+        }
+    }
+    let i = std.bytes.find(d, 0, d.len(), b">F")
+    while i < d.len() {
+        let k = i + 2
+        while k < d.len() && k < i + 66 && is_digit_of_hash(d[k]) { k += 1 }
+        if k == i + 66 { blank_out(mut r, i + 2, 64)? }
+        i = std.bytes.find(d, i + 1, d.len(), b">F")
+    }
+    r
+}
+
+priv fn blank_out(mut d: Vec<u8>, from: u64, len: u64) fails { Stuck } {
+    let _ = part(d, from, len)?
+    for i in from..from + len { d[i] = 0 }
+}
+
+priv fn is_digit_of_hash(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'A' && c <= 'F' }
 
 /// The debug file inside the assembly `d`, if that is where it is. Its place, and its length.
 priv fn inner_debug(d: [u8], l: Layout) -> (u64, u64) fails { Stuck } {
@@ -766,7 +815,7 @@ priv fn has_file_local(d: [u8]) -> bool {
     let i = std.bytes.find(d, 0, d.len(), b">F")
     while i < d.len() {
         let k = i + 2
-        while k < d.len() && k < i + 66 && (d[k] >= '0' && d[k] <= '9' || d[k] >= 'A' && d[k] <= 'F') { k += 1 }
+        while k < d.len() && k < i + 66 && is_digit_of_hash(d[k]) { k += 1 }
         if k == i + 66 { return true }
         i = std.bytes.find(d, i + 1, d.len(), b">F")
     }

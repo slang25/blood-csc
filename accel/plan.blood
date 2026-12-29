@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 10
+priv const FORMAT: u64 = 11
 
 /// Not a step, not a file.
 priv const NONE: u32 = 0xFFFFFFFF
@@ -130,6 +130,8 @@ pub struct State {
     done: Vec<Digest>
     /// What MSBuild can see of each step's assembly.
     outlines: Vec<Digest>
+    /// What the compiler said of each step when it last ran, or `?` if we have not seen that.
+    told: Vec<str>
     /// True iff the last build succeeded cleanly with all steps and copies up to date.
     clean: bool
 }
@@ -144,6 +146,9 @@ pub struct Where {
     home: str
     /// Every variable, as `NAME=value`.
     environment: Vec<str>
+    /// Where this program keeps things, and which version of it this is.
+    cache: str
+    tool: str
 }
 
 /// Whether a file belongs to the SDK or to a package, which nobody edits.
@@ -190,7 +195,7 @@ priv fn relevant_pairs(env_pairs: [(str, str)], variables: [u64]) -> Vec<str> {
     all
 }
 
-priv struct Making { plan: Plan, index: Map<str, u32> }
+pub struct Making { plan: Plan, index: Map<str, u32> }
 
 /// The number of the file at `path`, which is at least a `role`.
 pub fn Making.file(mut m: Making, path: str, role: u8) -> u32 {
@@ -365,7 +370,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     let digests: Vec<Digest> = []
     for h in m.plan.filter.homes.clone() { folders_below(h, m.plan.filter, mut m.plan.folders, mut digests) }
     let (mine, common) = repository(at.folder)
-    if scan.wide { folders_below(if common == "" { at.folder.clone() } else { std.path.parent(common) ?? at.folder.clone() }, m.plan.filter, mut m.plan.folders, mut digests) }
+    if scan.wide { folders_below(checkout_root(at.folder), m.plan.filter, mut m.plan.folders, mut digests) }
     if !m.plan.folders.contains(at.folder) { m.plan.folders.push(at.folder.clone()) }
 
     // the commit
@@ -718,7 +723,7 @@ priv fn state_of(p: Plan, w: Watch, at: Where) -> State needs { std.sys.Fs, std.
         main_outputs.push(p.files[x.writes[0].to_u64()].clone())
     }
     let outlines = std.tasks.par_map_dynamic(main_outputs, 1) { path => outline_digest(path) }
-    State { plan: p.made, seen: move seen, dir_modified: move dir_modified, dir_changed: move dir_changed, folder_stamps: move folder_stamps, folder_digests: move folder_digests, done: move done, outlines: move outlines, clean: true }
+    State { plan: p.made, seen: move seen, dir_modified: move dir_modified, dir_changed: move dir_changed, folder_stamps: move folder_stamps, folder_digests: move folder_digests, done: move done, outlines: move outlines, told: [], clean: true }
 }
 
 /// Every name in a folder.

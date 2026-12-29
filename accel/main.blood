@@ -73,7 +73,7 @@ priv fn pass_on(dotnet: str, args: Vec<str>) -> u8 needs { std.sys.ProcSys, std.
 }
 
 /// What the tool keeps about one build: a folder of its own.
-priv struct Kept { folder: str }
+pub struct Kept { folder: str }
 
 fn Kept.watch(k: Kept) -> Option<Watch> needs { std.sys.Fs } {
     let b = std.sys.Fs.read("${k.folder}/watch") ?? { return .None }
@@ -108,7 +108,7 @@ fn Kept.keep_state(k: Kept, s: State) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.write_atomic("${k.folder}/state", b)
 }
 
-fn Kept.keep(k: Kept, p: Plan, w: Watch, s: State) needs { std.sys.Fs } {
+pub fn Kept.keep(k: Kept, p: Plan, w: Watch, s: State) needs { std.sys.Fs } {
     // remove watch first so a watch is never seen with a stale plan or state
     let _ = try std.sys.Fs.remove("${k.folder}/watch")
     let _ = try std.sys.Fs.remove("${k.folder}/plan")
@@ -125,7 +125,7 @@ fn Kept.keep(k: Kept, p: Plan, w: Watch, s: State) needs { std.sys.Fs } {
 priv fn tidy(cache: str) needs { std.sys.Fs, std.sys.Clock } {
     let old = std.sys.Clock.wall().ns - 30 * 86_400_000_000_000
     for e in std.sys.Fs.list(cache) ?? Vec.new<std.sys.DirEntry>() {
-        let names = ["watch", "plan", "state", "failed", "unsettled", "recording", "build"]
+        let names = ["watch", "plan", "state", "failed", "unsettled", "recording", "adopting", "build"]
         let used: i64 = look("$cache/${e.name}").modified
         for n in names { let s = look("$cache/${e.name}/$n"); if !s.is_gone() && s.modified > used { used = s.modified } }
         if used > old { continue }
@@ -147,10 +147,10 @@ priv fn recorder() -> str needs { std.sys.Fs, std.sys.Process } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc } { run() }
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc, Zlib } { run() }
 }
 
-priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Zlib } {
     let t0 = std.perf.now_ns()
     let args = std.os.args()
     let dotnet = real_dotnet()
@@ -185,7 +185,7 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Pr
 
 /// Does the build, by replay if we can and otherwise by recording it. Nothing if the real `dotnet`
 /// should just do it.
-priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str, str)>, ask: Asked, args: Vec<str>, log: str, explain: bool, t0: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str, str)>, ask: Asked, args: Vec<str>, log: str, explain: bool, t0: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Zlib } {
     let why = "this build is new"
     let loaded_plan: Option<Plan> = .None
     let have_plan = false
@@ -211,7 +211,7 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
                 if changed.len() == 0 { changed = Vec.filled(p.files.len(), false) }
                 let out = Console.new(ask.quiet, ask.restores, prints_for_terminal(), here, t0)
                 out.begin(p)
-                let ended = try { replay(p, mut state, mut changed, mut out)? } catch { e => Ended.Lost { why: "${e.path}: ${e.kind.message()}" } }
+                let ended = try { let own = Hand.none(); replay(p, mut state, mut changed, mut out, mut own)? } catch { e => Ended.Lost { why: "${e.path}: ${e.kind.message()}" } }
                 match ended {
                     .Lost { why: lw } => { why = lw.clone() }
                     .Built => {
@@ -234,17 +234,34 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
             }
         }
     }
-    if explain { std.sys.Stdio.eprintln("accel: recording, because $why") }
-    let old = if have_plan { move loaded_plan } else { kept.plan() }
+    let is_new = why == "this build is new"
+    let me = look(std.sys.Process.self_path() ?? "")
     let vars: Vec<str> = Vec.with_capacity(env_pairs.len())
     for v in env_pairs { vars.push("${v.0}=${v.1}") }
-    let at = Where { folder: here.clone(), dotnet: dotnet.clone(), root: std.path.parent(dotnet) ?? "/", packages: std.sys.Env.var("NUGET_PACKAGES") ?? "$home/.nuget/packages", home: home.clone(), environment: move vars }
+    let at = Where { folder: here.clone(), dotnet: dotnet.clone(), root: std.path.parent(dotnet) ?? "/", packages: std.sys.Env.var("NUGET_PACKAGES") ?? "$home/.nuget/packages", home: home.clone(), environment: move vars, cache: std.path.parent(kept.folder) ?? "/", tool: "$log ${me.modified} ${me.len}" }
+    if is_new { if take_over(kept, at, ask, args, t0, explain, mut why) is .Some(code) { return .Some(code) } }
+    if explain { std.sys.Stdio.eprintln("accel: recording, because $why") }
+    let old = if have_plan { move loaded_plan } else { kept.plan() }
     tidy(std.path.parent(kept.folder) ?? "")
     record(kept, old, at, args, log, explain)
 }
 
+/// What the compiler said of each step, from this recording or from before; `?` if it is not known.
+priv fn told_of(p: Plan, r: Recording, old: Option<Plan>, before: Option<State>) -> Vec<str> {
+    let now = Map.new<str, str>()
+    if old is .Some(o) && before is .Some(b) && b.told.len() == o.steps.len() { for i in 0..o.steps.len() { now.insert(label(o.steps[i]), b.told[i].clone()) } }
+    for c in r.ran {
+        if c.task != "Csc" { continue }
+        let x = r.projects.get(c.project) ?? { continue }
+        now.insert(if x.framework == "" { x.file.clone() } else { "${x.file}::TargetFramework=${x.framework}" }, r.compiler_warned.lookup(c.project) ?? "")
+    }
+    let all: Vec<str> = []
+    for x in p.steps { all.push(now.lookup(label(x)) ?? "?") }
+    all
+}
+
 /// Has the real `dotnet` do the build, with the recorder in it, and makes a plan of what it did.
-priv fn record(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, log: str, explain: bool) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+priv fn record(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, log: str, explain: bool) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, Zlib } {
     let facts = "${kept.folder}/recording"
     let failed = "${kept.folder}/failed"
     let unsettled = "${kept.folder}/unsettled"
@@ -276,16 +293,23 @@ priv fn record(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, log: st
         return .Some(code)
     }
     let _ = try std.sys.Fs.remove(failed)
+    let before = kept.state()
     match plan_of(r, old, at, started, year(), look(unsettled).is_gone()) {
         .Incomplete { why } => { kept.forget(); let _ = try std.sys.Fs.write_atomic(unsettled, ""); if explain { std.sys.Stdio.eprintln("accel: no plan yet, because $why") } }
         .Done { plan } => {
             let w = watch_of(plan)
             let s = state_of(plan, w, at)
+            s.told = told_of(plan, r, old, before)
             kept.keep(plan, w, s)
             let _ = try std.sys.Fs.remove(unsettled)
             if explain {
                 let what = if plan.refused != "" { "cannot be replayed, because ${plan.refused}" } else { "${plan.steps.len()} compilations, ${plan.moves.len()} copies, ${plan.files.len()} files and ${plan.folders.len()} folders to watch" }
                 std.sys.Stdio.eprintln("accel: plan made in ${(std.perf.now_ns() - t0) / 1_000_000} ms: $what")
+            }
+            if shelf_of(at.cache, at, args, at.tool) is .Some(shelf) {
+                let t1 = std.perf.now_ns()
+                let why = donate(shelf, leaf(kept.folder), at, r, plan, s, started)
+                if explain { std.sys.Stdio.eprintln(if why == "" { "accel: put on the shelf for other checkouts in ${(std.perf.now_ns() - t1) / 1_000_000} ms" } else { "accel: other checkouts cannot take this over, because $why" }) }
             }
         }
     }
