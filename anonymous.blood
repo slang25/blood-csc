@@ -1,0 +1,251 @@
+/// Anonymous types. Which ones there are, and their order, follows from the syntax alone, so they are
+/// declared with the types of the source; the bodies of their members are made here too.
+namespace anonymous
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+/// The type for some member names, a range of `Program.shape_names`.
+@derive(Copy)
+pub struct Shape { pub def: u32, from: u32, count: u32 }
+
+/// Where one is made: the first token, and names as a range.
+@derive(Copy)
+priv struct Site { at: u32, from: u32, to: u32 }
+
+priv struct Sites { all: Vec<Site>, names: Vec<u32> }
+
+priv fn Sites.add(mut s: Sites, u: code.Unit, id: u32, names: [u32]) {
+    let from = s.names.len().to_u32()
+    for n in names { s.names.push(n) }
+    s.all.push(Site { at: u.node(id).first, from, to: s.names.len().to_u32() })
+}
+
+/// The name of a member as written or inferred.
+pub fn member_name(u: code.Unit, id: u32) -> u32 {
+    if u.kids(id).len() == 2 { return u.name(u.kid(u.kid(id, 0), 0)) }
+    let e = u.kid(id, 0)
+    while true {
+        match u.kind(e) {
+            node.IDENTIFIER_NAME => return u.name(e)
+            node.SIMPLE_MEMBER_ACCESS_EXPRESSION | node.CONDITIONAL_ACCESS_EXPRESSION => e = u.kid(e, 1)
+            node.MEMBER_BINDING_EXPRESSION => e = u.kid(e, 0)
+            node.GENERIC_NAME => return u.name(e)
+            _ => return 0
+        }
+    }
+    0
+}
+
+/// The type with members of these names, or NONE.
+pub fn code.Program.anonymous_type(d: code.Program, names: [u32]) -> u32 {
+    for s in d.shapes {
+        if s.count.to_u64() == names.len() && std.slice.eq(d.shape_names[s.from.to_u64()..(s.from + s.count).to_u64()], names) { return s.def }
+    }
+    NONE
+}
+
+/// Declares the anonymous types that the files make.
+pub fn declare_all(mut d: code.Program, mut f: find.Finder) {
+    for file in 0..d.units.len() {
+        let s = Sites { all: [], names: [] }
+        for id in d.units[file].tree.anonymous.clone() {
+            let u = d.units[file]
+            if u.kind(id) == node.QUERY_EXPRESSION { query_sites(mut d, file, id, mut s); continue }
+            let names: Vec<u32> = []
+            for k in u.kids(id) { names.push(member_name(u, k)) }
+            s.add(u, id, names)
+        }
+        // Nodes are stored children first, but the outer one counts first here.
+        let order: Vec<u64> = []
+        for i in 0..s.all.len() { order.push(s.all[i].at.to_u64() << 32 | i) }
+        std.slice.sort_u64(mut order)
+        for o in order {
+            let x = s.all[o & 0xFFFFFFFF]
+            let names = s.names[x.from.to_u64()..x.to.to_u64()]
+            if d.anonymous_type(names) == NONE { d.declare_anonymous(mut f, names) }
+        }
+    }
+}
+
+/// The anonymous types that a query needs to carry several variables along; `query` makes them in the same way.
+priv fn query_sites(mut d: code.Program, file: u64, id: u32, mut s: Sites) {
+    let one = d.units[file].name(d.units[file].kid(id, 0))
+    let body = d.units[file].kid(id, 1)
+    let hidden: u64 = 0
+    while body != NONE {
+        let kids = d.units[file].kids(body).to_vec()
+        body = NONE
+        for i in 0..kids.len() {
+            let u = d.units[file]
+            let k = kids[i]
+            let what = u.kind(k)
+            if what == node.QUERY_CONTINUATION { one = u.name(k); body = u.kid(k, 0) }
+            if what != node.LET_CLAUSE && what != node.FROM_CLAUSE && what != node.JOIN_CLAUSE { continue }
+            if what != node.LET_CLAUSE && u.kind(kids[i + 1]) == node.SELECT_CLAUSE { continue }
+            let into = u.find(k, node.JOIN_INTO_CLAUSE)
+            s.add(u, k, [one, u.name(if into == NONE { k } else { into })])
+            if hidden == d.transparent.len() { d.transparent.push(import.add_name(mut d.names, std.bytes.of_str("<>h__TransparentIdentifier$hidden"))) }
+            one = d.transparent[hidden]
+            hidden += 1
+        }
+    }
+}
+
+priv fn code.Program.around(mut d: code.Program, before: str, name: u32, after: str) -> u32 {
+    let t = std.bytes.Bytes.new()
+    t.push_str(before)
+    t.push_bytes(d.names.text(name))
+    t.push_str(after)
+    import.add_name(mut d.names, t)
+}
+
+priv fn code.Program.declare_anonymous(mut d: code.Program, mut f: find.Finder, names: [u32]) {
+    let count = names.len().to_u32()
+    let type_params = d.w.type_params.len().to_u32()
+    for n in names {
+        let name = d.around("<", n, ">j__TPar")
+        d.w.type_params.push(world.TypeParam { name, flags: 0, bounds: 0, bound_count: 0 })
+    }
+    let name = import.add_name(mut d.names, std.bytes.of_str("<>f__AnonymousType${d.shapes.len()}"))
+    let def = d.w.add_def(world.Def {
+        name, space: 0, outer: NONE, image: d.image, row: 0, flags: world.TYPE_SEALED | 0x100000, marks: 0, kind: world.CLASS, arity: count, outer_arity: 0, base: types.OBJECT,
+        interfaces: 0, interface_count: 0, type_params, members: 0, member_count: 0, under: 0, this: 0, twin: NONE, indexer: 0,
+    }, count)
+    d.w.defs[def.to_u64()].this = f.types.open(def, count)
+    d.based.push(2)
+    d.part_from.push(d.part_from[d.part_from.len() - 1])
+    let blank = world.Method {
+        name: 0, owner: def, flags: 0x886, marks: world.HAS_BODY | world.IMPLICIT, ret: types.VOID, ret_ref: 0, params: 0, count: 0,
+        type_params: 0, arity: 0, outer_arity: 0, priority: 0, only_if: 0, file: 0, node: 0,
+    }
+    for i in 0..count {
+        let n = names[i.to_u64()]
+        let ty = f.types.wrap(types.VAR, i)
+        let field = d.w.fields.len().to_u32()
+        let field_name = d.around("<", n, ">i__Field")
+        d.w.fields.push(world.Field { name: field_name, owner: def, flags: 1 | world.INIT_ONLY, marks: 0, ty, value: 0, file: 0, node: 0 })
+        let getter = d.w.methods.len().to_u32()
+        let getter_name = d.around("get_", n, "")
+        d.w.methods.push(world.Method { name: getter_name, ret: ty, marks: blank.marks | world.ACCESSOR, ..blank })
+        d.w.properties.push(world.Property { name: n, owner: def, flags: 0x886, marks: 0, ty, ref_kind: 0, getter, setter: NONE, count: 0, file: 0, node: 0, field })
+    }
+    let params = d.w.params.len().to_u32()
+    for i in 0..count { d.w.params.push(world.Param { name: names[i.to_u64()], ty: f.types.wrap(types.VAR, i), ref_kind: 0, marks: 0, value: 0, takes: 0 }) }
+    d.w.methods.push(world.Method { name: import.name_of(import.CTOR), flags: 0x1886, params, count, ..blank })
+    let value = d.w.params.len().to_u32()
+    let value_name = import.add_name(mut d.names, "value")
+    d.w.params.push(world.Param { name: value_name, ty: types.OBJECT, ref_kind: 0, marks: 0, value: 0, takes: 0 })
+    let shared = blank.marks | world.OVERRIDE
+    d.w.methods.push(world.Method { name: import.name_of(import.EQUALS), flags: 0xC6, marks: shared, ret: types.BOOL, params: value, count: 1, ..blank })
+    d.w.methods.push(world.Method { name: import.name_of(import.GET_HASH_CODE), flags: 0xC6, marks: shared, ret: types.INT, ..blank })
+    d.w.methods.push(world.Method { name: import.name_of(import.TO_STRING), flags: 0xC6, marks: shared, ret: types.STRING, ..blank })
+    let from = d.shape_names.len().to_u32()
+    for n in names { d.shape_names.push(n) }
+    d.shapes.push(Shape { def, from, count })
+}
+
+// ---- The bodies ----
+
+pub fn code.Program.is_anonymous(d: code.Program, def: u32) -> bool { d.shapes.len() > 0 && def >= d.shapes[0].def && def < world.MADE }
+
+/// The fields of an anonymous type in order.
+priv fn fields_of(d: code.Program, def: u32) -> Vec<u32> {
+    let r: Vec<u32> = []
+    for i in d.source.field..d.w.fields.len().to_u32() { if d.w.field(i).owner == def { r.push(i) } }
+    r
+}
+
+pub fn bound.Body.own_field(mut b: bound.Body, d: code.Program, field: u32) -> u32 { b.field_of(d, b.add(bound.THIS, b.me.ty, 0, 0, 0, 0), field, b.me.ty, 0) }
+
+/// The body of a member of an anonymous type. Its parameters are in `vars`.
+pub fn bound.Body.anonymous_member(mut b: bound.Body, d: code.Program, m: world.Method) -> u32 {
+    let fields = fields_of(d, m.owner)
+    if m.marks & world.ACCESSOR != 0 {
+        for p in d.w.properties { if p.owner == m.owner && p.getter == b.home { return b.block_of(NONE, [b.add(bound.RETURN, 0, b.own_field(d, p.field), 0, 0, 0)], 0) } }
+    }
+    if m.name == import.name_of(import.CTOR) {
+        let all: Vec<u32> = [b.object_ctor(d, m.owner, 0)]
+        for i in 0..fields.len() { all.push(b.effect(b.assign(b.own_field(d, fields[i]), b.variable(i.to_u32(), 0), false, 0), 0)) }
+        all.push(b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, 0))
+        return b.block_of(NONE, all, 0)
+    }
+    if m.name == import.name_of(import.EQUALS) {
+        let other = b.temp(b.me.ty, 0, 0)
+        let set = b.set(other, b.add(bound.AS, b.me.ty, b.variable(0, 0), b.me.ty, 0, 0), 0)
+        let e = b.add_as(bound.BINARY, bound.NE, 0, types.BOOL, b.local(other, 0), b.null(types.OBJECT, 0), bound.ON_OBJECT, 0)
+        for f in fields {
+            let same = b.on_comparer(d, lib.COMPARER_EQUALS, f, [b.own_field(d, f), b.field_of(d, b.local(other, 0), f, b.me.ty, 0)])
+            e = b.add_as(bound.BINARY, bound.AND_ALSO, 0, types.BOOL, e, same, types.BOOL, 0)
+        }
+        let same = b.add_as(bound.BINARY, bound.EQ, 0, types.BOOL, b.add(bound.THIS, b.me.ty, 0, 0, 0, 0), b.local(other, 0), bound.ON_OBJECT, 0)
+        e = b.add_as(bound.BINARY, bound.OR_ELSE, 0, types.BOOL, same, e, types.BOOL, 0)
+        return b.block_of(b.list([other]), [set, b.add(bound.RETURN, 0, e, 0, 0, 0)], 0)
+    }
+    if m.name == import.name_of(import.GET_HASH_CODE) {
+        let start: u32 = 0
+        for f in fields { start = combined(start, d.names.text(d.w.field(f).name)) }
+        let e = b.int(start.cast_signed(), 0)
+        for f in fields {
+            let product = b.add_as(bound.BINARY, bound.MUL, 0, types.INT, e, b.int(FACTOR.cast_signed(), 0), types.INT, 0)
+            e = b.add_as(bound.BINARY, bound.ADD, 0, types.INT, product, b.on_comparer(d, lib.COMPARER_HASH, f, [b.own_field(d, f)]), types.INT, 0)
+        }
+        return b.block_of(NONE, [b.add(bound.RETURN, 0, e, 0, 0, 0)], 0)
+    }
+    b.anonymous_text(d, fields)
+}
+
+pub const FACTOR: u32 = 0xA5555529
+
+/// `start * FACTOR` plus the FNV-1a hash of a name.
+@overflow(wrap)
+priv fn combined(start: u32, name: [u8]) -> u32 {
+    let units: Vec<u16> = []
+    literal.as_is(name, mut units)
+    let h: u32 = 2166136261
+    for c in units { h = (h ^ c.to_u32()) * 16777619 }
+    start * FACTOR + h
+}
+
+/// `EqualityComparer<T>.Default.M(args)` for the type of a field.
+pub fn bound.Body.on_comparer(mut b: bound.Body, d: code.Program, method: u64, field: u32, args: [u32]) -> u32 { b.compared(d, method, d.w.field(field).ty, args) }
+
+pub fn bound.Body.compared(mut b: bound.Body, d: code.Program, method: u64, ty: u32, args: [u32]) -> u32 {
+    let owner = b.f.types.of_one(b.method(d, d.lib[lib.COMPARER_DEFAULT]).owner, ty)
+    let one = b.call_of(d, d.lib[lib.COMPARER_DEFAULT], owner, NONE, [], 0)
+    b.call_of(d, d.lib[method], owner, one, args, 0)
+}
+
+/// `string.Format(null, "{{ A = {0}, B = {1} }}", new object[] { this.a?.ToString(), this.b?.ToString() })`
+priv fn bound.Body.anonymous_text(mut b: bound.Body, d: code.Program, fields: [u32]) -> u32 {
+    let format = std.bytes.Bytes.new()
+    let parts: Vec<u32> = []
+    for s in d.shapes {
+        if s.def != b.at.def { continue }
+        for i in 0..fields.len() {
+            format.push_str(if i == 0 { "{{ " } else { ", " })
+            format.push_bytes(d.names.text(d.shape_names[s.from.to_u64() + i]))
+            format.push_str(" = {")
+            format.push_str("$i")
+            format.push_byte('}')
+            b.accesses.push(bound.Access { has_value: NONE, when_null: NONE, force_copy: true })
+            let k = b.accesses.len().to_u32() - 1
+            let x = b.own_field(d, fields[i])
+            let text = b.call_of(d, d.lib[lib.TO_STRING], types.OBJECT, b.add(bound.RECEIVER, b.ty(x), k, 0, 0, 0), [], 0)
+            parts.push(b.add_as(bound.CONVERT, bound.REFERENCE, 0, types.OBJECT, b.add(bound.ACCESS, types.STRING, x, text, k, 0), 0, 0, 0))
+        }
+    }
+    let units: Vec<u16> = []
+    if fields.len() == 0 {
+        literal.as_is("{ }", mut units)
+        return b.block_of(NONE, [b.add(bound.RETURN, 0, b.string(units, 0), 0, 0, 0)], 0)
+    }
+    format.push_str(" }}")
+    let all = format.view_of()
+    literal.as_is(all, mut units)
+    let ty = b.f.types.array_of(types.OBJECT)
+    let init = b.add(bound.ARRAY_INIT, ty, b.list(parts), 0, 0, 0)
+    let array = b.add(bound.NEW_ARRAY, ty, b.list([b.int(parts.len().to_i32(), 0)]), init, 0, 0)
+    let provider = d.w.param(d.w.method(d.lib[lib.FORMAT_PROVIDER]), 0).ty
+    let r = b.call_of(d, d.lib[lib.FORMAT_PROVIDER], types.STRING, NONE, [b.null(provider, 0), b.string(units, 0), array], 0)
+    b.block_of(NONE, [b.add(bound.RETURN, 0, r, 0, 0, 0)], 0)
+}

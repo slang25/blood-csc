@@ -1,0 +1,549 @@
+/// What the assembly refers to: signatures, and the rows for types and members of other assemblies.
+/// Roslyn gives out those rows as it walks over the definitions and then the instructions, so the walk
+/// here takes the same steps.
+namespace write
+
+
+/// A type as it is walked over: the id of a type, or this bit and a definition for one without arguments.
+const DEF: u32 = 0x80000000
+
+pub struct Refs {
+    pub t: tables.Tables
+    a: Attributes
+    /// The attributes of `generated.EMBEDDED` that something has, as bits.
+    embedded: u32
+    /// By image; 0 for those not mentioned.
+    assemblies: Vec<u32>
+    /// The TypeRef row of each definition that is not ours.
+    type_refs: Vec<u32>
+    /// By type id: the TypeSpec row, and whether it was seen (1) and given a token (2).
+    specs: Vec<u32>
+    seen: Vec<u8>
+    seen_defs: Vec<u8>
+    /// The type whose members it goes over.
+    pub within: u32
+    spec_rows: world.Table
+    /// (parent, name) and signature of a member -> its row, by hash.
+    member_rows: world.Table
+    method_specs: world.Table
+    /// By method: whether what is in it was gone over.
+    walked: Vec<bool>
+    /// By scope: whether what it imports was gone over.
+    imported: Vec<bool>
+    source_fields: compile.Fields
+    sig_rows: world.Table
+    /// Signature blobs of methods and fields by id.
+    method_sigs: world.Table
+    field_sigs: world.Table
+    /// The row for (member, type it is in), once looked at.
+    fields: world.Table
+    methods: world.Table
+}
+
+pub fn Refs.new(d: code.Program, ts: types.Types) -> Refs {
+    let _ = ts
+    Refs {
+        t: tables.Tables.new(), a: Attributes.new(), embedded: 0, within: NONE, assemblies: Vec.filled(d.w.friends.len(), 0u32), type_refs: Vec.filled(d.w.defs.len(), 0u32), specs: [], seen: [], seen_defs: Vec.filled(d.w.defs.len() + ts.made.defs.len(), 0u8),
+        spec_rows: world.Table.new(1 << 12), member_rows: world.Table.new(1 << 12), method_specs: world.Table.new(1 << 12), sig_rows: world.Table.new(1 << 12),
+        method_sigs: world.Table.new(1 << 12), field_sigs: world.Table.new(1 << 12), fields: world.Table.new(1 << 12), methods: world.Table.new(1 << 12), walked: [], imported: [], source_fields: compile.Fields { from: [], to: [] },
+    }
+}
+
+// ---- Names ----
+
+/// A type's name with the number of its own parameters.
+pub fn metadata_name(d: code.Program, ts: types.Types, def: u32, mut out: std.bytes.Bytes) {
+    let x = d.w.any_def(ts, def)
+    if x.marks & world.FILE_LOCAL != 0 { out.push_str(d.w.files[x.row.to_u64()]) }
+    out.push_bytes(world.any_name(d.names, ts, x.name))
+    if x.arity > x.outer_arity { out.push_byte('`'); out.push_u64((x.arity - x.outer_arity).to_u64()) }
+}
+
+pub fn space_name(d: code.Program, space: u32, mut out: std.bytes.Bytes) {
+    if space == 0 { return }
+    let s = d.w.spaces[space.to_u64()]
+    if s.parent != 0 { space_name(d, s.parent, mut out); out.push_byte('.') }
+    out.push_bytes(d.names.text(s.name))
+}
+
+// ---- Rows ----
+
+/// Is it a definition of the assembly being written?
+@inline
+fn is_ours(d: code.Program, def: u32) -> bool { def >= d.first }
+
+/// The AssemblyRef row for an image.
+pub fn Refs.assembly(mut r: Refs, d: code.Program, image: u32) -> u32 {
+    let i = image.to_u64()
+    if r.assemblies[i] == 0 {
+        let a = d.w.assemblies[i]
+        let name = r.t.strings.add(d.names.text(a.name))
+        // The blob comes when the table is written.
+        r.assemblies[i] = r.t.add(metadata.ASSEMBLY_REF, [a.version[0], a.version[1], a.version[2], a.version[3], a.flags, 0, name, 0, 0])
+    }
+    r.assemblies[i]
+}
+
+/// The TypeRef row for a definition of another assembly.
+pub fn Refs.type_ref(mut r: Refs, d: code.Program, ts: types.Types, def: u32) -> u32 {
+    let i = def.to_u64()
+    if r.type_refs[i] != 0 { return r.type_refs[i] }
+    let x = d.w.def(def)
+    let outer: u32 = if x.outer == NONE { 0 } else { r.type_ref(d, ts, x.outer) }
+    let name = std.bytes.Bytes.new()
+    metadata_name(d, ts, def, mut name)
+    let id = r.t.strings.add(name.view_of())
+    let space: u32 = 0
+    if x.outer == NONE {
+        let s = std.bytes.Bytes.new()
+        space_name(d, x.space, mut s)
+        space = r.t.strings.add(s.view_of())
+    }
+    // Which assembly has not been asked yet; until the end the column holds the image.
+    let row = r.t.add(metadata.TYPE_REF, [if outer != 0 { metadata.coded(metadata.RESOLUTION_SCOPE, metadata.TYPE_REF, outer) } else { DEF | x.image }, id, space])
+    r.type_refs[i] = row
+    row
+}
+
+/// The TypeDefOrRef index of a definition.
+fn Refs.def_token(mut r: Refs, d: code.Program, ts: types.Types, m: Module, def: u32) -> u32 {
+    if is_ours(d, def) { metadata.coded(metadata.TYPE_DEF_OR_REF, metadata.TYPE_DEF, m.type_rows.at(def)) }
+    else { metadata.coded(metadata.TYPE_DEF_OR_REF, metadata.TYPE_REF, r.type_ref(d, ts, def)) }
+}
+
+/// The TypeDefOrRef index of a type.
+pub fn Refs.type_token(mut r: Refs, d: code.Program, ts: types.Types, m: Module, ty: u32) -> u32 {
+    let x = form(d, ts, ty)
+    if x & DEF != 0 { return r.def_token(d, ts, m, x - DEF) }
+    metadata.coded(metadata.TYPE_DEF_OR_REF, metadata.TYPE_SPEC, r.type_spec(d, ts, m, ty))
+}
+
+fn Refs.type_spec(mut r: Refs, d: code.Program, ts: types.Types, m: Module, ty: u32) -> u32 {
+    let i = ty.to_u64()
+    while r.specs.len() <= i { r.specs.push(0) }
+    if r.specs[i] != 0 { return r.specs[i] }
+    let s: Vec<u8> = []
+    r.type_sig(d, ts, m, ty, mut s)
+    r.specs[i] = r.spec_row(s)
+    r.specs[i]
+}
+
+pub fn Refs.spec_row(mut r: Refs, sig: Vec<u8>) -> u32 {
+    let blob = r.t.blobs.add(sig)
+    let row = r.spec_rows.get(blob.to_u64())
+    if row == NONE {
+        row = r.t.add(metadata.TYPE_SPEC, [blob])
+        r.spec_rows.set(blob.to_u64(), row)
+    }
+    row
+}
+
+// ---- Signatures ----
+
+/// The code of a type that has one, else 0.
+fn primitive(ty: u32) -> u8 {
+    match ty {
+        types.VOID => 1
+        types.BOOL => 2
+        types.CHAR => 3
+        types.SBYTE => 4
+        types.BYTE => 5
+        types.SHORT => 6
+        types.USHORT => 7
+        types.INT => 8
+        types.UINT => 9
+        types.LONG => 10
+        types.ULONG => 11
+        types.FLOAT => 12
+        types.DOUBLE => 13
+        types.STRING => 14
+        types.NINT => 0x18
+        types.NUINT => 0x19
+        _ => 0
+    }
+}
+
+pub fn Refs.type_sig(mut r: Refs, d: code.Program, ts: types.Types, m: Module, ty: u32, mut out: Vec<u8>) {
+    let code = primitive(ty)
+    if code != 0 { out.push(code); return }
+    if ty == types.OBJECT || ty == types.DYNAMIC { out.push(0x1C); return }
+    if ty == types.TYPED_REF { out.push(0x16); return }
+    let t = ts.get(ty)
+    match t.kind {
+        types.POINTER => { out.push(0x0F); r.type_sig(d, ts, m, t.of, mut out) }
+        types.BYREF => { out.push(0x10); r.type_sig(d, ts, m, t.of, mut out) }
+        types.SZ_ARRAY => { out.push(0x1D); r.type_sig(d, ts, m, t.of, mut out) }
+        types.MD_ARRAY => {
+            out.push(0x14)
+            r.type_sig(d, ts, m, t.of, mut out)
+            out.push(t.rank.to_u8())
+            out.push(0)
+            out.push(t.rank.to_u8())
+            for _ in 0..t.rank { out.push(0) }
+        }
+        types.VAR => { out.push(0x13); tables.push_number(mut out, t.of.to_u64()) }
+        types.MVAR => { out.push(0x1E); tables.push_number(mut out, t.of.to_u64()) }
+        types.FN_POINTER => {
+            out.push(0x1B)
+            out.push((t.of & 0xFF).to_u8())
+            tables.push_number(mut out, t.count.to_u64() - 1)
+            for i in 0..t.count { r.type_sig(d, ts, m, ts.arg(ty, i), mut out) }
+        }
+        types.NAMED => {
+            let kind = d.w.any_def(ts, t.of).kind
+            if t.count > 0 { out.push(0x15) }
+            out.push(if kind == world.STRUCT || kind == world.ENUM { 0x11u8 } else { 0x12u8 })
+            tables.push_number(mut out, r.def_token(d, ts, m, t.of).to_u64())
+            if t.count > 0 {
+                tables.push_number(mut out, t.count.to_u64())
+                for i in 0..t.count { r.type_sig(d, ts, m, ts.arg(ty, i), mut out) }
+            }
+        }
+        _ => out.push(0)
+    }
+}
+
+/// The type that marks a method of `owner`: a library has its own or that of another one, never ours.
+fn mark_of(d: code.Program, owner: u32, known: u32) -> u32 {
+    let def = d.w.known[known.to_u64()]
+    if def == NONE || owner >= d.first { return def }
+    let image = d.w.def(owner).image
+    let r = NONE
+    let at = def
+    while at != NONE {
+        let x = d.w.def(at)
+        if x.image == image { return at }
+        if at < d.first && (r == NONE || x.flags & world.ACCESS == 1) { r = at }
+        at = x.twin
+    }
+    r
+}
+
+/// `modreq` of a type the language knows, in what `owner` has.
+fn Refs.modifier(mut r: Refs, d: code.Program, ts: types.Types, m: Module, owner: u32, known: u32, mut out: Vec<u8>) {
+    let def = mark_of(d, owner, known)
+    if def == NONE { return }
+    out.push(0x1F)
+    tables.push_number(mut out, r.def_token(d, ts, m, def).to_u64())
+}
+
+/// Is `in` part of what a parameter of this method is to the runtime? Only where somebody else may have to match it.
+fn marks_in(d: code.Program, ts: types.Types, x: world.Method) -> bool { x.flags & world.VIRTUAL != 0 || x.marks & world.EXPLICIT != 0 || d.w.any_def(ts, x.owner).kind == world.DELEGATE }
+
+/// The signature blob of a method as it is declared.
+pub fn Refs.method_sig(mut r: Refs, d: code.Program, ts: types.Types, m: Module, id: u32) -> u32 {
+    let known = r.method_sigs.get(id.to_u64())
+    if known != NONE { return known }
+    let x = d.w.any_method(ts, id)
+    let s: Vec<u8> = []
+    s.push((if x.flags & world.STATIC == 0 { 0x20u8 } else { 0 }) | (if x.arity > 0 { 0x10u8 } else { 0 }) | (if x.marks & world.VARARG != 0 { 5u8 } else { 0 }))
+    if x.arity > 0 { tables.push_number(mut s, x.arity.to_u64()) }
+    tables.push_number(mut s, x.count.to_u64())
+    if x.marks & world.INIT != 0 { r.modifier(d, ts, m, x.owner, import.EXTERNAL_INIT_TYPE, mut s) }
+    if x.ret_ref == world.REF_READONLY { r.modifier(d, ts, m, x.owner, import.IN_TYPE, mut s) }
+    if x.ret_ref != 0 { s.push(0x10) }
+    r.type_sig(d, ts, m, x.ret, mut s)
+    let marked = marks_in(d, ts, x)
+    for i in 0..x.count {
+        let p = d.w.any_param(ts, x, i)
+        if marked && (p.ref_kind == world.IN || p.ref_kind == world.REF_READONLY) { r.modifier(d, ts, m, x.owner, import.IN_TYPE, mut s) }
+        if p.ref_kind != 0 { s.push(0x10) }
+        r.type_sig(d, ts, m, p.ty, mut s)
+    }
+    let blob = r.t.blobs.add(s)
+    r.method_sigs.set(id.to_u64(), blob)
+    blob
+}
+
+pub fn Refs.field_sig(mut r: Refs, d: code.Program, ts: types.Types, m: Module, id: u32) -> u32 {
+    let known = r.field_sigs.get(id.to_u64())
+    if known != NONE { return known }
+    let x = d.w.any_field(ts, id)
+    let s: Vec<u8> = [6u8]
+    if x.marks & world.VOLATILE != 0 { r.modifier(d, ts, m, x.owner, import.VOLATILE_TYPE, mut s) }
+    r.type_sig(d, ts, m, x.ty, mut s)
+    let blob = r.t.blobs.add(s)
+    r.field_sigs.set(id.to_u64(), blob)
+    blob
+}
+
+// ---- The walk ----
+
+/// A type without arguments by its definition, any other by its id.
+fn form(d: code.Program, ts: types.Types, ty: u32) -> u32 {
+    let _ = d
+    let t = ts.get(ty)
+    if ty == types.DYNAMIC { return DEF | ts.get(types.OBJECT).of }
+    // `typeof(X<>)` is the definition too.
+    if t.kind == types.NAMED && (t.count == 0 || ts.arg(ty, t.count - 1) == 0) { DEF | t.of } else { ty }
+}
+
+/// Is `def` the same as `of` or nested in it? Only there its open form is the definition itself.
+priv fn is_within(d: code.Program, ts: types.Types, def: u32, of: u32) -> bool {
+    let t = def
+    while t != NONE { if t == of { return true }; t = d.w.any_def(ts, t).outer }
+    false
+}
+
+fn Refs.mark(mut r: Refs, d: code.Program, x: u32, bit: u8) -> bool {
+    if x & DEF != 0 {
+        let def = x - DEF
+        let i = if def < world.MADE { def.to_u64() } else { d.w.defs.len() + (def - world.MADE).to_u64() }
+        let is_new = r.seen_defs[i] & bit == 0
+        r.seen_defs[i] = r.seen_defs[i] | bit
+        return is_new
+    }
+    let i = x.to_u64()
+    while r.seen.len() <= i { r.seen.push(0) }
+    let is_new = r.seen[i] & bit == 0
+    r.seen[i] = r.seen[i] | bit
+    is_new
+}
+
+const SEEN: u8 = 1
+const HAS_TOKEN: u8 = 2
+const SEEN_WITHIN: u8 = 4
+const HAS_TOKEN_WITHIN: u8 = 8
+
+fn Refs.record(mut r: Refs, d: code.Program, ts: types.Types, m: Module, x: u32) {
+    if x & DEF != 0 { if !is_ours(d, x - DEF) { let _ = r.type_ref(d, ts, x - DEF) } }
+    else { let _ = r.type_spec(d, ts, m, x) }
+}
+
+pub fn Refs.visit(mut r: Refs, d: code.Program, mut ts: types.Types, m: Module, ty: u32, needs_token: bool) {
+    let x = form(d, ts, ty)
+    r.visit_form(d, mut ts, m, x, needs_token)
+}
+
+fn Refs.visit_form(mut r: Refs, d: code.Program, mut ts: types.Types, m: Module, x: u32, needs_token: bool) {
+    // A type nested in a generic one is something else to Roslyn within itself than as seen from elsewhere.
+    let itself = x & DEF == 0 && ts.get(x).kind == types.NAMED && d.w.any_def(ts, ts.get(x).of).outer_arity > 0 && x == d.w.any_def(ts, ts.get(x).of).this && is_within(d, ts, r.within, ts.get(x).of)
+    let seen = if itself { SEEN_WITHIN } else { SEEN }
+    let has_token = if itself { HAS_TOKEN_WITHIN } else { HAS_TOKEN }
+    if !r.mark(d, x, seen) {
+        if needs_token && r.mark(d, x, has_token) { r.record(d, ts, m, x) }
+        return
+    }
+    if x & DEF != 0 {
+        let def = x - DEF
+        let of = d.w.any_def(ts, def)
+        let plain = def < world.MADE && of.this < types.FIXED_COUNT.to_u32() && primitive(of.this) != 0
+        if needs_token || of.outer != NONE || !plain {
+            if needs_token && r.mark(d, x, HAS_TOKEN) { r.record(d, ts, m, x) }
+            if of.outer != NONE { r.visit_form(d, mut ts, m, DEF | of.outer, true) }
+        }
+        if of.outer != NONE { r.record(d, ts, m, x) }
+        else if !plain {
+            r.record(d, ts, m, x)
+            if !is_ours(d, def) { let _ = r.assembly(d, of.image) }
+        }
+        return
+    }
+    let t = ts.get(x)
+    if t.kind == types.NAMED {
+        let of = d.w.any_def(ts, t.of)
+        let own = of.arity - of.outer_arity
+        let special = of.outer != NONE && (own == 0 || of.outer_arity > 0 && !itself)
+        if special && r.mark(d, DEF | t.of, HAS_TOKEN) { r.record(d, ts, m, DEF | t.of) }
+        if needs_token && r.mark(d, x, has_token) { r.record(d, ts, m, x) }
+        let around: u32 = 0
+        if of.outer != NONE {
+            if of.outer_arity == 0 { around = DEF | of.outer }
+            else {
+                for i in 0..of.outer_arity { let a = ts.arg(x, i); ts.stack.push(a) }
+                around = ts.make(types.NAMED, 0, of.outer, of.outer_arity, 0)
+            }
+            r.visit_form(d, mut ts, m, around, !special)
+        }
+        if own > 0 {
+            if of.outer_arity > 0 { r.visit_form(d, mut ts, m, around, false) }
+            r.visit_form(d, mut ts, m, DEF | t.of, false)
+            for i in of.outer_arity..of.arity { let a = ts.arg(x, i); r.visit(d, mut ts, m, a, false) }
+        }
+        return
+    }
+    if needs_token && r.mark(d, x, HAS_TOKEN) { r.record(d, ts, m, x) }
+    match t.kind {
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER | types.BYREF => r.visit(d, mut ts, m, t.of, false)
+        types.FN_POINTER => { for i in 0..t.count { let a = ts.arg(x, i); r.visit(d, mut ts, m, a, false) } }
+        _ => ()
+    }
+}
+
+fn Refs.visit_known(mut r: Refs, d: code.Program, mut ts: types.Types, m: Module, known: u32) {
+    let def = d.w.known[known.to_u64()]
+    if def != NONE { r.visit_form(d, mut ts, m, DEF | def, true) }
+}
+/// The same for what marks a member of `owner`.
+fn Refs.visit_mark(mut r: Refs, d: code.Program, mut ts: types.Types, m: Module, owner: u32, known: u32) {
+    let def = mark_of(d, owner, known)
+    if def != NONE { r.visit_form(d, mut ts, m, DEF | def, true) }
+}
+
+/// The types of a method: what it returns, then its parameters, then what modifies the return value.
+pub fn Refs.visit_signature(mut r: Refs, d: code.Program, mut ts: types.Types, m: Module, id: u32) {
+    let x = d.w.any_method(ts, id)
+    r.visit(d, mut ts, m, x.ret, false)
+    let marked = marks_in(d, ts, x)
+    for i in 0..x.count {
+        let p = d.w.any_param(ts, x, i)
+        if marked && (p.ref_kind == world.IN || p.ref_kind == world.REF_READONLY) { r.visit_mark(d, mut ts, m, x.owner, import.IN_TYPE) }
+        r.visit(d, mut ts, m, p.ty, false)
+    }
+    if x.ret_ref == world.REF_READONLY { r.visit_mark(d, mut ts, m, x.owner, import.IN_TYPE) }
+    if x.marks & world.INIT != 0 { r.visit_mark(d, mut ts, m, x.owner, import.EXTERNAL_INIT_TYPE) }
+}
+
+// ---- Members ----
+
+/// Is a member of the type in this assembly with a row of its own?
+fn has_row(d: code.Program, ts: types.Types, owner: u32) -> bool {
+    let t = ts.get(owner)
+    t.kind == types.NAMED && t.count == 0 && is_ours(d, t.of)
+}
+
+/// The MemberRef row for a member with this signature.
+fn Refs.member(mut r: Refs, parent: u32, name: u32, sig: u32) -> u32 {
+    // The table takes a hash; what it leads to is compared.
+    let k = (parent.to_u64() << 24 ^ name.to_u64()) << 20 ^ sig.to_u64()
+    k = k & 0x7FFFFFFFFFFFFFFF
+    while true {
+        let row = r.member_rows.get(k)
+        if row == NONE { break }
+        if r.t.get(metadata.MEMBER_REF, row, 0) == parent && r.t.get(metadata.MEMBER_REF, row, 1) == name && r.t.get(metadata.MEMBER_REF, row, 2) == sig { return row }
+        k += 1
+    }
+    let row = r.t.add(metadata.MEMBER_REF, [parent, name, sig])
+    r.member_rows.set(k, row)
+    row
+}
+
+fn Refs.parent(mut r: Refs, d: code.Program, ts: types.Types, m: Module, owner: u32) -> u32 {
+    let x = form(d, ts, owner)
+    if x & DEF == 0 { return metadata.coded(metadata.MEMBER_REF_PARENT, metadata.TYPE_SPEC, r.type_spec(d, ts, m, owner)) }
+    if is_ours(d, x - DEF) { metadata.coded(metadata.MEMBER_REF_PARENT, metadata.TYPE_DEF, m.type_rows.at(x - DEF)) }
+    else { metadata.coded(metadata.MEMBER_REF_PARENT, metadata.TYPE_REF, r.type_ref(d, ts, x - DEF)) }
+}
+
+/// The token of a field of the type `owner`, after a walk over what it mentions.
+pub fn Refs.field(mut r: Refs, d: code.Program, mut ts: types.Types, m: Module, id: u32, owner: u32) -> u32 {
+    if has_row(d, ts, owner) { return metadata.FIELD << 24 | m.field_rows.at(id) }
+    let k = id.to_u64() << 32 | owner.to_u64()
+    let known = r.fields.get(k)
+    if known != NONE { return metadata.MEMBER_REF << 24 | known }
+    let x = d.w.any_field(ts, id)
+    let parent = r.parent(d, ts, m, owner)
+    let sig = r.field_sig(d, ts, m, id)
+    let name = r.t.strings.add(world.any_name(d.names, ts, x.name))
+    if x.marks & world.VOLATILE != 0 { r.visit_mark(d, mut ts, m, x.owner, import.VOLATILE_TYPE) }
+    let row = r.member(parent, name, sig)
+    r.fields.set(k, row)
+    r.visit(d, mut ts, m, owner, true)
+    r.visit(d, mut ts, m, x.ty, false)
+    metadata.MEMBER_REF << 24 | row
+}
+
+/// The same for a method, without type arguments of its own.
+pub fn Refs.plain_method(mut r: Refs, d: code.Program, mut ts: types.Types, m: Module, id: u32, owner: u32) -> u32 {
+    if has_row(d, ts, owner) { return metadata.METHOD << 24 | m.method_rows.at(id) }
+    let k = id.to_u64() << 32 | owner.to_u64()
+    let known = r.methods.get(k)
+    if known != NONE { return metadata.MEMBER_REF << 24 | known }
+    let x = d.w.any_method(ts, id)
+    let parent = r.parent(d, ts, m, owner)
+    let sig = r.method_sig(d, ts, m, id)
+    let name = r.t.strings.add(world.any_name(d.names, ts, x.name))
+    let row = r.member(parent, name, sig)
+    r.methods.set(k, row)
+    r.visit(d, mut ts, m, owner, true)
+    r.visit_signature(d, mut ts, m, id)
+    metadata.MEMBER_REF << 24 | row
+}
+
+/// The token of a method; `args` are its type arguments, a LIST or 0.
+pub fn Refs.method(mut r: Refs, d: code.Program, mut ts: types.Types, m: Module, id: u32, owner: u32, args: u32) -> u32 {
+    if args == 0 { return r.plain_method(d, mut ts, m, id, owner) }
+    let n = ts.get(args).count
+    for i in 0..n { let a = ts.arg(args, i); r.visit(d, mut ts, m, a, false) }
+    let of = r.plain_method(d, mut ts, m, id, owner)
+    let s: Vec<u8> = [0x0Au8]
+    tables.push_number(mut s, n.to_u64())
+    for i in 0..n { let a = ts.arg(args, i); r.type_sig(d, ts, m, a, mut s) }
+    let blob = r.t.blobs.add(s)
+    let parent = metadata.coded(metadata.METHOD_DEF_OR_REF, of >> 24, of & 0xFFFFFF)
+    let k = parent.to_u64() << 32 | blob.to_u64()
+    let row = r.method_specs.get(k)
+    if row == NONE {
+        row = r.t.add(metadata.METHOD_SPEC, [parent, blob])
+        r.method_specs.set(k, row)
+    }
+    metadata.METHOD_SPEC << 24 | row
+}
+
+pub fn Refs.signature_row(mut r: Refs, sig: Vec<u8>) -> u32 {
+    let blob = r.t.blobs.add(sig)
+    let row = r.sig_rows.get(blob.to_u64())
+    if row == NONE {
+        row = r.t.add(metadata.STANDALONE_SIG, [blob])
+        r.sig_rows.set(blob.to_u64(), row)
+    }
+    row
+}
+
+/// The methods that arrays have without declaring them.
+fn Refs.array_method(mut r: Refs, d: code.Program, mut ts: types.Types, m: Module, kind: u8, array: u32) -> u32 {
+    let t = ts.get(array)
+    let parent = r.parent(d, ts, m, array)
+    let sets = kind == bound.S_ARRAY_SET
+    let s: Vec<u8> = [0x20u8, t.rank.to_u8() + (if sets { 1u8 } else { 0 })]
+    if kind == bound.S_ARRAY_NEW || sets { s.push(1) } else {
+        if kind == bound.S_ARRAY_ADDRESS { s.push(0x10) }
+        r.type_sig(d, ts, m, t.of, mut s)
+    }
+    for _ in 0..t.rank { s.push(8) }
+    if sets { r.type_sig(d, ts, m, t.of, mut s) }
+    let sig = r.t.blobs.add(s)
+    let name = r.t.strings.add(std.bytes.of_str(match kind { bound.S_ARRAY_NEW => ".ctor", bound.S_ARRAY_GET => "Get", bound.S_ARRAY_SET => "Set", _ => "Address" }))
+    let row = r.member(parent, name, sig)
+    r.visit(d, mut ts, m, array, true)
+    metadata.MEMBER_REF << 24 | row
+}
+
+// ---- Instructions ----
+
+/// The token for what an instruction refers to; `known` keeps those of symbols met before.
+fn Refs.symbol(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, i: u32) -> u32 {
+    let s = b.symbols[i.to_u64()]
+    match s.kind {
+        bound.S_TYPE => {
+            r.visit(d, mut b.f.types, m, s.a, true)
+            let v = metadata.target(metadata.TYPE_DEF_OR_REF, r.type_token(d, b.f.types, m, s.a))
+            v.table << 24 | v.row
+        }
+        bound.S_FIELD => r.field(d, mut b.f.types, m, s.a, s.b)
+        bound.S_METHOD => r.method(d, mut b.f.types, m, s.a, s.b, s.c)
+        bound.S_STRING => {
+            let v: Vec<u8> = []
+            let odd = false
+            for x in b.text[s.a.to_u64()..(s.a + s.b).to_u64()] {
+                v.push((x & 0xFF).to_u8())
+                v.push((x >> 8).to_u8())
+                // Which characters need more than comparing bytes.
+                if x > 0x7E || x < 9 && x > 0 || x >= 14 && x < 32 || x == 0x27 || x == 0x2D { odd = true }
+            }
+            v.push(if odd { 1 } else { 0 })
+            let id = r.t.user.add(v)
+            0x70000000 | r.t.user.offsets[id.to_u64()]
+        }
+        bound.S_ARRAY_NEW | bound.S_ARRAY_GET | bound.S_ARRAY_SET | bound.S_ARRAY_ADDRESS => r.array_method(d, mut b.f.types, m, s.kind, s.a)
+        bound.S_DATA | bound.S_CACHE => metadata.FIELD << 24 | m.field_rows.at(m.data[i.to_u64()])
+        bound.S_SIGNATURE => {
+            let t = b.f.types.get(s.a)
+            for k in 0..t.count { let a = b.f.types.arg(s.a, k); r.visit(d, mut b.f.types, m, a, false) }
+            let v: Vec<u8> = []
+            r.type_sig(d, b.f.types, m, s.a, mut v)
+            metadata.STANDALONE_SIG << 24 | r.signature_row(v[1..v.len()].to_vec())
+        }
+        _ => 0
+    }
+}

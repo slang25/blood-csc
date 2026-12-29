@@ -1,0 +1,328 @@
+/// Metadata being written: rows, heaps, and how they become bytes.
+namespace tables
+
+// ---- Heaps ----
+
+/// Pieces of text or data, each kept once, numbered from 1 in the order they came; 0 is the empty one.
+pub struct Pool {
+    data: Vec<u8>
+    starts: Vec<u32>
+    hashes: Vec<u32>
+    slots: Vec<u32>
+    /// Where each will be in its heap, if that follows from the order: 1 for the empty one, then the length and the data.
+    pub offsets: Vec<u32>
+    end: u32
+}
+
+pub fn Pool.new() -> Pool { Pool { data: [], starts: [0u32], hashes: [], slots: Vec.filled(1 << 12, 0u32), offsets: [0u32], end: 1 } }
+
+pub fn Pool.count(p: Pool) -> u64 { p.hashes.len() }
+
+@inline
+pub fn Pool.get(p: Pool, id: u32) -> [u8] from { p } {
+    if id == 0 { return p.data[0..0] }
+    let i = id.to_u64()
+    p.data[p.starts[i - 1].to_u64()..p.starts[i].to_u64()]
+}
+
+@overflow(wrap)
+priv fn hash(d: [u8]) -> u32 {
+    let h: u64 = d.len() * 0x9E3779B97F4A7C15
+    let i: u64 = 0
+    while i + 8 <= d.len() {
+        h = (h ^ std.bytes.load_u64_le(d, i)) * 0xD6E8FEB86659FD93
+        h = h ^ h >> 32
+        i += 8
+    }
+    while i < d.len() { h = (h ^ d[i].to_u64()) * 0xD6E8FEB86659FD93; h = h ^ h >> 29; i += 1 }
+    (h >> 32).to_u32()
+}
+
+/// How many bytes a compressed number takes.
+pub fn number_size(n: u64) -> u64 { if n < 0x80 { 1 } else if n < 0x4000 { 2 } else { 4 } }
+
+pub fn Pool.add(mut p: Pool, d: [u8]) -> u32 {
+    if d.len() == 0 { return 0 }
+    let h = hash(d)
+    let mask = p.slots.len() - 1
+    let i = h.to_u64() & mask
+    while p.slots[i] != 0 {
+        let id = p.slots[i]
+        if p.hashes[id.to_u64() - 1] == h && std.slice.eq(p.get(id), d) { return id }
+        i = (i + 1) & mask
+    }
+    p.hashes.push(h)
+    let id = p.hashes.len().to_u32()
+    p.slots[i] = id
+    for c in d { p.data.push(c) }
+    p.starts.push(p.data.len().to_u32())
+    p.offsets.push(p.end)
+    p.end += (number_size(d.len()) + d.len()).to_u32()
+    if p.hashes.len() * 2 > p.slots.len() {
+        let size = p.slots.len() * 2
+        let next: Vec<u32> = Vec.filled(size, 0u32)
+        for k in 0..p.hashes.len() {
+            let j = p.hashes[k].to_u64() & (size - 1)
+            while next[j] != 0 { j = (j + 1) & (size - 1) }
+            next[j] = k.to_u32() + 1
+        }
+        p.slots = move next
+    }
+    id
+}
+
+pub fn push_number(mut out: Vec<u8>, n: u64) {
+    if n < 0x80 { out.push(n.to_u8()) }
+    else if n < 0x4000 { out.push((n >> 8 | 0x80).to_u8()); out.push((n & 0xFF).to_u8()) }
+    else { out.push((n >> 24 | 0xC0).to_u8()); out.push((n >> 16 & 0xFF).to_u8()); out.push((n >> 8 & 0xFF).to_u8()); out.push((n & 0xFF).to_u8()) }
+}
+
+/// The #Blob or #US heap.
+priv fn Pool.heap(p: Pool, mut out: Vec<u8>) {
+    out.push(0)
+    for i in 1..=p.count() {
+        let d = p.get(i.to_u32())
+        push_number(mut out, d.len())
+        for c in d { out.push(c) }
+    }
+}
+
+/// The character that has byte `i`, as UTF-16 with the last half on top.
+priv fn letter(d: [u8], i: u64) -> u32 {
+    if d[i] < 0x80 { return d[i].to_u32() << 16 }
+    let at = i
+    while at > 0 && d[at] & 0xC0 == 0x80 { at -= 1 }
+    let c = d[at].to_u32()
+    let more: u64 = if c < 0xE0 { 1 } else if c < 0xF0 { 2 } else { 3 }
+    c = c & (0x3Fu32 >> more.to_u32())
+    for k in 1..=more { if at + k < d.len() { c = c << 6 | (d[at + k] & 0x3F).to_u32() } }
+    if c < 0x10000 { c << 16 } else { 0xDC00_0000 + ((c & 0x3FF) << 16) + 0xD800 + (c - 0x10000 >> 10) }
+}
+
+/// Compares from the end, as UTF-16; of two where one is the end of the other the longer comes first.
+priv fn before(a: [u8], b: [u8]) -> bool {
+    let i = a.len()
+    let j = b.len()
+    while i > 0 && j > 0 {
+        i -= 1
+        j -= 1
+        if a[i] != b[j] { return if a[i] < 0x80 && b[j] < 0x80 { a[i] < b[j] } else { letter(a, i) < letter(b, j) } }
+    }
+    a.len() > b.len()
+}
+
+/// Writes the #Strings heap, where a text that another one ends with takes no room. Returns the place of each.
+priv fn Pool.strings(p: Pool, mut out: Vec<u8>) -> Vec<u32> {
+    let n = p.count()
+    // Sorted by the last bytes first, so that comparing texts is rarely needed.
+    let keys: Vec<u64> = []
+    for i in 1..=n {
+        let d = p.get(i.to_u32())
+        let k: u64 = 0
+        // The end comes after any letter; what follows on one that is not ASCII is left to `before`.
+        let fill: u64 = 0
+        for x in 0..5u64 {
+            if fill == 0 { if x >= d.len() { fill = 0xFF } else if d[d.len() - 1 - x] >= 0x80 { fill = 0xFE } }
+            k = k << 8 | (if fill != 0 { fill } else { d[d.len() - 1 - x].to_u64() })
+        }
+        keys.push(k << 24 | i)
+    }
+    std.slice.sort_u64(mut keys)
+    let from: u64 = 0
+    while from < n {
+        let to = from + 1
+        while to < n && keys[to] >> 24 == keys[from] >> 24 { to += 1 }
+        if to - from > 1 {
+            let part: Vec<u32> = []
+            for i in from..to { part.push((keys[i] & 0xFFFFFF).to_u32()) }
+            let spare = part.clone()
+            p.merge_sort(mut part, mut spare, 0, to - from)
+            for i in from..to { keys[i] = part[i - from].to_u64() }
+        } else { keys[from] = keys[from] & 0xFFFFFF }
+        from = to
+    }
+    out.push(0)
+    let at: Vec<u32> = Vec.filled(n + 1, 0u32)
+    let last: u32 = 0
+    for k in keys {
+        let id = (k & 0xFFFFFF).to_u32()
+        let d = p.get(id)
+        let e = p.get(last)
+        if d.len() <= e.len() && std.slice.eq(e[e.len() - d.len()..e.len()], d) { at[id.to_u64()] = (out.len() - d.len() - 1).to_u32() }
+        else {
+            at[id.to_u64()] = out.len().to_u32()
+            for c in d { out.push(c) }
+            out.push(0)
+        }
+        last = id
+    }
+    at
+}
+
+priv fn Pool.merge_sort(p: Pool, mut v: Vec<u32>, mut spare: Vec<u32>, from: u64, to: u64) {
+    if to - from < 2 { return }
+    let mid = (from + to) / 2
+    p.merge_sort(mut v, mut spare, from, mid)
+    p.merge_sort(mut v, mut spare, mid, to)
+    let i = from
+    let j = mid
+    for k in from..to {
+        if i < mid && (j >= to || !before(p.get(v[j]), p.get(v[i]))) { spare[k] = v[i]; i += 1 } else { spare[k] = v[j]; j += 1 }
+    }
+    for k in from..to { v[k] = spare[k] }
+}
+
+// ---- Tables ----
+
+/// Cells hold numbers of the pools until the end.
+pub struct Tables { pub cells: Vec<Vec<u32>>, pub strings: Pool, pub blobs: Pool, pub user: Pool, width: Vec<u64> }
+
+pub fn Tables.new() -> Tables {
+    let t = Tables { cells: [], strings: Pool.new(), blobs: Pool.new(), user: Pool.new(), width: [] }
+    for i in 0..45 {
+        t.cells.push([])
+        let n: u64 = 0
+        for c in 0..9 { if metadata.SCHEMA[i * 9 + c] != 0 { n += 1 } }
+        t.width.push(n)
+    }
+    t
+}
+
+/// Adds a row and returns its number.
+pub fn Tables.add(mut t: Tables, table: u32, row: [u32]) -> u32 {
+    for x in row { t.cells[table.to_u64()].push(x) }
+    t.count(table)
+}
+
+pub fn Tables.count(t: Tables, table: u32) -> u32 { (t.cells[table.to_u64()].len() / t.width[table.to_u64()]).to_u32() }
+
+pub fn Tables.get(t: Tables, table: u32, row: u32, column: u64) -> u32 { t.cells[table.to_u64()][(row - 1).to_u64() * t.width[table.to_u64()] + column] }
+
+/// Sorts the rows of a table by one column, and by another if that is not the same; equal ones stay in order.
+pub fn Tables.sort(mut t: Tables, table: u32, one: u64, two: u64) {
+    let i = table.to_u64()
+    let n = t.count(table).to_u64()
+    let w = t.width[i]
+    let keys: Vec<u64> = []
+    let sorted = true
+    for r in 0..n {
+        // Rows of one key and column `two` come in order anyway.
+        let k = t.cells[i][r * w + one].to_u64()
+        if two != one { k = k << 16 | t.cells[i][r * w + two].to_u64() & 0xFFFF }
+        keys.push(k)
+        if r > 0 && keys[r - 1] > k { sorted = false }
+    }
+    if sorted { return }
+    let order: Vec<u32> = []
+    for r in 0..n { order.push(r.to_u32()) }
+    let spare = order.clone()
+    let width: u64 = 1
+    while width < n {
+        let from: u64 = 0
+        while from < n {
+            let mid = std.num.min(from + width, n)
+            let to = std.num.min(from + 2 * width, n)
+            let a = from
+            let b = mid
+            for k in from..to {
+                if a < mid && (b >= to || keys[order[a].to_u64()] <= keys[order[b].to_u64()]) { spare[k] = order[a]; a += 1 } else { spare[k] = order[b]; b += 1 }
+            }
+            from = to
+        }
+        std.mem.swap(mut order, mut spare)
+        width *= 2
+    }
+    let out: Vec<u32> = Vec.with_capacity(t.cells[i].len())
+    for r in order { for c in 0..w { out.push(t.cells[i][r.to_u64() * w + c]) } }
+    t.cells[i] = move out
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u32) { for k in 0..4u32 { out.push((v >> (k * 8) & 0xFF).to_u8()) } }
+priv fn push_u16(mut out: Vec<u8>, v: u32) { for k in 0..2u32 { out.push((v >> (k * 8) & 0xFF).to_u8()) } }
+
+priv fn align(mut out: Vec<u8>, n: u64) { while out.len() % n != 0 { out.push(0) } }
+
+/// Tables that have to be in the order of a column, as Roslyn's library says it.
+priv const SORTED: u64 = 0x16003301FA00
+
+/// The metadata: root, tables and heaps. The module's version id is left blank, `guid` says where.
+pub fn Tables.write(t: Tables, mut out: Vec<u8>, mut guid: u64) {
+    let root = out.len()
+    let strings: Vec<u8> = []
+    let places = t.strings.strings(mut strings)
+    let rows: [u32; 64] = [0u32; 64]
+    let valid: u64 = 0
+    for i in 0..45u64 { rows[i] = t.count(i.to_u32()); if rows[i] > 0 { valid |= 1u64 << i.to_u32() } }
+    let heaps: u8 = (if strings.len() > 0xFFFF { 1u8 } else { 0 }) | (if t.blobs.end > 0xFFFF { 4u8 } else { 0 })
+
+    let s: Vec<u8> = []
+    push_u32(mut s, 0)
+    s.push(2)
+    s.push(0)
+    s.push(heaps)
+    s.push(1)
+    for v in [valid, SORTED] { push_u32(mut s, (v & 0xFFFFFFFF).to_u32()); push_u32(mut s, (v >> 32).to_u32()) }
+    for i in 0..45u64 { if rows[i] > 0 { push_u32(mut s, rows[i]) } }
+    for i in 0..45u64 {
+        let w = t.width[i]
+        let kinds: [u8; 9] = [0u8; 9]
+        let sizes: [u64; 9] = [0u64; 9]
+        for c in 0..w { kinds[c] = metadata.SCHEMA[i * 9 + c]; sizes[c] = metadata.column_width(kinds[c], heaps, rows) }
+        let c: u64 = 0
+        for x in t.cells[i] {
+            let v = match kinds[c] { metadata.STR => places[x.to_u64()], metadata.BLOB => t.blobs.offsets[x.to_u64()], _ => x }
+            if sizes[c] == 2 { push_u16(mut s, v) } else { push_u32(mut s, v) }
+            c += 1
+            if c == w { c = 0 }
+        }
+    }
+    s.push(0)
+    align(mut s, 4)
+    align(mut strings, 4)
+    let user: Vec<u8> = []
+    t.user.heap(mut user)
+    align(mut user, 4)
+    let blobs: Vec<u8> = []
+    t.blobs.heap(mut blobs)
+    align(mut blobs, 4)
+
+    push_u32(mut out, 0x424A5342)
+    push_u32(mut out, 0x10001)
+    push_u32(mut out, 0)
+    push_u32(mut out, 12)
+    for c in std.bytes.of_str("v4.0.30319") { out.push(c) }
+    push_u16(mut out, 0)
+    push_u32(mut out, 0x50000)
+    let sizes = [s.len(), strings.len(), user.len(), 16, blobs.len()]
+    // The root itself, then a header for each stream with its name.
+    let at: u64 = 32 + 12 + 20 + 12 + 16 + 16
+    let names = ["#~", "#Strings", "#US", "#GUID", "#Blob"]
+    for k in 0..5u64 {
+        push_u32(mut out, at.to_u32())
+        push_u32(mut out, sizes[k].to_u32())
+        for c in std.bytes.of_str(names[k]) { out.push(c) }
+        out.push(0)
+        while (out.len() - root) % 4 != 0 { out.push(0) }
+        at += sizes[k]
+    }
+    for c in s { out.push(c) }
+    for c in strings { out.push(c) }
+    for c in user { out.push(c) }
+    guid = out.len()
+    for _ in 0..16 { out.push(0) }
+    for c in blobs { out.push(c) }
+}
+
+test "texts share their ends" {
+    let p = Pool.new()
+    let a = p.add(std.bytes.of_str("get_Name"))
+    let b = p.add(std.bytes.of_str("Name"))
+    let c = p.add(std.bytes.of_str("e"))
+    assert p.add(std.bytes.of_str("Name")) == b
+    let out: Vec<u8> = []
+    let at = p.strings(mut out)
+    assert out.len() == 10
+    assert at[a.to_u64()] == 1
+    assert at[b.to_u64()] == 5
+    assert at[c.to_u64()] == 8
+}

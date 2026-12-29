@@ -1,0 +1,678 @@
+/// What the module says about null: the notes for every type its definitions mention, and the most common
+/// one of each type and method, which then need not be repeated.
+namespace write
+
+/// The notes for what the module defines. Each list of numbers says, by row, where in `ends` the notes start.
+pub struct Said {
+    bytes: Vec<u8>
+    ends: Vec<u32>
+    /// The parameters that these are for, as file and node, or 0.
+    nodes: Vec<u64>
+    methods: Vec<u32>
+    fields: Vec<u32>
+    properties: Vec<u32>
+    events: Vec<u32>
+    /// The base type, then the interfaces.
+    bases: Vec<u32>
+    /// By type parameter: one for itself, then its bounds.
+    params: Rows
+    /// Those for which it is only counted.
+    copies: Vec<u32>
+    /// The context of types and methods, or `notes.NOTHING`.
+    type_context: Vec<u8>
+    method_context: Vec<u8>
+}
+
+fn Said.get(s: Said, i: u32) -> [u8] from { s } { s.bytes[s.ends[i.to_u64()].to_u64()..s.ends[i.to_u64() + 1].to_u64()] }
+fn Said.next(s: Said) -> u32 { s.ends.len().to_u32() - 1 }
+fn Said.end(mut s: Said) { s.ends.push(s.bytes.len().to_u32()); s.nodes.push(0) }
+
+/// The last one is for the parameter at a node.
+fn Said.is_for(mut s: Said, file: u32, id: u32) { let i = s.nodes.len() - 1; s.nodes[i] = file.to_u64() << 32 | id.to_u64() }
+
+/// The notes for the result (0) or a parameter of a method.
+pub fn Said.of_method(s: Said, row: u32, i: u32) -> [u8] from { s } { s.get(s.methods[row.to_u64() - 1] + i) }
+pub fn Said.node_of(s: Said, row: u32, i: u32) -> u64 { s.nodes[(s.methods[row.to_u64() - 1] + i).to_u64()] }
+pub fn Said.node_of_param(s: Said, id: u32) -> u64 { if s.params.at(id) == 0 { 0 } else { s.nodes[s.params.at(id).to_u64() - 1] } }
+pub fn Said.of_field(s: Said, row: u32) -> [u8] from { s } { s.get(s.fields[row.to_u64() - 1]) }
+pub fn Said.of_property(s: Said, row: u32) -> [u8] from { s } { s.get(s.properties[row.to_u64() - 1]) }
+pub fn Said.of_event(s: Said, row: u32) -> [u8] from { s } { s.get(s.events[row.to_u64() - 1]) }
+pub fn Said.of_base(s: Said, row: u32, i: u32) -> [u8] from { s } { s.get(s.bases[row.to_u64() - 1] + i) }
+/// The notes for a type parameter itself (0) or one of its bounds.
+pub fn Said.of_param(s: Said, id: u32, i: u32) -> [u8] from { s } { if s.params.at(id) == 0 { [] } else { s.get(s.params.at(id) - 1 + i) } }
+
+/// The notes of a base type or interface as declared.
+pub struct Base { pub ty: u32, pub notes: Vec<u8> }
+
+pub fn annotate(mut b: bound.Body, d: code.Program, m: Module, has: Implemented) -> Said {
+    let n = notes.Notes.new(d)
+    let first = if d.source.method < d.w.methods.len().to_u32() { d.w.type_params.len().to_u32() } else { 0 }
+    for i in d.first..d.w.defs.len().to_u32() { if d.w.def(i).arity > 0 { first = std.num.min(first, d.w.def(i).type_params) } }
+    for i in d.source.method..d.w.methods.len().to_u32() { if d.w.method(i).arity > 0 { first = std.num.min(first, d.w.method(i).type_params) } }
+    let s = Said {
+        bytes: [], ends: [0u32], nodes: [], methods: [], fields: [], properties: [], events: [], bases: [], copies: [], params: Rows.new(first, d.w.type_params.len(), b.f.types.made.type_params.len()),
+        type_context: Vec.filled(m.types.len(), notes.NOTHING), method_context: [],
+    }
+    for t in m.types { s.bases_of(mut n, mut b, d, t) }
+    for t in m.types { if t < world.MADE { s.type_params(mut n, mut b, d, t) } }
+    for f in m.fields.items {
+        s.fields.push(s.next())
+        let x = d.w.any_field(b.f.types, f)
+        let at = notes.At { file: x.file, def: x.owner, method: NONE }
+        if f >= world.MADE && std.slice.eq(world.any_name(d.names, b.f.types, x.name), "<>2__current") {
+            for y in b.f.types.made.machines.clone() { if y.def == x.owner { for k in item_notes(mut n, b, d, y, false) { s.bytes.push(k) } } }
+        } else if f >= world.MADE && x.value != 0 {
+            let own = b.f.types.made.notes[x.value.to_u64() - 1].clone()
+            s.replaced(mut n, b, d, notes.At { method: NONE, ..at }, x.ty, own)
+            continue
+        } else if f < world.MADE && !d.is_anonymous(x.owner) && x.name != import.name_of(import.VALUE) { n.of(d, b.f.types, at, type_node(d, x.file, x.node), x.ty, mut s.bytes) }
+        else { notes.plain(d, b.f.types, at, x.ty, 0, 0, mut s.bytes) }
+        s.end()
+    }
+    for p in m.properties.items {
+        s.properties.push(s.next())
+        let x = d.w.any_property(b.f.types, p)
+        s.property(mut n, b, d, x, p)
+        s.end()
+    }
+    for e in m.events.items {
+        s.events.push(s.next())
+        let x = d.w.events[e.to_u64()]
+        n.of(d, b.f.types, notes.At { file: x.file, def: x.owner, method: NONE }, type_node(d, x.file, x.node), x.ty, mut s.bytes)
+        s.end()
+    }
+    // What accessors belong to.
+    let of: Vec<u32> = Vec.filled(m.methods.items.len(), NONE)
+    for p in m.properties.items {
+        let x = d.w.any_property(b.f.types, p)
+        for a in [x.getter, x.setter] { if a != NONE { of[m.method_rows.at(a).to_u64() - 1] = p } }
+    }
+    let events: Vec<bool> = Vec.filled(m.methods.items.len(), false)
+    for e in m.events.items {
+        let x = d.w.events[e.to_u64()]
+        for a in [x.adder, x.remover] { if a != NONE { of[m.method_rows.at(a).to_u64() - 1] = e; events[m.method_rows.at(a).to_u64() - 1] = true } }
+    }
+    let blocks: Vec<u32> = []
+    for k in d.blocks {
+        for x in k.members {
+            let i = world.member_index(x)
+            let all: [u32; 2] = if world.member_kind(x) == world.METHODS { [i, NONE] } else { [d.w.properties[i.to_u64()].getter, d.w.properties[i.to_u64()].setter] }
+            if world.member_kind(x) == world.PROPERTIES { for a in all { if a != NONE { of[m.method_rows.at(a).to_u64() - 1] = i } } }
+            for a in all { if a != NONE { while blocks.len() <= (a - d.source.method).to_u64() { blocks.push(NONE) }; blocks[(a - d.source.method).to_u64()] = k.node } }
+        }
+    }
+    s.local_params(mut n, b, d)
+    // What the compiler's own methods implement.
+    let impls: Vec<u32> = Vec.filled(m.methods.items.len(), NONE)
+    for i in 0..has.impls.len() { let e = has.impls[i]; impls[m.method_rows.at(e.method).to_u64() - 1] = i.to_u32() }
+    for i in 0..m.methods.items.len() {
+        let id = m.methods.items[i]
+        let block = if id < world.MADE && (id - d.source.method).to_u64() < blocks.len() { blocks[(id - d.source.method).to_u64()] } else { NONE }
+        s.methods.push(s.next())
+        let wraps: Option<world.Impl> = .None
+        if id >= world.MADE { for y in b.f.types.made.wrappers { if y.method == id { wraps = .Some(y) } }; for y in b.f.types.made.sealed { if y.method == id { wraps = .Some(y) } } }
+        let forwards: Option<world.Impl> = .None
+        if id >= world.MADE { for y in b.f.types.made.forwarders { if y.method == id { forwards = .Some(y) } } }
+        if forwards is .Some(w) {
+            let x = d.w.any_def(b.f.types, d.w.any_method(b.f.types, id).owner)
+            let own: Vec<u8> = []
+            for k in 0..x.interface_count { if b.f.types.lists[(x.interfaces + k).to_u64()] == w.ty { own = s.of_base(m.type_rows.at(d.w.any_method(b.f.types, id).owner), k + 1).to_vec() } }
+            let class = notes.args_of(d, b.f.types, w.ty, own)
+            s.wrapper(mut n, mut b, d, m, id, w, class)
+        } else if wraps is .Some(w) {
+            let def = d.w.any_method(b.f.types, id).owner
+            let class = if def < world.MADE { s.base_args(mut n, mut b, d, m, def, d.w.method(w.target).owner) } else { [] }
+            s.wrapper(mut n, mut b, d, m, id, w, class)
+        } else if impls[i] != NONE && is_made(d, d.w.any_method(b.f.types, id).owner) { s.like(mut n, mut b, d, m, id, has.impls[impls[i].to_u64()]) }
+        else { s.method(mut n, mut b, d, m, id, block, of[i], events[i], if impls[i] == NONE { NONE } else { has.impls[impls[i].to_u64()].target }) }
+    }
+    s.copied_params(b)
+    for i in 0..m.methods.items.len() { s.method_context.push(s.context_of(b, d, i.to_u32() + 1, m.methods.items[i])) }
+    let row = m.types.len()
+    while row > 0 { row -= 1; s.type_context[row] = s.type_votes(b, d, m, row.to_u32() + 1) }
+    s
+}
+
+/// The node that writes the type of a field, property or event.
+pub fn type_node(d: code.Program, file: u32, id: u32) -> u32 {
+    let u = d.units[file.to_u64()]
+    if u.kind(id) == node.ENUM_MEMBER_DECLARATION { return NONE }
+    if u.kind(id) != node.VARIABLE_DECLARATOR { return declare.type_child(u, id) }
+    // The type stands before the names in the declaration around them.
+    let i = id + 1
+    while u.kind(i) != node.VARIABLE_DECLARATION || u.node(i).first > u.node(id).first { i += 1 }
+    u.kid(i, 0)
+}
+
+priv fn Said.put(mut s: Said, v: [u8]) { for x in v { s.bytes.push(x) }; s.end() }
+
+// ---- Types ----
+
+priv fn Said.bases_of(mut s: Said, mut n: notes.Notes, mut b: bound.Body, d: code.Program, def: u32) {
+    s.bases.push(s.next())
+    let x = d.w.any_def(b.f.types, def)
+    let all: Vec<Base> = []
+    let base: Vec<u8> = []
+    let at = notes.At { file: 0, def, method: NONE }
+    if def < world.MADE && !d.is_anonymous(def) {
+        for p in d.parts_of(def).to_vec() {
+            let u = d.units[p.file.to_u64()]
+            at.file = p.file
+            let list = u.find(p.node, node.BASE_LIST)
+            if list == NONE || x.kind == world.ENUM { continue }
+            for k in u.kids(list) {
+                let id = u.kid(k, 0)
+                let ty = b.f.ty(d, code.Context { file: p.file, scope: p.scope, def, method: NONE }, id)
+                let v: Vec<u8> = []
+                n.of(d, b.f.types, at, id, ty, mut v)
+                // An inherited type is never null itself, and nothing is said about it.
+                if v.len() > 0 { v[0] = 0 }
+                if b.f.types.def(ty) != types.NO_DEF && d.w.def(b.f.types.def(ty)).kind != world.INTERFACE { base = v } else { inherit(mut n, mut b, d, ty, v, mut all) }
+            }
+        }
+    }
+    if def >= world.MADE {
+        // The interfaces of an iterator's class are about what its method gives.
+        for y in b.f.types.made.machines.clone() {
+            if y.def != def || y.how == world.AN_ASYNC { continue }
+            let item = item_notes(mut n, b, d, y, true)
+            for i in 0..x.interface_count {
+                let ty = b.f.types.lists[(x.interfaces + i).to_u64()]
+                if b.f.types.get(ty).count != 1 { continue }
+                let v: Vec<u8> = [0]
+                for k in item { v.push(k) }
+                if notes.count(d, b.f.types, ty) == v.len() { all.push(Base { ty, notes: move v }) }
+            }
+        }
+    }
+    if base.len() == 0 && x.base != 0 { notes.plain(d, b.f.types, at, x.base, 0, 0, mut base) }
+    s.put(base)
+    for i in 0..x.interface_count {
+        let ty = b.f.types.lists[(x.interfaces + i).to_u64()]
+        let found = false
+        for y in all { if y.ty == ty { s.put(y.notes); found = true; break } }
+        if !found { notes.plain(d, b.f.types, at, ty, 0, 0, mut s.bytes); s.end() }
+    }
+}
+
+/// The notes for what an iterator gives, seen from its class. `inside`: as in the interfaces of that class, where
+/// nothing is said of the thing itself.
+priv fn item_notes(mut n: notes.Notes, b: bound.Body, d: code.Program, y: world.Machine, inside: bool) -> Vec<u8> {
+    let m = d.w.any_method(b.f.types, y.method)
+    if b.f.types.get(m.ret).count != 1 { return [0] }
+    let at = notes.At { file: m.file, def: m.owner, method: y.method }
+    let id = m.node
+    if y.method < world.MADE && m.marks & world.ACCESSOR != 0 { let p = d.w.properties[d.w.property_of(y.method).to_u64()]; id = p.node; at.file = p.file }
+    let all: Vec<u8> = []
+    n.of(d, b.f.types, at, declare.type_child(d.units[at.file.to_u64()], id), m.ret, mut all)
+    let own = notes.args_of(d, b.f.types, m.ret, all)[0].clone()
+    let r: Vec<u8> = []
+    let class: Vec<Vec<u8>> = []
+    if m.owner >= world.MADE { let x = d.w.any_def(b.f.types, m.owner); for i in 0..x.arity { class.push(if i >= x.outer_arity { [0u8].to_vec() } else { [notes.STAYS].to_vec() }) } }
+    let method: Vec<Vec<u8>> = []
+    for _ in 0..m.arity { method.push([0u8]) }
+    let given = notes.given(d, b.f.types, m.owner, y.method, class, method)
+    let k: u64 = 0
+    n.put(d, b.f.types, b.f.types.arg(m.ret, 0), own, mut k, given, mut r)
+    if (inside || y.how == world.AN_ASYNC_ITERATOR) && r.len() > 0 && !notes.is_bare(d, b.f.types, b.f.types.arg(m.ret, 0)) { r[0] = 0 }
+    r
+}
+
+/// Adds an interface and those that come with it.
+pub fn inherit(mut n: notes.Notes, mut b: bound.Body, d: code.Program, ty: u32, v: Vec<u8>, mut all: Vec<Base>) {
+    for y in all { if y.ty == ty { return } }
+    all.push(Base { ty, notes: v.clone() })
+    let def = b.f.types.def(ty)
+    if def == types.NO_DEF { return }
+    let x = d.w.def(def)
+    let given = notes.given(d, b.f.types, def, NONE, notes.args_of(d, b.f.types, ty, v), [])
+    // What the source says of the interface's own.
+    let own: Vec<Base> = []
+    if def >= d.first {
+        for p in d.parts_of(def).to_vec() {
+            let u = d.units[p.file.to_u64()]
+            let list = u.find(p.node, node.BASE_LIST)
+            if list == NONE { continue }
+            for k in u.kids(list) {
+                let t = b.f.ty(d, code.Context { file: p.file, scope: p.scope, def, method: NONE }, u.kid(k, 0))
+                let w: Vec<u8> = []
+                n.of(d, b.f.types, notes.At { file: p.file, def, method: NONE }, u.kid(k, 0), t, mut w)
+                own.push(Base { ty: t, notes: move w })
+            }
+        }
+    }
+    let s = b.f.types.subst_of(ty)
+    for i in 0..x.interface_count {
+        let form = b.f.types.lists[(x.interfaces + i).to_u64()]
+        let w: Vec<u8> = []
+        for y in own { if y.ty == form { w = y.notes.clone() } }
+        if w.len() == 0 { if def < d.first { notes.library(d, b.f.types, world.ON_INTERFACE, x.interfaces + i, def, NONE, form, mut w) } else { notes.plain(d, b.f.types, notes.At { file: 0, def, method: NONE }, form, 0, 0, mut w) } }
+        let r: Vec<u8> = []
+        let at: u64 = 0
+        n.put(d, b.f.types, form, w, mut at, given, mut r)
+        if r.len() > 0 { r[0] = 0 }
+        let t = b.f.types.subst(form, s)
+        let start: u64 = 0
+        notes.settle(d, b.f.types, notes.At { file: 0, def: NONE, method: NONE }, t, mut r, mut start)
+        inherit(mut n, mut b, d, t, r, mut all)
+    }
+}
+
+priv fn Said.type_params(mut s: Said, mut n: notes.Notes, mut b: bound.Body, d: code.Program, def: u32) {
+    let x = d.w.def(def)
+    for k in d.markers {
+        if k.def != def { continue }
+        let list = d.units[k.file.to_u64()].find(k.node, node.TYPE_PARAMETER_LIST)
+        if list != NONE { s.params_in(mut n, b, d, notes.At { file: k.file, def, method: NONE }, list, x.type_params, [k.file.to_u64() << 32 | k.node.to_u64()]) }
+        return
+    }
+    if x.arity == x.outer_arity || d.is_anonymous(def) { return }
+    let parts = d.parts_of(def).to_vec()
+    if parts.len() == 0 { return }
+    let list = d.units[parts[0].file.to_u64()].find(parts[0].node, node.TYPE_PARAMETER_LIST)
+    if list == NONE { return }
+    let owners: Vec<u64> = []
+    for p in parts { owners.push(p.file.to_u64() << 32 | p.node.to_u64()) }
+    s.params_in(mut n, b, d, notes.At { file: parts[0].file, def, method: NONE }, list, x.type_params + x.outer_arity, owners)
+}
+
+/// Type parameters from a list, with the bounds that clauses of `owners` give them.
+priv fn Said.params_in(mut s: Said, mut n: notes.Notes, b: bound.Body, d: code.Program, at: notes.At, list: u32, first: u32, owners: Vec<u64>) {
+    let u = d.units[at.file.to_u64()]
+    let kids = u.kids(list)
+    for i in 0..kids.len() {
+        let id = first + i.to_u32()
+        let g = d.w.any_type_param(b.f.types, id)
+        let own: u8 = if n.enabled(d, at.file, kids[i]) { notes.MAYBE } else { notes.SILENT }
+        // One part that says something is enough.
+        for o in owners {
+            let its = d.units[o >> 32].find((o & 0xFFFFFFFF).to_u32(), node.TYPE_PARAMETER_LIST)
+            if its != NONE && n.enabled(d, (o >> 32).to_u32(), its) { own = notes.MAYBE }
+        }
+        let bounds: Vec<u64> = []
+        for o in owners {
+            let file = (o >> 32).to_u32()
+            let v = d.units[file.to_u64()]
+            for c in v.kids((o & 0xFFFFFFFF).to_u32()) {
+                if v.kind(c) != node.TYPE_PARAMETER_CONSTRAINT_CLAUSE || v.name(v.kid(c, 0)) != g.name { continue }
+                for k in v.kids(c) {
+                    match v.kind(k) {
+                        node.CLASS_CONSTRAINT => own = if v.token(v.node(k).end - 1) == kind.QUESTION { notes.MAYBE } else if n.enabled(d, file, k) { notes.NEVER } else { notes.SILENT }
+                        node.STRUCT_CONSTRAINT => own = notes.SILENT
+                        node.TYPE_CONSTRAINT => {
+                            let t = v.kid(k, 0)
+                            if v.kind(t) == node.IDENTIFIER_NAME {
+                                let word = v.token_text(v.node(t).main)
+                                if std.slice.eq(word, "unmanaged") { own = notes.SILENT; continue }
+                                if std.slice.eq(word, "notnull") { own = notes.NEVER; continue }
+                            }
+                            bounds.push(file.to_u64() << 32 | t.to_u64())
+                        }
+                        _ => ()
+                    }
+                }
+                if bounds.len() > 0 && g.flags & world.MUST_BE_CLASS == 0 && own == notes.MAYBE { own = notes.SILENT }
+            }
+        }
+        s.params.set(id, s.next() + 1)
+        s.put([own])
+        s.is_for(at.file, kids[i])
+        for k in 0..g.bound_count {
+            let ty = b.f.types.lists[(g.bounds + k).to_u64()]
+            let j = k.to_u64()
+            let from = if j < bounds.len() { bounds[j] } else { 0xFFFFFFFF }
+            let where_ = notes.At { file: (from >> 32).to_u32(), ..at }
+            let id = (from & 0xFFFFFFFF).to_u32()
+            if at.method != NONE && at.method >= world.MADE { s.copied(mut n, b, d, where_, id, ty) } else { n.of(d, b.f.types, where_, id, ty, mut s.bytes); s.end() }
+        }
+    }
+}
+
+/// The type parameter that a copy stands for in the end.
+fn origin(ts: types.Types, id: u32) -> u32 {
+    let r = id
+    while r >= world.MADE && ts.made.origins[(r - world.MADE).to_u64()] != world.NONE { r = ts.made.origins[(r - world.MADE).to_u64()] }
+    r
+}
+
+/// Those of local functions.
+priv fn Said.local_params(mut s: Said, mut n: notes.Notes, b: bound.Body, d: code.Program) {
+    let made = b.f.types.made
+    for i in 0..made.methods.len() {
+        let m = made.methods[i]
+        if m.arity == 0 || m.node == NONE { continue }
+        let u = d.units[m.file.to_u64()]
+        if u.kind(m.node) != node.LOCAL_FUNCTION_STATEMENT { continue }
+        let list = u.find(m.node, node.TYPE_PARAMETER_LIST)
+        if list == NONE { continue }
+        // Its own are the last ones.
+        let count = u.kids(list).len().to_u32()
+        let first = m.type_params + m.arity - count
+        // Once it stands in a closure it has copies of its own ones.
+        let own = origin(b.f.types, first)
+        if s.params.at(own) != 0 { continue }
+        s.params_in(mut n, b, d, notes.At { file: m.file, def: m.owner, method: world.MADE + i.to_u32() }, list, first, [m.file.to_u64() << 32 | m.node.to_u64()])
+        for k in 0..count { s.params.set(own + k, s.params.at(first + k)) }
+    }
+}
+
+/// Those of what else the compiler made: they stand for others.
+priv fn Said.copied_params(mut s: Said, b: bound.Body) {
+    let made = b.f.types.made
+    for i in 0..made.origins.len() {
+        if made.origins[i] == world.NONE { continue }
+        let from = s.params.at(origin(b.f.types, made.origins[i]))
+        if from != 0 { s.params.set(world.MADE + i.to_u32(), from) }
+    }
+}
+
+// ---- Members ----
+
+priv fn Said.property(mut s: Said, mut n: notes.Notes, b: bound.Body, d: code.Program, x: world.Property, id: u32) {
+    let at = notes.At { file: x.file, def: x.owner, method: NONE }
+    if id >= world.MADE || d.is_anonymous(x.owner) { return notes.plain(d, b.f.types, at, x.ty, 0, 0, mut s.bytes) }
+    // `EqualityContract` stands where the whole record does.
+    if record.is_record(d.units[x.file.to_u64()].kind(x.node)) { return notes.plain(d, b.f.types, at, x.ty, notes.NEVER, 0, mut s.bytes) }
+    n.of(d, b.f.types, at, type_node(d, x.file, x.node), x.ty, mut s.bytes)
+}
+
+/// The notes for a type in a method made for a body: its type parameters are copies, about which nothing is known.
+priv fn Said.copied(mut s: Said, mut n: notes.Notes, b: bound.Body, d: code.Program, at: notes.At, id: u32, ty: u32) {
+    let own: Vec<u8> = []
+    n.of(d, b.f.types, at, id, ty, mut own)
+    s.replaced(mut n, b, d, at, ty, own)
+}
+
+/// The type around that brings type parameter `i`.
+priv fn declares(d: code.Program, b: bound.Body, def: u32, i: u32) -> u32 {
+    let r = def
+    while r != NONE && i < d.w.any_def(b.f.types, r).outer_arity { r = d.w.any_def(b.f.types, r).outer }
+    r
+}
+
+/// Adds notes for a type in something made for a body with those for copied type parameters taken away.
+priv fn Said.replaced(mut s: Said, mut n: notes.Notes, b: bound.Body, d: code.Program, at: notes.At, ty: u32, own: Vec<u8>) {
+    let given = notes.given(d, b.f.types, at.def, at.method, [], [])
+    if at.method != NONE { for _ in 0..d.w.any_method(b.f.types, at.method).arity { given.method.push([0u8]) } }
+    if at.def != NONE && at.def >= world.MADE {
+        let x = d.w.any_def(b.f.types, at.def)
+        for i in 0..x.arity { if x.type_params + i >= world.MADE && b.f.types.made.origins[(x.type_params + i - world.MADE).to_u64()] != world.NONE && i >= x.outer_arity || i < x.outer_arity && declares(d, b, x.outer, i) >= world.MADE { given.class.push([0]) } else { given.class.push([notes.STAYS]) } }
+    }
+    let k: u64 = 0
+    let all: Vec<u8> = []
+    n.put(d, b.f.types, ty, own, mut k, given, mut all)
+    k = 0
+    if notes.has_anonymous(d, b.f.types, ty) { notes.trimmed(d, b.f.types, ty, all, mut k, true, mut s.bytes) } else { for x in all { s.bytes.push(x) } }
+    s.end()
+}
+
+priv fn Said.method(mut s: Said, mut n: notes.Notes, mut b: bound.Body, d: code.Program, all: Module, id: u32, block: u32, of: u32, event: bool, target: u32) {
+    let m = d.w.any_method(b.f.types, id)
+    let at = notes.At { file: m.file, def: m.owner, method: id }
+    if id >= world.MADE && m.node != NONE && d.units[m.file.to_u64()].kind(m.node) == node.LOCAL_FUNCTION_STATEMENT {
+        let u = d.units[m.file.to_u64()]
+        let list = u.kids(u.find(m.node, node.PARAMETER_LIST))
+        s.copied(mut n, b, d, at, declare.type_child(u, m.node), m.ret)
+        for i in 0..m.count { s.copied(mut n, b, d, at, if i.to_u64() < list.len() { declare.type_child(u, list[i.to_u64()]) } else { NONE }, d.w.any_param(b.f.types, m, i).ty); if i.to_u64() < list.len() { s.is_for(m.file, list[i.to_u64()]) } }
+        return
+    }
+    if id >= world.MADE || d.is_anonymous(m.owner) || is_details(d, m.owner) {
+        // Of what anonymous types have, only this speaks of null.
+        let text = id < world.MADE && d.is_anonymous(m.owner) && std.slice.eq(d.names.text(m.name), "ToString")
+        for i in 0..m.count + 1 {
+            let ty = if i == 0 { m.ret } else { d.w.any_param(b.f.types, m, i - 1).ty }
+            let from = if id < world.MADE { 0 } else if i == 0 { m.priority.cast_unsigned() } else { d.w.any_param(b.f.types, m, i - 1).takes }
+            if from != 0 { let own = b.f.types.made.notes[from.to_u64() - 1].clone(); s.replaced(mut n, b, d, at, ty, own); continue }
+            notes.plain(d, b.f.types, at, ty, if text { notes.NEVER } else { notes.SILENT }, 0, mut s.bytes)
+            s.end()
+        }
+        return
+    }
+    if m.marks & world.SYNTHESIZED != 0 && of == NONE { return s.record_member(mut n, b, d, all, m, at) }
+    let u = d.units[m.file.to_u64()]
+    let k = u.kind(m.node)
+    // The method that does what one in a block says: its type parameters are copies.
+    let copies = block != NONE && m.arity > 0
+    let half = if m.marks & world.HAS_BODY != 0 { d.half_of(id) } else { code.Half { method: id, file: 0, node: NONE } }
+    // The result.
+    let whole = m.node
+    let before = s.next()
+    if of != NONE {
+        if event { let e = d.w.events[of.to_u64()]; whole = e.node; at.file = e.file } else { let p = d.w.properties[of.to_u64()]; whole = p.node; at.file = p.file }
+        if m.ret != types.VOID {
+            let p = d.w.properties[of.to_u64()]
+            s.property(mut n, b, d, p, of)
+        }
+    } else if k == node.METHOD_DECLARATION || k == node.OPERATOR_DECLARATION || k == node.CONVERSION_OPERATOR_DECLARATION {
+        if half.node != NONE { n.of(d, b.f.types, notes.At { file: half.file, ..at }, declare.type_child(d.units[half.file.to_u64()], half.node), m.ret, mut s.bytes) }
+        else { n.of(d, b.f.types, at, declare.type_child(u, m.node), m.ret, mut s.bytes) }
+    } else if k == node.DELEGATE_DECLARATION && m.ret != types.VOID {
+        // `BeginInvoke` has a result of its own.
+        let own = declare.type_child(u, m.node)
+        if std.slice.eq(d.names.text(m.name), "BeginInvoke") { own = NONE }
+        n.of(d, b.f.types, at, own, m.ret, mut s.bytes)
+    } else { notes.plain(d, b.f.types, at, m.ret, 0, 0, mut s.bytes) }
+    if copies {
+        let own: Vec<u8> = s.bytes[s.ends[before.to_u64()].to_u64()..s.bytes.len()].to_vec()
+        s.bytes.truncate(s.ends[before.to_u64()].to_u64())
+        s.replaced(mut n, b, d, at, m.ret, own)
+        for i in 0..m.arity { s.copies.push(m.type_params + i) }
+    } else { s.end() }
+    // The parameters, by name: those of a block come first, those that the language adds have no node.
+    let v = d.units[at.file.to_u64()]
+    let nodes: Vec<u32> = []
+    if half.node != NONE {
+        // The half without a body says what the types are, the other one is what the attributes are looked up for.
+        let u = d.units[half.file.to_u64()]
+        let types = u.kids(u.find(half.node, node.PARAMETER_LIST)).to_vec()
+        let own = v.kids(v.find(whole, node.PARAMETER_LIST)).to_vec()
+        for i in 0..m.count {
+            n.of(d, b.f.types, notes.At { file: half.file, ..at }, declare.type_child(d.units[half.file.to_u64()], types[i.to_u64()]), d.w.param(m, i).ty, mut s.bytes)
+            s.end()
+            s.is_for(at.file, own[i.to_u64()])
+        }
+    }
+    if block != NONE { for q in v.kids(v.find(block, node.PARAMETER_LIST)) { nodes.push(q) } }
+    let list = if v.kind(whole) == node.PARAMETER_LIST { whole } else { v.find(whole, node.PARAMETER_LIST) }
+    if list == NONE { list = v.find(whole, node.BRACKETED_PARAMETER_LIST) }
+    if list != NONE && m.marks & world.IMPLICIT == 0 && (k != node.DELEGATE_DECLARATION || m.name != import.name_of(import.CTOR)) { for q in v.kids(list) { nodes.push(q) } }
+    if m.marks & world.SHELL != 0 && std.slice.eq(d.names.text(m.name), "<Extension>$") {}
+    let next: u64 = 0
+    for i in 0..(if half.node != NONE { 0 } else { m.count }) {
+        let q = d.w.param(m, i)
+        let from = NONE
+        let own = NONE
+        for j in next..nodes.len() { if v.tokens.names[v.node(nodes[j]).main.to_u64()] == q.name { own = nodes[j]; from = declare.type_child(v, own); next = j + 1; break } }
+        if from == NONE && of != NONE && i + 1 == m.count { from = type_node(d, at.file, whole) }
+        if copies { s.copied(mut n, b, d, at, from, q.ty) } else { n.of(d, b.f.types, at, from, q.ty, mut s.bytes); s.end() }
+        if own != NONE { s.is_for(at.file, own) }
+    }
+    if m.arity == 0 { return }
+    let first = m.type_params
+    if m.marks & (world.OVERRIDE | world.EXPLICIT) != 0 {
+        // An override says what the method it is for says, and so does one that is only for an interface.
+        let up = if m.marks & world.OVERRIDE != 0 { d.w.overridden(mut b.f.types, id).method } else { target }
+        while up != NONE && up >= d.source.method && d.w.method(up).marks & world.OVERRIDE != 0 { up = d.w.overridden(mut b.f.types, up).method }
+        if up == NONE { return }
+        let o = d.w.method(up)
+        if up < d.source.method {
+            for i in 0..m.arity {
+                let g = d.w.type_params[(o.type_params + i).to_u64()]
+                s.params.set(first + i, s.next() + 1)
+                notes.library(d, b.f.types, world.ON_TYPE_PARAM, o.type_params + i, o.owner, up, types.OBJECT, mut s.bytes)
+                s.end()
+                for k in 0..g.bound_count { notes.library(d, b.f.types, world.ON_BOUND, g.bounds + k, o.owner, up, b.f.types.lists[(g.bounds + k).to_u64()], mut s.bytes); s.end() }
+            }
+            return s.own_nodes(d, m)
+        }
+        let w = d.units[o.file.to_u64()]
+        s.params_in(mut n, b, d, notes.At { file: o.file, def: o.owner, method: up }, w.find(o.node, node.TYPE_PARAMETER_LIST), first, [o.file.to_u64() << 32 | o.node.to_u64()])
+        return s.own_nodes(d, m)
+    }
+    let owner = at.file.to_u64() << 32
+    if block != NONE {
+        let own = v.find(block, node.TYPE_PARAMETER_LIST)
+        if own != NONE { s.params_in(mut n, b, d, at, own, first, [owner | block.to_u64()]); first += v.kids(own).len().to_u32() }
+    }
+    let own = v.find(whole, node.TYPE_PARAMETER_LIST)
+    if own == NONE { return }
+    s.params_in(mut n, b, d, at, own, first, [owner | whole.to_u64()])
+}
+
+/// The type parameters of a method have the attributes that it says itself.
+priv fn Said.own_nodes(mut s: Said, d: code.Program, m: world.Method) {
+    let u = d.units[m.file.to_u64()]
+    let list = u.find(m.node, node.TYPE_PARAMETER_LIST)
+    if list == NONE { return }
+    let kids = u.kids(list)
+    for i in 0..kids.len().to_u32() {
+        let at = s.params.at(m.type_params + i)
+        if at != 0 { s.nodes[at.to_u64() - 1] = m.file.to_u64() << 32 | kids[i.to_u64()].to_u64() }
+    }
+}
+
+/// The notes for the arguments that a type gives the class `up` it comes from, or none if that is not known.
+priv fn Said.base_args(s: Said, mut n: notes.Notes, mut b: bound.Body, d: code.Program, all: Module, def: u32, up: u32) -> Vec<Vec<u8>> {
+    let cur = def
+    let class: Vec<Vec<u8>> = []
+    for _ in 0..d.w.def(def).arity { class.push([notes.STAYS]) }
+    while cur >= d.first && cur != up && cur != types.NO_DEF {
+        let base = d.w.def(cur).base
+        if base == 0 { return [] }
+        let v: Vec<u8> = []
+        let k: u64 = 0
+        n.put(d, b.f.types, base, s.of_base(all.type_rows.at(cur), 0), mut k, notes.given(d, b.f.types, cur, NONE, class.clone(), []), mut v)
+        class = notes.args_of(d, b.f.types, base, v)
+        cur = b.f.types.def(base)
+    }
+    if cur == up { class } else { [] }
+}
+
+/// One that only calls a method of the base says what that does, but nothing of its own type parameters.
+priv fn Said.wrapper(mut s: Said, mut n: notes.Notes, mut b: bound.Body, d: code.Program, all: Module, id: u32, w: world.Impl, of_class: Vec<Vec<u8>>) {
+    let o = d.w.method(w.target)
+    let class = of_class.clone()
+    if class.len() == 0 { for _ in 0..d.w.def(o.owner).arity { class.push([0]) } }
+    let method: Vec<Vec<u8>> = []
+    for _ in 0..o.arity { method.push([0u8]) }
+    let given = notes.given(d, b.f.types, o.owner, w.target, class, method)
+    let first = s.next()
+    if w.target >= d.source.method {
+        let from = s.nodes.len()
+        let part = if o.marks & world.ACCESSOR != 0 { d.w.property_of(w.target) } else { NONE }
+        s.method(mut n, mut b, d, all, w.target, NONE, part, false, NONE)
+        for k in from - 1..s.nodes.len() { s.nodes[k] = 0 }
+    } else {
+        for i in 0..o.count + 1 {
+            notes.library(d, b.f.types, if i == 0 { world.ON_RESULT } else { world.ON_PARAM }, if i == 0 { w.target } else { o.params + i - 1 }, o.owner, w.target, if i == 0 { o.ret } else { d.w.param(o, i - 1).ty }, mut s.bytes)
+            s.end()
+        }
+    }
+    let last = s.methods.len() - 1
+    s.methods[last] = s.next()
+    for i in 0..o.count + 1 {
+        let own = s.get(first + i).to_vec()
+        let k: u64 = 0
+        n.put(d, b.f.types, if i == 0 { o.ret } else { d.w.param(o, i - 1).ty }, own, mut k, given, mut s.bytes)
+        s.end()
+    }
+}
+
+/// A method that only exists to implement one of an interface takes over what that says.
+priv fn Said.like(mut s: Said, mut n: notes.Notes, mut b: bound.Body, d: code.Program, all: Module, id: u32, e: world.Impl) {
+    let m = d.w.any_method(b.f.types, id)
+    let o = d.w.method(e.target)
+    let own: Vec<u8> = []
+    let x = d.w.any_def(b.f.types, m.owner)
+    for i in 0..x.interface_count { if b.f.types.lists[(x.interfaces + i).to_u64()] == e.ty { own = s.of_base(all.type_rows.at(m.owner), i + 1).to_vec() } }
+    if m.owner >= world.MADE && own.len() > 1 && std.slice.eq(d.names.text(o.name), "get_Current") {
+        // `Current` is what the iterator gives, with what is said of that itself.
+        for y in b.f.types.made.machines.clone() { if y.def == m.owner { own = [0u8].to_vec(); for k in item_notes(mut n, b, d, y, false) { own.push(k) } } }
+    }
+    let given = notes.given(d, b.f.types, o.owner, e.target, notes.args_of(d, b.f.types, e.ty, own), [])
+    for i in 0..m.count + 1 {
+        let form = if i == 0 { o.ret } else { d.w.param(o, i - 1).ty }
+        let v: Vec<u8> = []
+        notes.library(d, b.f.types, if i == 0 { world.ON_RESULT } else { world.ON_PARAM }, if i == 0 { e.target } else { o.params + i - 1 }, o.owner, e.target, form, mut v)
+        let k: u64 = 0
+        n.put(d, b.f.types, form, v, mut k, given, mut s.bytes)
+        s.end()
+    }
+}
+
+/// What a record has without saying so.
+priv fn Said.record_member(mut s: Said, mut n: notes.Notes, b: bound.Body, d: code.Program, all: Module, m: world.Method, at: notes.At) {
+    let name = d.names.text(m.name)
+    let plain = d.w.def(m.owner).kind == world.STRUCT
+    let maybe = std.slice.eq(name, "Equals") || std.slice.eq(name, "op_Equality") || std.slice.eq(name, "op_Inequality")
+    let u = d.units[m.file.to_u64()]
+    let list = if u.kind(m.node) == node.PARAMETER_LIST { m.node } else { u.find(m.node, node.PARAMETER_LIST) }
+    let takes = std.slice.eq(name, "Deconstruct")
+    for i in 0..m.count + 1 {
+        let ty = if i == 0 { m.ret } else { d.w.param(m, i - 1).ty }
+        if takes && i > 0 && list != NONE { n.of(d, b.f.types, at, declare.type_child(u, u.kid(list, i.to_u64() - 1)), ty, mut s.bytes) }
+        else if maybe && i > 0 && ty == d.w.def(m.owner).base && ty != types.OBJECT {
+            // The base as written.
+            let v = s.of_base(all.type_rows.at(m.owner), 0).to_vec()
+            if v.len() > 0 { v[0] = notes.MAYBE }
+            for x in v { s.bytes.push(x) }
+        } else { notes.plain(d, b.f.types, at, ty, if plain { notes.SILENT } else if maybe && i > 0 { notes.MAYBE } else { notes.NEVER }, 0, mut s.bytes) }
+        s.end()
+    }
+}
+
+fn is_details(d: code.Program, def: u32) -> bool { def == d.made.types[generated.DETAILS] }
+
+// ---- Contexts ----
+
+priv fn Said.vote_params(s: Said, d: code.Program, ts: types.Types, first: u32, count: u32, mut v: notes.Votes) {
+    for i in 0..count {
+        let g = d.w.any_type_param(ts, first + i)
+        if s.params.at(first + i) == 0 { continue }
+        for k in 0..g.bound_count + 1 { v.add(notes.common(s.of_param(first + i, k))) }
+    }
+}
+
+fn is_machine(ts: types.Types, def: u32) -> bool { for y in ts.made.machines { if y.def == def { return true } }; false }
+
+priv fn Said.context_of(s: Said, b: bound.Body, d: code.Program, row: u32, id: u32) -> u8 {
+    let m = d.w.any_method(b.f.types, id)
+    if m.owner < world.MADE && is_made(d, m.owner) || m.owner >= world.MADE && is_machine(b.f.types, m.owner) { return notes.NOTHING }
+    if id >= world.MADE && passes_on(b.f.types, id) { return notes.NOTHING }
+    // Nor does the constructor that copies a record.
+    if m.marks & world.SYNTHESIZED != 0 && m.name == import.name_of(import.CTOR) { return notes.NOTHING }
+    let v = notes.Votes.new()
+    s.vote_params(d, b.f.types, m.type_params, m.arity, mut v)
+    for i in 0..m.count + 1 { v.add(notes.common(s.of_method(row, i))) }
+    v.most()
+}
+
+priv fn Said.type_votes(s: Said, b: bound.Body, d: code.Program, m: Module, row: u32) -> u8 {
+    let def = m.types[row.to_u64() - 1]
+    if is_made(d, def) || d.w.def(def).marks & world.EXTENSION != 0 && d.parts_of(def).len() == 0 { return notes.NOTHING }
+    let x = d.w.def(def)
+    let v = notes.Votes.new()
+    for i in 0..x.interface_count + 1 { v.add(notes.common(s.of_base(row, i))) }
+    s.vote_params(d, b.f.types, x.type_params + x.outer_arity, x.arity - x.outer_arity, mut v)
+    let first = m.fields.from[row.to_u64() - 1]
+    for f in m.fields.of(row) { first += 1; if f < world.MADE && d.w.field(f).marks & world.IMPLICIT == 0 { v.add(notes.common(s.of_field(first))) } }
+    first = m.properties.from[row.to_u64() - 1]
+    for p in m.properties.of(row) { first += 1; if p < world.MADE { v.add(notes.common(s.of_property(first))) } }
+    first = m.events.from[row.to_u64() - 1]
+    for _ in m.events.of(row) { first += 1; v.add(notes.common(s.of_event(first))) }
+    first = m.methods.from[row.to_u64() - 1]
+    for i in m.methods.of(row) { first += 1; if i < world.MADE { v.add(s.method_context[first.to_u64() - 1]) } }
+    for t in m.types_in(row) { v.add(s.type_context[m.type_rows.at(t).to_u64() - 1]) }
+    v.most()
+}
+
+/// The context that something in a type gets from around it.
+pub fn Said.around(s: Said, d: code.Program, ts: types.Types, m: Module, def: u32) -> u8 {
+    let t = def
+    while t != NONE {
+        let c = s.type_context[m.type_rows.at(t).to_u64() - 1]
+        if c != notes.NOTHING { return c }
+        t = d.w.any_def(ts, t).outer
+    }
+    notes.NOTHING
+}

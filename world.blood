@@ -1,0 +1,554 @@
+/// Every definition the compiler knows, from references and from source, in flat tables.
+/// Phases fill it in order; method bodies then only read it.
+namespace world
+
+pub const NONE: u32 = 0xFFFFFFFF
+
+// Kinds of type definition.
+pub const CLASS: u8 = 1
+pub const STRUCT: u8 = 2
+pub const INTERFACE: u8 = 3
+pub const ENUM: u8 = 4
+pub const DELEGATE: u8 = 5
+
+// `flags` hold ECMA-335 attribute bits.
+pub const TYPE_ABSTRACT: u32 = 0x80
+pub const TYPE_SEALED: u32 = 0x100
+pub const TYPE_INTERFACE: u32 = 0x20
+pub const ACCESS: u32 = 7
+pub const STATIC: u32 = 0x10
+pub const FINAL: u32 = 0x20
+pub const VIRTUAL: u32 = 0x40
+pub const NEW_SLOT: u32 = 0x100
+/// The method has no body here: `extern`. In an assembly it says that `DllImport` tells where.
+pub const ELSEWHERE: u32 = 0x2000
+pub const ABSTRACT: u32 = 0x400
+pub const SPECIAL_NAME: u32 = 0x800
+pub const INIT_ONLY: u32 = 0x20
+pub const LITERAL: u32 = 0x40
+
+// `marks`: what attributes and modifiers say.
+pub const EXTENSION: u32 = 1
+/// An override that returns another type than what it overrides, and so hides it.
+pub const COVARIANT: u32 = 2
+pub const ACCESSOR: u32 = 4
+pub const READONLY: u32 = 8
+pub const BYREF_LIKE: u32 = 0x10
+pub const VOLATILE: u32 = 0x20
+/// A setter only usable while constructing.
+pub const INIT: u32 = 0x40
+pub const VARARG: u32 = 0x80
+pub const REQUIRED: u32 = 0x100
+/// An override; lookup skips it in favour of what it overrides.
+pub const OVERRIDE: u32 = 0x200
+pub const HANDLER: u32 = 0x400
+pub const EXPLICIT: u32 = 0x800
+pub const STATIC_CLASS: u32 = 0x1000
+pub const FIXED_BUFFER: u32 = 0x2000
+pub const HAS_BODY: u32 = 0x4000
+pub const ASYNC: u32 = 0x8000
+/// Made by the compiler, like the constructor of a class without one.
+pub const IMPLICIT: u32 = 0x10000
+pub const AUTO: u32 = 0x20000
+pub const PARTIAL: u32 = 0x40000
+pub const HAS_CCTOR: u32 = 0x80000
+/// Its Conditional attribute names a constant that is not worked out yet.
+pub const CONDITIONAL_LATER: u32 = 0x100000
+/// Collection expressions of the type are made by a method.
+pub const BUILDER: u32 = 0x200000
+/// A `const decimal`, which is a static field with a value.
+pub const CONST_DECIMAL: u32 = 0x400000
+/// An accessor of a property in an `extension` block.
+pub const ADDED: u32 = 0x800000
+/// Not a method, only its signature; see `extend`.
+pub const PROBE: u32 = 0x1000000
+/// A member a record has without the source writing it; see `record`.
+pub const SYNTHESIZED: u32 = 0x2000000
+/// A member of a type that only describes an `extension` block; see `extend`.
+pub const SHELL: u32 = 0x4000000
+/// A `file` type; `row` is the file that knows it, and `World.files` how its name starts.
+pub const FILE_LOCAL: u32 = 0x8000000
+/// An attribute that what the compiler makes of a parameter or type parameter has too.
+pub const PRESERVED: u32 = 0x10000000
+
+// How a parameter, return value or variable is passed.
+pub const BY_VALUE: u8 = 0
+pub const REF: u8 = 1
+pub const OUT: u8 = 2
+pub const IN: u8 = 3
+pub const REF_READONLY: u8 = 4
+
+/// Collections of type `def` are made by `by.method`, or tasks by the type `by` if that is NONE; `name` is the full name of `by` where that is
+/// not known yet, else 0.
+@derive(Copy)
+pub struct Builder { pub def: u32, pub by: u32, pub name: u32, pub method: u32 }
+
+@derive(Copy)
+pub struct Def {
+    pub name: u32
+    pub space: u32
+    /// The type around it, or NONE.
+    pub outer: u32
+    pub image: u32
+    pub row: u32
+    pub flags: u32
+    pub marks: u32
+    pub kind: u8
+    /// Type parameters, with those of the types around it, and how many are the outer ones.
+    pub arity: u32
+    pub outer_arity: u32
+    pub base: u32
+    pub interfaces: u32
+    pub interface_count: u32
+    /// Its first row in `type_params`.
+    pub type_params: u32
+    pub members: u32
+    pub member_count: u32
+    /// The integer type of an enum.
+    pub under: u32
+    /// The type itself, with its own parameters as arguments.
+    pub this: u32
+    /// Another definition with the same container, name and arity, or NONE.
+    pub twin: u32
+    /// The indexer name, or 0.
+    pub indexer: u32
+}
+
+@derive(Copy)
+pub struct Method {
+    pub name: u32
+    pub owner: u32
+    pub flags: u32
+    pub marks: u32
+    pub ret: u32
+    pub ret_ref: u8
+    pub params: u32
+    pub count: u32
+    pub type_params: u32
+    pub arity: u32
+    /// Local functions: how many of the type parameters are those of the method around it.
+    pub outer_arity: u32
+    /// OverloadResolutionPriority.
+    pub priority: i32
+    /// The symbol of a Conditional attribute, or 0.
+    pub only_if: u32
+    /// Source: the file and node it was declared by.
+    pub file: u32
+    pub node: u32
+}
+
+@derive(Copy)
+pub struct Param {
+    pub name: u32
+    pub ty: u32
+    pub ref_kind: u8
+    pub marks: u16
+    /// The default value in `consts`, or 0.
+    pub value: u32
+    /// What a string handler for it takes besides: the names of parameters in `World.takes`, after their count.
+    /// UNNAMED is the receiver. 0 if there are none. With CALLER_ARGUMENT the name of the parameter whose argument it shows.
+    pub takes: u32
+}
+
+pub const OPTIONAL: u16 = 1
+pub const PARAMS: u16 = 2
+pub const THIS: u16 = 4
+pub const SCOPED: u16 = 8
+pub const CALLER_LINE: u16 = 16
+pub const CALLER_FILE: u16 = 32
+pub const CALLER_MEMBER: u16 = 64
+pub const CALLER_ARGUMENT: u16 = 128
+/// `[EnumeratorCancellation]`, only known for source.
+pub const CANCELS: u16 = 256
+/// Marshalled in its own way, or left out as something from COM: what a call without it gives is not known here.
+pub const FROM_COM: u16 = 512
+/// `[DefaultParameterValue]`, only known for source.
+pub const VALUE_LATER: u16 = 1024
+
+@derive(Copy)
+pub struct Field { pub name: u32, pub owner: u32, pub flags: u32, pub marks: u32, pub ty: u32, pub value: u32, pub file: u32, pub node: u32 }
+
+@derive(Copy)
+pub struct Property {
+    pub name: u32
+    pub owner: u32
+    pub flags: u32
+    pub marks: u32
+    pub ty: u32
+    pub ref_kind: u8
+    pub getter: u32
+    pub setter: u32
+    pub count: u32
+    pub file: u32
+    pub node: u32
+    /// The field of an auto-property.
+    pub field: u32
+}
+
+@derive(Copy)
+pub struct Event { pub name: u32, pub owner: u32, pub flags: u32, pub marks: u32, pub ty: u32, pub adder: u32, pub remover: u32, pub field: u32, pub file: u32, pub node: u32 }
+
+@derive(Copy)
+pub struct TypeParam { pub name: u32, pub flags: u32, pub bounds: u32, pub bound_count: u32 }
+
+pub const MUST_BE_CLASS: u32 = 4
+pub const MUST_BE_STRUCT: u32 = 8
+pub const MUST_HAVE_NEW: u32 = 16
+pub const MUST_BE_UNMANAGED: u32 = 0x100
+
+/// A constant. Numbers are sign- or zero-extended bits, floating point its IEEE bits as `f64`;
+/// a string is a range of `World.text`, start in the high half; a decimal indexes `World.decimals`.
+@derive(Copy)
+pub struct Const { pub ty: u32, pub bits: u64 }
+
+/// A decimal: 96-bit magnitude, scale and sign, as `System.Decimal` keeps them.
+@derive(Copy)
+pub struct Decimal { pub lo: u64, pub hi: u32, pub scale: u8, pub negative: bool }
+
+// Kinds of `World.said`.
+pub const ON_RESULT: u64 = 0
+pub const ON_PARAM: u64 = 1
+pub const ON_FIELD: u64 = 2
+pub const ON_PROPERTY: u64 = 3
+pub const ON_EVENT: u64 = 4
+pub const ON_BASE: u64 = 5
+/// These two by the index of the type in `Types.lists`.
+pub const ON_INTERFACE: u64 = 6
+pub const ON_BOUND: u64 = 7
+pub const ON_TYPE_PARAM: u64 = 8
+pub const AROUND_TYPE: u64 = 9
+pub const AROUND_METHOD: u64 = 10
+pub const SAID_KINDS: u64 = 11
+
+// A member is `name << 32 | kind << 29 | index`, so sorting groups overloads in declaration order.
+pub const METHODS: u32 = 0
+pub const FIELDS: u32 = 1
+pub const PROPERTIES: u32 = 2
+pub const EVENTS: u32 = 3
+pub const TYPES: u32 = 4
+
+@inline
+pub fn member_kind(m: u64) -> u32 { (m >> 29 & 7).to_u32() }
+@inline
+pub fn member_index(m: u64) -> u32 { (m & 0x1FFFFFFF).to_u32() }
+@inline
+pub fn member(name: u32, kind: u32, index: u32) -> u64 { name.to_u64() << 32 | (kind << 29 | index).to_u64() }
+
+@derive(Copy)
+pub struct Space { pub parent: u32, pub name: u32 }
+
+/// Who a referenced assembly is.
+pub struct Assembly { pub name: u32, pub version: [u32; 4], pub flags: u32, pub token: Vec<u8> }
+
+/// An attribute class that is only for builds with the symbol `name`.
+@derive(Copy)
+pub struct Conditional { pub def: u32, pub name: u32 }
+
+pub struct World {
+    pub conditional_types: Vec<Conditional>
+    /// By image.
+    pub assemblies: Vec<Assembly>
+    pub types: types.Types
+    pub defs: Vec<Def>
+    pub methods: Vec<Method>
+    pub params: Vec<Param>
+    pub fields: Vec<Field>
+    pub properties: Vec<Property>
+    pub events: Vec<Event>
+    pub type_params: Vec<TypeParam>
+    pub members: Vec<u64>
+    pub consts: Vec<Const>
+    pub text: Vec<u16>
+    pub decimals: Vec<Decimal>
+    pub spaces: Vec<Space>
+    /// (container, name, arity) -> definition or namespace.
+    pub index: Table
+    /// For each reference: does it let our internals in?
+    pub friends: Vec<bool>
+    /// Extension methods, as `name << 32 | method`, sorted.
+    pub extensions: Vec<u64>
+    /// Types with a `CollectionBuilder` or `AsyncMethodBuilder` attribute.
+    pub builders: Vec<Builder>
+    /// What `extension` blocks add, and once that is complete `name << 32 | index` of each, sorted.
+    pub added: Vec<extend.Added>
+    pub added_order: Vec<u64>
+    /// `<File>F…__` for files with `file` types.
+    pub files: Vec<str>
+    /// Definitions the language itself refers to; see `import`.
+    pub known: Vec<u32>
+    pub takes: Vec<u32>
+    /// What libraries say about null: for each kind of thing `id << 32 | what`, sorted. `what` is a note for the whole type, or
+    /// with the top bit where the count and notes for its parts are in `note_bytes`.
+    pub said: Vec<Vec<u64>>
+    pub note_bytes: Vec<u8>
+}
+
+// ---- A hash table from u64 to u32 ----
+
+pub struct Table { keys: Vec<u64>, values: Vec<u32>, count: u64 }
+
+pub fn Table.new(size: u64) -> Table { Table { keys: Vec.filled(size, 0u64), values: Vec.filled(size, NONE), count: 0 } }
+
+@inline @overflow(wrap)
+priv fn Table.slot(t: Table, key: u64) -> u64 {
+    let mask = t.keys.len() - 1
+    let i = (key * 0x9E3779B97F4A7C15 >> 24) & mask
+    while t.values[i] != NONE && t.keys[i] != key { i = (i + 1) & mask }
+    i
+}
+
+/// The value for `key`, or NONE.
+@inline
+pub fn Table.get(t: Table, key: u64) -> u32 { t.values[t.slot(key)] }
+
+pub fn Table.set(mut t: Table, key: u64, value: u32) {
+    let i = t.slot(key)
+    if t.values[i] == NONE { t.count += 1 }
+    t.keys[i] = key
+    t.values[i] = value
+    if t.count * 2 > t.keys.len() {
+        let next = Table.new(t.keys.len() * 2)
+        for k in 0..t.keys.len() {
+            if t.values[k] != NONE {
+                let s = next.slot(t.keys[k])
+                next.keys[s] = t.keys[k]
+                next.values[s] = t.values[k]
+            }
+        }
+        next.count = t.count
+        t = move next
+    }
+}
+
+// ---- Looking definitions up ----
+
+/// Marks a container that is a type rather than a namespace.
+pub const IN_TYPE: u32 = 0x2000000
+
+priv const A_SPACE: u32 = 255
+
+@inline
+priv fn key(container: u32, name: u32, arity: u32) -> u64 { container.to_u64() << 38 | name.to_u64() << 8 | arity.to_u64() }
+
+/// The namespace `name` in `parent` (0 is the global one), or NONE.
+pub fn World.space(w: World, parent: u32, name: u32) -> u32 { w.index.get(key(parent, name, A_SPACE)) }
+
+pub fn World.add_space(mut w: World, parent: u32, name: u32) -> u32 {
+    let k = key(parent, name, A_SPACE)
+    let s = w.index.get(k)
+    if s != NONE { return s }
+    s = w.spaces.len().to_u32()
+    w.spaces.push(Space { parent, name })
+    w.index.set(k, s)
+    s
+}
+
+/// The first of the types of that name and number of (own) type parameters in a namespace, or in a
+/// type if `container` has IN_TYPE. The others follow by `twin`.
+@inline
+pub fn World.find_def(w: World, container: u32, name: u32, arity: u32) -> u32 { w.index.get(key(container, name, arity)) }
+
+pub fn World.add_def(mut w: World, d: Def, own_arity: u32) -> u32 {
+    let id = w.defs.len().to_u32()
+    let k = key(if d.outer == NONE { d.space } else { d.outer | IN_TYPE }, d.name, own_arity)
+    let twin = w.index.get(k)
+    w.index.set(k, id)
+    w.defs.push(d)
+    w.defs[id.to_u64()].twin = twin
+    id
+}
+
+/// The members of `def` called `name`, in declaration order.
+pub fn World.members_of(w: World, def: u32) -> [u64] from { w } {
+    let d = w.defs[def.to_u64()]
+    w.members[d.members.to_u64()..d.members.to_u64() + d.member_count.to_u64()]
+}
+
+pub fn World.named(w: World, def: u32, name: u32) -> [u64] from { w } {
+    let d = w.defs[def.to_u64()]
+    let lo = d.members.to_u64()
+    let end = lo + d.member_count.to_u64()
+    let hi = end
+    let want = name.to_u64() << 32
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if w.members[mid] < want { lo = mid + 1 } else { hi = mid }
+    }
+    let to = lo
+    while to < end && w.members[to] >> 32 == name.to_u64() { to += 1 }
+    w.members[lo..to]
+}
+
+pub fn World.new() -> World {
+    World {
+        conditional_types: [], assemblies: [], types: types.Types.new(), defs: [], methods: [], params: [], fields: [], properties: [], events: [], type_params: [],
+        members: [], consts: [Const { ty: 0, bits: 0 }], text: [], decimals: [], spaces: [Space { parent: 0, name: 0 }],
+        index: Table.new(1 << 16), friends: [], extensions: [], builders: [], added: [], added_order: [], files: [], known: [], takes: [0], said: Vec.filled(SAID_KINDS, []), note_bytes: [],
+    }
+}
+
+@inline
+pub fn World.def(w: World, id: u32) -> Def { w.defs[id.to_u64()] }
+@inline
+pub fn World.method(w: World, id: u32) -> Method { w.methods[id.to_u64()] }
+@inline
+pub fn World.field(w: World, id: u32) -> Field { w.fields[id.to_u64()] }
+@inline
+pub fn World.param(w: World, m: Method, i: u32) -> Param { w.params[(m.params + i).to_u64()] }
+
+/// The definition behind a type: its own, or `System.Array` and the like for the built-in shapes.
+pub fn World.def_of(w: World, ty: u32) -> u32 {
+    let t = w.types.get(ty)
+    match t.kind {
+        types.NAMED => t.of
+        types.SZ_ARRAY | types.MD_ARRAY => w.types.get(types.ARRAY).of
+        _ => if ty == types.DYNAMIC { w.types.get(types.OBJECT).of } else { NONE }
+    }
+}
+
+// ---- What method bodies need besides ----
+
+/// Types and members that the compiler makes while it compiles bodies, after the world's own tables are
+/// frozen. Each worker has its own; ids from `MADE` on are theirs.
+pub struct Made {
+    pub defs: Vec<Def>
+    pub methods: Vec<Method>
+    pub params: Vec<Param>
+    pub fields: Vec<Field>
+    pub type_params: Vec<TypeParam>
+    /// Which type parameter each of them stands for, or NONE.
+    pub origins: Vec<u32>
+    /// Default values of parameters of local functions, with the text of the strings.
+    pub consts: Vec<Const>
+    pub decimals: Vec<Decimal>
+    pub strings: Vec<u16>
+    /// What members say about null, for those that have an index plus 1 of it: `Field.value`, `Param.takes`, `Method.priority`.
+    pub notes: Vec<Vec<u8>>
+    /// Methods that only call one of the base type.
+    pub wrappers: Vec<Impl>
+    /// Methods that stand for one of an interface and call what C# says implements it.
+    pub forwarders: Vec<Impl>
+    /// Accessors that only call the one they seal, and the property each belongs to.
+    pub sealed: Vec<Impl>
+    pub seals: Vec<u32>
+    /// The fields that hold parameters: `method` the field, `ty` the method, `target` which one, from 1.
+    pub holders: Vec<Impl>
+    pub properties: Vec<Property>
+    pub impls: Vec<Impl>
+    pub machines: Vec<Machine>
+    /// For each method, when it took its place in its type: methods of lambdas do once the code around them is done.
+    pub placed: Vec<u32>
+    pub places: u32
+    /// Names, one after the other, and where each ends.
+    pub text: Vec<u8>
+    pub ends: Vec<u32>
+}
+
+/// `method` is what the interface `ty` asks for as `target`.
+@derive(Copy)
+pub struct Impl { pub method: u32, pub ty: u32, pub target: u32 }
+
+/// The state machine `def` runs `method`.
+@derive(Copy)
+pub struct Machine { pub method: u32, pub def: u32, pub how: u8 }
+
+pub const AN_ITERATOR: u8 = 1
+pub const AN_ASYNC: u8 = 2
+pub const AN_ASYNC_ITERATOR: u8 = 3
+
+pub const MADE: u32 = 0x40000000
+
+pub fn Made.new() -> Made { Made { defs: [], methods: [], params: [], fields: [], type_params: [], origins: [], consts: [], decimals: [], strings: [], notes: [], wrappers: [], forwarders: [], sealed: [], seals: [], holders: [], properties: [], impls: [], machines: [], placed: [], places: 0, text: [], ends: [0] } }
+
+/// Puts a method after all others.
+pub fn Made.place(mut m: Made, method: u32) {
+    let i = (method - MADE).to_u64()
+    while m.placed.len() <= i { m.placed.push(0) }
+    m.placed[i] = m.places
+    m.places += 1
+}
+
+pub fn Made.name(mut m: Made, text: [u8]) -> u32 {
+    for c in text { m.text.push(c) }
+    m.ends.push(m.text.len().to_u32())
+    MADE + m.ends.len().to_u32() - 2
+}
+
+@inline
+pub fn World.any_def(w: World, ts: types.Types, id: u32) -> Def { if id < MADE { w.defs[id.to_u64()] } else { ts.made.defs[(id - MADE).to_u64()] } }
+@inline
+pub fn World.any_method(w: World, ts: types.Types, id: u32) -> Method { if id < MADE { w.methods[id.to_u64()] } else { ts.made.methods[(id - MADE).to_u64()] } }
+@inline
+pub fn World.any_field(w: World, ts: types.Types, id: u32) -> Field { if id < MADE { w.fields[id.to_u64()] } else { ts.made.fields[(id - MADE).to_u64()] } }
+@inline
+pub fn World.any_property(w: World, ts: types.Types, id: u32) -> Property { if id < MADE { w.properties[id.to_u64()] } else { ts.made.properties[(id - MADE).to_u64()] } }
+@inline
+pub fn World.any_param(w: World, ts: types.Types, m: Method, i: u32) -> Param {
+    let k = m.params + i
+    if k < MADE { w.params[k.to_u64()] } else { ts.made.params[(k - MADE).to_u64()] }
+}
+@inline
+pub fn World.any_type_param(w: World, ts: types.Types, i: u32) -> TypeParam { if i < MADE { w.type_params[i.to_u64()] } else { ts.made.type_params[(i - MADE).to_u64()] } }
+
+pub fn any_name(names: intern.Names, ts: types.Types, id: u32) -> [u8] from { names, ts } {
+    if id < MADE { return names.text(id) }
+    let i = (id - MADE).to_u64()
+    ts.made.text[ts.made.ends[i].to_u64()..ts.made.ends[i + 1].to_u64()]
+}
+
+// ---- Text, for tests and messages ----
+
+pub fn World.show_space(w: World, names: intern.Names, id: u32, mut out: std.bytes.Bytes) {
+    let s = w.spaces[id.to_u64()]
+    if s.parent != 0 {
+        w.show_space(names, s.parent, mut out)
+        out.push_byte('.')
+    }
+    out.push_bytes(names.text(s.name))
+}
+
+pub fn World.show_def(w: World, ts: types.Types, names: intern.Names, id: u32, mut out: std.bytes.Bytes) {
+    if id == NONE { return out.push_str("<missing>") }
+    let d = w.any_def(ts, id)
+    if d.outer != NONE {
+        w.show_def(ts, names, d.outer, mut out)
+        out.push_byte('/')
+    } else if d.space != 0 {
+        w.show_space(names, d.space, mut out)
+        out.push_byte('.')
+    }
+    if d.marks & FILE_LOCAL != 0 { out.push_str(w.files[d.row.to_u64()]) }
+    out.push_bytes(any_name(names, ts, d.name))
+}
+
+pub fn World.show_type(w: World, ts: types.Types, names: intern.Names, id: u32, mut out: std.bytes.Bytes) {
+    let t = ts.get(id)
+    match t.kind {
+        types.NAMED | types.FN_POINTER => {
+            if t.kind == types.NAMED { w.show_def(ts, names, t.of, mut out) } else { out.push_str("fnptr") }
+            // `typeof(X<>)` is the definition.
+            if t.count > 0 && (t.kind != types.NAMED || ts.arg(id, t.count - 1) != 0) {
+                out.push_byte('<')
+                for i in 0..t.count {
+                    if i > 0 { out.push_byte(',') }
+                    w.show_type(ts, names, ts.arg(id, i), mut out)
+                }
+                out.push_byte('>')
+            }
+        }
+        types.SZ_ARRAY => { w.show_type(ts, names, t.of, mut out); out.push_str("[]") }
+        types.MD_ARRAY => {
+            w.show_type(ts, names, t.of, mut out)
+            out.push_byte('[')
+            for _ in 1..t.rank { out.push_byte(',') }
+            out.push_byte(']')
+        }
+        types.POINTER => { w.show_type(ts, names, t.of, mut out); out.push_byte('*') }
+        types.BYREF => { w.show_type(ts, names, t.of, mut out); out.push_byte('&') }
+        types.VAR => { out.push_byte('!'); out.push_u64(t.of.to_u64()) }
+        types.MVAR => { out.push_str("!!"); out.push_u64(t.of.to_u64()) }
+        _ => if id == types.DYNAMIC { w.show_type(ts, names, types.OBJECT, mut out) } else { out.push_byte('?') }
+    }
+}
+
+pub fn any_const(w: World, ts: types.Types, value: u32) -> Const { if value >= MADE { ts.made.consts[(value - MADE).to_u64()] } else { w.consts[value.to_u64()] } }

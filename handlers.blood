@@ -1,0 +1,352 @@
+/// Takes `await` out of `catch` and `finally`, which cannot be left and entered again: Roslyn's
+/// `AsyncExceptionHandlerRewriter`. The exception is kept, and the handler runs after the `try`.
+namespace handlers
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+/// A `try` whose `finally` is to run after it. Number 0 stands for the whole body.
+priv struct Final {
+    parent: u32
+    /// Labels in the `try`; jumps to all others go to `proxies` first, one for each of `leaves`.
+    labels: Vec<u32>
+    leaves: Vec<u32>
+    proxies: Vec<u32>
+    /// Where a `return` goes, and the local for its value.
+    result_label: u32
+    result: u32
+}
+
+/// The handlers with `await` of one `try`.
+priv struct Caught { parent: u32, pending: u32, number: u32, handlers: Vec<u32>, kept: Vec<u32> }
+
+priv struct Work {
+    finals: Vec<Final>
+    final: u32
+    caughts: Vec<Caught>
+    caught: u32
+    /// In a `catch` that stays one.
+    plainly: bool
+    throws: bool
+}
+
+/// The new body, if there is anything to do.
+pub fn bound.Body.free_handlers(mut b: bound.Body, d: code.Program, body: u32) -> u32 {
+    if !hides(b, body) { return body }
+    let w = Work { finals: [Final { parent: NONE, labels: [], leaves: [], proxies: [], result_label: NONE, result: NONE }], final: 0, caughts: [], caught: NONE, plainly: false, throws: false }
+    let r = b.free(d, mut w, body)
+    if !w.throws || b.stop { return r }
+    let id = b.node(body).syntax
+    b.block_of(NONE, [r, b.add(bound.THROW, 0, b.null(types.OBJECT, id), 0, 0, id)], id)
+}
+
+/// Is there an `await` in the statement?
+priv fn waits(b: bound.Body, id: u32) -> bool {
+    if id == NONE { return false }
+    let n = b.node(id)
+    match n.op {
+        bound.EXPRESSION => {
+            let e = b.node(n.a)
+            e.op == bound.AWAIT || e.op == bound.ASSIGN && b.op(e.b) == bound.AWAIT
+        }
+        bound.BLOCK | bound.SCOPE => {
+            for s in b.items(n.b) { if waits(b, s) { return true } }
+            false
+        }
+        bound.TRY => {
+            if waits(b, n.a) || waits(b, n.c) { return true }
+            for i in 0..b.count(n.b) { if waits_in(b, b.item(n.b, i)) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn waits_in(b: bound.Body, c: u32) -> bool {
+    let x = b.catches[b.node(c).c.to_u64()]
+    if x.prologue != NONE { for s in b.items(x.prologue) { if waits(b, s) { return true } } }
+    waits(b, x.body)
+}
+
+/// Is there one in a handler?
+priv fn hides(b: bound.Body, id: u32) -> bool {
+    if id == NONE { return false }
+    let n = b.node(id)
+    match n.op {
+        bound.BLOCK | bound.SCOPE => {
+            for s in b.items(n.b) { if hides(b, s) { return true } }
+            false
+        }
+        bound.TRY => {
+            if waits(b, n.c) || hides(b, n.a) || hides(b, n.c) { return true }
+            for i in 0..b.count(n.b) {
+                let c = b.item(n.b, i)
+                if waits_in(b, c) || hides(b, b.catches[b.node(c).c.to_u64()].body) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The labels in a statement, but not those in a `try` whose `finally` has an `await`.
+priv fn labels_in(b: bound.Body, id: u32, mut out: Vec<u32>) {
+    if id == NONE { return }
+    let n = b.node(id)
+    match n.op {
+        bound.LABEL => out.push(n.a)
+        bound.BLOCK | bound.SCOPE => for s in b.items(n.b) { labels_in(b, s, mut out) }
+        bound.TRY => if !waits(b, n.c) { labels_of_try(b, id, mut out) }
+        _ => {}
+    }
+}
+
+priv fn labels_of_try(b: bound.Body, id: u32, mut out: Vec<u32>) {
+    let n = b.node(id)
+    labels_in(b, n.a, mut out)
+    for i in 0..b.count(n.b) { labels_in(b, b.catches[b.node(b.item(n.b, i)).c.to_u64()].body, mut out) }
+    labels_in(b, n.c, mut out)
+}
+
+/// Where a jump to `label` goes from the `finally` number `at`.
+priv fn Work.way_to(mut w: Work, mut b: bound.Body, at: u32, label: u32) -> u32 {
+    let f = at.to_u64()
+    if f == 0 { return label }
+    for l in w.finals[f].labels { if l == label { return label } }
+    for i in 0..w.finals[f].leaves.len() { if w.finals[f].leaves[i] == label { return w.finals[f].proxies[i] } }
+    let l = b.label()
+    w.finals[f].leaves.push(label)
+    w.finals[f].proxies.push(l)
+    l
+}
+
+/// `return value;` from there.
+priv fn bound.Body.give_back(mut b: bound.Body, mut w: Work, at: u32, value: u32, id: u32) -> u32 {
+    let f = at.to_u64()
+    if f == 0 { return b.add(bound.RETURN, 0, value, 0, 0, id) }
+    if w.finals[f].result_label == NONE { w.finals[f].result_label = b.label() }
+    let go = b.jump(w.finals[f].result_label, id)
+    if value == NONE { return go }
+    if w.finals[f].result == NONE { w.finals[f].result = b.long_temp(b.ty(value), id) }
+    b.block_of(NONE, [b.set(w.finals[f].result, value, id), go], id)
+}
+
+priv fn bound.Body.free_list(mut b: bound.Body, d: code.Program, mut w: Work, list: u32) {
+    if list == NONE { return }
+    for i in 0..b.count(list) {
+        let x = b.free(d, mut w, b.item(list, i))
+        b.lists[(list + 1 + i).to_u64()] = x
+    }
+}
+
+priv fn bound.Body.free(mut b: bound.Body, d: code.Program, mut w: Work, id: u32) -> u32 {
+    if id == NONE || b.stop { return id }
+    let i = id.to_u64()
+    let n = b.node(id)
+    match n.op {
+        bound.BLOCK | bound.SCOPE => b.free_list(d, mut w, n.b)
+        bound.GOTO => { let l = w.way_to(mut b, w.final, n.a); b.nodes[i].a = l }
+        bound.RETURN => if w.final != 0 {
+            let r = b.give_back(mut w, w.final, n.a, n.syntax)
+            b.nodes[r.to_u64()].value = n.value
+            return r
+        }
+        bound.THROW => if n.a == NONE && w.caught != NONE && !w.plainly {
+            let r = b.throw_again(d, w.caughts[w.caught.to_u64()].pending, n.syntax)
+            b.nodes[r.to_u64()].value += n.value
+            return r
+        }
+        bound.TRY => {
+            let r = b.free_try(d, mut w, id)
+            if r != id && !b.stop { b.nodes[i].value = 0; b.nodes[r.to_u64()].value += n.value }
+            return r
+        }
+        _ => {}
+    }
+    id
+}
+
+/// Throws the object in `v` as it was thrown first.
+priv fn bound.Body.throw_again(mut b: bound.Body, d: code.Program, v: u32, id: u32) -> u32 {
+    let e = b.temp(types.EXCEPTION, 0, id)
+    let cast = b.add(bound.AS, types.EXCEPTION, b.local(v, id), types.EXCEPTION, 0, id)
+    let none = b.add_as(bound.BINARY, bound.EQ, 0, types.BOOL, b.local(e, id), b.null(types.EXCEPTION, id), bound.ON_OBJECT, id)
+    let plainly = b.add(bound.THROW, 0, b.local(v, id), 0, 0, id)
+    let info = b.library(d, lib.CAPTURE, NONE, [b.local(e, id)], id)
+    if b.stop { return id }
+    let throw = b.library(d, lib.RETHROW, info, [], id)
+    b.block_of(b.list([e]), [b.set(e, cast, id), b.either(none, plainly, NONE, id), b.effect(throw, id)], id)
+}
+
+/// The `try` with its `catch` clauses, without the `finally`.
+priv fn bound.Body.free_catches(mut b: bound.Body, d: code.Program, mut w: Work, id: u32) -> u32 {
+    let n = b.node(id)
+    let at = n.syntax
+    let body = b.free(d, mut w, n.a)
+    if b.count(n.b) == 0 { return body }
+    let outer = w.caught
+    let mine = NONE
+    let all: Vec<u32> = []
+    for i in 0..b.count(n.b) {
+        let c = b.item(n.b, i)
+        if waits_in(b, c) {
+            if mine == NONE {
+                mine = w.caughts.len().to_u32()
+                let pending = b.long_temp(types.OBJECT, at)
+                let number = b.long_temp(types.INT, at)
+                w.caughts.push(Caught { parent: outer, pending, number, handlers: [], kept: [] })
+            }
+            w.caught = mine
+            all.push(b.free_catch(d, mut w, c))
+        } else {
+            w.caught = outer
+            let was = w.plainly
+            w.plainly = true
+            let k = b.node(c).c.to_u64()
+            b.free_list(d, mut w, b.catches[k].prologue)
+            let x = b.free(d, mut w, b.catches[k].body)
+            b.catches[k].body = x
+            w.plainly = was
+            all.push(c)
+        }
+        if b.stop { return id }
+    }
+    w.caught = outer
+    let list = b.list(all)
+    let r = b.add_as(bound.TRY, n.mode, 0, 0, body, list, NONE, at)
+    if mine == NONE { return r }
+    let x = mine.to_u64()
+    let after = b.label()
+    let values: Vec<Vec<i32>> = []
+    let sections: Vec<Vec<u32>> = []
+    for i in 0..w.caughts[x].handlers.len() {
+        values.push([i.to_i32() + 1])
+        sections.push([b.block_of(NONE, [w.caughts[x].handlers[i], b.jump(after, at)], at)])
+    }
+    let locals: Vec<u32> = [w.caughts[x].pending, w.caughts[x].number]
+    for v in w.caughts[x].kept { locals.push(v) }
+    w.throws = true
+    b.block_of(b.list(locals), [
+        b.idle(2, at), b.set(w.caughts[x].number, b.int(0, at), at), r, b.idle(2, at), b.dispatch(b.local(w.caughts[x].number, at), values, sections, at), b.idle(2, at), b.mark(after, at),
+    ], at)
+}
+
+/// A `catch` that only keeps the exception; what it did goes to `handlers`.
+priv fn bound.Body.free_catch(mut b: bound.Body, d: code.Program, mut w: Work, id: u32) -> u32 {
+    let n = b.node(id)
+    let at = n.syntax
+    let c = b.catches[n.c.to_u64()]
+    let f = w.caught.to_u64()
+    let pending = w.caughts[f].pending
+    let ty = if c.ty == 0 { types.OBJECT } else { c.ty }
+    let v = b.temp(ty, 0, at)
+    let free = b.is_type_param(ty)
+    let boxed = b.local(v, at)
+    if ty != types.OBJECT { boxed = b.conversion(d, boxed, if free { bound.BOXING } else { bound.REFERENCE }, 0, types.OBJECT, at) }
+    let keep = b.set(pending, boxed, at)
+    let back = NONE
+    if n.b != NONE {
+        let x = b.local(pending, at)
+        if ty != types.OBJECT { x = b.conversion(d, x, if free { bound.UNBOXING } else { bound.REFERENCE_EXPLICIT }, 0, ty, at) }
+        back = b.effect(b.assign(n.b, x, false, at), at)
+    }
+    let number = b.set(w.caughts[f].number, b.int(w.caughts[f].handlers.len().to_i32() + 1, at), at)
+    let handler: Vec<u32> = [b.idle(2, at)]
+    let locals = n.a
+    if c.filter == NONE {
+        if back != NONE { handler.push(back) }
+        b.catches.push(bound.Catch { ty, prologue: c.prologue, filter: NONE, body: b.block_of(NONE, [b.idle(2, at), keep, number], at) })
+    } else {
+        // Its locals are used from the filter on, so they live as long as the exception that is kept.
+        for v in b.items(n.a).to_vec() { b.keep_longer(mut w, v) }
+        locals = NONE
+        let first: Vec<u32> = [keep]
+        if back != NONE { first.push(back) }
+        b.free_list(d, mut w, c.prologue)
+        for s in b.items(c.prologue) { first.push(s) }
+        let list = b.list(first)
+        b.catches.push(bound.Catch { ty, prologue: list, filter: c.filter, body: b.block_of(NONE, [b.idle(2, at), number], at) })
+    }
+    let made = b.catches.len().to_u32() - 1
+    handler.push(b.free(d, mut w, c.body))
+    let all = b.block_of(locals, handler, at)
+    w.caughts[f].handlers.push(all)
+    b.add(bound.CATCH, 0, b.list([v]), b.local(v, at), made, at)
+}
+
+/// A local with the name and type of another one is replaced with a nameless one.
+priv fn bound.Body.keep_longer(mut b: bound.Body, mut w: Work, v: u32) {
+    let f = w.caught.to_u64()
+    let x = b.vars[v.to_u64()]
+    let twice = false
+    for k in w.caughts[f].kept { if b.vars[k.to_u64()].name == x.name && b.vars[k.to_u64()].ty == x.ty { twice = true } }
+    if !twice { w.caughts[f].kept.push(v); return }
+    let q = b.long_temp(x.ty, x.syntax)
+    for i in 0..b.nodes.len() { if b.nodes[i].op == bound.LOCAL && b.nodes[i].a == v { b.nodes[i].a = q } }
+    w.caughts[f].kept.push(q)
+}
+
+priv fn bound.Body.free_try(mut b: bound.Body, d: code.Program, mut w: Work, id: u32) -> u32 {
+    let n = b.node(id)
+    let at = n.syntax
+    if !waits(b, n.c) {
+        let r = b.free_catches(d, mut w, id)
+        let end = b.free(d, mut w, n.c)
+        if end == NONE || b.stop { return r }
+        if b.op(r) == bound.TRY && b.node(r).c == NONE && b.count(n.b) > 0 { b.nodes[r.to_u64()].c = end; return r }
+        return b.add_as(bound.TRY, n.mode, 0, 0, r, NONE, end, at)
+    }
+    let labels: Vec<u32> = []
+    labels_of_try(b, id, mut labels)
+    let parent = w.final
+    let f = w.finals.len()
+    w.finals.push(Final { parent, labels: move labels, leaves: [], proxies: [], result_label: NONE, result: NONE })
+    w.final = f.to_u32()
+    let body = b.free_catches(d, mut w, id)
+    let end = b.free(d, mut w, n.c)
+    w.final = parent
+    if b.stop { return id }
+    let pending = b.long_temp(types.OBJECT, at)
+    let last = b.label()
+    let branch = b.long_temp(types.INT, at)
+    // Jumps out of it are remembered by number.
+    let first: Vec<u32> = []
+    let values: Vec<Vec<i32>> = []
+    let sections: Vec<Vec<u32>> = []
+    for i in 0..w.finals[f].leaves.len() {
+        let k: i32 = i.to_i32() + 1
+        first.push(b.mark(w.finals[f].proxies[i], at))
+        first.push(b.set(branch, b.int(k, at), at))
+        first.push(b.jump(last, at))
+        values.push([k])
+        let to = w.way_to(mut b, parent, w.finals[f].leaves[i])
+        sections.push([b.jump(to, at)])
+    }
+    if w.finals[f].result_label != NONE {
+        let k: i32 = w.finals[f].leaves.len().to_i32() + 1
+        first.push(b.mark(w.finals[f].result_label, at))
+        first.push(b.set(branch, b.int(k, at), at))
+        first.push(b.jump(last, at))
+        values.push([k])
+        let value = if w.finals[f].result == NONE { NONE } else { b.local(w.finals[f].result, at) }
+        sections.push([b.give_back(mut w, parent, value, at)])
+    }
+    b.catches.push(bound.Catch { ty: types.OBJECT, prologue: NONE, filter: NONE, body: b.block_of(NONE, [], at) })
+    let all = b.add(bound.CATCH, 0, NONE, b.local(pending, at), b.catches.len().to_u32() - 1, at)
+    let tried = b.add(bound.TRY, 0, b.block_of(NONE, [body, b.idle(2, at), b.jump(last, at), b.block_of(NONE, first, at)], at), b.list([all]), NONE, at)
+    // Async iterators jump there to clean up.
+    let f_now = b.functions[b.s.function.to_u64()]
+    let later = f_now.waits && f_now.iterates
+    if later { b.nodes[tried.to_u64()].ty = last + 1 }
+    // After the `finally` the exception goes on, or else the jump.
+    let o = b.temp(types.OBJECT, 0, at)
+    let some = b.add_as(bound.BINARY, bound.NE, 0, types.BOOL, b.local(o, at), b.null(types.OBJECT, at), bound.ON_OBJECT, at)
+    let throw = b.throw_again(d, o, at)
+    if b.stop { return id }
+    let on = b.block_of(b.list([o]), [b.set(o, b.local(pending, at), at), b.either(some, throw, NONE, at)], at)
+    w.throws = true
+    let rest = b.block_of(NONE, [b.idle(2, at), b.mark(last, at), end, b.idle(2, at), on, b.dispatch(b.local(branch, at), values, sections, at)], at)
+    if later { b.nodes[rest.to_u64()].mode = bound.FREED }
+    let locals: Vec<u32> = [pending, branch]
+    if w.finals[f].result != NONE { locals.push(w.finals[f].result) }
+    b.block_of(b.list(locals), [b.idle(2, at), b.set(pending, b.null(types.OBJECT, at), at), b.set(branch, b.int(0, at), at), tried, rest], at)
+}

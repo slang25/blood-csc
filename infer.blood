@@ -1,0 +1,353 @@
+/// Works out the type arguments of generic method calls.
+namespace infer
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+pub const EXACT: u8 = 0
+pub const LOWER: u8 = 1
+pub const UPPER: u8 = 2
+
+@derive(Copy)
+pub struct Bound { pub param: u32, pub how: u8, pub ty: u32 }
+
+/// What inference of one call has found so far.
+pub struct Work {
+    bounds: Vec<Bound>
+    fixed: Vec<u32>
+}
+
+/// The type with each INFER replaced by what was fixed for it.
+pub fn types.Types.settled(mut t: types.Types, id: u32, fixed: [u32]) -> u32 {
+    let x = t.all[id.to_u64()]
+    if x.has & types.HAS_INFER == 0 { return id }
+    match x.kind {
+        types.INFER => return if x.of.to_u64() < fixed.len() && fixed[x.of.to_u64()] != 0 { fixed[x.of.to_u64()] } else { id }
+        types.NAMED | types.FN_POINTER | types.LIST => {
+            for i in 0..x.count {
+                let a = t.settled(t.lists[(x.args + i).to_u64()], fixed)
+                t.stack.push(a)
+            }
+            return t.make(x.kind, x.rank, x.of, x.count, x.labels)
+        }
+        _ => {
+            let of = t.settled(x.of, fixed)
+            return t.make(x.kind, x.rank, of, 0, 0)
+        }
+    }
+}
+
+/// The type arguments (a LIST) for calling `p` with the arguments from `base` on, or NONE.
+pub fn bound.Body.infer(mut b: bound.Body, d: code.Program, p: call.Pick, base: u64) -> u32 {
+    let m = b.method(d, p.method)
+    for i in 0..m.arity {
+        let v = b.f.types.wrap(types.INFER, i)
+        b.f.types.stack.push(v)
+    }
+    let open = b.f.types.make(types.LIST, 0, 0, m.arity, 0)
+    let n = (b.s.args.len() - base).to_u32()
+    let w = Work { bounds: [], fixed: Vec.filled(m.arity.to_u64(), 0u32) }
+    for i in 0..m.outer_arity { w.fixed[i.to_u64()] = b.f.types.wrap(types.MVAR, i) }
+    let tys: Vec<u32> = []
+    let later = false
+    for i in 0..n {
+        let a = b.s.args[base + i.to_u64()]
+        let ty = b.parameter_for(d, call.Pick { method: p.method, owner: p.owner, args: open, expanded: p.expanded }, i, a)
+        tys.push(ty)
+        if b.f.types.get(ty).has & types.HAS_INFER == 0 { continue }
+        let e = b.node(a.node)
+        if e.op == bound.LAMBDA || e.op == bound.GROUP || e.ty == types.ERROR && e.op != bound.OUT_VAR && e.op != bound.DISCARD && e.op != bound.TUPLE { later = true }
+        b.first_phase(d, mut w, a, ty)
+    }
+    let left = m.arity - m.outer_arity
+    while left > 0 {
+        let any = false
+        // Parameters that nothing else depends on being known first; else all that have bounds.
+        for round in 0..2 {
+            let now: Vec<u32> = []
+            for i in 0..m.arity {
+                if w.fixed[i.to_u64()] != 0 || !w.has_bounds(i) { continue }
+                if round == 0 && later && b.waits(d, w, base, tys, i) { continue }
+                now.push(i)
+            }
+            if now.len() == 0 { continue }
+            for i in now {
+                let ty = b.fix(d, w, i)
+                if ty == 0 { return NONE }
+                w.fixed[i.to_u64()] = ty
+                left -= 1
+                any = true
+            }
+            break
+        }
+        if left == 0 { break }
+        if !later { return NONE }
+        // Lambdas and method groups whose inputs are known now give bounds for what they return.
+        let more = false
+        for i in 0..n {
+            let a = b.s.args[base + i.to_u64()]
+            if b.f.types.get(tys[i.to_u64()]).has & types.HAS_INFER == 0 { continue }
+            if b.output(d, mut w, a.node, tys[i.to_u64()]) { more = true }
+            if b.stop { return NONE }
+        }
+        if !any && !more { return NONE }
+    }
+    for t in w.fixed { b.f.types.stack.push(t) }
+    b.f.types.make(types.LIST, 0, 0, m.arity, 0)
+}
+
+priv fn Work.has_bounds(w: Work, i: u32) -> bool {
+    for x in w.bounds { if x.param == i { return true } }
+    false
+}
+
+/// Does the parameter appear in what an argument returns, whose inputs are not all known?
+priv fn bound.Body.waits(mut b: bound.Body, d: code.Program, w: Work, base: u64, tys: Vec<u32>, i: u32) -> bool {
+    for k in 0..tys.len() {
+        let e = b.op(b.s.args[base + k].node)
+        if e != bound.LAMBDA && e != bound.GROUP || b.f.types.get(tys[k]).has & types.HAS_INFER == 0 { continue }
+        let ty = b.delegate_of(d, tys[k])
+        let m = d.invoke_of(b.f.types.def(ty))
+        if m == NONE { continue }
+        let s = b.f.types.subst_of(ty)
+        let ret = b.f.types.subst(b.method(d, m).ret, s)
+        if !b.mentions_param(ret, i) { continue }
+        for q in 0..b.method(d, m).count {
+            let t = b.f.types.subst(b.param(d, b.method(d, m), q).ty, s)
+            let u = b.f.types.settled(t, w.fixed)
+            if b.f.types.get(u).has & types.HAS_INFER != 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn bound.Body.mentions_param(b: bound.Body, ty: u32, i: u32) -> bool {
+    let x = b.f.types.get(ty)
+    if x.has & types.HAS_INFER == 0 { return false }
+    if x.kind == types.INFER { return x.of == i }
+    if x.kind == types.NAMED || x.kind == types.FN_POINTER {
+        for k in 0..x.count { if b.mentions_param(b.f.types.arg(ty, k), i) { return true } }
+        return false
+    }
+    b.mentions_param(x.of, i)
+}
+
+/// `Expression<D>` counts as `D`.
+pub fn bound.Body.delegate_of(b: bound.Body, d: code.Program, ty: u32) -> u32 {
+    let t = b.f.types.get(ty)
+    if t.kind == types.NAMED && t.count == 1 && t.of == d.w.known[import.EXPRESSION_T.to_u64()] { b.f.types.arg(ty, 0) } else { ty }
+}
+
+pub fn bound.Body.first_phase(mut b: bound.Body, d: code.Program, mut w: Work, a: call.Arg, ty: u32) {
+    let e = b.node(a.node)
+    if e.op == bound.TUPLE {
+        let t = b.strip_nullable(d, ty)
+        if b.is_tuple(d, t) && b.f.types.get(t).count == b.count(e.a) {
+            for i in 0..b.count(e.a) {
+                let x = b.item(e.a, i)
+                b.first_phase(d, mut w, call.Arg { node: x, ref_kind: 0, name: 0, syntax: a.syntax }, b.f.types.arg(t, i))
+            }
+            return
+        }
+    }
+    if e.op == bound.LAMBDA { return b.lambda_inputs(d, mut w, a.node, ty) }
+    if e.op == bound.COLLECTION { return b.collection_inputs(d, mut w, a.node, ty) }
+    if e.op == bound.CONDITIONAL && e.ty == types.ERROR {
+        b.first_phase(d, mut w, call.Arg { node: e.b, ref_kind: 0, name: 0, syntax: a.syntax }, ty)
+        return b.first_phase(d, mut w, call.Arg { node: e.c, ref_kind: 0, name: 0, syntax: a.syntax }, ty)
+    }
+    if e.ty == types.ERROR || e.ty == types.NULL || e.ty == types.VOID { return }
+    b.bound_by(d, mut w, e.ty, ty, if a.ref_kind == world.REF || a.ref_kind == world.OUT { EXACT } else { LOWER })
+}
+
+/// Draws conclusions from `from` having to become (or be, or come from) the parameter type `to`.
+pub fn bound.Body.bound_by(mut b: bound.Body, d: code.Program, mut w: Work, from: u32, to: u32, how: u8) {
+    let y = b.f.types.get(to)
+    if y.has & types.HAS_INFER == 0 { return }
+    if y.kind == types.INFER {
+        for x in w.bounds { if x.param == y.of && x.how == how && x.ty == from { return } }
+        w.bounds.push(Bound { param: y.of, how, ty: from })
+        return
+    }
+    let x = b.f.types.get(from)
+    if b.is_nullable(d, to) {
+        if b.is_nullable(d, from) { b.bound_by(d, mut w, b.f.types.arg(from, 0), b.f.types.arg(to, 0), how) }
+        else if how == LOWER && b.is_value(d, from) { b.bound_by(d, mut w, from, b.f.types.arg(to, 0), LOWER) }
+        return
+    }
+    if y.kind == types.SZ_ARRAY || y.kind == types.MD_ARRAY {
+        if x.kind != y.kind || x.rank != y.rank {
+            if how == UPPER && y.kind == types.SZ_ARRAY && x.kind == types.NAMED && x.count == 1 && b.is_array_interface(d, x.of) {
+                let a = b.f.types.arg(from, 0)
+                b.bound_by(d, mut w, a, y.of, if b.is_reference(d, a) { UPPER } else { EXACT })
+            }
+            return
+        }
+        return b.bound_by(d, mut w, x.of, y.of, if how != EXACT && b.is_reference(d, x.of) { how } else { EXACT })
+    }
+    if y.kind == types.POINTER || y.kind == types.BYREF {
+        if x.kind == y.kind { b.bound_by(d, mut w, x.of, y.of, EXACT) }
+        return
+    }
+    if y.kind != types.NAMED { return }
+    if b.is_tuple(d, to) && b.is_tuple(d, from) {
+        if x.count == y.count { for i in 0..y.count { b.bound_by(d, mut w, b.f.types.arg(from, i), b.f.types.arg(to, i), how) } }
+        return
+    }
+    if how == EXACT { return if x.kind == types.NAMED && x.of == y.of { b.arguments_by(d, mut w, from, to, EXACT) } else { {} } }
+    if how == UPPER {
+        // `from` must derive from the right construction of `to`'s definition.
+        if x.kind == types.NAMED && x.of == y.of { return b.arguments_by(d, mut w, from, to, UPPER) }
+        let up = if x.kind == types.NAMED { b.construction(d, to, x.of) } else { 0 }
+        if up != 0 { b.arguments_by(d, mut w, from, up, UPPER) }
+        return
+    }
+    let k = d.w.known
+    if y.count == 1 && (y.of == k[import.SPAN.to_u64()] || y.of == k[import.READONLY_SPAN.to_u64()]) {
+        let read_only = y.of == k[import.READONLY_SPAN.to_u64()]
+        let of = if x.kind == types.SZ_ARRAY { x.of }
+            else if x.kind == types.NAMED && x.count == 1 && (x.of == y.of || read_only && x.of == k[import.SPAN.to_u64()]) { b.f.types.arg(from, 0) } else { 0 }
+        if of != 0 { b.bound_by(d, mut w, of, b.f.types.arg(to, 0), if read_only && b.is_reference(d, of) { LOWER } else { EXACT }) }
+        return
+    }
+    if x.kind == types.SZ_ARRAY && y.count == 1 && b.is_array_interface(d, y.of) {
+        return b.bound_by(d, mut w, x.of, b.f.types.arg(to, 0), if b.is_reference(d, x.of) { LOWER } else { EXACT })
+    }
+    let at = b.construction(d, from, y.of)
+    if at != 0 { b.arguments_by(d, mut w, at, to, LOWER) }
+}
+
+/// The one construction of the definition `def` among a type, its bases and interfaces, or 0.
+pub fn bound.Body.construction(mut b: bound.Body, d: code.Program, ty: u32, def: u32) -> u32 {
+    let t = b.f.types.get(ty)
+    if t.kind == types.VAR || t.kind == types.MVAR {
+        let g = b.type_param(d, ty)
+        for i in 0..g.bound_count {
+            let r = b.construction(d, b.f.types.lists[(g.bounds + i).to_u64()], def)
+            if r != 0 { return r }
+        }
+        return 0
+    }
+    if t.kind == types.SZ_ARRAY || t.kind == types.MD_ARRAY { return b.construction(d, types.ARRAY, def) }
+    if t.kind != types.NAMED { return 0 }
+    if t.of == def { return ty }
+    let kind = b.def(d, def).kind
+    let found: u32 = 0
+    let at = ty
+    while at != 0 {
+        if b.f.types.def(at) == def { return at }
+        if kind == world.INTERFACE {
+            let r = b.interface_with(d, at, def, mut found)
+            if !r { return 0 }
+        }
+        at = b.base_of(d, at)
+    }
+    found
+}
+
+/// Looks through all interfaces of a type; false if there are two different constructions.
+priv fn bound.Body.interface_with(mut b: bound.Body, d: code.Program, ty: u32, def: u32, mut found: u32) -> bool {
+    let x = b.def(d, b.f.types.def(ty))
+    let s = b.f.types.subst_of(ty)
+    for i in 0..x.interface_count {
+        let t = b.f.types.lists[(x.interfaces + i).to_u64()]
+        let o = b.f.types.def(t)
+        if o == def {
+            let u = b.f.types.subst(t, s)
+            if found != 0 && b.f.types.plain(found) != b.f.types.plain(u) { return false }
+            found = u
+        } else if b.def(d, o).interface_count > 0 {
+            let u = b.f.types.subst(t, s)
+            if !b.interface_with(d, u, def, mut found) { return false }
+        }
+    }
+    true
+}
+
+priv fn bound.Body.arguments_by(mut b: bound.Body, d: code.Program, mut w: Work, from: u32, to: u32, how: u8) {
+    let x = b.f.types.get(from)
+    let def = b.def(d, x.of)
+    for i in 0..x.count {
+        let a = b.f.types.arg(from, i)
+        let c = b.f.types.arg(to, i)
+        let k = EXACT
+        if how != EXACT && (def.kind == world.INTERFACE || def.kind == world.DELEGATE) && b.is_reference(d, a) {
+            match b.type_param_row(d, def.type_params + i).flags & 3 {
+                1 => k = how
+                2 => k = if how == LOWER { UPPER } else { LOWER }
+                _ => {}
+            }
+        }
+        b.bound_by(d, mut w, a, c, k)
+    }
+}
+
+/// The one type that all bounds of a parameter agree on, or 0.
+priv fn bound.Body.fix(mut b: bound.Body, d: code.Program, w: Work, i: u32) -> u32 {
+    let all: Vec<u32> = []
+    for x in w.bounds {
+        if x.param != i { continue }
+        let seen = false
+        for k in 0..all.len() { if b.f.types.plain(all[k]) == b.f.types.plain(x.ty) { seen = true; let t = b.f.types.merged(all[k], x.ty); all[k] = t } }
+        if !seen { all.push(x.ty) }
+    }
+    if all.len() == 1 { return all[0] }
+    let kept: Vec<u32> = []
+    for t in all {
+        let ok = true
+        for x in w.bounds {
+            if x.param != i || b.f.types.plain(x.ty) == b.f.types.plain(t) { continue }
+            ok = match x.how {
+                EXACT => false
+                LOWER => b.implicit(d, x.ty, t) != bound.NO_CONVERSION
+                _ => b.implicit(d, t, x.ty) != bound.NO_CONVERSION
+            }
+            if !ok { break }
+        }
+        if ok { kept.push(t) }
+    }
+    let best: u32 = 0
+    for t in kept {
+        let ok = true
+        for u in kept { if u != t && b.implicit(d, u, t) == bound.NO_CONVERSION { ok = false } }
+        if ok { if best != 0 { return 0 }; best = t }
+    }
+    best
+}
+
+/// Bounds from what an argument without a type returns; true if there were any new ones.
+priv fn bound.Body.output(mut b: bound.Body, d: code.Program, mut w: Work, e: u32, ty: u32) -> bool {
+    let n = b.node(e)
+    if n.op == bound.TUPLE {
+        let t = b.strip_nullable(d, ty)
+        if !b.is_tuple(d, t) || b.f.types.get(t).count != b.count(n.a) { return false }
+        let any = false
+        for i in 0..b.count(n.a) { if b.output(d, mut w, b.item(n.a, i), b.f.types.arg(t, i)) { any = true } }
+        return any
+    }
+    if n.op != bound.LAMBDA && n.op != bound.GROUP { return false }
+    let to = b.delegate_of(d, ty)
+    let m = d.invoke_of(b.f.types.def(to))
+    if m == NONE { return false }
+    let s = b.f.types.subst_of(to)
+    let x = b.method(d, m)
+    let ret = b.f.types.subst(x.ret, s)
+    if b.f.types.get(b.f.types.settled(ret, w.fixed)).has & types.HAS_INFER == 0 { return false }
+    let params: Vec<u32> = []
+    let refs: Vec<u8> = []
+    for i in 0..x.count {
+        let q = b.param(d, x, i)
+        let t = b.f.types.settled(b.f.types.subst(q.ty, s), w.fixed)
+        if b.f.types.get(t).has & types.HAS_INFER != 0 { return false }
+        params.push(t)
+        refs.push(q.ref_kind)
+    }
+    let before = w.bounds.len()
+    if n.op == bound.LAMBDA {
+        let r = b.lambda_returns(d, e, params, refs, ret)
+        if r != types.ERROR && r != types.VOID && r != types.NULL { b.bound_by(d, mut w, r, ret, LOWER) }
+    } else {
+        let r = b.group_returns(d, e, params, refs)
+        if r != types.ERROR && r != types.VOID { b.bound_by(d, mut w, r, ret, LOWER) }
+    }
+    w.bounds.len() > before
+}

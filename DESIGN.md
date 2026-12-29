@@ -1,0 +1,195 @@
+# A C# compiler designed for Blood
+
+Status: 28 December 2026. It compiles 16 real assemblies, Roslyn's own two among them, to files that are **byte for byte what Roslyn writes**. It compiles correct code only: it reports syntax errors, but no other errors or warnings, and says so when it meets a feature it does not know. It writes libraries, without PDB or resources.
+
+## The idea in one paragraph
+
+Roslyn is a compiler and an IDE engine: immutable trees, lazily filled symbols, any question answerable at any time from any thread. A batch `csc` needs none of that. It can run in strict phases, where each phase fills flat tables, freezes them and hands them to every core to read without locks. C# suits this well because a method's signature never depends on a method's body. Once signatures are frozen, every body can be compiled independently.
+
+## Where the time goes today
+
+Roslyn compiling its own C# project (557,000 lines, 1,172 files), fully warmed up, 16 threads, Ryzen 7 8845HS:
+
+| Phase | Time | Share |
+|---|---|---|
+| Read and parse | about 0.11 s | 5% |
+| Open references | 0.02 s | 1% |
+| Declarations | 0.15 s | 7% |
+| Bind and analyse bodies, lower, write IL | about 1.9 s | **87%** |
+
+- That run allocates 1.9 GB, about 740 bytes for every token in the source.
+- Nullable analysis is only 0.2 to 0.3 s of it.
+- Parsing cannot carry this project. An infinitely fast parser saves 5%. **The design stands or falls on method bodies.**
+
+## Byte-identical assemblies
+
+Same source, same options, same references, `cmp` on the two files. Reference compiler: `Microsoft.Net.Compilers.Toolset` 5.16.0-1.26618.5.
+
+| Assembly | Bytes |
+|---|---|
+| Microsoft.CodeAnalysis.CSharp | 6,718,976 |
+| Humanizer | 4,360,192 |
+| Microsoft.CodeAnalysis | 3,074,048 |
+| Npgsql | 1,477,632 |
+| LiteDB | 1,219,072 |
+| Brighter | 986,112 |
+| Newtonsoft.Json (net6.0) | 726,016 |
+| FluentValidation | 491,008 |
+| FusionCache | 388,096 |
+| AutoMapper | 310,272 |
+| CsvHelper | 302,592 |
+| JustSaying | 289,280 |
+| Polly.Core | 210,432 |
+| Serilog | 167,424 |
+| NodaMoney | 137,216 |
+| MediatR | 114,176 |
+
+**These were all worked on until they matched, so they do not say how the next project will do.** This does: the share of method bodies that were right the first time each project was compiled, before anything was fixed for it.
+
+| First contact | Bodies right |
+|---|---|
+| First six projects (Polly, NodaMoney, FusionCache, JustSaying, Brighter, Humanizer) | 19,137 of 19,192 (99.7%); Humanizer crashed the compiler first |
+| Next eight (Serilog, FluentValidation, Newtonsoft.Json, CsvHelper, MediatR, AutoMapper, Npgsql, LiteDB) | 24,724 of 25,182 (98.2%) |
+
+One of the fourteen files, MediatR, was identical at first contact. A new project should be expected to compile nearly all its bodies and still need something fixed.
+
+## Time and memory
+
+Whole process, from start to written file. Ryzen 7 8845HS, 16 threads. Ours uses **one thread**. Medians of 9 runs (ours) and 3 runs (Roslyn, cold start, no analyzers).
+
+| Assembly | Ours | Memory | Roslyn, cold | CPU time | Memory |
+|---|---|---|---|---|---|
+| Microsoft.CodeAnalysis.CSharp | 0.75 s | 239 MB | 8.7 s | 59 s | 851 MB |
+| Microsoft.CodeAnalysis | 0.30 s | 95 MB | 3.9 s | 24 s | 457 MB |
+| Humanizer | 0.24 s | 94 MB | 3.1 s | 19 s | 440 MB |
+| Npgsql | 0.14 s | 46 MB | 2.4 s | 11 s | 310 MB |
+| Newtonsoft.Json | 0.09 s | 36 MB | 1.6 s | 7.8 s | 259 MB |
+
+- **Cold Roslyn is mostly the JIT.** The fair opponent is a warm compiler server: 2.1 s for the first row, on 16 threads. Against that we are about **2.8x** faster on one thread.
+- **We do less work.** No flow analysis, nullable analysis, ref safety or error reporting. Roslyn's time includes them, and ours will grow when they are added.
+- **Not used yet:** the other 15 cores. The design allows bodies to be compiled in parallel, but this has not been built or measured.
+
+## What is proven phase by phase
+
+| | Roslyn, warm | Blood | |
+|---|---|---|---|
+| Lex and parse 26 MB, 1 thread | 390 ms | 70 ms | **5.6x** |
+| Lex and parse 26 MB, 16 threads | 60 to 150 ms | 15 ms | 4x or more |
+| of which lexing, 1 thread | 180 ms | 40 ms | 4.5x |
+
+- **Tokens:** 1,172 of 1,172 files identical in kind and position (2.6M tokens). On Roslyn's own test sources, 2,149 of 2,150 (9.6M tokens). The miss is a Shift-JIS file.
+- **Trees:** identical in all 1,172 compiler files (2.3M nodes), all 2,146 comparable test files (9.8M nodes), and all 65,730 valid snippets found in the strings of Roslyn's tests.
+- **Rejecting bad code:** of 77,480 snippets that Roslyn's parser rejects, 75,035 are rejected here too. About 2,000 of the rest are members outside a type. The other 443 mostly need the lexical checks listed below.
+- **Method bodies, speed, at an earlier stage:** about 40,000 bodies on one thread took 0.24 s, against 3.9 s for warm Roslyn. Lambdas, async and iterators were not in it then. Binding and emitting all 43,613 bodies now takes 0.41 s.
+
+## What is not done
+
+- **Diagnostics:** all errors and warnings after parsing, with the flow, nullable and ref safety analysis they need.
+- **Output:** executables, PDB, resources, real signing, `/debug` and unoptimised code.
+- **Options:** `extern alias`, older language versions.
+- **Features refused:** `dynamic` or 8-element tuple equality, user-defined `&&`, fixed buffers, some function pointer forms, extension operators, unions and closed classes, `with(...)` collection arguments, `with` on a type parameter, arguments out of order in expression trees, and a few rarer ones.
+- **Lexer:** checks on directives, raw-string indentation and escapes; Unicode letter categories; non-UTF-8 files.
+- **Decimal constants** follow .NET 11's arithmetic. Roslyn's own result depends on the .NET version it runs on.
+
+## Principles
+
+1. **Everything is a `u32`.** Names, nodes, types, symbols and methods are indexes into tables. Equality is an integer compare. This is also what Blood's ownership rules want: one owner per table, no object graph.
+2. **Phases freeze.** A table is written in one phase and read-only afterwards. Workers borrow frozen tables and return owned results. No locks, no lazy fields.
+3. **Never allocate per node.** Each worker keeps scratch buffers, cleared after each method and never freed until exit.
+4. **Do not build what batch mode does not need.** No trivia, no parent-linked trees, no public object model.
+5. **The slow path is separate.** Working code should never pay for error messages. The parser stops at the first syntax error and records where it was.
+
+## Data model
+
+| Table | Layout | Replaces |
+|---|---|---|
+| Tokens | kind `u8`, start, end, name: 13 bytes | token objects plus trivia |
+| Nodes | kind, first and last token, main token, start of child list: 20 bytes, plus 4 per child | green and red trees |
+| Names | hash table to `u32`; known words are ids 0 to 126 | .NET strings |
+| Types | interned; `List<int>` has one id | structural type comparison |
+| Members | per type, sorted by name id | dictionaries of lists |
+| Extensions | name id to candidate methods, all assemblies | walking every `using` scope |
+
+**Node kinds keep Roslyn's numbers**, and children come before parents, so a tree is one array that can be walked from front to back without recursion. An earlier draft had 13-byte nodes with two operands. The larger node costs little and makes every tree directly comparable with Roslyn's.
+
+**Types made inside bodies.** Bodies create new constructed types after the type table is frozen. Each worker therefore has a small private extension to it, marked by the id's top bit. It always checks the frozen table first, so equality remains an integer compare inside a worker. Only types that reach the output are merged.
+
+## Phases
+
+| # | Phase | Parallel over | Freezes |
+|---|---|---|---|
+| 1 | Map files, lex, parse | files | tokens, nodes |
+| 2 | Merge names, map references | then shards | names, reference index |
+| 3 | Declare types, join partials | files, then merge | namespaces, type ids |
+| 4 | Resolve bases and constraints | types; cycles found by graph walk | hierarchy |
+| 5 | Resolve signatures, constants, attributes | types; constants by dependency order | members, extension index |
+| 6 | **Compile bodies** | methods, work-stealing | per-method IL and fix-ups |
+| 7 | Lay out and write PE and PDB | tables, then method blobs | output file |
+
+Phase 5 is the awkward one. Constants, enum values, default arguments and attribute arguments are expressions, so it needs the expression binder on a restricted diet, plus cycle detection.
+
+## Method bodies: the 87%
+
+Roslyn builds a syntax tree, a bound tree, several flow analyses over that tree, then a chain of rewriters (locals, closures, iterators, async, spilling), each allocating a new tree. Here one worker takes one method from start to finish with everything still in cache:
+
+1. **Bind** nodes into a flat, typed instruction list.
+2. **Overload resolution** filters by argument count and cheap type tests before full applicability, using precomputed member tables. Results for lambda arguments are memoised by parameter types, which removes the repeated rebinding in nested lambdas.
+3. **Flow** runs once over one control-flow graph: reachability, definite assignment and nullable state together, as bitsets.
+4. **Lower and emit** in one pass where possible. Closures, iterators and async methods take an extra step that uses liveness to decide which locals to hoist.
+5. **Output** is IL bytes plus a fix-up list. Final tokens are only known in phase 7.
+
+Compiler-generated types are numbered by method order, not by completion order, so output is deterministic at any thread count.
+
+## No compiler server
+
+`VBCSCompiler` exists to keep JIT-compiled code and loaded references warm. Here the whole process, from start to exit, indexes 169 references in 3 ms, and mapped reference pages are already shared between processes by the OS. If decoding members becomes a cost, a prebuilt index per reference, keyed by content hash, can be mapped the same way.
+
+## Errors
+
+The fast path records only "this method has a problem". The method is then bound again by a slow version that collects full diagnostics. Warnings are stored as code, span and ids, and formatted at the end.
+
+## Analyzers and source generators
+
+These are .NET assemblies written against Roslyn's API, so they cannot run in this process. They stay in .NET, beside the compiler (decided 28 December 2026):
+
+- **Generators** run first in a warm .NET helper. Their output is ordinary source, cached by input hash.
+- **Analyzers** run at the same time as compilation and do not delay the output assembly.
+
+This keeps compatibility, but a build that uses generators still pays Roslyn's price for that part. On a stock web API project, analyzers and generators were already more than half of `csc` time, so **real builds will gain less than the compiler does**.
+
+## Incremental builds, later
+
+Phases have explicit inputs, so a body's IL can be cached by its tokens plus the signatures it consulted. This is worth designing for now (record what each body consults) and building only after a full compile is correct.
+
+## What "correct" means
+
+- **Must match Roslyn:** accepted programs, diagnostic codes and positions, metadata, and the IL bytes of every method body. Decided 28 December 2026.
+- **What that costs:** lowering must reach the same result as Roslyn's rewriters (local slots, branch shapes, generated names, closure layout), though not by the same route. The single-pass idea survives only where it gives the same bytes.
+- **What it buys:** every method in every real project becomes a test case, with no test to write. The end point is a byte-identical assembly under `/deterministic`.
+- **Corpus:** Roslyn has about 59,000 test methods. Hook its test helpers to save each source, options, diagnostics and expected output as data.
+
+## Risks
+
+| Risk | Response |
+|---|---|
+| Missing analysis eats the speed gain | Measure again as flow analysis and diagnostics are added |
+| C#'s long tail: about 20 years of rules | Recorded corpus; unsupported features fail loudly |
+| Blood is pre-alpha; its checker accepts some unsafe programs | Pin the version; compare against Roslyn at every phase |
+| No `dyn`, no stored capturing closures | Not needed: enums, tables and `match` throughout |
+| Generators keep Roslyn in the build | Helper process and caching; accept the limit |
+
+## Milestones
+
+| | Build | Continue only if |
+|---|---|---|
+| 1 | Lexer, names, reference reader | **Done** |
+| 2 | Full parser, tree shape checked against Roslyn | **Done**: 5.6x, gate was 3x |
+| 3 | Phases 3 to 5, plus a binder for a small subset: locals, calls, generics, overloads | **Done**: about 16x, at least 5x like for like; gate was 3x |
+| 4 | IL for everything outside milestone 5, then an assembly writer | **Done** |
+| 5 | Lambdas, patterns, iterators, async, nullable attributes, expression trees; grow by corpus pass rate | **Done** for the 16 assemblies above |
+| 6 | Compile Roslyn's C# project | **Done**: 0.75 s on one thread; target 0.5 s |
+| 7 | Bodies on all cores | still byte-identical at any thread count, and under 0.5 s |
+| 8 | Flow analysis and diagnostics | same codes and positions as Roslyn's tests; still at least 3x |
+| 9 | Executables, PDB, resources; run in a real `dotnet build` | |
+
+Milestone 8 is the largest piece left, and the one that can still take the speed gain away.

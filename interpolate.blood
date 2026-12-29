@@ -1,0 +1,324 @@
+/// `$"..."`: its parts, and what it becomes for each type it converts to.
+namespace interpolate
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+// How the characters between the quotes are written.
+priv const ESCAPED: u8 = 0
+priv const VERBATIM: u8 = 1
+priv const RAW: u8 = 2
+priv const RAW_LINES: u8 = 3
+
+/// What a handler takes from the call it is an argument of: argument `arg`, or the receiver if that is NONE.
+@derive(Copy)
+pub struct Use { pub ty: u32, pub ref_kind: u8, pub arg: u32 }
+
+// ---- The parts ----
+
+priv fn style_of(opening: [u8]) -> u8 {
+    let quotes: u64 = 0
+    let style = ESCAPED
+    for c in opening {
+        if c == '@' { style = VERBATIM }
+        if c == '"' { quotes += 1 }
+    }
+    if style == VERBATIM || quotes < 3 { return style }
+    // The first line break belongs to the opening.
+    if opening[opening.len() - 1] == 10 { RAW_LINES } else { RAW }
+}
+
+/// Adds the text of a token to `b.text` and gives it as a constant.
+priv fn bound.Body.piece(mut b: bound.Body, t: [u8], style: u8, indent: u64, first: bool, braces: bool, id: u32) -> u32 {
+    let at = b.text.len()
+    match style {
+        ESCAPED => literal.escaped(t, mut b.text, braces)
+        VERBATIM => literal.verbatim(t, mut b.text, braces)
+        RAW => literal.as_is(t, mut b.text)
+        _ => literal.lines(t, indent, first, mut b.text)
+    }
+    b.constant(types.STRING, types.STRING, at << 32 | b.text.len() - at, id)
+}
+
+/// An INTERPOLATED, or a constant if every part is one.
+pub fn bound.Body.interpolated(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let style = style_of(u.token_text(u.node(id).main))
+    let indent: u64 = 0
+    if style == RAW_LINES {
+        // The line of the closing quotes says how far; its line break belongs to the closing.
+        let last = u.node(id).main
+        let depth: u32 = 0
+        while true {
+            last += 1
+            let k = u.token(last)
+            if k == kind.INTERPOLATED_STRING { depth += 1 }
+            if k == kind.INTERPOLATED_END { if depth == 0 { break } else { depth -= 1 } }
+        }
+        for c in u.token_text(last) {
+            if c == 10 { indent = 0 } else if c == ' ' || c == 9 { indent += 1 } else if c == '"' { break }
+        }
+    }
+    let parts: Vec<u32> = []
+    let fixed = true
+    let first = true
+    for k in u.kids(id) {
+        if u.kind(k) == node.INTERPOLATED_STRING_TEXT {
+            parts.push(b.piece(u.token_text(u.node(k).main), style, indent, first, true, k))
+            first = false
+            continue
+        }
+        first = false
+        let kids = u.kids(k)
+        let x = b.value(d, kids[0])
+        if b.stop { return b.bad(id) }
+        let align = NONE
+        let format = NONE
+        for i in 1..kids.len() {
+            let c = kids[i]
+            if u.kind(c) == node.INTERPOLATION_ALIGNMENT_CLAUSE {
+                align = b.expr_as(d, u.kid(c, 0), types.INT)
+                if b.stop { return b.bad(id) }
+                if b.op(align) != bound.LITERAL { return b.wrong("alignment that is not constant", c) }
+            } else {
+                let t = u.token_text(u.node(c).main)
+                format = b.piece(t[1..t.len()], if style == RAW_LINES { RAW } else { style }, 0, false, false, c)
+            }
+        }
+        if align != NONE || format != NONE || !b.is_text(x) { fixed = false }
+        parts.push(b.add(bound.HOLE, b.ty(x), x, align, format, k))
+    }
+    b.of_parts(parts, fixed, id)
+}
+
+/// Constants remember their parts too, as they may still go to a handler.
+priv fn bound.Body.of_parts(mut b: bound.Body, parts: Vec<u32>, fixed: bool, id: u32) -> u32 {
+    let list = b.list(parts)
+    if !fixed { return b.add(bound.INTERPOLATED, types.STRING, list, 0, 0, id) }
+    let r = b.joined(parts, id)
+    b.nodes[r.to_u64()].a = list + 1
+    r
+}
+
+/// The list of parts of an interpolated string, or NONE.
+pub fn bound.Body.parts_of(b: bound.Body, e: u32) -> u32 {
+    let n = b.node(e)
+    if n.op == bound.INTERPOLATED { n.a } else if n.op == bound.LITERAL && n.a != 0 { n.a - 1 } else { NONE }
+}
+
+priv fn bound.Body.is_text(b: bound.Body, e: u32) -> bool { b.op(e) == bound.LITERAL && b.constant_of(e).ty == types.STRING && b.ty(e) == types.STRING }
+
+/// The constant that all parts together make.
+priv fn bound.Body.joined(mut b: bound.Body, parts: Vec<u32>, id: u32) -> u32 {
+    let text: Vec<u16> = []
+    for p in parts {
+        let e = if b.op(p) == bound.HOLE { b.node(p).a } else { p }
+        for c in b.string_of(b.constant_of(e)) { text.push(c) }
+    }
+    b.string(text, id)
+}
+
+/// `$"..." + $"..."` is one string with the parts of both.
+pub fn bound.Body.interpolated_sum(mut b: bound.Body, x: u32, y: u32, id: u32) -> u32 {
+    let parts: Vec<u32> = b.items(b.parts_of(x)).to_vec()
+    for p in b.items(b.parts_of(y)).to_vec() { parts.push(p) }
+    b.of_parts(parts, b.op(x) == bound.LITERAL && b.op(y) == bound.LITERAL, id)
+}
+
+// ---- Conversions ----
+
+/// To a handler, or through a format string.
+pub fn bound.Body.interpolated_to(mut b: bound.Body, d: code.Program, e: u32, to: u32, how: u8, id: u32) -> u32 {
+    if how == bound.INTERPOLATION_HANDLER { return b.handler(d, e, to, false, []) }
+    let factory = b.def_type(d, d.lib[lib.FORMATTABLE_CREATE])
+    if factory == 0 { return b.give_up("no FormattableStringFactory", id) }
+    b.to(d, b.formatted(d, e, factory, import.name_of(import.CREATE)), to, id)
+}
+
+/// `on.name("..{0}..", ..)` with the parts of an interpolated string.
+pub fn bound.Body.formatted(mut b: bound.Body, d: code.Program, e: u32, on: u32, name: u32) -> u32 {
+    let n = b.node(e)
+    let text: Vec<u16> = []
+    let base = b.s.args.len()
+    b.s.args.push(call.Arg { node: NONE, ref_kind: 0, name: 0, syntax: n.syntax })
+    let next: u32 = 0
+    for p in b.items(b.parts_of(e)).to_vec() {
+        let h = b.node(p)
+        if h.op != bound.HOLE {
+            for c in b.string_of(b.constant_of(p)) {
+                text.push(c)
+                if c == 0x7B || c == 0x7D { text.push(c) }
+            }
+            continue
+        }
+        text.push(0x7B)
+        push_ascii(mut text, "$next")
+        next += 1
+        if h.b != NONE { text.push(0x2C); push_ascii(mut text, "${b.constant_of(h.b).bits.cast_signed()}") }
+        if h.c != NONE {
+            text.push(0x3A)
+            for c in b.string_of(b.constant_of(h.c)) { text.push(c) }
+        }
+        text.push(0x7D)
+        b.s.args.push(call.Arg { node: h.a, ref_kind: 0, name: 0, syntax: b.node(h.a).syntax })
+    }
+    b.s.args[base].node = b.string(text, n.syntax)
+    b.called(d, b.add(bound.TYPE, types.ERROR, on, 0, 0, n.syntax), name, base, n.syntax)
+}
+
+/// Is there an `await` in the syntax, other than in a lambda?
+priv fn waits(u: code.Unit, id: u32) -> bool {
+    match u.kind(id) {
+        node.AWAIT_EXPRESSION => return true
+        node.PARENTHESIZED_LAMBDA_EXPRESSION | node.SIMPLE_LAMBDA_EXPRESSION | node.ANONYMOUS_METHOD_EXPRESSION => return false
+        _ => {}
+    }
+    for k in u.kids(id) { if waits(u, k) { return true } }
+    false
+}
+
+priv fn push_ascii(mut out: Vec<u16>, s: str) { for c in std.bytes.of_str(s) { out.push(c.to_u16()) } }
+
+/// `on.name(..)` with the arguments from `base` on, which go away.
+priv fn bound.Body.called(mut b: bound.Body, d: code.Program, on: u32, name: u32, base: u64, id: u32) -> u32 {
+    let f = b.member_of(d, on, id, name, 0, 0, true, id)
+    let r = if b.stop { f } else if b.op(f) != bound.GROUP { b.wrong("not a method", id) } else { b.call_with(d, f, base, id) }
+    b.s.args.truncate(base)
+    r
+}
+
+/// The calls that put the string together. With `whole` the result is a string, else the handler.
+pub fn bound.Body.handler(mut b: bound.Body, d: code.Program, e: u32, ty: u32, whole: bool, uses: Vec<Use>) -> u32 {
+    let n = b.node(e)
+    let base = b.s.args.len()
+    let me = b.node(b.holder(ty, n.syntax)).a
+    let calls: Vec<u32> = []
+    for u in uses { calls.push(b.node(b.holder(u.ty, n.syntax)).a); calls.push(u.arg) }
+    let size: u64 = 0
+    let holes: i32 = 0
+    let says: u32 = 0
+    for p in b.items(b.parts_of(e)).to_vec() {
+        let h = b.node(p)
+        let on = b.add(bound.PLACEHOLDER, ty, me, 0, 0, h.syntax)
+        let name = import.name_of(import.APPEND_LITERAL)
+        if h.op == bound.HOLE {
+            holes += 1
+            name = import.name_of(import.APPEND_FORMATTED)
+            b.s.args.push(call.Arg { node: h.a, ref_kind: 0, name: 0, syntax: b.node(h.a).syntax })
+            if h.b != NONE { b.s.args.push(call.Arg { node: h.b, ref_kind: 0, name: import.name_of(import.ALIGNMENT), syntax: h.syntax }) }
+            if h.c != NONE { b.s.args.push(call.Arg { node: h.c, ref_kind: 0, name: import.name_of(import.FORMAT), syntax: h.syntax }) }
+        } else {
+            size += b.constant_of(p).bits & 0xFFFFFFFF
+            b.s.args.push(call.Arg { node: p, ref_kind: 0, name: 0, syntax: h.syntax })
+        }
+        let c = b.called(d, on, name, base, h.syntax)
+        if b.stop { return b.bad(n.syntax) }
+        let r = b.ty(c)
+        if r != types.BOOL && r != types.VOID || says != 0 && says != r { return b.wrong("odd string handler", n.syntax) }
+        says = r
+        calls.push(c)
+    }
+    // Rather with an `out bool` at the end.
+    let ok = b.holder(types.BOOL, n.syntax)
+    b.s.args.push(call.Arg { node: b.int(size.to_u32().to_i32(), n.syntax), ref_kind: 0, name: 0, syntax: n.syntax })
+    b.s.args.push(call.Arg { node: b.int(holes, n.syntax), ref_kind: 0, name: 0, syntax: n.syntax })
+    for i in 0..uses.len() { b.s.args.push(call.Arg { node: b.add(bound.PLACEHOLDER, uses[i].ty, calls[i * 2], 0, 0, n.syntax), ref_kind: uses[i].ref_kind, name: 0, syntax: n.syntax }) }
+    b.s.args.push(call.Arg { node: ok, ref_kind: world.OUT, name: 0, syntax: n.syntax })
+    let from = b.constructors(d, ty)
+    let to = b.found.len().to_u32()
+    let asks = true
+    let p = b.choose(d, from, to, 0, base)
+    if p.method == NONE && !b.stop {
+        asks = false
+        b.s.args.truncate(base + 2 + uses.len())
+        p = b.choose(d, from, to, 0, base)
+    }
+    if p.method == NONE || b.stop { b.s.args.truncate(base); return b.give_up("string handler with more arguments", n.syntax) }
+    let made = b.finish_call(d, p, bound.NEW, NONE, base, n.syntax)
+    b.s.args.truncate(base)
+    if b.stop { return made }
+    let list = b.list(calls)
+    let flags = (if whole { bound.EXPLICIT } else { 0 }) | if says == types.BOOL { bound.WHEN_TRUE } else { 0 }
+    let r = b.add_as(bound.HANDLER, uses.len().to_u8(), flags, if whole { types.STRING } else { ty }, made, list, me, n.syntax)
+    b.nodes[r.to_u64()].value = if asks { b.node(ok).a } else { 0 }
+    r
+}
+
+// ---- Lowering ----
+
+/// Lowers an INTERPOLATED that stayed a string.
+pub fn bound.Body.lower_interpolated(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.node(id)
+    let count = b.count(n.a)
+    let texts = true
+    for p in b.items(n.a) {
+        let h = b.node(p)
+        if h.op == bound.HOLE && (h.ty != types.STRING || h.b != NONE || h.c != NONE) { texts = false }
+    }
+    // A handler cannot live through an `await`.
+    let pauses = false
+    if b.functions[b.s.function.to_u64()].waits && (!texts || count > 4) { for p in b.items(n.a) { if waits(d.units[b.at.file.to_u64()], b.node(p).syntax) { pauses = true } } }
+    if pauses && !texts {
+        let r = b.formatted(d, id, types.STRING, import.name_of(import.STRING_FORMAT))
+        return b.lower(d, r, true)
+    }
+    if !texts || count > 4 && !pauses {
+        let ty = b.def_type(d, d.lib[lib.HANDLER_TO_STRING])
+        if ty == 0 { return b.give_up("no string handler", n.syntax) }
+        let h = b.handler(d, id, ty, true, [])
+        if b.stop { return h }
+        return b.lower_handler(d, h)
+    }
+    if count == 1 {
+        let x = b.node(b.item(n.a, 0)).a
+        let s = b.lower(d, x, true)
+        if b.stop || b.op(x) == bound.INTERPOLATED { return s }
+        return b.coalesce_of(d, s, b.string([], n.syntax), bound.IDENTITY, types.STRING, n.syntax)
+    }
+    let parts: Vec<u32> = []
+    let i = count
+    while i > 0 {
+        i -= 1
+        let p = b.item(n.a, i)
+        b.gather_parts(d, if b.op(p) == bound.HOLE { b.node(p).a } else { p }, mut parts)
+    }
+    b.concat(d, parts, n.syntax)
+}
+
+pub fn bound.Body.lower_handler(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.node(id)
+    let ty = b.ty(n.a)
+    let me = b.temp(ty, 0, n.syntax)
+    b.s.holders[n.c.to_u64() - 1] = b.local(me, n.syntax)
+    let locals: Vec<u32> = [me]
+    let ok = NONE
+    if n.value != 0 {
+        ok = b.temp(types.BOOL, 0, n.syntax)
+        locals.push(ok)
+        b.s.holders[n.value.to_u64() - 1] = b.local(ok, n.syntax)
+    }
+    let made = b.lower(d, n.a, true)
+    if b.stop { return made }
+    let stores: Vec<u32> = [b.assign(b.local(me, n.syntax), made, false, n.syntax)]
+    let calls: Vec<u32> = []
+    let all = b.items(n.b).to_vec()
+    for i in n.mode.to_u64() * 2..all.len() {
+        let c = all[i]
+        let x = b.lower(d, c, false)
+        if b.stop { return x }
+        calls.push(x)
+    }
+    if n.flags & bound.WHEN_TRUE != 0 {
+        let all = if ok != NONE { b.local(ok, n.syntax) } else { NONE }
+        for c in calls { all = if all == NONE { c } else { b.add_as(bound.BINARY, bound.AND_ALSO, 0, types.BOOL, all, c, types.BOOL, n.syntax) } }
+        stores.push(all)
+    } else if ok != NONE && calls.len() > 0 {
+        let after = b.label()
+        let steps: Vec<u32> = [b.effect(stores[0], n.syntax), b.branch(b.local(ok, n.syntax), false, after, n.syntax)]
+        for c in calls { steps.push(b.effect(c, n.syntax)) }
+        steps.push(b.mark(after, n.syntax))
+        return b.spill(locals, steps, b.local(me, n.syntax), n.syntax)
+    } else { for c in calls { stores.push(c) } }
+    let v = b.local(me, n.syntax)
+    let r = if n.flags & bound.EXPLICIT != 0 { b.library(d, lib.HANDLER_TO_STRING, v, [], n.syntax) } else { v }
+    b.always(locals, stores, r, n.syntax)
+}

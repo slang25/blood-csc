@@ -1,0 +1,274 @@
+/// Finds the members that a name stands for in a type.
+namespace look
+
+/// What a name turned out to be. For methods, `from..to` is a range of `Body.found`.
+@derive(Copy)
+pub struct Hit { pub kind: u32, pub index: u32, pub owner: u32, pub from: u32, pub to: u32 }
+
+pub const NOTHING: u32 = 7
+pub const MISS: Hit = Hit { kind: NOTHING, index: world.NONE, owner: 0, from: 0, to: 0 }
+
+/// Is `inner` the type `outer` or nested in it?
+pub fn within(w: world.World, inner: u32, outer: u32) -> bool {
+    let at = inner
+    while at != world.NONE {
+        if at == outer { return true }
+        at = w.def(at).outer
+    }
+    false
+}
+
+/// Is `def` derived from `base` (looking at definitions only), or the same?
+pub fn derives(w: world.World, ts: types.Types, def: u32, base: u32) -> bool {
+    let at = def
+    while at != types.NO_DEF {
+        if at == base { return true }
+        let t = w.def(at).base
+        if t == 0 { return false }
+        at = ts.def(t)
+    }
+    false
+}
+
+/// May code in the current type use a member of `owner` with these flags?
+pub fn bound.Body.accessible(b: bound.Body, d: code.Program, flags: u32, owner: u32) -> bool {
+    let access = flags & world.ACCESS
+    if access == 6 { return true }
+    let image = d.w.def(owner).image
+    let ours = image == d.image
+    let friend = ours || d.w.friends[image.to_u64()]
+    match access {
+        1 => ours && b.at.def != world.NONE && within(d.w, b.at.def, outermost(d.w, owner)) && within(d.w, b.at.def, owner)
+        3 => friend
+        5 => friend || b.in_family(d, owner)
+        4 => b.in_family(d, owner)
+        2 => friend && b.in_family(d, owner)
+        _ => false
+    }
+}
+
+priv fn outermost(w: world.World, def: u32) -> u32 {
+    let at = def
+    while w.def(at).outer != world.NONE { at = w.def(at).outer }
+    at
+}
+
+priv fn bound.Body.in_family(b: bound.Body, d: code.Program, owner: u32) -> bool {
+    let at = b.at.def
+    while at != world.NONE {
+        if derives(d.w, b.f.types, at, owner) { return true }
+        at = d.w.def(at).outer
+    }
+    false
+}
+
+/// The members of `ty` itself called `name`. Methods are added to `found`; anything else is returned.
+pub fn bound.Body.here(mut b: bound.Body, d: code.Program, ty: u32, def: u32, name: u32, arity: u32, invoked: bool) -> Hit {
+    for m in d.w.named(def, name) {
+        let i = world.member_index(m)
+        match world.member_kind(m) {
+            world.METHODS => {
+                let x = d.w.methods[i.to_u64()]
+                if x.marks & world.EXPLICIT != 0 || x.marks & (world.OVERRIDE | world.COVARIANT) == world.OVERRIDE || !b.accessible(d, x.flags, x.owner) { continue }
+                if arity != 0 && x.arity != arity { continue }
+                b.found.push(bound.Method { method: i, owner: ty })
+            }
+            world.FIELDS => {
+                let x = d.w.fields[i.to_u64()]
+                // The field of an event is only found through the event.
+                if x.marks & world.IMPLICIT != 0 { continue }
+                if arity != 0 || !b.accessible(d, x.flags, x.owner) { continue }
+                if invoked && !b.may_invoke(d, x.ty) { continue }
+                return Hit { kind: world.FIELDS, index: i, owner: ty, from: 0, to: 0 }
+            }
+            world.PROPERTIES => {
+                let x = d.w.properties[i.to_u64()]
+                if arity != 0 || x.marks & world.EXPLICIT != 0 || x.marks & (world.OVERRIDE | world.COVARIANT) == world.OVERRIDE || !b.accessible(d, d.property_flags(x), x.owner) { continue }
+                if invoked && !b.may_invoke(d, x.ty) { continue }
+                return Hit { kind: world.PROPERTIES, index: i, owner: ty, from: 0, to: 0 }
+            }
+            world.EVENTS => {
+                let x = d.w.events[i.to_u64()]
+                if arity != 0 || x.marks & (world.OVERRIDE | world.EXPLICIT) != 0 || !b.accessible(d, d.w.method(x.adder).flags, x.owner) { continue }
+                return Hit { kind: world.EVENTS, index: i, owner: ty, from: 0, to: 0 }
+            }
+            _ => {
+                let x = d.w.def(i)
+                if invoked || x.arity - x.outer_arity != arity { continue }
+                return Hit { kind: world.TYPES, index: i, owner: ty, from: 0, to: 0 }
+            }
+        }
+    }
+    MISS
+}
+
+/// The access of a property is that of its more accessible accessor.
+pub fn code.Program.property_flags(d: code.Program, p: world.Property) -> u32 {
+    let best: u32 = 0
+    for m in [p.getter, p.setter] {
+        if m == world.NONE { continue }
+        let f = d.w.method(m).flags
+        if f & world.ACCESS > best & world.ACCESS { best = f }
+    }
+    best
+}
+
+priv fn bound.Body.may_invoke(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    let k = b.f.types.kind(ty)
+    k == types.VAR || k == types.MVAR || k == types.FN_POINTER || ty == types.DYNAMIC || b.is_delegate(d, ty)
+}
+
+/// What `name` means in `ty`. `invoked`: only what can be called; `arity` 0 means any.
+pub fn bound.Body.member(mut b: bound.Body, d: code.Program, ty: u32, name: u32, arity: u32, invoked: bool) -> Hit {
+    let from = b.found.len().to_u32()
+    let hit = b.climb(d, ty, name, arity, invoked)
+    let to = b.found.len().to_u32()
+    if hit.kind != NOTHING { return hit }
+    if to > from { Hit { kind: world.METHODS, index: world.NONE, owner: ty, from, to } } else { MISS }
+}
+
+priv fn bound.Body.climb(mut b: bound.Body, d: code.Program, ty: u32, name: u32, arity: u32, invoked: bool) -> Hit {
+    let start = b.found.len()
+    let t = b.f.types.get(ty)
+    match t.kind {
+        types.VAR | types.MVAR => {
+            let g = b.type_param(d, ty)
+            for i in 0..g.bound_count {
+                let u = b.f.types.lists[(g.bounds + i).to_u64()]
+                let h = b.climb(d, u, name, arity, invoked)
+                if h.kind != NOTHING { return h }
+            }
+            if b.found.len() > start { b.unique(start); return MISS }
+            return b.climb(d, if g.flags & world.MUST_BE_STRUCT != 0 { types.VALUE_TYPE } else { types.OBJECT }, name, arity, invoked)
+        }
+        types.SZ_ARRAY | types.MD_ARRAY => return b.climb(d, types.ARRAY, name, arity, invoked)
+        types.NAMED => {}
+        _ => return if ty == types.DYNAMIC { b.climb(d, types.OBJECT, name, arity, invoked) } else { MISS }
+    }
+    if d.w.def(t.of).kind == world.INTERFACE {
+        let h = b.interfaces(d, ty, t.of, name, arity, invoked)
+        if h.kind != NOTHING { b.unique(start); return h }
+        // Methods of `object` stand beside those of the interface.
+        let some = b.found.len() > start
+        h = b.climb(d, types.OBJECT, name, arity, invoked)
+        b.unique(start)
+        return if some { MISS } else { h }
+    }
+    let at = ty
+    while at != 0 {
+        let def = b.f.types.def(at)
+        if def == types.NO_DEF { return MISS }
+        let had = b.found.len() > start
+        let h = b.here(d, at, def, name, arity, invoked)
+        if h.kind != NOTHING { return if had { MISS } else { h } }
+        at = b.base_of(d, at)
+    }
+    MISS
+}
+
+/// An interface and those it inherits.
+priv fn bound.Body.interfaces(mut b: bound.Body, d: code.Program, ty: u32, def: u32, name: u32, arity: u32, invoked: bool) -> Hit {
+    let start = b.found.len()
+    let h = b.here(d, ty, def, name, arity, invoked)
+    if h.kind != NOTHING { return h }
+    let x = d.w.def(def)
+    let s = b.f.types.subst_of(ty)
+    for i in 0..x.interface_count {
+        let u = b.f.types.subst(b.f.types.lists[(x.interfaces + i).to_u64()], s)
+        let g = b.interfaces(d, u, b.f.types.def(u), name, arity, invoked)
+        if g.kind != NOTHING { if b.found.len() == start { return g } }
+    }
+    MISS
+}
+
+/// Takes methods out that were found by more than one way.
+priv fn bound.Body.unique(mut b: bound.Body, start: u64) {
+    let to = start
+    for i in start..b.found.len() {
+        let m = b.found[i]
+        let seen = false
+        for k in start..to { if b.found[k].method == m.method && b.found[k].owner == m.owner { seen = true; break } }
+        if !seen { b.found[to] = m; to += 1 }
+    }
+    b.found.truncate(to)
+}
+
+/// The one public instance method without parameters called `name`, or NONE; used for patterns such
+/// as `GetEnumerator`.
+pub fn bound.Body.simple_method(mut b: bound.Body, d: code.Program, ty: u32, name: u32) -> bound.Method {
+    let h = b.member(d, ty, name, 0, true)
+    let r = bound.Method { method: world.NONE, owner: 0 }
+    if h.kind != world.METHODS { return r }
+    let i = h.to
+    while i > h.from {
+        i -= 1
+        let m = b.found[i.to_u64()]
+        let x = d.w.method(m.method)
+        if x.count == 0 && x.arity == 0 && x.flags & world.STATIC == 0 { r = m }
+    }
+    b.found.truncate(h.from.to_u64())
+    r
+}
+
+/// The extension methods called `name` that the scopes of the file bring in, nearest scope first;
+/// stage `n` is the n-th scope that has any. False when there are no more scopes. `what` may ask for the
+/// probes of what blocks add instead.
+pub fn bound.Body.extensions(mut b: bound.Body, d: code.Program, what: u8, name: u32, mut scope: u32, mut space: u32, arity: u32) -> bool {
+    let all = if what == extend.METHODS { d.w.extensions } else { d.w.added_order }
+    let lo: u64 = 0
+    let hi = all.len()
+    let want = name.to_u64() << 32
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if all[mid] < want { lo = mid + 1 } else { hi = mid }
+    }
+    let end = lo
+    while end < all.len() && all[end] >> 32 == name.to_u64() { end += 1 }
+    if end == lo { return false }
+    let start = b.found.len()
+    while scope != world.NONE {
+        let s = scope.to_u64()
+        let whole = d.scopes[s].space
+        let here = space
+        for i in lo..end {
+            let m = (all[i] & 0xFFFFFFFF).to_u32()
+            if what != extend.METHODS {
+                let y = d.w.added[m.to_u64()]
+                if !extend.wants(y, what) { continue }
+                m = y.probe
+            }
+            let x = d.w.methods[m.to_u64()]
+            if arity != 0 && x.arity != arity { continue }
+            let o = d.w.defs[x.owner.to_u64()]
+            if o.outer != world.NONE { continue }
+            let near = o.space == here
+            if !near && here == whole {
+                for u in d.scopes[s].spaces { if u == o.space { near = true; break } }
+                if !near { for u in d.scopes[s].statics { if b.f.types.def(u) == x.owner { near = true } } }
+            }
+            if !near || !b.accessible(d, x.flags, x.owner) || !b.type_accessible(d, x.owner) { continue }
+            b.found.push(bound.Method { method: m, owner: o.this })
+        }
+        // The next namespace out, until the one of the scope around.
+        let parent = d.scopes[s].parent
+        let stop: u32 = if parent == world.NONE { world.NONE } else { d.scopes[parent.to_u64()].space }
+        let leave = here == 0
+        if !leave {
+            space = d.w.spaces[here.to_u64()].parent
+            if space == stop { leave = true }
+        }
+        if leave {
+            scope = parent
+            if parent != world.NONE { space = stop }
+        }
+        if b.found.len() > start { return true }
+    }
+    false
+}
+
+pub fn bound.Body.type_accessible(b: bound.Body, d: code.Program, def: u32) -> bool {
+    let x = d.w.def(def)
+    if x.image == d.image { return true }
+    let access = x.flags & world.ACCESS
+    access == 1 || access == 2 || d.w.friends[x.image.to_u64()]
+}

@@ -1,0 +1,674 @@
+/// Lambdas and local functions. A lambda is bound once for each set of parameter types it is tried
+/// with, as a body of its own; what became of each try is kept, for the same questions come again.
+namespace lambda
+
+priv const NONE: u32 = 0xFFFFFFFF
+/// As a return type: find out what it returns.
+pub const GUESS: u32 = 0xFFFFFFFE
+
+// What a lambda says of its parameters.
+const NO_LIST: u8 = 0
+const NAMES: u8 = 1
+const TYPES: u8 = 2
+
+@derive(Copy)
+pub struct Lambda {
+    pub syntax: u32
+    pub body: u32
+    /// The names it sees: a range of `Body.seen`.
+    names: u32
+    names_end: u32
+    pub form: u8
+    /// A range of `Body.lambda_params`.
+    params: u32
+    count: u32
+    /// The return type if it is written, else 0.
+    ret: u32
+    ret_ref: u8
+    is_async: bool
+    /// It is part of an expression tree.
+    tree: bool
+    checked: bool
+    backing: u32
+    parent: u32
+    /// Its latest `Try`, or NONE.
+    tries: u32
+    /// For a query: what is made of `body` and `extra`, and a range of `Body.hidden`.
+    made: u8
+    extra: u32
+    hidden: u32
+    hidden_end: u32
+}
+
+@derive(Copy)
+pub struct Param { name: u32, ty: u32, ref_kind: u8 }
+
+/// One binding of a lambda.
+@derive(Copy)
+pub struct Try {
+    next: u32
+    params: u32
+    ret: u32
+    tree: bool
+    /// What was made of it, or NONE if it does not fit.
+    function: u32
+    /// When guessing: the type it returns, and the expressions as a range of `Body.results`.
+    inferred: u32
+    from: u32
+    to: u32
+}
+
+/// A body: number 0 is the method itself, the others are lambdas and local functions.
+@derive(Copy)
+pub struct Function {
+    /// The definition of a local function; lambdas get theirs when closures are made.
+    pub method: u32
+    pub syntax: u32
+    pub file: u32
+    pub block: u32
+    pub body: u32
+    /// Its parameters in `vars`.
+    pub first: u32
+    pub count: u32
+    pub ret: u32
+    pub ret_ref: u8
+    pub is_lambda: bool
+    pub is_static: bool
+    /// The function it stands in.
+    pub parent: u32
+    /// Has it a `yield`?
+    pub iterates: bool
+    /// Is it `async`?
+    pub waits: bool
+}
+
+// ---- Binding a lambda ----
+
+pub fn bound.Body.lambda(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id).to_vec()
+    let body = kids[kids.len() - 1]
+    let list = NONE
+    let ret: u32 = 0
+    let ret_ref: u8 = 0
+    let params = b.lambda_params.len().to_u32()
+    let form = NO_LIST
+    let mods = u.modifiers(id)
+    if u.kind(id) == node.SIMPLE_LAMBDA_EXPRESSION {
+        form = NAMES
+        b.lambda_params.push(Param { name: u.name(kids[kids.len() - 2]), ty: 0, ref_kind: 0 })
+    } else {
+        for i in 0..kids.len() - 1 {
+            let k = kids[i]
+            if u.kind(k) == node.PARAMETER_LIST { list = k; continue }
+            if u.kind(k) == node.ATTRIBUTE_LIST { continue }
+            ret_ref = declare.ref_kind_of(u, k)
+            ret = b.type_at(d, unwrapped(u, k))
+        }
+    }
+    if list != NONE {
+        form = if u.kids(list).len() == 0 { TYPES } else { NAMES }
+        for k in u.kids(list).to_vec() {
+            let v = d.units[b.at.file.to_u64()]
+            let n = v.node(k)
+            let q = Param { name: v.name(k), ty: 0, ref_kind: ref_word(v, v.after_attributes(k), n.main) }
+            for a in v.kids(k) {
+                if v.kind(a) == node.ATTRIBUTE_LIST || v.kind(a) == node.EQUALS_VALUE_CLAUSE { continue }
+                q.ty = b.type_at(d, a)
+                form = TYPES
+                break
+            }
+            b.lambda_params.push(q)
+        }
+    }
+    if b.stop { return b.bad(id) }
+    let names = b.seen.len().to_u32()
+    for n in b.s.names { b.seen.push(n) }
+    b.lambdas.push(Lambda {
+        syntax: id, body, names, names_end: b.seen.len().to_u32(), form, params, count: b.lambda_params.len().to_u32() - params, ret, ret_ref,
+        is_async: mods & code.ASYNC != 0, tree: b.s.tree, checked: b.s.checked, backing: b.s.backing, parent: b.s.function.to_u32(), tries: NONE, made: ORDINARY, extra: 0, hidden: 0, hidden_end: 0,
+    })
+    b.add(bound.LAMBDA, types.ERROR, b.lambdas.len().to_u32() - 1, 0, 0, id)
+}
+
+/// The type without `ref` around it.
+pub fn unwrapped(u: code.Unit, id: u32) -> u32 {
+    let at = id
+    while u.kind(at) == node.SCOPED_TYPE || u.kind(at) == node.REF_TYPE { at = u.kid(at, 0) }
+    at
+}
+
+/// How the modifiers of a parameter say that it is passed.
+priv fn ref_word(u: code.Unit, from: u32, to: u32) -> u8 {
+    let r = world.BY_VALUE
+    for t in from..to {
+        match u.token(t) {
+            kind.REF_KW => r = world.REF
+            kind.OUT_KW => r = world.OUT
+            kind.IN_KW => r = world.IN
+            kind.READONLY_KW => r = world.REF_READONLY
+            kind.C_SCOPED | kind.PARAMS_KW => {}
+            _ => return r
+        }
+    }
+    r
+}
+
+/// The index of the try with these types, made now if need be.
+priv fn bound.Body.try_lambda(mut b: bound.Body, d: code.Program, l: u32, params: u32, ret: u32, ret_ref: u8, tree: bool) -> u32 {
+    let x = b.lambdas[l.to_u64()]
+    let at = x.tries
+    while at != NONE {
+        let t = b.tries[at.to_u64()]
+        if t.params == params && t.ret == ret && t.tree == tree { return at }
+        at = t.next
+    }
+    let s = bind.State.new()
+    for i in x.names..x.names_end { s.names.push(b.seen[i.to_u64()]) }
+    s.checked = x.checked
+    s.backing = x.backing
+    s.trying = b.s.trying
+    s.tree = tree
+    let first = b.vars.len().to_u32()
+    let index = b.functions.len().to_u32()
+    b.functions.push(Function { method: NONE, syntax: x.syntax, file: b.at.file, block: x.body, body: NONE, first, count: b.f.types.get(params).count, ret, ret_ref, is_lambda: true, is_static: false, parent: x.parent, iterates: false, waits: x.is_async })
+    s.function = index.to_u16()
+    let outer = std.mem.replace(mut b.s, move s)
+    for i in 0..b.f.types.get(params).count {
+        let q = if i < x.count { b.lambda_params[(x.params + i).to_u64()] } else { Param { name: 0, ty: 0, ref_kind: 0 } }
+        let twice = false
+        if q.name != 0 { for k in 0..x.count { if k != i && b.lambda_params[(x.params + k).to_u64()].name == q.name { twice = true } } }
+        b.parameter(if twice { 0 } else { q.name }, b.f.types.arg(params, i), q.ref_kind, index, x.syntax)
+        // One that cannot be used still has its name.
+        if twice { let v = b.vars.len() - 1; b.vars[v].name = q.name }
+    }
+    let me = b.me
+    b.me.is_ctor = false
+    b.me.is_cctor = false
+    b.me.is_init = false
+    let result = b.result_type(d, ret, x.is_async)
+    b.me.ret = result
+    b.me.ret_ref = ret_ref
+    b.reveal(x, first)
+    let body = if x.made == ORDINARY { b.whole(d, x.body, []) } else { b.made_body(d, x, first) }
+    if !b.stop && result != types.VOID && result != GUESS && d.units[b.at.file.to_u64()].kind(x.body) == node.BLOCK && b.may_finish(body) { let _ = b.wrong("lambda does not return a value", x.syntax) }
+    b.me = me
+    let inner = std.mem.replace(mut b.s, move outer)
+    let made = Try { next: x.tries, params, ret, tree, function: index, inferred: types.VOID, from: b.results.len().to_u32(), to: 0 }
+    if b.stop {
+        if inner.unsupported || b.need != NONE { b.s.unsupported = true; return NONE }
+        // It only does not fit.
+        b.stop = false
+        b.failure = std.mem.replace(mut b.bail, "")
+        b.failure_node = b.bail_node
+        b.bail_node = NONE
+        made.function = NONE
+        made.inferred = types.ERROR
+    } else {
+        b.functions[index.to_u64()].body = body
+        for r in inner.returns { b.results.push(r) }
+        if inner.returns.len() == 1 {
+            let r = inner.returns[0]
+            made.inferred = b.ty(r)
+            if made.inferred == types.NULL { made.inferred = types.ERROR }
+        } else if inner.returns.len() > 1 { made.inferred = b.common(d, inner.returns) }
+        if b.stop { return NONE }
+        if x.is_async { made.inferred = b.task_of(d, made.inferred, 0) }
+    }
+    made.to = b.results.len().to_u32()
+    b.tries.push(made)
+    let r = b.tries.len().to_u32() - 1
+    b.lambdas[l.to_u64()].tries = r
+    r
+}
+
+/// Declares the next parameter of a lambda or local function.
+priv fn bound.Body.parameter(mut b: bound.Body, name: u32, ty: u32, ref_kind: u8, function: u32, syntax: u32) {
+    b.vars.push(bound.Var {
+        name, ty, ref_kind, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: function.to_u16(), captured: false, fixed: false,
+        slot: 0, uses: NONE, value: 0, syntax,
+    })
+    if name != 0 { b.s.names.push(bind.Name { name, kind: bind.VARIABLE, index: b.vars.len().to_u32() - 1 }) }
+}
+
+/// The types of a delegate's parameters as a LIST, if a lambda could have them; else NONE.
+priv fn bound.Body.inputs_for(mut b: bound.Body, d: code.Program, x: Lambda, to: u32) -> u32 {
+    let m = d.invoke_of(b.f.types.def(to))
+    if m == NONE || !b.is_delegate(d, to) { return NONE }
+    let y = b.method(d, m)
+    if x.form != NO_LIST && x.count != y.count { return NONE }
+    let s = b.f.types.subst_of(to)
+    let all: Vec<u32> = []
+    for i in 0..y.count {
+        let q = b.param(d, y, i)
+        let t = b.f.types.subst(q.ty, s)
+        if x.form == NO_LIST { if q.ref_kind == world.OUT { return NONE } }
+        else {
+            let p = b.lambda_params[(x.params + i).to_u64()]
+            if p.ref_kind != q.ref_kind || p.ty != 0 && b.f.types.plain(p.ty) != b.f.types.plain(t) { return NONE }
+            if p.ty != 0 { t = p.ty }
+        }
+        all.push(t)
+    }
+    b.f.types.list_of(all)
+}
+
+/// The function that the lambda becomes as a `to`, or NONE.
+priv fn bound.Body.lambda_as(mut b: bound.Body, d: code.Program, id: u32, ty: u32) -> u32 {
+    let l = b.node(id).a
+    let x = b.lambdas[l.to_u64()]
+    let into = b.delegate_of(d, ty)
+    // Only an expression can become a tree.
+    if into != ty && (x.is_async || d.units[b.at.file.to_u64()].kind(x.body) == node.BLOCK) { return NONE }
+    let to = into
+    let params = b.inputs_for(d, x, to)
+    if params == NONE { return NONE }
+    let ret = b.returned(d, to)
+    if x.ret != 0 && b.f.types.plain(x.ret) != b.f.types.plain(ret) || x.is_async && b.result_type(d, ret, true) == types.ERROR { return NONE }
+    let t = b.try_lambda(d, l, params, ret, b.method(d, d.invoke_of(b.f.types.def(to))).ret_ref, x.tree || into != ty)
+    if t == NONE { NONE } else { b.tries[t.to_u64()].function }
+}
+
+pub fn bound.Body.lambda_converts(mut b: bound.Body, d: code.Program, id: u32, to: u32) -> bool { b.lambda_as(d, id, to) != NONE }
+
+pub fn bound.Body.lambda_to(mut b: bound.Body, d: code.Program, e: u32, to: u32, id: u32) -> u32 {
+    let f = b.lambda_as(d, e, to)
+    if b.stop { return b.bad(id) }
+    if f == NONE { return b.wrong("lambda: ${b.failure}", id) }
+    // `id` is what asks for the delegate, perhaps a `new`.
+    b.add(bound.CLOSURE, to, f, 0, id, b.node(e).syntax)
+}
+
+/// Does it return exactly what the delegate does?
+pub fn bound.Body.lambda_matches(mut b: bound.Body, d: code.Program, id: u32, to: u32) -> bool {
+    let l = b.node(id).a
+    let x = b.lambdas[l.to_u64()]
+    let t = b.delegate_of(d, to)
+    let params = b.inputs_for(d, x, t)
+    if params == NONE { return false }
+    let ret = b.returned(d, t)
+    if ret == types.VOID { return false }
+    if x.ret != 0 { return b.f.types.plain(x.ret) == b.f.types.plain(ret) }
+    let i = b.try_lambda(d, l, params, GUESS, 0, x.tree)
+    if i == NONE { return false }
+    let y = b.tries[i.to_u64()]
+    if y.function == NONE { return false }
+    if y.inferred != types.ERROR && b.f.types.plain(y.inferred) == b.f.types.plain(ret) { return true }
+    if y.from == y.to { return false }
+    let item = b.result_type(d, ret, x.is_async)
+    if item == types.ERROR || item == types.VOID { return false }
+    for k in y.from..y.to { if !b.matches(d, b.results[k.to_u64()], item) { return false } }
+    true
+}
+
+/// Types written for the parameters say what the delegate's are.
+pub fn bound.Body.lambda_inputs(mut b: bound.Body, d: code.Program, mut w: infer.Work, e: u32, ty: u32) {
+    let x = b.lambdas[b.node(e).a.to_u64()]
+    if x.form != TYPES { return }
+    let t = b.delegate_of(d, ty)
+    let m = d.invoke_of(b.f.types.def(t))
+    if m == NONE || b.method(d, m).count != x.count { return }
+    let s = b.f.types.subst_of(t)
+    for i in 0..x.count {
+        let q = b.param(d, b.method(d, m), i)
+        b.bound_by(d, mut w, b.lambda_params[(x.params + i).to_u64()].ty, b.f.types.subst(q.ty, s), infer.EXACT)
+    }
+}
+
+/// What the lambda returns, given the types of its parameters; ERROR or VOID if that says nothing.
+pub fn bound.Body.lambda_returns(mut b: bound.Body, d: code.Program, e: u32, params: Vec<u32>, refs: Vec<u8>, ret: u32) -> u32 {
+    let l = b.node(e).a
+    let x = b.lambdas[l.to_u64()]
+    if x.form != NO_LIST && x.count.to_u64() != params.len() { return types.ERROR }
+    for i in 0..x.count {
+        let p = b.lambda_params[(x.params + i).to_u64()]
+        if p.ty != 0 && b.f.types.plain(p.ty) != b.f.types.plain(params[i.to_u64()]) { return types.ERROR }
+    }
+    if x.ret != 0 { return x.ret }
+    let all = b.f.types.list_of(params)
+    let t = b.try_lambda(d, l, all, GUESS, 0, x.tree)
+    if t == NONE { return types.ERROR }
+    let r = b.tries[t.to_u64()].inferred
+    if !x.is_async || ret == 0 || r == types.ERROR || wait.task_builder(d, b.f.types.def(ret)) == NONE { return r }
+    b.task_of(d, b.awaited_type(d, r), ret)
+}
+
+/// The `Func` or `Action` that a lambda or method group is by itself; ERROR if it has none.
+pub fn bound.Body.function_type(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
+    let n = b.node(e)
+    let params: Vec<u32> = []
+    let ret = types.ERROR
+    if n.op == bound.LAMBDA {
+        let x = b.lambdas[n.a.to_u64()]
+        if x.form != TYPES { return types.ERROR }
+        let refs: Vec<u8> = []
+        for i in 0..x.count {
+            let p = b.lambda_params[(x.params + i).to_u64()]
+            if p.ref_kind != 0 { let _ = b.give_up("delegate made for a lambda", n.syntax); return types.ERROR }
+            params.push(p.ty)
+            refs.push(0)
+        }
+        ret = b.lambda_returns(d, e, params, refs, 0)
+    } else {
+        let g = b.groups[n.b.to_u64()]
+        if g.to != g.from + 1 { return types.ERROR }
+        let f = b.found[g.from.to_u64()]
+        let m = b.method(d, f.method)
+        if m.arity > m.outer_arity && g.args == 0 { return types.ERROR }
+        let s = call.subst_for(b.f.types, f.owner, g.args)
+        for i in 0..m.count {
+            let p = b.param(d, m, i)
+            if p.ref_kind != 0 { let _ = b.give_up("delegate made for a method", n.syntax); return types.ERROR }
+            params.push(b.f.types.subst(p.ty, s))
+        }
+        ret = b.f.types.subst(m.ret, s)
+    }
+    if b.stop || ret == types.ERROR { return types.ERROR }
+    let count = params.len()
+    if count > 16 { return types.ERROR }
+    if ret != types.VOID { params.push(ret) }
+    if params.len() == 0 { return b.def_of_name(d, "System.Action") }
+    let def = lib.find_type(d, std.bytes.of_str(if ret == types.VOID { "System.Action`$count" } else { "System.Func`${count + 1}" }))
+    if def == NONE { return types.ERROR }
+    for p in params { b.f.types.stack.push(p) }
+    b.f.types.make(types.NAMED, 0, def, params.len().to_u32(), 0)
+}
+
+pub fn bound.Body.def_of_name(mut b: bound.Body, d: code.Program, name: str) -> u32 {
+    let def = lib.find_type(d, std.bytes.of_str(name))
+    if def == NONE { types.ERROR } else { b.def(d, def).this }
+}
+
+/// What the method that a group stands for returns, given the types of its arguments.
+pub fn bound.Body.group_returns(mut b: bound.Body, d: code.Program, e: u32, params: Vec<u32>, refs: Vec<u8>) -> u32 {
+    let g = b.groups[b.node(e).b.to_u64()]
+    let base = b.s.args.len()
+    for i in 0..params.len() {
+        let x = b.add(bound.PLACEHOLDER, params[i], 0, 0, 0, 0)
+        b.s.args.push(call.Arg { node: x, ref_kind: refs[i], name: 0, syntax: 0 })
+    }
+    b.limit(d, g, b.node(e).a)
+    let p = b.choose(d, g.from, g.to, g.args, base)
+    if p.method == world.NONE { p = b.extension_pick(d, e, base) }
+    b.s.args.truncate(base)
+    if p.method == world.NONE { return types.ERROR }
+    b.f.types.subst(b.method(d, p.method).ret, call.subst_for(b.f.types, p.owner, p.args))
+}
+
+/// May an expression stand as a statement?
+pub fn is_statement(u: code.Unit, id: u32) -> bool {
+    match u.kind(id) {
+        node.INVOCATION_EXPRESSION | node.OBJECT_CREATION_EXPRESSION | node.IMPLICIT_OBJECT_CREATION_EXPRESSION | node.AWAIT_EXPRESSION | node.CONDITIONAL_ACCESS_EXPRESSION | node.THROW_EXPRESSION => true
+        node.PRE_INCREMENT_EXPRESSION | node.PRE_DECREMENT_EXPRESSION | node.POST_INCREMENT_EXPRESSION | node.POST_DECREMENT_EXPRESSION => true
+        node.PARENTHESIZED_EXPRESSION | node.SUPPRESS_NULLABLE_WARNING_EXPRESSION => is_statement(u, u.kid(id, 0))
+        _ => is_assignment(u.kind(id))
+    }
+}
+
+priv fn is_assignment(k: u16) -> bool {
+    match k {
+        node.SIMPLE_ASSIGNMENT_EXPRESSION | node.ADD_ASSIGNMENT_EXPRESSION | node.SUBTRACT_ASSIGNMENT_EXPRESSION | node.MULTIPLY_ASSIGNMENT_EXPRESSION | node.DIVIDE_ASSIGNMENT_EXPRESSION | node.MODULO_ASSIGNMENT_EXPRESSION => true
+        node.AND_ASSIGNMENT_EXPRESSION | node.EXCLUSIVE_OR_ASSIGNMENT_EXPRESSION | node.OR_ASSIGNMENT_EXPRESSION | node.LEFT_SHIFT_ASSIGNMENT_EXPRESSION | node.RIGHT_SHIFT_ASSIGNMENT_EXPRESSION | node.UNSIGNED_RIGHT_SHIFT_ASSIGNMENT_EXPRESSION | node.COALESCE_ASSIGNMENT_EXPRESSION => true
+        _ => false
+    }
+}
+
+// ---- Can the end of a body be reached? ----
+
+pub fn bound.Body.may_finish(b: bound.Body, body: u32) -> bool {
+    let reached: Vec<bool> = Vec.filled(b.labels.to_u64(), false)
+    // A jump back makes more code reachable, so go on until nothing changes.
+    while true {
+        let more = false
+        let end = b.flows(body, true, mut reached, mut more)
+        if !more { return end }
+    }
+    true
+}
+
+priv fn reach(label: u32, mut reached: Vec<bool>, mut more: bool) {
+    if !reached[label.to_u64()] { reached[label.to_u64()] = true; more = true }
+}
+
+/// Given whether a statement is reached: is what follows it?
+priv fn bound.Body.flows(b: bound.Body, id: u32, live: bool, mut reached: Vec<bool>, mut more: bool) -> bool {
+    if id == NONE { return live }
+    let n = b.node(id)
+    match n.op {
+        bound.BLOCK | bound.SCOPE => {
+            let on = live
+            for i in 0..b.count(n.b) { on = b.flows(b.item(n.b, i), on, mut reached, mut more) }
+            on
+        }
+        bound.RETURN | bound.THROW | bound.THROW_SWITCH => false
+        bound.YIELD => live && n.a != NONE
+        bound.GOTO => { if live { reach(n.a, mut reached, mut more) }; false }
+        bound.LABEL => live || reached[n.a.to_u64()]
+        bound.BRANCH => {
+            if !live { return false }
+            if b.op(n.a) == bound.LITERAL {
+                if (b.constant_of(n.a).bits != 0) != (n.flags & bound.WHEN_TRUE != 0) { return true }
+                reach(n.b, mut reached, mut more)
+                return false
+            }
+            reach(n.b, mut reached, mut more)
+            true
+        }
+        bound.SWITCH => {
+            if live {
+                reach(n.c, mut reached, mut more)
+                for i in 0..b.count(n.b) / 2 { reach(b.item(n.b, i * 2 + 1), mut reached, mut more) }
+            }
+            false
+        }
+        bound.TRY => {
+            let on = b.flows(n.a, live, mut reached, mut more)
+            for i in 0..b.count(n.b) { if b.flows(b.catches[b.node(b.item(n.b, i)).c.to_u64()].body, live, mut reached, mut more) { on = true } }
+            if n.c == NONE { on } else { b.flows(n.c, live, mut reached, mut more) && on }
+        }
+        _ => live
+    }
+}
+
+// ---- Local functions ----
+
+/// Makes the local functions among some statements known, since they can be called from anywhere there.
+pub fn bound.Body.local_functions(mut b: bound.Body, d: code.Program, ids: [u32]) {
+    for id in ids {
+        if b.stop { return }
+        if d.units[b.at.file.to_u64()].kind(id) == node.LOCAL_FUNCTION_STATEMENT { b.local_signature(d, id) }
+    }
+}
+
+priv fn bound.Body.local_signature(mut b: bound.Body, d: code.Program, id: u32) {
+    let u = d.units[b.at.file.to_u64()]
+    let mods = u.modifiers(id)
+    let name = u.name(id)
+    let block = u.find(id, node.BLOCK)
+    if block == NONE { block = u.find(id, node.ARROW_EXPRESSION_CLAUSE) }
+    let what = declare.type_child(u, id)
+    // Type parameters: those of the method around it come first.
+    let outer: u32 = 0
+    let around: Vec<world.TypeParam> = []
+    if b.at.method != NONE {
+        let m = b.method(d, b.at.method)
+        outer = m.arity
+        for i in 0..m.arity { around.push(b.type_param_row(d, m.type_params + i)) }
+    }
+    let own: u32 = 0
+    let list = u.find(id, node.TYPE_PARAMETER_LIST)
+    if list != NONE {
+        for p in u.kids(list) {
+            around.push(world.TypeParam { name: u.name(p), flags: declare.constraint_flags(u, id, u.name(p)), bounds: 0, bound_count: 0 })
+            own += 1
+        }
+    }
+    let first = world.MADE + b.f.types.made.type_params.len().to_u32()
+    for g in around { b.f.types.made.type_params.push(g) }
+    for i in 0..outer + own { b.f.types.made.origins.push(if i < outer { b.method(d, b.at.method).type_params + i } else { world.NONE }) }
+    let method = world.MADE + b.f.types.made.methods.len().to_u32()
+    b.f.types.made.methods.push(world.Method {
+        name, owner: b.at.def, flags: world.STATIC, marks: if mods & code.EXTERN != 0 { 0 } else { world.HAS_BODY }, ret: types.VOID, ret_ref: declare.ref_kind_of(u, what), params: 0, count: 0,
+        type_params: first, arity: outer + own, outer_arity: outer, priority: 0, only_if: 0, file: b.at.file, node: id,
+    })
+    let slot = (method - world.MADE).to_u64()
+    if u.find(id, node.ATTRIBUTE_LIST) != NONE { b.f.types.made.methods[slot].only_if = b.condition_of(d, u, id) }
+    let was = b.at.method
+    b.at.method = method
+    for i in 0..own {
+        // The bounds, now that names are found.
+        let all: Vec<u32> = []
+        for k in d.units[b.at.file.to_u64()].kids(id).to_vec() {
+            let v = d.units[b.at.file.to_u64()]
+            if v.kind(k) != node.TYPE_PARAMETER_CONSTRAINT_CLAUSE || v.name(v.kid(k, 0)) != around[(outer + i).to_u64()].name { continue }
+            for c in v.kids(k).to_vec() {
+                let w = d.units[b.at.file.to_u64()]
+                if w.kind(c) != node.TYPE_CONSTRAINT { continue }
+                let t = w.kid(c, 0)
+                if w.kind(t) == node.IDENTIFIER_NAME && (std.slice.eq(w.token_text(w.node(t).main), "unmanaged") || std.slice.eq(w.token_text(w.node(t).main), "notnull")) { continue }
+                all.push(b.type_at(d, t))
+            }
+        }
+        if all.len() == 0 { continue }
+        let at = b.f.types.lists.len().to_u32()
+        for t in all { b.f.types.lists.push(t) }
+        let g = (first - world.MADE + outer + i).to_u64()
+        b.f.types.made.type_params[g].bounds = at
+        b.f.types.made.type_params[g].bound_count = all.len().to_u32()
+    }
+    let ret = b.type_at(d, unwrapped(u, what))
+    b.f.types.made.methods[slot].ret = ret
+    let made: Vec<world.Param> = []
+    for k in u.kids(u.find(id, node.PARAMETER_LIST)).to_vec() {
+        let v = d.units[b.at.file.to_u64()]
+        let at = v.after_attributes(k)
+        let q = world.Param { name: v.name(k), ty: 0, ref_kind: ref_word(v, at, v.node(k).main), marks: 0, value: 0, takes: 0 }
+        if v.token(at) == kind.PARAMS_KW { q.marks |= world.PARAMS }
+        let init = v.find(k, node.EQUALS_VALUE_CLAUSE)
+        if init != NONE { q.marks |= world.OPTIONAL; q.value = world.MADE | v.kid(init, 0) }
+        for a in v.kids(k) {
+            if v.kind(a) != node.ATTRIBUTE_LIST { continue }
+            for t in v.kids(a) {
+                if v.kind(t) == node.ATTRIBUTE && std.slice.eq(declare.attribute_name(v, t), "EnumeratorCancellation") { q.marks |= world.CANCELS }
+                if v.kind(t) == node.ATTRIBUTE && std.bytes.starts_with(v.token_text(v.node(v.kid(t, 0)).main), "Caller") { let _ = b.give_up("caller information of a local function", k) }
+            }
+        }
+        if b.stop { break }
+        q.ty = b.type_at(d, unwrapped(v, declare.type_child(v, k)))
+        made.push(q)
+    }
+    b.at.method = was
+    if b.stop { return }
+    b.f.types.made.methods[slot].params = world.MADE + b.f.types.made.params.len().to_u32()
+    b.f.types.made.methods[slot].count = made.len().to_u32()
+    for q in made { b.f.types.made.params.push(q) }
+    b.functions.push(Function {
+        method, syntax: id, file: b.at.file, block, body: NONE, first: NONE, count: made.len().to_u32(), ret, ret_ref: b.f.types.made.methods[slot].ret_ref, is_lambda: false, is_static: mods & code.STATIC != 0, parent: b.s.function.to_u32(), iterates: false, waits: mods & code.ASYNC != 0,
+    })
+    b.s.names.push(bind.Name { name, kind: bind.LOCAL_FUNCTION, index: b.functions.len().to_u32() - 1 })
+}
+
+/// The body of a local function, where it stands.
+pub fn bound.Body.local_function(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let index = NONE
+    for n in b.s.names { if n.kind == bind.LOCAL_FUNCTION && b.functions[n.index.to_u64()].syntax == id { index = n.index } }
+    if index == NONE { return b.wrong("local function that is not declared", id) }
+    let f = b.functions[index.to_u64()]
+    let s = bind.State.new()
+    for n in b.s.names { s.names.push(n) }
+    s.checked = b.s.checked
+    s.backing = b.s.backing
+    s.trying = b.s.trying
+    s.function = index.to_u16()
+    let outer = std.mem.replace(mut b.s, move s)
+    let me = b.me
+    let was = b.at.method
+    b.at.method = f.method
+    b.me.is_ctor = false
+    b.me.is_cctor = false
+    b.me.is_init = false
+    b.me.ret = b.result_type(d, f.ret, f.waits)
+    b.me.ret_ref = f.ret_ref
+    b.functions[index.to_u64()].first = b.vars.len().to_u32()
+    let m = b.method(d, f.method)
+    for i in 0..m.count {
+        let q = b.param(d, m, i)
+        b.parameter(q.name, q.ty, q.ref_kind, index, id)
+    }
+    for i in 0..m.count {
+        let q = b.param(d, m, i)
+        if q.value == 0 || q.takes != 0 { continue }
+        b.f.types.made.params[(m.params - world.MADE + i).to_u64()].takes = b.kept_default(d, q)
+    }
+    let body = if m.marks & world.HAS_BODY == 0 { b.block_of(NONE, [], id) } else { b.whole(d, f.block, []) }
+    b.functions[index.to_u64()].body = body
+    b.me = me
+    b.at.method = was
+    let inner = std.mem.replace(mut b.s, move outer)
+    if inner.unsupported { b.s.unsupported = true }
+    if b.stop { return b.bad(id) }
+    b.add(bound.FUNCTION_HERE, 0, index, 0, 0, id)
+}
+
+/// The default value of a parameter as a constant among what is made; the parameter itself only knows the expression.
+priv fn bound.Body.kept_default(mut b: bound.Body, d: code.Program, q: world.Param) -> u32 {
+    let e = q.value - world.MADE
+    let k = d.units[b.at.file.to_u64()].kind(e)
+    let ty = b.strip_nullable(d, q.ty)
+    let c = world.Const { ty: types.NULL, bits: 0 }
+    if ty == q.ty || k != node.NULL_LITERAL_EXPRESSION && k != node.DEFAULT_LITERAL_EXPRESSION && k != node.DEFAULT_EXPRESSION {
+        let v = b.expr_as(d, e, ty)
+        if !b.stop && b.op(v) == bound.LITERAL { c = b.constant_of(v) }
+    }
+    if c.ty == types.STRING {
+        let at = b.f.types.made.strings.len()
+        for x in b.string_of(c).to_vec() { b.f.types.made.strings.push(x) }
+        c.bits = at << 32 | c.bits & 0xFFFFFFFF
+    } else if c.ty == types.DECIMAL {
+        b.f.types.made.decimals.push(b.decimals[c.bits])
+        c.bits = b.f.types.made.decimals.len() - 1
+    } else if c.ty != types.NULL { c.ty = b.under(d, c.ty) }
+    b.f.types.made.consts.push(c)
+    world.MADE + b.f.types.made.consts.len().to_u32() - 1
+}
+
+/// A local function by its name, as a method group; `given` are type arguments, or 0.
+pub fn bound.Body.local_group(mut b: bound.Body, d: code.Program, index: u32, given: u32, arity: u32, id: u32) -> u32 {
+    let f = b.functions[index.to_u64()]
+    let m = b.method(d, f.method)
+    let args: u32 = 0
+    if given != 0 || m.arity == m.outer_arity && m.arity > 0 {
+        let all: Vec<u32> = []
+        for i in 0..m.outer_arity { all.push(b.f.types.wrap(types.MVAR, i)) }
+        if given != 0 { for i in 0..b.f.types.get(given).count { all.push(b.f.types.arg(given, i)) } }
+        args = b.f.types.list_of(all)
+    }
+    let from = b.found.len().to_u32()
+    b.found.push(bound.Method { method: f.method, owner: b.me.ty })
+    b.groups.push(bound.Group { name: m.name, from, to: from + 1, ty: b.me.ty, args, arity, color: 0, statically: true })
+    b.add(bound.GROUP, types.ERROR, NONE, b.groups.len().to_u32() - 1, 0, id)
+}
+
+/// Is it a local function without `static`?
+pub fn bound.Body.is_open_function(b: bound.Body, method: u32) -> bool {
+    if method < world.MADE { return false }
+    for f in b.functions { if f.method == method { return !f.is_static } }
+    false
+}
+
+/// The symbol that a Conditional attribute of a local function names, or 0. One that is not defined is all the same.
+priv fn bound.Body.condition_of(mut b: bound.Body, d: code.Program, u: code.Unit, id: u32) -> u32 {
+    let r: u32 = 0
+    for l in u.kids(id) {
+        if u.kind(l) != node.ATTRIBUTE_LIST { continue }
+        for a in u.kids(l) {
+            if u.kind(a) != node.ATTRIBUTE || !std.slice.eq(declare.attribute_name(u, a), "Conditional") { continue }
+            let e = u.kid(u.kid(u.kid(a, 1), 0), 0)
+            if u.kind(e) != node.STRING_LITERAL_EXPRESSION { let _ = b.give_up("symbol of a Conditional attribute", a); return 0 }
+            let t = u.token_text(u.node(e).main)
+            r = NONE
+            for s in d.defines { if std.slice.eq(d.names.text(s), t[1..t.len() - 1]) { return s } }
+        }
+    }
+    r
+}

@@ -1,0 +1,222 @@
+/// The program being compiled: its files, and which declarations and scopes they hold.
+namespace code
+
+pub struct Unit {
+    pub path: str
+    pub text: Vec<u8>
+    pub tokens: lex.Tokens
+    pub tree: parse.Tree
+}
+
+/// What names mean inside one file or namespace declaration.
+pub struct Scope {
+    /// The scope around it, or `world.NONE`.
+    pub parent: u32
+    pub space: u32
+    pub file: u32
+    pub node: u32
+    pub spaces: Vec<u32>
+    pub statics: Vec<u32>
+    pub aliases: Vec<Alias>
+}
+
+@derive(Copy)
+pub struct Alias { pub name: u32, pub ty: u32, pub space: u32, pub file: u32, pub node: u32 }
+
+/// One part of a type.
+@derive(Copy)
+pub struct Part { pub def: u32, pub file: u32, pub node: u32, pub scope: u32, pub mods: u32 }
+
+/// Where the source members start in the world's tables.
+@derive(Copy)
+pub struct Sources { pub method: u32, pub field: u32, pub property: u32, pub event: u32 }
+
+/// A member of a type that stands for `extension` blocks, and the name of the type that marks its block.
+@derive(Copy)
+pub struct Marker { pub def: u32, pub file: u32, pub node: u32 }
+
+/// Does a type stand for a block itself?
+pub fn Program.is_marker(d: Program, def: u32) -> bool { for k in d.markers { if k.def == def { return true } }; false }
+
+@derive(Copy)
+pub struct Marked { pub id: u32, pub is_property: bool, pub name: u32 }
+
+/// A field that keeps a parameter of a primary constructor.
+@derive(Copy)
+pub struct Captured { pub def: u32, pub name: u32, pub field: u32 }
+
+/// Everything about the program that is known once declarations are done.
+pub struct Program {
+    pub w: world.World
+    pub names: intern.Names
+    pub units: Vec<Unit>
+    pub scopes: Vec<Scope>
+    pub parts: Vec<Part>
+    /// The first definition from source, and each one's parts as a range of `parts`.
+    pub first: u32
+    pub part_from: Vec<u32>
+    /// The number of the program among the assemblies.
+    pub image: u32
+    /// Bases of a source type: 0 not looked at, 1 being worked out, 2 known.
+    pub based: Vec<u8>
+    pub source: Sources
+    /// Library methods; see `lib`.
+    pub lib: Vec<u32>
+    /// RuntimeTypeHandle, -FieldHandle, -MethodHandle and -ArgumentHandle.
+    pub handles: Vec<u32>
+    /// The names of the preprocessor symbols that are defined.
+    pub defines: Vec<u32>
+    /// Is debug information made? It decides how long some temporaries live.
+    pub debug: bool
+    /// For partial methods the half without a body, which gives them their place.
+    pub halves: Vec<Half>
+    /// The parameters of primary constructors that are kept in fields.
+    pub captured: Vec<Captured>
+    /// The anonymous types, and the names of their members.
+    pub shapes: Vec<anonymous.Shape>
+    pub shape_names: Vec<u32>
+    /// The names of transparent identifiers.
+    pub transparent: Vec<u32>
+    pub made: generated.Made
+    /// While its members are declared: the `extension` block they are in, and whether they get its receiver.
+    pub block: u32
+    pub receives: bool
+    /// Is `#nullable enable` the default?
+    pub nullable: bool
+    pub blocks: Vec<extend.Block>
+    /// Types made for blocks whose names are not known to be right.
+    pub doubtful: Vec<u32>
+    /// Members of the types for blocks, with the name of the type that marks theirs.
+    pub marked: Vec<Marked>
+    /// The types that stand for the blocks themselves, with the first block of each.
+    pub markers: Vec<Marker>
+    /// `InlineArrayN<T>` of the library, by N.
+    pub inline_arrays: Vec<u32>
+}
+
+@derive(Copy)
+pub struct Half { pub method: u32, pub file: u32, pub node: u32 }
+
+pub fn Program.new(move w: world.World, move names: intern.Names, move units: Vec<Unit>) -> Program {
+    let first = w.defs.len().to_u32()
+    let image = w.friends.len().to_u32()
+    w.friends.push(true)
+    let source = Sources { method: w.methods.len().to_u32(), field: w.fields.len().to_u32(), property: w.properties.len().to_u32(), event: w.events.len().to_u32() }
+    Program { w: move w, names: move names, units: move units, scopes: [], parts: [], first, part_from: [], image, based: [], source, lib: [], handles: [], defines: [], debug: false, halves: [], captured: [], shapes: [], shape_names: [], transparent: [], made: generated.Made { file: world.NONE, types: [], first: world.NONE, extra: [] }, inline_arrays: [], nullable: true, blocks: [], doubtful: [], marked: [], markers: [], block: world.NONE, receives: false }
+}
+
+/// `path(line)` of a node, for messages.
+@cold
+pub fn Program.place(d: Program, file: u32, id: u32) -> str {
+    let u = d.units[file.to_u64()]
+    let at = u.tokens.starts[u.node(id).first.to_u64()].to_u64()
+    let line: u64 = 1
+    for i in 0..at { if u.text[i] == '\n' { line += 1 } }
+    "${u.path}($line)"
+}
+
+/// From where names are looked up: inside which type and method, else only in the scope.
+@derive(Copy)
+pub struct Context { pub file: u32, pub scope: u32, pub def: u32, pub method: u32 }
+
+@inline
+pub fn Unit.node(u: Unit, id: u32) -> parse.Node { u.tree.nodes[id.to_u64()] }
+@inline
+pub fn Unit.kind(u: Unit, id: u32) -> u16 { u.tree.nodes[id.to_u64()].kind }
+@inline
+pub fn Unit.kids(u: Unit, id: u32) -> [u32] from { u } { u.tree.children(id) }
+@inline
+pub fn Unit.kid(u: Unit, id: u32, n: u64) -> u32 { u.tree.children(id)[n] }
+/// The name of the node's main token.
+@inline
+pub fn Unit.name(u: Unit, id: u32) -> u32 { u.tokens.names[u.node(id).main.to_u64()] }
+/// The kind of a token.
+@inline
+pub fn Unit.token(u: Unit, i: u32) -> u8 { u.tokens.kinds[i.to_u64()] }
+pub fn Unit.token_text(u: Unit, i: u32) -> [u8] from { u } { u.text[u.tokens.starts[i.to_u64()].to_u64()..u.tokens.ends[i.to_u64()].to_u64()] }
+
+/// The first child of kind `k`, or `world.NONE`.
+pub fn Unit.find(u: Unit, id: u32, k: u16) -> u32 {
+    for c in u.kids(id) { if u.kind(c) == k { return c } }
+    world.NONE
+}
+
+pub fn is_type_declaration(k: u16) -> bool {
+    match k {
+        node.CLASS_DECLARATION | node.STRUCT_DECLARATION | node.INTERFACE_DECLARATION | node.ENUM_DECLARATION | node.DELEGATE_DECLARATION => true
+        node.RECORD_DECLARATION | node.RECORD_STRUCT_DECLARATION | node.UNION_DECLARATION | node.EXTENSION_BLOCK_DECLARATION => true
+        _ => false
+    }
+}
+
+// Modifiers, as bits.
+pub const PUBLIC: u32 = 1
+pub const PRIVATE: u32 = 2
+pub const PROTECTED: u32 = 4
+pub const INTERNAL: u32 = 8
+pub const STATIC: u32 = 0x10
+pub const ABSTRACT: u32 = 0x20
+pub const SEALED: u32 = 0x40
+pub const VIRTUAL: u32 = 0x80
+pub const OVERRIDE: u32 = 0x100
+pub const NEW: u32 = 0x200
+pub const EXTERN: u32 = 0x400
+pub const READONLY: u32 = 0x800
+pub const VOLATILE: u32 = 0x1000
+pub const UNSAFE: u32 = 0x2000
+pub const PARTIAL: u32 = 0x4000
+pub const ASYNC: u32 = 0x8000
+pub const REQUIRED: u32 = 0x10000
+pub const FILE: u32 = 0x20000
+pub const REF: u32 = 0x40000
+pub const CONST: u32 = 0x80000
+pub const FIXED: u32 = 0x100000
+pub const ACCESS: u32 = 15
+
+/// The first token of a declaration after its attributes.
+pub fn Unit.after_attributes(u: Unit, id: u32) -> u32 {
+    let at = u.node(id).first
+    for c in u.kids(id) {
+        if u.kind(c) != node.ATTRIBUTE_LIST { break }
+        at = u.node(c).end
+    }
+    at
+}
+
+/// The modifiers of a declaration.
+pub fn Unit.modifiers(u: Unit, id: u32) -> u32 {
+    let at = u.after_attributes(id)
+    let end = u.node(id).end
+    let m: u32 = 0
+    while at < end {
+        let bit = match u.token(at) {
+            kind.PUBLIC_KW => PUBLIC
+            kind.PRIVATE_KW => PRIVATE
+            kind.PROTECTED_KW => PROTECTED
+            kind.INTERNAL_KW => INTERNAL
+            kind.STATIC_KW => STATIC
+            kind.ABSTRACT_KW => ABSTRACT
+            kind.SEALED_KW => SEALED
+            kind.VIRTUAL_KW => VIRTUAL
+            kind.OVERRIDE_KW => OVERRIDE
+            kind.NEW_KW => NEW
+            kind.EXTERN_KW => EXTERN
+            kind.READONLY_KW => READONLY
+            kind.VOLATILE_KW => VOLATILE
+            kind.UNSAFE_KW => UNSAFE
+            kind.CONST_KW => CONST
+            kind.FIXED_KW => FIXED
+            kind.C_PARTIAL => PARTIAL
+            kind.C_ASYNC => ASYNC
+            kind.C_REQUIRED => REQUIRED
+            kind.C_FILE => FILE
+            // On a member this starts its type instead.
+            kind.REF_KW => if is_type_declaration(u.kind(id)) { REF } else { 0 }
+            _ => 0
+        }
+        if bit == 0 { return m }
+        m |= bit
+        at += 1
+    }
+    m
+}

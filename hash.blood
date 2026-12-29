@@ -1,0 +1,134 @@
+/// XXH3 with 128 bits, which names the types for `extension` blocks. Only for more than 16 bytes, which
+/// those names always have.
+namespace hash
+
+priv const SECRET: [u8; 192] = [
+    0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
+    0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+    0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
+    0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+    0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3,
+    0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+    0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d,
+    0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+    0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb,
+    0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26, 0x29, 0xd4, 0x68, 0x9e,
+    0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce,
+    0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
+]
+
+priv const P32_1: u64 = 0x9E3779B1
+priv const P32_2: u64 = 0x85EBCA77
+priv const P32_3: u64 = 0xC2B2AE3D
+priv const P64_1: u64 = 0x9E3779B185EBCA87
+priv const P64_2: u64 = 0xC2B2AE3D27D4EB4F
+priv const P64_3: u64 = 0x165667B19E3779F9
+priv const P64_4: u64 = 0x85EBCA77C2B2AE63
+priv const P64_5: u64 = 0x27D4EB2F165667C5
+priv const MIX: u64 = 0x165667919E3779F9
+
+@derive(Copy)
+pub struct Hash { pub high: u64, pub low: u64 }
+
+priv fn read(b: [u8], at: u64) -> u64 {
+    let r: u64 = 0
+    for i in 0..8 { r |= b[at + i].to_u64() << (i * 8) }
+    r
+}
+
+/// Both halves of the product, one xor the other.
+@overflow(wrap)
+priv fn folded(x: u64, y: u64) -> u64 {
+    let a = x & 0xFFFFFFFF
+    let b = x >> 32
+    let c = y & 0xFFFFFFFF
+    let d = y >> 32
+    let low = a * c
+    let one = b * c + (low >> 32)
+    let two = a * d + (one & 0xFFFFFFFF)
+    (b * d + (one >> 32) + (two >> 32)) ^ (x * y)
+}
+
+@overflow(wrap)
+priv fn stirred(h: u64) -> u64 {
+    let x = (h ^ h >> 37) * MIX
+    x ^ x >> 32
+}
+
+/// Mixes 16 bytes at `at` with the secret from `key` on.
+@overflow(wrap)
+priv fn mixed(b: [u8], at: u64, key: u64, seed: u64) -> u64 { folded(read(b, at) ^ read(SECRET, key) + seed, read(b, at + 8) ^ read(SECRET, key + 8) - seed) }
+
+@overflow(wrap)
+priv fn mix_two(h: Hash, b: [u8], one: u64, two: u64, key: u64, seed: u64) -> Hash {
+    Hash {
+        low: h.low + mixed(b, one, key, seed) ^ read(b, two) + read(b, two + 8),
+        high: h.high + mixed(b, two, key + 16, seed) ^ read(b, one) + read(b, one + 8),
+    }
+}
+
+@overflow(wrap)
+priv fn finished(h: Hash, len: u64) -> Hash {
+    Hash { low: stirred(h.low + h.high), high: 0u64 - stirred(h.low * P64_1 + h.high * P64_4 + len * P64_2) }
+}
+
+@overflow(wrap)
+priv fn stripe(mut lanes: Vec<u64>, b: [u8], at: u64, key: u64) {
+    for i in 0..8 {
+        let x = read(b, at + i * 8)
+        let y = x ^ read(SECRET, key + i * 8)
+        lanes[i ^ 1] += x
+        lanes[i] += (y & 0xFFFFFFFF) * (y >> 32)
+    }
+}
+
+@overflow(wrap)
+priv fn merged(lanes: Vec<u64>, key: u64, start: u64) -> u64 {
+    let r = start
+    for i in 0..4 { r += folded(lanes[i * 2] ^ read(SECRET, key + i * 16), lanes[i * 2 + 1] ^ read(SECRET, key + i * 16 + 8)) }
+    stirred(r)
+}
+
+@overflow(wrap)
+pub fn of(b: [u8]) -> Hash {
+    let len = b.len()
+    let h = Hash { low: len * P64_1, high: 0 }
+    if len <= 128 {
+        let i = (len - 1) / 32 + 1
+        while i > 0 {
+            i -= 1
+            h = mix_two(h, b, i * 16, len - (i + 1) * 16, i * 32, 0)
+        }
+        return finished(h, len)
+    }
+    if len <= 240 {
+        for i in 0..4 { h = mix_two(h, b, i * 32, i * 32 + 16, i * 32, 0) }
+        h = Hash { low: stirred(h.low), high: stirred(h.high) }
+        for i in 4..len / 32 { h = mix_two(h, b, i * 32, i * 32 + 16, 3 + (i - 4) * 32, 0) }
+        return finished(mix_two(h, b, len - 16, len - 32, 136 - 17 - 16, 0), len)
+    }
+    let lanes: Vec<u64> = [P32_3, P64_1, P64_2, P64_3, P64_4, P32_2, P64_5, P32_1]
+    // Blocks of 16 stripes of 64 bytes, the lanes scrambled after each; the last stripe may overlap.
+    let count = (len - 1) / 64
+    for i in 0..count {
+        stripe(mut lanes, b, i * 64, i % 16 * 8)
+        if i % 16 == 15 {
+            for k in 0..8 { lanes[k] = (lanes[k] ^ lanes[k] >> 47 ^ read(SECRET, 128 + k * 8)) * P32_1 }
+        }
+    }
+    stripe(mut lanes, b, len - 64, 192 - 64 - 7)
+    Hash { low: merged(lanes, 11, len * P64_1), high: merged(lanes, 192 - 64 - 11, ~(len * P64_2)) }
+}
+
+test "hash like xxHash 0.8.3" {
+    let b: Vec<u8> = []
+    for i in 0..4096 { b.push((i * 7 + i / 13 & 0xFF).to_u8()) }
+    let lens: Vec<u64> = [22, 33, 64, 65, 96, 97, 128, 129, 160, 200, 240, 241, 256, 512, 1024, 1025, 2000, 3073]
+    let highs: Vec<u64> = [0x16F7093CD4F6D100, 0x255AC4B24F8DAA03, 0x1EBE03D186272F09, 0xBB5C69CB87317919, 0x339B69BFD0C5B21E, 0x29AD03D5F9E912B7, 0x6F5FF95B6185E715, 0xD51C497672ABEEF1, 0x898649708A67FDDC, 0x50EA403D60A8D077, 0xADD31B5D3CC4591A, 0x0913EDBFEA45A8EC, 0x35CB47282F7EA509, 0x6ABD9436CAAC2AB0, 0x13F2430DFBDE2967, 0xBB61B226CB4FE9D5, 0x655A2FEEE98C3958, 0xB26676D177D820BF]
+    let lows: Vec<u64> = [0x06D93E4CB6DCC48E, 0xDAB83E8A67F3F71F, 0x8880689C59A81E29, 0xDB0EA39BFF116B50, 0x03B3070A2BBE96AC, 0x49BB8D1675B721AF, 0xB15C1A540E6EAA56, 0x024F72412923DC37, 0xCF7E35E41ED4B7EF, 0xFF2F99AE3DEFDEC0, 0x021514A91E2EE53B, 0x26E9E1D1EE797DB1, 0x4919681D0579CDED, 0x30A52280D7C32D09, 0x26898B5F48A4FDA8, 0x929F393174C68E11, 0x52C2825DA9AB610A, 0xE84F790353B406AD]
+    for i in 0..lens.len() {
+        let h = of(b[0..lens[i]])
+        assert h.high == highs[i]
+        assert h.low == lows[i]
+    }
+}

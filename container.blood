@@ -1,0 +1,254 @@
+/// Puts headers around instructions, tables and data, with the strong name, the version that Windows shows,
+/// and at last the id that is the hash of it all.
+namespace write
+
+/// What the command line says of the assembly.
+pub struct Options {
+    /// The name of the file, with its extension.
+    pub file: Vec<u8>
+    /// The public key, or nothing.
+    pub key: Vec<u8>
+    /// Say that it is signed, though the signature is left blank.
+    pub public_sign: bool
+    pub allow_unsafe: bool
+    pub high_entropy: bool
+}
+
+pub fn Options.new(name: str) -> Options { Options { file: std.bytes.of_str("$name.dll"), key: [], public_sign: false, allow_unsafe: true, high_entropy: true } }
+
+/// The public key in a key file, which may have the private one with it; nothing if it is neither.
+pub fn public_key(file: [u8]) -> Vec<u8> {
+    if file.len() > 12 && std.bytes.load_u32_le(file, 0) == 0x2400 && std.bytes.load_u32_le(file, 8).to_u64() == file.len() - 12 { return file.to_vec() }
+    if file.len() < 20 || file[0] != 7 || file[1] != 2 || std.bytes.load_u32_le(file, 8) != 0x32415352 { return [] }
+    let size = std.bytes.load_u32_le(file, 12).to_u64() / 8
+    if file.len() < 20 + size { return [] }
+    let r: Vec<u8> = []
+    for v in [0x2400u32, 0x8004, 20 + size.to_u32(), 0x206, 0x2400, 0x31415352] { put_u32(mut r, v) }
+    for i in 12..20 + size { r.push(file[i]) }
+    r
+}
+
+/// What attributes say of the assembly as a whole; its place here is that in `Attributes.facts`.
+const FACT_VERSION: u64 = 0
+const FACT_CULTURE: u64 = 1
+const FACT_FILE_VERSION: u64 = 2
+const FACT_INFO_VERSION: u64 = 3
+const FACT_TITLE: u64 = 4
+const FACT_DESCRIPTION: u64 = 5
+const FACT_COMPANY: u64 = 6
+const FACT_PRODUCT: u64 = 7
+const FACT_COPYRIGHT: u64 = 8
+const FACT_TRADEMARK: u64 = 9
+const FACTS: [str; 10] = ["Version", "Culture", "FileVersion", "InformationalVersion", "Title", "Description", "Company", "Product", "Copyright", "Trademark"]
+
+/// The numbers in a version as far as they can be read: each up to what is no digit, and none after that.
+fn version_in(s: [u16]) -> [u32; 4] {
+    let r: [u32; 4] = [0u32; 4]
+    let i: u64 = 0
+    for k in 0..4u64 {
+        let any = false
+        while i < s.len() && s[i] >= 48 && s[i] < 58 { r[k] = (r[k] * 10 + (s[i].to_u32() - 48)) & 0xFFFF; i += 1; any = true }
+        if !any || i >= s.len() || s[i] != 46 { break }
+        i += 1
+    }
+    r
+}
+
+priv fn units(s: [u8]) -> Vec<u16> {
+    // UTF-8 as UTF-16.
+    let r: Vec<u16> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i].to_u32()
+        let more: u64 = if c < 0x80 { 0 } else if c < 0xE0 { 1 } else if c < 0xF0 { 2 } else { 3 }
+        if more > 0 { c = c & (0x3Fu32 >> more.to_u32()) }
+        i += 1
+        for _ in 0..more { if i < s.len() { c = c << 6 | (s[i] & 0x3F).to_u32(); i += 1 } }
+        if c >= 0x10000 { r.push((0xD800 + (c - 0x10000 >> 10)).to_u16()); r.push((0xDC00 + (c - 0x10000 & 0x3FF)).to_u16()) } else { r.push(c.to_u16()) }
+    }
+    r
+}
+
+/// A block of the version: its size, that of its value, whether that is text, and its name.
+priv fn open_block(mut out: Vec<u8>, name: str, size: u32, text: u32) -> u64 {
+    pad(mut out, 4)
+    let at = out.len()
+    put_u16(mut out, 0)
+    put_u16(mut out, size)
+    put_u16(mut out, text)
+    for c in std.bytes.of_str(name) { put_u16(mut out, c.to_u32()) }
+    put_u16(mut out, 0)
+    pad(mut out, 4)
+    at
+}
+priv fn close_block(mut out: Vec<u8>, at: u64) {
+    let n = out.len() - at
+    out[at] = (n & 0xFF).to_u8()
+    out[at + 1] = (n >> 8 & 0xFF).to_u8()
+}
+
+/// The resources of a library: only its version. `base` is where they are in memory.
+fn Attributes.resources(a: Attributes, file: [u8], base: u32) -> Vec<u8> {
+    let version = version_in(a.facts[FACT_VERSION])
+    let dotted = units(std.bytes.of_str("${version[0]}.${version[1]}.${version[2]}.${version[3]}"))
+    let file_version = if a.stated[FACT_FILE_VERSION] { a.facts[FACT_FILE_VERSION].clone() } else { dotted.clone() }
+    let product_version = if a.stated[FACT_INFO_VERSION] { a.facts[FACT_INFO_VERSION].clone() } else { file_version.clone() }
+    let out: Vec<u8> = []
+    let whole = open_block(mut out, "VS_VERSION_INFO", 52, 0)
+    let v = version_in(file_version)
+    let p = version_in(product_version)
+    for x in [0xFEEF04BDu32, 0x10000, v[0] << 16 | v[1], v[2] << 16 | v[3], p[0] << 16 | p[1], p[2] << 16 | p[3], 0x3F, 0, 4, 2, 0, 0, 0] { put_u32(mut out, x) }
+    let vars = open_block(mut out, "VarFileInfo", 0, 1)
+    let language = open_block(mut out, "Translation", 4, 0)
+    put_u32(mut out, 1200 << 16)
+    close_block(mut out, language)
+    close_block(mut out, vars)
+    let strings = open_block(mut out, "StringFileInfo", 0, 1)
+    let table = open_block(mut out, "000004b0", 0, 1)
+    let blank: Vec<u16> = [32u16]
+    let title = if a.stated[FACT_TITLE] { a.facts[FACT_TITLE].clone() } else { blank.clone() }
+    let copyright = if a.stated[FACT_COPYRIGHT] { a.facts[FACT_COPYRIGHT].clone() } else { move blank }
+    let name = units(file)
+    // The size of the last string without what fills it up to four bytes counts for the blocks around it.
+    let end: u64 = 0
+    for (key, value, there) in [
+        ("Comments", a.facts[FACT_DESCRIPTION].clone(), a.stated[FACT_DESCRIPTION]), ("CompanyName", a.facts[FACT_COMPANY].clone(), a.stated[FACT_COMPANY]), ("FileDescription", move title, true),
+        ("FileVersion", move file_version, true), ("InternalName", name.clone(), true), ("LegalCopyright", move copyright, true), ("LegalTrademarks", a.facts[FACT_TRADEMARK].clone(), a.stated[FACT_TRADEMARK]),
+        ("OriginalFilename", move name, true), ("ProductName", a.facts[FACT_PRODUCT].clone(), a.stated[FACT_PRODUCT]), ("ProductVersion", move product_version, true), ("Assembly Version", move dotted, true),
+    ] {
+        if !there { continue }
+        let one = open_block(mut out, key, value.len().to_u32() + 1, 1)
+        for c in value { put_u16(mut out, c.to_u32()) }
+        put_u16(mut out, 0)
+        close_block(mut out, one)
+        end = out.len()
+    }
+    let _ = end
+    close_block(mut out, table)
+    close_block(mut out, strings)
+    close_block(mut out, whole)
+    // Three levels of directories, of one entry each: the type, which is 16 for a version, the name, and the language.
+    let r: Vec<u8> = []
+    for (id, to) in [(16u32, 0x80000018u32), (1, 0x80000030), (0, 0x48)] { for x in [0u32, 0, 0, 0x10000, id, to] { put_u32(mut r, x) } }
+    for x in [base + 0x58, out.len().to_u32(), 0, 0] { put_u32(mut r, x) }
+    for c in out { r.push(c) }
+    pad(mut r, 4)
+    // Roslyn ends it with one more byte and what that needs.
+    put_u32(mut r, 0)
+    r
+}
+
+priv fn aligned(x: u64, n: u64) -> u64 { (x + n - 1) / n * n }
+
+fn container(mut t: tables.Tables, il: Vec<u8>, data: Vec<u8>, a: Attributes, o: Options) -> Vec<u8> {
+    // What a signature needs; nothing without a key.
+    let signature: u64 = if o.key.len() == 0 { 0 } else if o.key.len() < 160 { 128 } else { o.key.len() - 32 }
+    let guid: u64 = 0
+    let meta: Vec<u8> = []
+    t.write(mut meta, mut guid)
+    // Everything in the one section for code: offsets from its start.
+    let meta_at = aligned(0x50 + il.len(), 4)
+    let sign_at = meta_at + meta.len()
+    let debug_at = sign_at + signature
+    let import_at = debug_at + 28
+    let entry = aligned(import_at + 0x4E, 4) + 2
+    let data_at = aligned(entry + 6, 8)
+    if t.count(metadata.FIELD_RVA) > 0 {
+        for i in 0..t.count(metadata.FIELD_RVA).to_u64() { t.cells[metadata.FIELD_RVA.to_u64()][i * 2] += 0x2000 + data_at.to_u32() }
+        meta.clear()
+        t.write(mut meta, mut guid)
+    }
+    let text: Vec<u8> = Vec.with_capacity(data_at + data.len() + 0x200)
+    put_u32(mut text, 0x2000 + import_at.to_u32() + 52)
+    put_u32(mut text, 0)
+    put_u32(mut text, 72)
+    put_u32(mut text, 0x50002)
+    put_u32(mut text, 0x2000 + meta_at.to_u32())
+    put_u32(mut text, meta.len().to_u32())
+    put_u32(mut text, if o.public_sign && signature > 0 { 9 } else { 1 })
+    for _ in 0..3 { put_u32(mut text, 0) }
+    if signature > 0 { put_u32(mut text, 0x2000 + sign_at.to_u32()); put_u32(mut text, signature.to_u32()) }
+    while text.len() < 0x50 { text.push(0) }
+    for c in il { text.push(c) }
+    pad(mut text, 4)
+    for c in meta { text.push(c) }
+    for _ in 0..signature { text.push(0) }
+    // That the build is reproducible: the one entry of the debug directory.
+    for v in [0u32, 0, 0, 16, 0, 0, 0] { put_u32(mut text, v) }
+    let base = 0x2000 + import_at.to_u32()
+    for v in [base + 40, 0, 0, base + 66, 0x2000, 0, 0, 0, 0, 0, base + 52, 0, 0] { put_u32(mut text, v) }
+    put_u16(mut text, 0)
+    put_text(mut text, "_CorDllMain")
+    text.push(0)
+    put_text(mut text, "mscoree.dll")
+    text.push(0)
+    while text.len() < entry { text.push(0) }
+    put_u16(mut text, 0x25FF)
+    put_u32(mut text, 0x10002000)
+    if data.len() > 0 {
+        while text.len() < data_at { text.push(0) }
+        for c in data { text.push(c) }
+    }
+    let size = aligned(text.len(), 0x200)
+    let resources_at = aligned(0x2000 + text.len(), 0x2000).to_u32()
+    let resources = a.resources(o.file, resources_at)
+    let resources_size = aligned(resources.len(), 0x200).to_u32()
+    let reloc = resources_at + aligned(resources.len(), 0x2000).to_u32()
+
+    let out: Vec<u8> = Vec.with_capacity(size + 0x2000)
+    for v in [0x00905A4Du32, 3, 4, 0xFFFF, 0xB8, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0x80] { put_u32(mut out, v) }
+    for c in [0x0Eu8, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21] { out.push(c) }
+    put_text(mut out, "This program cannot be run in DOS mode.")
+    for c in [13u8, 13, 10, 0x24, 0, 0, 0, 0, 0, 0, 0] { out.push(c) }
+    put_u32(mut out, 0x4550)
+    put_u16(mut out, 0x14C)
+    put_u16(mut out, 3)
+    let stamp_at = out.len()
+    let kind: u32 = if o.high_entropy { 0x85600003 } else { 0x85400003 }
+    for v in [0u32, 0, 0, 0x202200E0, 0x30010B, size.to_u32(), resources_size + 0x200, 0, 0x2000 + entry.to_u32(), 0x2000, resources_at, 0x10000000, 0x2000, 0x200, 4, 0, 4, 0, reloc + 0x2000, 0x200, 0, kind, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16] { put_u32(mut out, v) }
+    let dirs: [u32; 32] = [0u32; 32]
+    dirs[2] = 0x2000 + import_at.to_u32()
+    dirs[3] = 0x4F
+    dirs[4] = resources_at
+    dirs[5] = resources.len().to_u32()
+    dirs[10] = reloc
+    dirs[11] = 12
+    dirs[12] = 0x2000 + debug_at.to_u32()
+    dirs[13] = 28
+    dirs[24] = 0x2000
+    dirs[25] = 8
+    dirs[28] = 0x2008
+    dirs[29] = 72
+    for v in dirs { put_u32(mut out, v) }
+    put_text(mut out, ".text\0\0\0")
+    for v in [text.len().to_u32(), 0x2000, size.to_u32(), 0x200, 0, 0, 0, 0x60000020] { put_u32(mut out, v) }
+    put_text(mut out, ".rsrc\0\0\0")
+    for v in [resources.len().to_u32(), resources_at, resources_size, 0x200 + size.to_u32(), 0, 0, 0, 0x40000040] { put_u32(mut out, v) }
+    put_text(mut out, ".reloc\0\0")
+    for v in [12u32, reloc, 0x200, 0x200 + size.to_u32() + resources_size, 0, 0, 0, 0x42000040] { put_u32(mut out, v) }
+    pad(mut out, 0x200)
+    for c in text { out.push(c) }
+    pad(mut out, 0x200)
+    for c in resources { out.push(c) }
+    pad(mut out, 0x200)
+    put_u32(mut out, (0x2000 + entry.to_u32()) & 0xFFFFF000)
+    put_u32(mut out, 12)
+    put_u16(mut out, 0x3000 | ((entry.to_u32() + 2) & 0xFFF))
+    put_u16(mut out, 0)
+    pad(mut out, 0x200)
+    // The hash with these places blank gives the module its id and the file its time.
+    let id = std.crypto.sha256(out)
+    let guid_at = 0x200 + meta_at + guid
+    for i in 0..16u64 { out[guid_at + i] = id[i] }
+    out[guid_at + 7] = id[7] & 0x0F | 0x40
+    out[guid_at + 8] = id[8] & 0x3F | 0x80
+    for i in 0..4u64 { out[stamp_at + i] = id[16 + i] }
+    out[stamp_at + 3] |= 0x80
+    out
+}
+
+test "versions are read as far as they go" {
+    assert version_in(units(std.bytes.of_str("5.16.0-dev"))) == [5u32, 16, 0, 0]
+    assert version_in(units(std.bytes.of_str("1.2.3.4.5"))) == [1u32, 2, 3, 4]
+    assert version_in(units(std.bytes.of_str(""))) == [0u32, 0, 0, 0]
+}

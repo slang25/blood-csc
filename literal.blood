@@ -1,0 +1,212 @@
+/// The values that literals in the source stand for.
+namespace literal
+
+/// Appends one code point as UTF-16.
+pub fn push_point(mut out: Vec<u16>, c: u32) {
+    if c < 0x10000 { out.push(c.to_u16()); return }
+    out.push((0xD7C0 + (c >> 10)).to_u16())
+    out.push((0xDC00 + (c & 0x3FF)).to_u16())
+}
+
+/// The code point at `i`, which moves past it. The text is known to be valid UTF-8.
+pub fn point(t: [u8], mut i: u64) -> u32 {
+    let a = t[i].to_u32()
+    if a < 0x80 { i += 1; return a }
+    if a < 0xE0 { i += 2; return (a & 0x1F) << 6 | (t[i - 1] & 0x3F).to_u32() }
+    if a < 0xF0 { i += 3; return (a & 15) << 12 | (t[i - 2] & 0x3F).to_u32() << 6 | (t[i - 1] & 0x3F).to_u32() }
+    i += 4
+    (a & 7) << 18 | (t[i - 3] & 0x3F).to_u32() << 12 | (t[i - 2] & 0x3F).to_u32() << 6 | (t[i - 1] & 0x3F).to_u32()
+}
+
+priv fn digit(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    let l = c | 0x20
+    if l >= 'a' && l <= 'f' { (l - 'a').to_u32() + 10 } else { 99 }
+}
+
+/// The text between quotes with its escapes replaced.
+pub fn escaped(t: [u8], mut out: Vec<u16>, braces: bool) {
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if braces && (c == '{' || c == '}') { out.push(c.to_u16()); i += 2; continue }
+        if c != 0x5C { push_point(mut out, point(t, mut i)); continue }
+        let e = t[i + 1]
+        i += 2
+        match e {
+            'n' => out.push(10)
+            'r' => out.push(13)
+            't' => out.push(9)
+            '0' => out.push(0)
+            'a' => out.push(7)
+            'b' => out.push(8)
+            'f' => out.push(12)
+            'v' => out.push(11)
+            'e' => out.push(27)
+            'x' | 'u' | 'U' => {
+                let v: u32 = 0
+                let most: u64 = if e == 'U' { 8 } else { 4 }
+                let n: u64 = 0
+                while n < most && i < t.len() && digit(t[i]) < 16 { v = v << 4 | digit(t[i]); i += 1; n += 1 }
+                push_point(mut out, v)
+            }
+            _ => out.push(e.to_u16())
+        }
+    }
+}
+
+/// The text of `@"..."`, without the quotes.
+pub fn verbatim(t: [u8], mut out: Vec<u16>, braces: bool) {
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == '"' || braces && (c == '{' || c == '}') { out.push(c.to_u16()); i += 2; continue }
+        push_point(mut out, point(t, mut i))
+    }
+}
+
+pub fn as_is(t: [u8], mut out: Vec<u16>) {
+    let i: u64 = 0
+    while i < t.len() { push_point(mut out, point(t, mut i)) }
+}
+
+/// Text from between the quotes of a raw string of several lines, less the indentation.
+pub fn lines(t: [u8], indent: u64, starts_line: bool, mut out: Vec<u16>) {
+    let i: u64 = 0
+    let fresh = starts_line
+    while i < t.len() {
+        if fresh {
+            let k: u64 = 0
+            while k < indent && i < t.len() && (t[i] == ' ' || t[i] == 9) { i += 1; k += 1 }
+            fresh = false
+            continue
+        }
+        if t[i] == 10 { fresh = true }
+        push_point(mut out, point(t, mut i))
+    }
+}
+
+/// How far the closing quotes of a raw string of several lines are indented, and where its last
+/// line starts (before the line break).
+pub fn indentation(t: [u8], mut end: u64) -> u64 {
+    let i = t.len()
+    while i > 0 && t[i - 1] != 10 { i -= 1 }
+    let n = t.len() - i
+    end = i
+    if end > 0 { end -= 1 }
+    if end > 0 && t[end - 1] == 13 { end -= 1 }
+    n
+}
+
+/// Where the first line of content starts, past the line break after the quotes.
+pub fn first_line(t: [u8]) -> u64 {
+    let i: u64 = 0
+    while t[i] != 10 { i += 1 }
+    i + 1
+}
+
+/// The text of any string token that has no holes.
+pub fn string(t: [u8], mut out: Vec<u16>) {
+    let n = t.len()
+    // `u8` at the end is not part of it.
+    if (t[n - 1] == '8') && (t[n - 2] | 0x20) == 'u' { n -= 2 }
+    if t[0] == '@' { return verbatim(t[2..n - 1], mut out, false) }
+    let q: u64 = 0
+    while q < n && t[q] == '"' { q += 1 }
+    if q < 3 || q == n { return if n > 2 { escaped(t[1..n - 1], mut out, false) } else { {} } }
+    let inner = t[q..n - q]
+    let breaks = false
+    for c in inner { if c == 10 { breaks = true } }
+    if !breaks { return as_is(inner, mut out) }
+    let end: u64 = 0
+    let indent = indentation(inner, mut end)
+    let from = first_line(inner)
+    if from < end { lines(inner[from..end], indent, true, mut out) }
+}
+
+/// The literal of a number.
+pub fn bound.Body.number(mut b: bound.Body, t: [u8], syntax: u32) -> u32 {
+    let n = t.len()
+    let radix: u64 = 10
+    let i: u64 = 0
+    if n > 2 && t[0] == '0' && (t[1] | 0x20) == 'x' { radix = 16; i = 2 }
+    else if n > 2 && t[0] == '0' && (t[1] | 0x20) == 'b' { radix = 2; i = 2 }
+    let last = t[n - 1] | 0x20
+    if radix == 10 {
+        let real = last == 'f' || last == 'd' || last == 'm'
+        for c in t { if c == '.' || (c | 0x20) == 'e' { real = true } }
+        if real { return b.real(t, last, syntax) }
+    }
+    let v: u64 = 0
+    let unsigned = false
+    let long = false
+    while i < n {
+        let c = t[i]
+        i += 1
+        if c == '_' { continue }
+        if (c | 0x20) == 'u' { unsigned = true; continue }
+        if (c | 0x20) == 'l' { long = true; continue }
+        let x = digit(c).to_u64()
+        if radix == 10 && v > (0xFFFFFFFFFFFFFFFF - x) / 10 { return b.give_up("number too large", syntax) }
+        v = v * radix + x
+    }
+    let ty = if unsigned && long { types.ULONG }
+        else if unsigned { if v <= 0xFFFFFFFF { types.UINT } else { types.ULONG } }
+        else if long { if v <= 0x7FFFFFFFFFFFFFFF { types.LONG } else { types.ULONG } }
+        else if v <= 0x7FFFFFFF { types.INT } else if v <= 0xFFFFFFFF { types.UINT } else if v <= 0x7FFFFFFFFFFFFFFF { types.LONG } else { types.ULONG }
+    b.constant(ty, ty, v, syntax)
+}
+
+priv fn bound.Body.real(mut b: bound.Body, t: [u8], suffix: u8, syntax: u32) -> u32 {
+    let s = std.bytes.Bytes.new()
+    for c in t { if c != '_' && ((c | 0x20) != suffix || suffix < 'a' || suffix == 'e') { s.push_byte(c) } }
+    if suffix == 'm' { return b.decimal(s.view_of(), syntax) }
+    let text = std.bytes.Bytes.into_str_lossy(move s)
+    if suffix == 'f' {
+        let x = std.num.parse_f32(text) catch { _ => 0.0 }
+        return b.constant(types.FLOAT, types.FLOAT, std.f64.to_bits(x.to_f64()), syntax)
+    }
+    let x = std.num.parse_f64(text) catch { _ => 0.0 }
+    b.constant(types.DOUBLE, types.DOUBLE, std.f64.to_bits(x), syntax)
+}
+
+/// A decimal keeps the zeros it is written with.
+priv fn bound.Body.decimal(mut b: bound.Body, t: [u8], syntax: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let scale: u64 = 0
+    let point = false
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        i += 1
+        if c == '.' { point = true; continue }
+        if (c | 0x20) == 'e' {
+            let down = t[i] == '-'
+            if down || t[i] == '+' { i += 1 }
+            let by: u64 = 0
+            while i < t.len() { if by < 10000 { by = by * 10 + digit(t[i]).to_u64() }; i += 1 }
+            if down { scale += by; break }
+            while by > 0 && scale > 0 { by -= 1; scale -= 1 }
+            while by > 0 && (lo | hi) != 0 {
+                let a = (lo & 0xFFFFFFFF) * 10
+                let m = (lo >> 32) * 10 + (a >> 32)
+                hi = hi * 10 + (m >> 32)
+                lo = m << 32 | a & 0xFFFFFFFF
+                if hi > 0xFFFFFFFF { return b.give_up("decimal too long", syntax) }
+                by -= 1
+            }
+            break
+        }
+        // 96 bits times ten, plus the digit.
+        let a = (lo & 0xFFFFFFFF) * 10 + digit(c).to_u64()
+        let m = (lo >> 32) * 10 + (a >> 32)
+        hi = hi * 10 + (m >> 32)
+        lo = m << 32 | a & 0xFFFFFFFF
+        if hi > 0xFFFFFFFF { return b.give_up("decimal too long", syntax) }
+        if point { scale += 1 }
+    }
+    if scale > 28 { return b.give_up("decimal with too many places", syntax) }
+    b.decimals.push(world.Decimal { lo, hi: hi.to_u32(), scale: scale.to_u8(), negative: false })
+    b.constant(types.DECIMAL, types.DECIMAL, b.decimals.len() - 1, syntax)
+}

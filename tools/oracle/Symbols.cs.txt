@@ -1,0 +1,49 @@
+using System.Collections.Immutable;using System.Reflection;using System.Reflection.Metadata;using System.Reflection.Metadata.Ecma335;using System.Reflection.PortableExecutable;using System.Text;
+// Writes what `csc symbols` writes, read through System.Reflection.Metadata.
+sealed class Txt:ISignatureTypeProvider<string,object>{
+ static string S(string n){int i=n.LastIndexOf('`');return i>0&&i<n.Length-1&&n[(i+1)..].All(char.IsDigit)?n[..i]:n;}
+ public static string Def(MetadataReader r,TypeDefinitionHandle h){var d=r.GetTypeDefinition(h);var n=S(r.GetString(d.Name));var o=d.GetDeclaringType();if(!o.IsNil)return Def(r,o)+"/"+n;var s=r.GetString(d.Namespace);return s==""?n:s+"."+n;}
+ public static string Ref(MetadataReader r,TypeReferenceHandle h){var d=r.GetTypeReference(h);var n=S(r.GetString(d.Name));if(d.ResolutionScope.Kind==HandleKind.TypeReference)return Ref(r,(TypeReferenceHandle)d.ResolutionScope)+"/"+n;var s=r.GetString(d.Namespace);return s==""?n:s+"."+n;}
+ public string GetArrayType(string e,ArrayShape s)=>e+"["+new string(',',s.Rank-1)+"]";public string GetByReferenceType(string e)=>e+"&";
+ public string GetFunctionPointerType(MethodSignature<string> s)=>"fnptr<"+string.Join(",",s.ParameterTypes.Prepend(s.ReturnType))+">";
+ public string GetGenericInstantiation(string g,ImmutableArray<string> a)=>g+"<"+string.Join(",",a)+">";public string GetGenericMethodParameter(object c,int i)=>"!!"+i;public string GetGenericTypeParameter(object c,int i)=>"!"+i;
+ public string GetModifiedType(string m,string u,bool r){if(r&&m.StartsWith("System.Runtime.")){mods.Add(m);}return u;}public List<string> mods=[];
+ public string GetPinnedType(string e)=>e;public string GetPointerType(string e)=>e+"*";public string GetPrimitiveType(PrimitiveTypeCode t)=>"System."+t;public string GetSZArrayType(string e)=>e+"[]";
+ public string GetTypeFromDefinition(MetadataReader r,TypeDefinitionHandle h,byte k)=>Def(r,h);public string GetTypeFromReference(MetadataReader r,TypeReferenceHandle h,byte k)=>Ref(r,h);
+ public string GetTypeFromSpecification(MetadataReader r,object c,TypeSpecificationHandle h,byte k)=>r.GetTypeSpecification(h).DecodeSignature(this,c);
+}
+static class Symbols{
+ public static void Dump(string[] refs,string path){using var o=new StreamWriter(path){NewLine="\n"};foreach(var f in refs)One(f,o);}
+ static void One(string f,TextWriter o){using var pe=new PEReader(File.OpenRead(f));var r=pe.GetMetadataReader();var tx=new Txt();
+  string T(EntityHandle h)=>h.IsNil?"":h.Kind switch{HandleKind.TypeDefinition=>Txt.Def(r,(TypeDefinitionHandle)h),HandleKind.TypeReference=>Txt.Ref(r,(TypeReferenceHandle)h),_=>r.GetTypeSpecification((TypeSpecificationHandle)h).DecodeSignature(tx,null)};
+  IEnumerable<(string,CustomAttribute)> A(CustomAttributeHandleCollection c){foreach(var h in c){var a=r.GetCustomAttribute(h);EntityHandle p=a.Constructor.Kind==HandleKind.MemberReference?r.GetMemberReference((MemberReferenceHandle)a.Constructor).Parent:r.GetMethodDefinition((MethodDefinitionHandle)a.Constructor).GetDeclaringType();if(p.Kind!=HandleKind.TypeSpecification)yield return(T(p).Split('.').Last(),a);}}
+  bool Has(CustomAttributeHandleCollection c,string n)=>A(c).Any(x=>x.Item1==n+"Attribute");
+  string K(ConstantHandle h){if(h.IsNil)return"";var c=r.GetConstant(h);var b=r.GetBlobReader(c.Value);switch(c.TypeCode){case ConstantTypeCode.String:long s=0;int n=b.Length/2;for(int i=0;i<n;i++)s=(s*31+b.ReadUInt16())%1000003;return$"=s{n}:{s}";case ConstantTypeCode.NullReference:return"=null";case ConstantTypeCode.Single:return"="+(ulong)BitConverter.DoubleToInt64Bits(b.ReadSingle());case ConstantTypeCode.SByte:return"="+(ulong)(long)b.ReadSByte();case ConstantTypeCode.Int16:return"="+(ulong)(long)b.ReadInt16();case ConstantTypeCode.Int32:return"="+(ulong)(long)b.ReadInt32();
+    default:ulong v=0;for(int i=0,l=b.Length;i<l;i++)v|=(ulong)b.ReadByte()<<(8*i);return"="+v;}}
+  string M(CustomAttributeHandleCollection c,string e){foreach(var(n,a)in A(c))if(n=="DecimalConstantAttribute"){var b=r.GetBlobReader(a.Value);b.ReadUInt16();byte sc=b.ReadByte();b.ReadByte();uint hi=b.ReadUInt32(),mi=b.ReadUInt32(),lo=b.ReadUInt32();return$"=m{(ulong)mi<<32|lo}:{hi}:{sc}";}return e;}
+  void G(GenericParameterHandleCollection c){foreach(var h in c){var g=r.GetGenericParameter(h);int fl=(int)g.Attributes;var l="";foreach(var k in g.GetConstraints()){tx.mods.Clear();var t=T(r.GetGenericParameterConstraint(k).Type);if(tx.mods.Any(m=>m.EndsWith(".UnmanagedType")))fl|=256;if(t!="System.ValueType")l+=" "+t;}o.WriteLine($"  g {r.GetString(g.Name)} {fl}{l}");}}
+  foreach(var h in r.TypeDefinitions){var d=r.GetTypeDefinition(h);var n=Txt.Def(r,h);var b=T(d.BaseType);
+   int ar=d.GetGenericParameters().Count,oa=d.GetDeclaringType().IsNil?0:r.GetTypeDefinition(d.GetDeclaringType()).GetGenericParameters().Count;
+   int k=(d.Attributes&TypeAttributes.Interface)!=0?3:b=="System.Enum"?4:b=="System.ValueType"&&n!="System.Enum"?2:b=="System.MulticastDelegate"?5:1;var at=d.GetCustomAttributes();
+   int mk=(Has(at,"IsByRefLike")?16:0)|(Has(at,"IsReadOnly")?8:0)|(Has(at,"Extension")?1:0);
+   o.Write($"T {n} {ar} {oa} {k} {mk} : {b}");foreach(var i in d.GetInterfaceImplementations())o.Write(" "+T(r.GetInterfaceImplementation(i).Interface));o.WriteLine();G(d.GetGenericParameters());
+   var acc=new HashSet<MethodDefinitionHandle>();var lines=new List<(string,int,int,Action)>();
+   void Meth(MethodDefinitionHandle mh){var m=r.GetMethodDefinition(mh);tx.mods.Clear();
+     // The return type's modifiers come first; parameters add theirs later.
+     var br=r.GetBlobReader(m.Signature);var hd=br.ReadSignatureHeader();if(hd.IsGeneric)br.ReadCompressedInteger();int pc=br.ReadCompressedInteger();var dec=new SignatureDecoder<string,object>(tx,r,null);
+     var ret=dec.DecodeType(ref br);bool init=tx.mods.Any(x=>x.EndsWith("IsExternalInit")),inm=tx.mods.Any(x=>x.EndsWith("InAttribute"));int rr=0;if(ret.EndsWith('&')){ret=ret[..^1];rr=inm?4:1;}
+     var ps=new string[pc];var rk=new int[pc];for(int i=0;i<pc;i++){ps[i]=dec.DecodeType(ref br);if(ps[i].EndsWith('&')){ps[i]=ps[i][..^1];rk[i]=1;}}
+     var nm=new string[pc];var mm=new int[pc];var cs=new string[pc];Array.Fill(nm,"");Array.Fill(cs,"");foreach(var ph in m.GetParameters()){var p=r.GetParameter(ph);var pa=p.GetCustomAttributes();if(p.SequenceNumber==0){if(rr==1&&Has(pa,"IsReadOnly"))rr=4;continue;}int i=p.SequenceNumber-1;nm[i]=r.GetString(p.Name);
+      if((p.Attributes&ParameterAttributes.Optional)!=0)mm[i]|=1;if(rk[i]==1&&((int)p.Attributes&3)==2)rk[i]=2;if(rk[i]==1&&Has(pa,"IsReadOnly"))rk[i]=3;if(rk[i]==1&&Has(pa,"RequiresLocation"))rk[i]=4;
+      if(Has(pa,"ParamArray")||Has(pa,"ParamCollection"))mm[i]|=2;if(Has(pa,"ScopedRef"))mm[i]|=8;if(Has(pa,"CallerLineNumber"))mm[i]|=16;if(Has(pa,"CallerFilePath"))mm[i]|=32;if(Has(pa,"CallerMemberName"))mm[i]|=64;if(Has(pa,"CallerArgumentExpression"))mm[i]|=128;cs[i]=M(pa,K(p.GetDefaultValue()));}
+     var ma=m.GetCustomAttributes();var cond=A(ma).Where(x=>x.Item1=="ConditionalAttribute").Select(x=>{var q=r.GetBlobReader(x.Item2.Value);q.ReadUInt16();return q.ReadSerializedString();}).LastOrDefault();
+     o.Write($" m {r.GetString(m.Name)} {(int)m.Attributes} {(Has(ma,"Extension")?1:0)|(init?64:0)} {m.GetGenericParameters().Count} {rr}{ret}");for(int i=0;i<pc;i++)o.Write($" {rk[i]}{ps[i]}:{nm[i]}:{mm[i]}{cs[i]}");if(cond!=null)o.Write(" if "+cond);o.WriteLine();G(m.GetGenericParameters());}
+   foreach(var ph in d.GetProperties()){var p=r.GetPropertyDefinition(ph);var a=p.GetAccessors();foreach(var x in new[]{a.Getter,a.Setter}.Concat(a.Others))if(!x.IsNil)acc.Add(x);
+     lines.Add((r.GetString(p.Name),2,MetadataTokens.GetRowNumber(ph),()=>{tx.mods.Clear();var br=r.GetBlobReader(p.Signature);br.ReadByte();int c=br.ReadCompressedInteger();var ty=new SignatureDecoder<string,object>(tx,r,null).DecodeType(ref br);int rr=0;if(ty.EndsWith('&')){ty=ty[..^1];rr=tx.mods.Any(x=>x.EndsWith("InAttribute"))?4:1;}o.WriteLine($" p {r.GetString(p.Name)} {rr} {c} {ty}");if(!a.Getter.IsNil)Meth(a.Getter);if(!a.Setter.IsNil)Meth(a.Setter);}));}
+   foreach(var eh in d.GetEvents()){var e=r.GetEventDefinition(eh);var a=e.GetAccessors();foreach(var x in new[]{a.Adder,a.Remover,a.Raiser}.Concat(a.Others))if(!x.IsNil)acc.Add(x);
+     lines.Add((r.GetString(e.Name),3,MetadataTokens.GetRowNumber(eh),()=>{o.WriteLine($" e {r.GetString(e.Name)} {T(e.Type)}");if(!a.Adder.IsNil)Meth(a.Adder);if(!a.Remover.IsNil)Meth(a.Remover);}));}
+   foreach(var fh in d.GetFields()){var x=r.GetFieldDefinition(fh);lines.Add((r.GetString(x.Name),1,MetadataTokens.GetRowNumber(fh),()=>{tx.mods.Clear();var t=x.DecodeSignature(tx,null);o.WriteLine($" f {r.GetString(x.Name)} {t} {(int)x.Attributes} {(tx.mods.Any(m=>m.EndsWith("IsVolatile"))?32:0)|(Has(x.GetCustomAttributes(),"RequiredMember")?256:0)}{M(x.GetCustomAttributes(),K(x.GetDefaultValue()))}");}));}
+   foreach(var mh in d.GetMethods())if(!acc.Contains(mh))lines.Add((r.GetString(r.GetMethodDefinition(mh).Name),0,MetadataTokens.GetRowNumber(mh),()=>Meth(mh)));
+   foreach(var l in lines.OrderBy(x=>x.Item1,StringComparer.Ordinal).ThenBy(x=>x.Item2).ThenBy(x=>x.Item3))l.Item4();}
+ }
+}

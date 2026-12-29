@@ -1,0 +1,1254 @@
+/// Statements: scopes and locals, and what each statement becomes. Expressions are bound and lowered
+/// one statement at a time, so the tree made here is ready for the emitter.
+namespace bind
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// Something a name stands for inside a method.
+@derive(Copy)
+pub struct Name { pub name: u32, pub kind: u8, pub index: u32 }
+
+pub const VARIABLE: u8 = 0
+pub const LOCAL_FUNCTION: u8 = 1
+/// `index` into `Body.hidden`.
+pub const HIDDEN: u8 = 2
+
+/// What `.x` and `[x]` after a `?` apply to; `access` is the index of its ACCESS once that is lowered.
+@derive(Copy)
+pub struct Receiver { pub number: u32, pub ty: u32, pub access: u32 }
+
+/// A `goto` label.
+@derive(Copy)
+struct Mark { name: u32, label: u32 }
+
+pub struct State {
+    pub names: Vec<Name>
+    /// Locals declared in the open scopes, innermost last.
+    pub locals: Vec<u32>
+    pub args: Vec<call.Arg>
+    pub receivers: Vec<Receiver>
+    /// What each PLACEHOLDER stands for while it is lowered.
+    pub holders: Vec<u32>
+    /// The object whose initializer is lowered, or NONE.
+    pub made: u32
+    pub accesses: u32
+    pub checked: bool
+    /// `x += y` wants an event itself, not the field behind it.
+    pub raw_event: u32
+    /// The expression that a local variable starts with.
+    pub starts_with: u32
+    /// The lambda or local function being bound; 0 the method itself.
+    pub function: u16
+    pub uses_this: bool
+    /// What `field` means, or NONE.
+    pub backing: u32
+    pub extended: bool
+    /// What the next choice between methods is limited to: 0 nothing, 1 static ones, 2 the others.
+    pub limit: u8
+    pub ambiguous: bool
+    /// Two methods neither of which was better.
+    pub rivals: Vec<u32>
+    pub unsupported: bool
+    /// Above 0 while something is only tried out.
+    pub trying: u32
+    pub on_break: u32
+    on_continue: u32
+    labels: Vec<Mark>
+    pub switches: Vec<pattern.Open>
+    /// An expression that is a statement, so its value has no use.
+    pub plain: u32
+    arrow: bool
+    /// Some value needs statements before it.
+    pub spilling: bool
+    /// The block that is the body of the current function.
+    body: u32
+    /// Loops being made are not in the source, and so have no debug points.
+    pub quiet: bool
+    /// Temporaries that live as long as the whole body.
+    pub extra: Vec<u32>
+    /// What a lambda returns whose return type is not known yet.
+    pub returns: Vec<u32>
+    /// Inside an expression tree, where nothing is lowered.
+    pub tree: bool
+    /// `params` stands only for arrays.
+    pub arrays_only: bool
+}
+
+pub fn State.new() -> State {
+    State {
+        names: [], locals: [], args: [], receivers: [], holders: [], made: NONE, accesses: 0, checked: false, raw_event: NONE, starts_with: NONE, function: 0, uses_this: false, backing: NONE,
+        extended: false, limit: 0, ambiguous: false, rivals: [], unsupported: false, trying: 0, on_break: NONE, on_continue: NONE, labels: [], switches: [], spilling: false, body: NONE, plain: NONE, arrow: false, quiet: false, extra: [], returns: [], tree: false, arrays_only: false,
+    }
+}
+
+pub fn State.clear(mut s: State) {
+    s.names.clear()
+    s.locals.clear()
+    s.args.clear()
+    s.receivers.clear()
+    s.holders.clear()
+    s.made = NONE
+    s.accesses = 0
+    s.checked = false
+    s.raw_event = NONE
+    s.function = 0
+    s.uses_this = false
+    s.backing = NONE
+    s.extended = false
+    s.ambiguous = false
+    s.unsupported = false
+    s.trying = 0
+    s.on_break = NONE
+    s.on_continue = NONE
+    s.labels.clear()
+    s.switches.clear()
+    s.spilling = false
+    s.plain = NONE
+    s.quiet = false
+    s.extra.clear()
+    s.returns.clear()
+    s.tree = false
+    s.arrays_only = false
+}
+
+// ---- Scopes ----
+
+@derive(Copy)
+pub struct Scope { pub names: u64, pub locals: u64 }
+
+pub fn bound.Body.open(b: bound.Body) -> Scope { Scope { names: b.s.names.len(), locals: b.s.locals.len() } }
+
+/// Leaves a scope; returns the list of its locals, or NONE.
+pub fn bound.Body.close(mut b: bound.Body, s: Scope) -> u32 {
+    let here: Vec<u32> = b.s.locals[s.locals..b.s.locals.len()].to_vec()
+    b.s.names.truncate(s.names)
+    b.s.locals.truncate(s.locals)
+    if here.len() == 0 { NONE } else { b.list(here) }
+}
+
+/// A new local; ERROR as its type means that it is not known yet.
+pub fn bound.Body.declare(mut b: bound.Body, name: u32, ty: u32, syntax: u32) -> u32 {
+    let v = b.temp(ty, 0, syntax)
+    b.vars[v.to_u64()].name = name
+    b.vars[v.to_u64()].kind = bound.USER_LOCAL
+    b.vars[v.to_u64()].function = b.s.function
+    b.s.names.push(Name { name, kind: VARIABLE, index: v })
+    b.s.locals.push(v)
+    v
+}
+
+/// What is thrown; `new(..)` makes an `Exception`.
+pub fn bound.Body.thrown(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let e = b.value(d, id)
+    if b.ty(e) == types.ERROR && !b.stop { b.to(d, e, types.EXCEPTION, id) } else { e }
+}
+
+/// Makes variables of a scope that was left known again, until `close`.
+pub fn bound.Body.reopen(mut b: bound.Body, list: u32) -> Scope {
+    let s = b.open()
+    if list != NONE {
+        for i in 0..b.count(list) {
+            let v = b.item(list, i)
+            b.s.names.push(Name { name: b.vars[v.to_u64()].name, kind: VARIABLE, index: v })
+        }
+    }
+    s
+}
+
+/// A local that lives across statements but has no name.
+pub fn bound.Body.long_temp(mut b: bound.Body, ty: u32, id: u32) -> u32 {
+    let v = b.temp(ty, 0, id)
+    b.vars[v.to_u64()].kind = bound.LONG_TEMP
+    v
+}
+
+// ---- Making statements ----
+
+pub fn bound.Body.block_of(mut b: bound.Body, locals: u32, statements: [u32], id: u32) -> u32 {
+    let list = b.list(statements)
+    b.add(bound.BLOCK, 0, locals, list, 0, id)
+}
+
+/// Adds `statements` to `out`, in a block if there are locals.
+priv fn bound.Body.put(mut b: bound.Body, locals: u32, statements: [u32], id: u32, mut out: Vec<u32>) {
+    if locals == NONE { for s in statements { out.push(s) } }
+    else { out.push(b.block_of(locals, statements, id)) }
+}
+
+// The stack optimizer decides by the number of nodes between uses of a local, and so by the size of
+// Roslyn's tree: debug points, which are there without debug information too, and lists count. The
+// field `value` of a statement has the number of nodes around it, `c` of a BLOCK of those at its start.
+
+/// A statement with a debug point.
+pub fn bound.Body.point(mut b: bound.Body, s: u32) -> u32 {
+    if s != NONE { b.nodes[s.to_u64()].value += 1 }
+    s
+}
+
+/// Nodes that do nothing; a debug point without a statement is 2.
+pub fn bound.Body.idle(mut b: bound.Body, count: u32, id: u32) -> u32 { b.add(bound.NOTHING, 0, count - 1, 0, 0, id) }
+
+pub fn bound.Body.effect(mut b: bound.Body, e: u32, id: u32) -> u32 { b.add(bound.EXPRESSION, 0, e, 0, 0, id) }
+pub fn bound.Body.mark(mut b: bound.Body, label: u32, id: u32) -> u32 { b.add(bound.LABEL, 0, label, 0, 0, id) }
+pub fn bound.Body.jump(mut b: bound.Body, label: u32, id: u32) -> u32 { b.add(bound.GOTO, 0, label, 0, 0, id) }
+pub fn bound.Body.branch(mut b: bound.Body, check: u32, when: bool, label: u32, id: u32) -> u32 {
+    b.add_as(bound.BRANCH, 0, if when { bound.WHEN_TRUE } else { 0 }, 0, check, label, 0, id)
+}
+
+/// `v = e;`
+pub fn bound.Body.set(mut b: bound.Body, v: u32, e: u32, id: u32) -> u32 {
+    let left = b.local(v, id)
+    b.effect(b.assign(left, e, b.vars[v.to_u64()].ref_kind != 0, id), id)
+}
+
+/// `if (check) { then }`
+priv fn bound.Body.guarded(mut b: bound.Body, check: u32, then: u32, id: u32, mut out: Vec<u32>) {
+    let after = b.label()
+    out.push(b.branch(check, false, after, id))
+    out.push(then)
+    out.push(b.idle(2, id))
+    out.push(b.mark(after, id))
+    out.push(b.idle(1, id))
+}
+
+priv fn bound.Body.try_finally(mut b: bound.Body, body: [u32], finally: [u32], id: u32) -> u32 {
+    let x = if body.len() == 1 && b.op(body[0]) == bound.BLOCK { body[0] } else { b.block_of(NONE, body, id) }
+    let y = b.block_of(NONE, finally, id)
+    b.add(bound.TRY, 0, x, NONE, y, id)
+}
+
+// ---- Binding statements ----
+
+/// The statements of a block, a `using` declaration among them taking in all that follow.
+pub fn bound.Body.statements(mut b: bound.Body, d: code.Program, ids: [u32], mut out: Vec<u32>) {
+    for i in 0..ids.len() {
+        if b.stop { return }
+        let id = ids[i]
+        let u = d.units[b.at.file.to_u64()]
+        if u.kind(id) == node.LOCAL_DECLARATION_STATEMENT && (u.token(u.node(id).first) == kind.USING_KW || u.token(u.node(id).first + 1) == kind.USING_KW) {
+            let waits = u.token(u.node(id).first) == kind.C_AWAIT
+            let made = b.declarations(d, u.find(id, node.VARIABLE_DECLARATION))
+            let rest: Vec<u32> = []
+            b.statements(d, ids[i + 1..ids.len()], mut rest)
+            if b.stop { return }
+            // The end of an iterator comes before the resources are given back.
+            if b.functions[b.s.function.to_u64()].iterates && b.s.body != NONE && b.is_body(d, id) && b.may_finish(b.block_of(NONE, rest, id)) { rest.push(b.implied_end(id)) }
+            if b.functions[b.s.function.to_u64()].waits && b.me.ret == types.VOID && b.s.body != NONE && b.is_body(d, id) && b.may_finish(b.block_of(NONE, rest, id)) { rest.push(b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id)) }
+            let all = b.used(d, made, rest, waits, id)
+            out.push(b.block_of(NONE, all, id))
+            return
+        }
+        b.statement_of(d, id, mut out)
+    }
+}
+
+/// What an iterator ends with.
+priv fn bound.Body.implied_end(mut b: bound.Body, id: u32) -> u32 {
+    if b.functions[b.s.function.to_u64()].waits { b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id) } else { b.add(bound.YIELD, 0, NONE, 0, 0, id) }
+}
+
+/// Is a statement directly in the body of the current function?
+priv fn bound.Body.is_body(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let path = d.units[b.at.file.to_u64()].path(id)
+    path.len() > 0 && path[path.len() - 1] == b.s.body
+}
+
+/// A block of the source, in a scope of its own.
+priv fn bound.Body.block_at(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let s = b.open()
+    let all: Vec<u32> = []
+    let ids = d.units[b.at.file.to_u64()].kids(id).to_vec()
+    b.local_functions(d, ids)
+    b.statements(d, ids, mut all)
+    let locals = b.close(s)
+    let r = b.block_of(locals, all, id)
+    b.nodes[r.to_u64()].c = 2
+    b.nodes[r.to_u64()].value = 2
+    r
+}
+
+/// The statement under an `if` or a around; what it declares is its own.
+fn bound.Body.embedded(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    let s = b.open()
+    let all: Vec<u32> = []
+    b.statement_of(d, id, mut all)
+    let locals = b.close(s)
+    b.put(locals, all, id, mut out)
+}
+
+/// The statement under a around, with what `break` and `continue` mean in it.
+priv fn bound.Body.looped(mut b: bound.Body, d: code.Program, id: u32, on_break: u32, on_continue: u32, mut out: Vec<u32>) {
+    let was_break = b.s.on_break
+    let was_continue = b.s.on_continue
+    b.s.on_break = on_break
+    b.s.on_continue = on_continue
+    b.embedded(d, id, mut out)
+    b.s.on_break = was_break
+    b.s.on_continue = was_continue
+}
+
+priv fn bound.Body.statement_of(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    if b.stop { return }
+    let u = d.units[b.at.file.to_u64()]
+    match u.kind(id) {
+        node.BLOCK => {
+            let x = b.block_at(d, id)
+            out.push(x)
+        }
+        node.UNSAFE_STATEMENT => b.statement_of(d, u.kid(id, 0), mut out)
+        node.CHECKED_STATEMENT | node.UNCHECKED_STATEMENT => {
+            let was = b.s.checked
+            b.s.checked = u.kind(id) == node.CHECKED_STATEMENT
+            b.statement_of(d, u.kid(id, 0), mut out)
+            b.s.checked = was
+        }
+        node.EMPTY_STATEMENT => out.push(b.idle(2, id))
+        node.EXPRESSION_STATEMENT => b.effect_at(d, u.kid(id, 0), mut out)
+        node.LOCAL_DECLARATION_STATEMENT => {
+            let made = b.declarations(d, u.find(id, node.VARIABLE_DECLARATION))
+            for m in made { if m.start != NONE { out.push(m.start) } }
+            if made.len() > 1 { out.push(b.idle(1, id)) }
+        }
+        node.IF_STATEMENT => b.if_(d, id, mut out)
+        node.WHILE_STATEMENT => b.while_(d, id, mut out)
+        node.DO_STATEMENT => b.do_(d, id, mut out)
+        node.FOR_STATEMENT => b.for_(d, id, mut out)
+        node.FOR_EACH_STATEMENT | node.FOR_EACH_VARIABLE_STATEMENT => b.foreach(d, id, mut out)
+        node.RETURN_STATEMENT => {
+            let kids = u.kids(id)
+            if kids.len() == 0 && b.me.ret != types.VOID && b.me.ret != lambda.GUESS { let _ = b.wrong("return without a value", id); return }
+            let s = if kids.len() == 0 { b.add(bound.RETURN, 0, NONE, 0, 0, id) } else { b.result(d, kids[0], id) }
+            if b.stop { return }
+            out.push(b.point(s))
+        }
+        node.THROW_STATEMENT => {
+            let kids = u.kids(id)
+            let e = NONE
+            if kids.len() > 0 {
+                let x = b.thrown(d, kids[0])
+                e = b.lower(d, x, true)
+            }
+            let s = b.add(bound.THROW, 0, e, 0, 0, id)
+            out.push(b.point(s))
+        }
+        node.BREAK_STATEMENT => { let s = b.jump(b.s.on_break, id); out.push(b.point(s)) }
+        node.CONTINUE_STATEMENT => { let s = b.jump(b.s.on_continue, id); out.push(b.point(s)) }
+        node.LABELED_STATEMENT => {
+            let l = b.label_of(u.name(id))
+            let s = b.mark(l, id)
+            out.push(b.point(s))
+            b.statement_of(d, u.kid(id, 0), mut out)
+            out.push(b.idle(1, id))
+        }
+        node.GOTO_STATEMENT => {
+            let l = b.label_of(u.name(u.kid(id, 0)))
+            let s = b.jump(l, id)
+            out.push(b.point(s))
+        }
+        node.TRY_STATEMENT => b.try_at(d, id, mut out)
+        node.USING_STATEMENT => b.using(d, id, mut out)
+        node.LOCK_STATEMENT => b.lock(d, id, mut out)
+        node.SWITCH_STATEMENT => b.switch_statement(d, id, mut out)
+        node.GOTO_CASE_STATEMENT | node.GOTO_DEFAULT_STATEMENT => { let s = b.goto_case(d, id); if !b.stop { out.push(b.point(s)) } }
+        node.LOCAL_FUNCTION_STATEMENT => { let x = b.local_function(d, id); out.push(x) }
+        node.FIXED_STATEMENT => b.fixed(d, id, mut out)
+        node.YIELD_RETURN_STATEMENT | node.YIELD_BREAK_STATEMENT => {
+            b.functions[b.s.function.to_u64()].iterates = true
+            let e = NONE
+            if u.kind(id) == node.YIELD_RETURN_STATEMENT {
+                let item = if b.functions[b.s.function.to_u64()].waits { b.iterated_later(d, b.me.ret) } else { b.iterated(d, b.me.ret) }
+                if item == 0 { let _ = b.give_up("iterator of this type", id); return }
+                let x = b.expr_as(d, u.kid(id, 0), item)
+                e = b.lower(d, x, true)
+            }
+            let s = b.add(bound.YIELD, 0, e, 0, 0, id)
+            out.push(b.point(s))
+        }
+        _ => { let _ = b.give_up("statement kind ${u.kind(id)}", id) }
+    }
+}
+
+priv fn bound.Body.label_of(mut b: bound.Body, name: u32) -> u32 {
+    for m in b.s.labels { if m.name == name { return m.label } }
+    let label = b.label()
+    b.s.labels.push(Mark { name, label })
+    label
+}
+
+/// An expression for its effects only.
+priv fn bound.Body.effect_at(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    // The body in `=> e` counts as used for some purposes.
+    b.s.plain = if d.units[b.at.file.to_u64()].kind(id) == node.SIMPLE_ASSIGNMENT_EXPRESSION && !b.s.arrow { id } else { NONE }
+    b.s.arrow = false
+    let e = b.expr(d, id)
+    if b.stop { return }
+    if b.op(e) == bound.NOTHING { out.push(b.idle(1, id)); return }
+    let x = if b.s.tree { e } else { b.lower(d, e, false) }
+    if b.stop { return }
+    let s = if x != NONE { b.effect(x, id) } else { b.idle(1, id) }
+    out.push(if x != NONE { b.point(s) } else { s })
+}
+
+/// `return e;`
+priv fn bound.Body.result(mut b: bound.Body, d: code.Program, e: u32, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    if b.me.ret == lambda.GUESS {
+        let x = b.expr(d, if u.kind(e) == node.REF_EXPRESSION { u.kid(e, 0) } else { e })
+        b.s.returns.push(x)
+        return b.add(bound.RETURN, 0, NONE, 0, 0, id)
+    }
+    if b.me.ret == types.VOID { return b.wrong("value returned for nothing", id) }
+    if u.kind(e) == node.REF_EXPRESSION {
+        let x = b.expr(d, u.kid(e, 0))
+        return b.add_as(bound.RETURN, b.me.ret_ref, 0, 0, b.lower(d, x, true), 0, 0, id)
+    }
+    let x = b.expr_as(d, e, b.me.ret)
+    b.add(bound.RETURN, 0, if b.s.tree { x } else { b.lower(d, x, true) }, 0, 0, id)
+}
+
+/// Returns an expression that is bound already.
+pub fn bound.Body.returned_value(mut b: bound.Body, d: code.Program, e: u32, id: u32) -> u32 {
+    if b.me.ret == lambda.GUESS {
+        b.s.returns.push(e)
+        return b.add(bound.RETURN, 0, NONE, 0, 0, id)
+    }
+    if b.me.ret == types.VOID { return b.wrong("value returned for nothing", id) }
+    let x = b.to(d, e, b.me.ret, id)
+    b.add(bound.RETURN, 0, if b.s.tree { x } else { b.lower(d, x, true) }, 0, 0, id)
+}
+
+// ---- Locals ----
+
+/// A declared local and the statement that sets it, or NONE.
+@derive(Copy)
+struct Made { var: u32, start: u32 }
+
+/// `T x = 1, y` as in a statement, `for` or `using`.
+priv fn bound.Body.declarations(mut b: bound.Body, d: code.Program, id: u32) -> Vec<Made> {
+    let made: Vec<Made> = []
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id).to_vec()
+    let is_const = false
+    // `const` stands before the declaration.
+    let first = u.node(id).first
+    if first > 0 && u.token(first - 1) == kind.CONST_KW { is_const = true }
+    let at = kids[0]
+    while u.kind(at) == node.SCOPED_TYPE { at = u.kid(at, 0) }
+    let how = world.BY_VALUE
+    if u.kind(at) == node.REF_TYPE {
+        how = if u.token(u.node(at).first + 1) == kind.READONLY_KW { world.REF_READONLY } else { world.REF }
+        at = u.kid(at, 0)
+    }
+    let ty = b.maybe_var(d, at)
+    for i in 1..kids.len() {
+        if b.stop { return made }
+        let k = kids[i]
+        let init = u.find(k, node.EQUALS_VALUE_CLAUSE)
+        if u.find(k, node.BRACKETED_ARGUMENT_LIST) != NONE { let _ = b.give_up("fixed buffer", k); return made }
+        let v = b.declare(u.name(k), ty, k)
+        if init == NONE { made.push(Made { var: v, start: NONE }); continue }
+        let e = u.kid(init, 0)
+        let x = NONE
+        if u.kind(e) == node.REF_EXPRESSION { e = u.kid(e, 0) }
+        b.s.starts_with = e
+        if u.kind(e) == node.ARRAY_INITIALIZER_EXPRESSION { x = b.new_array(d, ty, [], e, e) }
+        else if ty == types.ERROR {
+            x = b.value(d, e)
+            if !b.stop && b.ty(x) == types.ERROR {
+                x = b.natural(d, x)
+                if b.stop { return made }
+            }
+            if !b.stop { b.vars[v.to_u64()].ty = b.ty(x) }
+        } else { x = b.expr_as(d, e, ty) }
+        if b.stop { return made }
+        if is_const {
+            if b.op(x) != bound.LITERAL { let _ = b.wrong("no constant", e); return made }
+            b.vars[v.to_u64()].kind = bound.CONST_LOCAL
+            b.vars[v.to_u64()].value = b.node(x).value
+            b.s.locals.pop() catch { _ => 0 }
+            continue
+        }
+        b.vars[v.to_u64()].ref_kind = how
+        let y = b.lower(d, x, true)
+        let s = b.set(v, y, k)
+        made.push(Made { var: v, start: b.point(s) })
+    }
+    made
+}
+
+/// Gives something without a type the type it has by itself, for `var`.
+priv fn bound.Body.natural(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
+    let n = b.node(e)
+    if n.op == bound.STACK_ALLOC { b.nodes[e.to_u64()].ty = b.f.types.wrap(types.POINTER, n.c); return e }
+    let ty = if n.op == bound.LAMBDA || n.op == bound.GROUP { b.function_type(d, e) } else { types.ERROR }
+    if b.stop { return e }
+    if ty == types.ERROR { return b.wrong("no type for var, op ${n.op}", n.syntax) }
+    b.to(d, e, ty, n.syntax)
+}
+
+// ---- Conditions and loops ----
+
+/// A condition, lowered.
+pub fn bound.Body.check(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let e = b.condition(d, id)
+    b.lower(d, e, true)
+}
+
+/// Does an expression declare variables?
+priv fn declares(u: code.Unit, id: u32) -> bool {
+    match u.kind(id) {
+        node.SINGLE_VARIABLE_DESIGNATION => return true
+        node.SIMPLE_LAMBDA_EXPRESSION | node.PARENTHESIZED_LAMBDA_EXPRESSION | node.ANONYMOUS_METHOD_EXPRESSION => return false
+        _ => {}
+    }
+    for k in u.kids(id) { if declares(u, k) { return true } }
+    false
+}
+
+priv fn bound.Body.if_(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    let at = id
+    let ends: Vec<u32> = []
+    while true {
+        let u = d.units[b.at.file.to_u64()]
+        let kids = u.kids(at)
+        let check = b.check(d, kids[0])
+        if b.stop { return }
+        let after = b.label()
+        let go = b.branch(check, false, after, at)
+        out.push(b.point(go))
+        b.embedded(d, kids[1], mut out)
+        if kids.len() == 2 {
+            out.push(b.idle(2, at))
+            out.push(b.mark(after, at))
+            break
+        }
+        let end = b.label()
+        ends.push(end)
+        out.push(b.idle(2, at))
+        out.push(b.jump(end, at))
+        out.push(b.mark(after, at))
+        let other = u.kid(kids[2], 0)
+        // One that declares nothing needs no block of its own.
+        if u.kind(other) != node.IF_STATEMENT || declares(u, u.kid(other, 0)) {
+            b.embedded(d, other, mut out)
+            break
+        }
+        at = other
+    }
+    let i = ends.len()
+    while i > 0 {
+        i -= 1
+        out.push(b.idle(2, id))
+        out.push(b.mark(ends[i], id))
+    }
+    out.push(b.idle(1, id))
+}
+
+/// `while (check) body` once both are there; `locals` are those of the check.
+priv fn bound.Body.while_loop(mut b: bound.Body, locals: u32, check: u32, body: [u32], on_break: u32, on_continue: u32, id: u32, mut out: Vec<u32>) {
+    if locals != NONE {
+        let s = b.mark(on_continue, id)
+        out.push(b.point(s))
+        s = b.branch(check, false, on_break, id)
+        let all: Vec<u32> = [b.point(s)]
+        for s in body { all.push(s) }
+        all.push(b.jump(on_continue, id))
+        out.push(b.block_of(locals, all, id))
+        out.push(b.mark(on_break, id))
+        out.push(b.idle(1, id))
+        return
+    }
+    let start = b.label()
+    let go = b.jump(on_continue, id)
+    out.push(b.point(go))
+    out.push(b.mark(start, id))
+    for s in body { out.push(s) }
+    out.push(b.mark(on_continue, id))
+    go = b.branch(check, true, start, id)
+    out.push(b.said(go))
+    out.push(b.mark(on_break, id))
+    out.push(b.idle(1, id))
+}
+
+priv fn bound.Body.while_(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    let on_break = b.label()
+    let on_continue = b.label()
+    let s = b.open()
+    let check = b.check(d, kids[0])
+    let body: Vec<u32> = []
+    b.looped(d, kids[1], on_break, on_continue, mut body)
+    let locals = b.close(s)
+    b.while_loop(locals, check, body, on_break, on_continue, id, mut out)
+}
+
+priv fn bound.Body.do_(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    let on_break = b.label()
+    let on_continue = b.label()
+    let start = b.label()
+    let all: Vec<u32> = []
+    b.looped(d, kids[0], on_break, on_continue, mut all)
+    let s = b.open()
+    let check = b.check(d, kids[1])
+    let locals = b.close(s)
+    all.push(b.mark(on_continue, id))
+    let go = b.branch(check, true, start, id)
+    all.push(b.point(go))
+    out.push(b.mark(start, id))
+    b.put(locals, all, id, mut out)
+    out.push(b.mark(on_break, id))
+    out.push(b.idle(1, id))
+}
+
+/// A `for` around once its parts are there. `inner` are the locals of the check, NONE for `check` is `true`.
+priv fn bound.Body.for_loop(mut b: bound.Body, outer: u32, start_with: [u32], inner: u32, check: u32, step: [u32], body: [u32], on_break: u32, on_continue: u32, id: u32, mut out: Vec<u32>) {
+    let all: Vec<u32> = start_with.to_vec()
+    let start = b.label()
+    if inner != NONE {
+        let at = b.mark(start, id)
+        all.push(b.point(at))
+        let within: Vec<u32> = []
+        if check != NONE { let go = b.branch(check, false, on_break, id); within.push(b.point(go)) }
+        for s in body { within.push(s) }
+        within.push(b.mark(on_continue, id))
+        for s in step { within.push(s) }
+        within.push(b.jump(start, id))
+        all.push(b.block_of(inner, within, id))
+    } else {
+        let end = b.label()
+        if check != NONE { let go = b.jump(end, id); all.push(b.point(go)) } else { all.push(b.idle(4, id)) }
+        all.push(b.mark(start, id))
+        for s in body { all.push(s) }
+        all.push(b.mark(on_continue, id))
+        for s in step { all.push(s) }
+        all.push(b.mark(end, id))
+        let go = if check != NONE { b.branch(check, true, start, id) } else { b.jump(start, id) }
+        all.push(b.said(go))
+    }
+    all.push(b.mark(on_break, id))
+    out.push(b.block_of(outer, all, id))
+}
+
+priv fn bound.Body.for_(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id).to_vec()
+    let parts = u.node(id).parts
+    let outer = b.open()
+    let first: Vec<u32> = []
+    let at: u64 = 0
+    if parts & parse.FOR_DECLARES != 0 {
+        let made = b.declarations(d, kids[0])
+        for m in made { if m.start != NONE { first.push(m.start) } }
+        if made.len() > 1 { first.push(b.idle(1, id)) }
+        at = 1
+    } else {
+        for _ in 0..parts >> parse.FOR_INITIALIZERS_SHIFT {
+            b.effect_at(d, kids[at], mut first)
+            at += 1
+        }
+        if at > 1 { first.push(b.idle(1, id)) }
+    }
+    let on_break = b.label()
+    let on_continue = b.label()
+    let inner = b.open()
+    let check = NONE
+    if parts & parse.FOR_CONDITION != 0 {
+        check = b.check(d, kids[at])
+        at += 1
+    }
+    let step: Vec<u32> = []
+    let last = kids.len() - 1
+    while at < last {
+        let s = b.open()
+        let one: Vec<u32> = []
+        b.effect_at(d, kids[at], mut one)
+        b.put(b.close(s), one, id, mut step)
+        at += 1
+    }
+    if step.len() > 1 { step.push(b.idle(1, id)) }
+    let body: Vec<u32> = []
+    b.looped(d, kids[last], on_break, on_continue, mut body)
+    let inner_locals = b.close(inner)
+    let outer_locals = b.close(outer)
+    if b.stop { return }
+    b.for_loop(outer_locals, first, inner_locals, check, step, body, on_break, on_continue, id, mut out)
+}
+
+// ---- foreach ----
+
+pub fn bound.Body.call_target(mut b: bound.Body, d: code.Program, m: bound.Method, me: u32, args: u32, id: u32) -> u32 {
+    let x = b.method(d, m.method)
+    let ret = b.f.types.subst(x.ret, b.f.types.subst_of(m.owner))
+    b.targets.push(bound.Target { method: m.method, owner: m.owner, args: 0, ret, ret_ref: x.ret_ref })
+    b.add(bound.CALL, ret, me, b.targets.len().to_u32() - 1, args, id)
+}
+
+/// The getter of the property `name` without parameters, in a type or its bases.
+pub fn bound.Body.getter(mut b: bound.Body, d: code.Program, ty: u32, name: u32) -> bound.Method {
+    let h = b.member(d, ty, name, 0, false)
+    if h.kind != world.PROPERTIES { return bound.Method { method: NONE, owner: 0 } }
+    bound.Method { method: d.w.properties[h.index.to_u64()].getter, owner: h.owner }
+}
+
+priv fn bound.Body.foreach(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    let waits = u.token(u.node(id).first) == kind.C_AWAIT
+    let x = b.value(d, kids[1])
+    if b.stop { return }
+    if b.ty(x) == types.DYNAMIC { let _ = b.give_up("dynamic", id); return }
+    if b.is_nullable(d, b.ty(x)) { x = b.nullable_call(d, lib.NULLABLE_VALUE, x, id) }
+    let at = kids[0]
+    let how = world.BY_VALUE
+    let apart = u.kind(id) == node.FOR_EACH_VARIABLE_STATEMENT
+    if u.kind(at) == node.REF_TYPE {
+        how = if u.token(u.node(at).first + 1) == kind.READONLY_KW { world.REF_READONLY } else { world.REF }
+        at = u.kid(at, 0)
+    }
+    let ty = if apart { types.ERROR } else { b.maybe_var(d, at) }
+    let s = b.open()
+    // Without a variable of its own, the item goes to those in `at`.
+    let v = NONE
+    if !apart {
+        v = b.declare(u.name(id), ty, id)
+        b.vars[v.to_u64()].ref_kind = how
+    }
+    let on_break = b.label()
+    let on_continue = b.label()
+    let w = if waits { b.walk_later(d, x, id) } else { b.walk(d, x, false, id) }
+    if b.stop { return }
+    let body = b.with_item(d, v, how, w.item, at, kids[2], on_break, on_continue, id)
+    let locals = b.close(s)
+    if b.stop { return }
+    out.push(b.idle(2, id))
+    b.walked(d, w, locals, body, on_break, on_continue, id, mut out)
+    out.push(b.idle(1, id))
+}
+
+/// How the items of a type are gone through: by its own pattern or as the interface `through` (else 0).
+@derive(Copy)
+pub struct Enumeration { pub get: bound.Method, pub through: u32, pub over: u32, pub next: bound.Method, pub current: bound.Method, pub item: u32 }
+
+/// The `item` is ERROR if it cannot be; arrays have only that.
+pub fn bound.Body.enumeration(mut b: bound.Body, d: code.Program, ty: u32) -> Enumeration {
+    let none = bound.Method { method: NONE, owner: 0 }
+    let r = Enumeration { get: none, through: 0, over: types.ERROR, next: none, current: none, item: types.ERROR }
+    let t = b.f.types.get(ty)
+    if t.kind == types.SZ_ARRAY || t.kind == types.MD_ARRAY { r.item = t.of; return r }
+    if t.kind != types.NAMED && t.kind != types.VAR && t.kind != types.MVAR { return r }
+    // By pattern, else through the interface.
+    r.get = b.simple_method(d, ty, import.name_of(import.GET_ENUMERATOR))
+    if r.get.method == NONE || b.method(d, r.get.method).flags & world.ACCESS != 6 {
+        let wanted = b.sequence_of(d, ty)
+        if b.stop || wanted == 0 { return r }
+        r.get = b.simple_method(d, wanted, import.name_of(import.GET_ENUMERATOR))
+        r.through = wanted
+    }
+    if b.stop || r.get.method == NONE { return r }
+    r.over = b.f.types.subst(b.method(d, r.get.method).ret, b.f.types.subst_of(r.get.owner))
+    r.next = b.simple_method(d, r.over, import.name_of(import.MOVE_NEXT))
+    r.current = b.getter(d, r.over, import.name_of(import.CURRENT))
+    if r.next.method == NONE || r.current.method == NONE { return r }
+    let it = b.f.types.subst(b.method(d, r.current.method).ret, b.f.types.subst_of(r.current.owner))
+    r.item = if b.f.types.kind(it) == types.BYREF { b.f.types.get(it).of } else { it }
+    r
+}
+
+/// A loop that is being made. `v` has the array or the enumerator, set by `first`; `position` is NONE for the latter.
+@derive(Copy)
+pub struct Walk {
+    /// For a rectangular array, the lists of its upper bounds and positions.
+    pub ends: u32, pub places: u32, pub v: u32, pub position: u32, pub first: u32, pub item: u32, pub size: u32,
+    /// Is there another item?
+    pub check: u32, pub waits: bool
+}
+
+priv fn bound.Body.said(mut b: bound.Body, s: u32) -> u32 { if b.s.quiet { s } else { b.point(s) } }
+
+/// Starts a loop over `x`. `plainly`: only arrays are indexed, not strings and spans.
+pub fn bound.Body.walk(mut b: bound.Body, d: code.Program, x: u32, plainly: bool, id: u32) -> Walk {
+    let from = b.ty(x)
+    let t = b.f.types.get(from)
+    let r = Walk { ends: NONE, places: NONE, v: NONE, position: NONE, first: NONE, item: NONE, size: NONE, check: NONE, waits: false }
+    let is_span = t.kind == types.NAMED && (t.of == d.w.known[import.SPAN.to_u64()] || t.of == d.w.known[import.READONLY_SPAN.to_u64()])
+    if t.kind == types.SZ_ARRAY || !plainly && (from == types.STRING || is_span) {
+        r.v = b.long_temp(from, id)
+        r.position = b.long_temp(types.INT, id)
+        let whole = b.lower(d, x, true)
+        if b.stop { return r }
+        r.first = b.set(r.v, whole, id)
+        whole = b.local(r.v, id)
+        let index = b.local(r.position, id)
+        let size = b.local(r.v, id)
+        if t.kind == types.SZ_ARRAY {
+            r.item = b.add(bound.ELEMENT, t.of, whole, b.list([index]), 0, id)
+            r.size = b.add(bound.LENGTH, types.INT, size, 0, 0, id)
+        } else if from == types.STRING {
+            r.item = b.call_target(d, bound.Method { method: d.lib[lib.STRING_CHARS], owner: from }, whole, b.list([index]), id)
+            r.size = b.call_target(d, bound.Method { method: d.lib[lib.STRING_LENGTH], owner: from }, size, NONE, id)
+        } else {
+            let start = b.found.len()
+            b.indexers(d, from)
+            let g = b.found[start]
+            b.found.truncate(start)
+            let length = b.getter(d, from, import.name_of(import.LENGTH))
+            r.item = b.call_target(d, g, whole, b.list([index]), id)
+            r.size = b.call_target(d, length, size, NONE, id)
+        }
+        return r
+    }
+    if t.kind == types.MD_ARRAY {
+        r.v = b.long_temp(from, id)
+        let whole = b.lower(d, x, true)
+        if b.stop { return r }
+        r.first = b.set(r.v, whole, id)
+        let ends: Vec<u32> = []
+        let places: Vec<u32> = []
+        for _ in 0..t.rank { ends.push(b.long_temp(types.INT, id)) }
+        for _ in 0..t.rank { places.push(b.long_temp(types.INT, id)) }
+        let at: Vec<u32> = []
+        for p in places { at.push(b.local(p, id)) }
+        r.ends = b.list(ends)
+        r.places = b.list(places)
+        let list = b.list(at)
+        r.item = b.add(bound.ELEMENT, t.of, b.local(r.v, id), list, 0, id)
+        return r
+    }
+    let e = b.enumeration(d, from)
+    if b.stop { return r }
+    if e.get.method == NONE || e.through == 0 && e.over == types.ERROR { let _ = b.give_up("foreach without GetEnumerator", id); return r }
+    if e.item == types.ERROR { let _ = b.wrong("no enumerator", id); return r }
+    let me = if e.through != 0 && b.is_reference(d, from) { b.to(d, x, e.through, id) } else { x }
+    if b.stop { return r }
+    let receiver = b.lower(d, me, true)
+    let start = b.call_target(d, e.get, receiver, NONE, id)
+    r.v = b.long_temp(b.ty(start), id)
+    r.first = b.set(r.v, start, id)
+    r.item = b.call_target(d, e.current, b.local(r.v, id), NONE, id)
+    r.check = b.call_target(d, e.next, b.local(r.v, id), NONE, id)
+    r
+}
+
+/// The call of the method `name` that a type has itself, with what its parameters are by default; else NONE.
+priv fn bound.Body.own_call(mut b: bound.Body, d: code.Program, me: u32, name: u32, id: u32) -> u32 {
+    let from = b.found.len()
+    let h = b.member(d, b.ty(me), name, 0, true)
+    b.found.truncate(from)
+    if h.kind != world.METHODS { return NONE }
+    let f = b.member_of(d, me, id, name, 0, 0, true, id)
+    b.call_made(d, f, [], id)
+}
+
+/// Starts an `await foreach` over `x`.
+priv fn bound.Body.walk_later(mut b: bound.Body, d: code.Program, x: u32, id: u32) -> Walk {
+    let r = Walk { ends: NONE, places: NONE, v: NONE, position: NONE, first: NONE, item: NONE, size: NONE, check: NONE, waits: true }
+    let name = import.name_of(import.GET_ASYNC_ENUMERATOR)
+    let start = b.own_call(d, x, name, id)
+    if b.stop { return r }
+    if start == NONE {
+        let through = b.construction(d, b.ty(x), d.w.known[import.ASYNC_ENUMERABLE_T.to_u64()])
+        if through != 0 {
+            let me = if b.is_reference(d, b.ty(x)) { b.to(d, x, through, id) } else { x }
+            let as_that = b.holder(through, id)
+            start = b.own_call(d, as_that, name, id)
+            if b.stop { return r }
+            b.nodes[start.to_u64()].a = me
+        } else {
+            let f = b.member_of(d, x, id, name, 0, 0, true, id)
+            start = b.call_made(d, f, [], id)
+        }
+    }
+    let made = b.lower(d, start, true)
+    if b.stop { return r }
+    let ty = b.ty(made)
+    r.v = b.long_temp(ty, id)
+    r.first = b.set(r.v, made, id)
+    let current = b.getter(d, ty, import.name_of(import.CURRENT))
+    let next = b.own_call(d, b.local(r.v, id), import.name_of(import.MOVE_NEXT_ASYNC), id)
+    if b.stop { return r }
+    if current.method == NONE || next == NONE { let _ = b.wrong("no async enumerator", id); return r }
+    r.item = b.call_target(d, current, b.local(r.v, id), NONE, id)
+    let check = b.await_on(d, next, id)
+    r.check = b.lower(d, check, true)
+    r
+}
+
+/// The statement that waits for a call.
+priv fn bound.Body.waited(mut b: bound.Body, d: code.Program, call: u32, id: u32) -> u32 {
+    let x = b.await_on(d, call, id)
+    let y = b.lower(d, x, false)
+    b.effect(y, id)
+}
+
+/// The statement that disposes of `me`, by the interface.
+priv fn bound.Body.dispose_of(mut b: bound.Body, d: code.Program, me: u32, waits: bool, id: u32) -> u32 {
+    if !waits {
+        let x = b.known_target(d, lib.DISPOSE, me, NONE, id)
+        return b.effect(x, id)
+    }
+    let ty = b.def(d, d.w.known[import.ASYNC_DISPOSABLE.to_u64()]).this
+    let m = b.simple_method(d, ty, import.name_of(import.DISPOSE_ASYNC))
+    let x = b.call_target(d, m, me, NONE, id)
+    b.waited(d, x, id)
+}
+
+/// Finishes a loop around `body`.
+pub fn bound.Body.walked(mut b: bound.Body, d: code.Program, w: Walk, locals: u32, body: [u32], on_break: u32, on_continue: u32, id: u32, mut out: Vec<u32>) {
+    let load = b.said(w.first)
+    let block = b.block_of(locals, body, id)
+    if w.position != NONE {
+        let first: Vec<u32> = [load, b.set(w.position, b.int(0, id), id)]
+        if !b.s.quiet { first.push(b.idle(1, id)) }
+        let check = b.add(bound.BINARY, types.BOOL, b.local(w.position, id), w.size, types.INT, id)
+        b.nodes[check.to_u64()].mode = bound.LT
+        let next = b.add(bound.BINARY, types.INT, b.local(w.position, id), b.int(1, id), types.INT, id)
+        b.nodes[next.to_u64()].mode = bound.ADD
+        let step = b.set(w.position, next, id)
+        b.for_loop(b.list([w.v, w.position]), first, NONE, check, [step], [block], on_break, on_continue, id, mut out)
+        return
+    }
+    if w.ends != NONE {
+        let first: Vec<u32> = [load]
+        let vars: Vec<u32> = [w.v]
+        let rank = b.count(w.ends)
+        for i in 0..rank {
+            let number = b.list([b.int(i.to_i32(), id)])
+            let q = b.item(w.ends, i)
+            vars.push(q)
+            first.push(b.set(q, b.known_target(d, lib.UPPER_BOUND, b.local(w.v, id), number, id), id))
+        }
+        let within = block
+        let i = rank
+        while i > 0 {
+            i -= 1
+            let p = b.item(w.places, i)
+            let number = b.list([b.int(i.to_i32(), id)])
+            let start = b.set(p, b.known_target(d, lib.LOWER_BOUND, b.local(w.v, id), number, id), id)
+            let check = b.add(bound.BINARY, types.BOOL, b.local(p, id), b.local(b.item(w.ends, i), id), types.INT, id)
+            b.nodes[check.to_u64()].mode = bound.LE
+            let next = b.add(bound.BINARY, types.INT, b.local(p, id), b.int(1, id), types.INT, id)
+            b.nodes[next.to_u64()].mode = bound.ADD
+            let step = b.set(p, next, id)
+            let out_of = if i == 0 { on_break } else { b.label() }
+            let on = if i + 1 == rank { on_continue } else { b.label() }
+            let made: Vec<u32> = []
+            b.for_loop(b.list([p]), [start], NONE, check, [step], [within], out_of, on, id, mut made)
+            within = made[0]
+        }
+        first.push(within)
+        out.push(b.block_of(b.list(vars), first, id))
+        return
+    }
+    let around: Vec<u32> = []
+    b.while_loop(NONE, w.check, [block], on_break, on_continue, id, mut around)
+    let all: Vec<u32> = [load]
+    let end: Vec<u32> = []
+    b.dispose_enumerator(d, w.v, w.waits, id, mut end)
+    if end.len() > 0 { all.push(b.try_finally(around, end, id)) } else { for l in around { all.push(l) } }
+    out.push(b.block_of(b.list([w.v]), all, id))
+}
+
+/// `v = (T)item; body`
+priv fn bound.Body.with_item(mut b: bound.Body, d: code.Program, v: u32, how: u8, item: u32, at: u32, body: u32, on_break: u32, on_continue: u32, id: u32) -> Vec<u32> {
+    let all: Vec<u32> = []
+    if v == NONE {
+        let h = b.holder(b.ty(item), id)
+        let e = b.deconstruction(d, at, NONE, h, false, id)
+        if b.stop { return all }
+        b.s.holders[b.node(h).a.to_u64() - 1] = item
+        b.past.stands.push(h.to_u64() << 32 | item.to_u64())
+        let x = b.lower(d, e, false)
+        if b.stop { return all }
+        if x != NONE { let s = b.effect(x, id); all.push(b.point(s)) }
+        b.looped(d, body, on_break, on_continue, mut all)
+        return all
+    }
+    let ty = b.vars[v.to_u64()].ty
+    if ty == types.ERROR {
+        ty = b.ty(item)
+        b.vars[v.to_u64()].ty = ty
+    }
+    let e = item
+    if how == 0 && ty != b.ty(item) {
+        let c = b.classify_cast(d, item, ty)
+        if !c.exists() { let _ = b.wrong("foreach item", id); return all }
+        e = b.lower(d, b.convert(d, item, c, ty, false, id), true)
+    }
+    if b.stop { return all }
+    let load = b.set(v, e, id)
+    all.push(b.point(load))
+    b.looped(d, body, on_break, on_continue, mut all)
+    all
+}
+
+/// The `IEnumerable<T>` or `IEnumerable` that a type is, or 0.
+priv fn bound.Body.sequence_of(mut b: bound.Body, d: code.Program, ty: u32) -> u32 {
+    let g = b.construction(d, ty, d.w.known[import.ENUMERABLE_T.to_u64()])
+    if g != 0 { return g }
+    if b.implicit(d, ty, types.ENUMERABLE) != bound.NO_CONVERSION { types.ENUMERABLE } else { 0 }
+}
+
+pub fn bound.Body.known_target(mut b: bound.Body, d: code.Program, which: u64, me: u32, args: u32, id: u32) -> u32 {
+    let m = d.lib[which]
+    b.call_target(d, bound.Method { method: m, owner: b.def(d, b.method(d, m).owner).this }, me, args, id)
+}
+
+pub fn bound.Body.not_null(mut b: bound.Body, d: code.Program, e: u32, id: u32) -> u32 {
+    let x = if b.is_type_param(b.ty(e)) { b.add_as(bound.CONVERT, bound.BOXING, 0, types.OBJECT, e, 0, 0, id) } else { e }
+    let r = b.add(bound.BINARY, types.BOOL, x, b.null(types.OBJECT, id), bound.ON_OBJECT, id)
+    b.nodes[r.to_u64()].mode = bound.NE
+    r
+}
+
+/// The statement for the `Dispose` of a ref struct that has one, or for a `DisposeAsync`; else NONE.
+priv fn bound.Body.own_dispose(mut b: bound.Body, d: code.Program, v: u32, waits: bool, id: u32) -> u32 {
+    let ty = b.vars[v.to_u64()].ty
+    if waits {
+        let x = b.own_call(d, b.local(v, id), import.name_of(import.DISPOSE_ASYNC), id)
+        return if x == NONE || b.stop { NONE } else { b.waited(d, x, id) }
+    }
+    if !b.is_ref_like(d, ty) { return NONE }
+    let own = b.simple_method(d, ty, import.name_of(import.DISPOSE))
+    if own.method == NONE { return NONE }
+    let x = b.call_target(d, own, b.local(v, id), NONE, id)
+    b.effect(x, id)
+}
+
+priv fn bound.Body.dispose_enumerator(mut b: bound.Body, d: code.Program, v: u32, waits: bool, id: u32, mut out: Vec<u32>) {
+    let ty = b.vars[v.to_u64()].ty
+    let own = b.own_dispose(d, v, waits, id)
+    if b.stop { return }
+    if own != NONE {
+        if b.is_reference(d, ty) { b.guarded(b.not_null(d, b.local(v, id), id), own, id, mut out) } else { out.push(own) }
+        return
+    }
+    let by = if waits { b.def(d, d.w.known[import.ASYNC_DISPOSABLE.to_u64()]).this } else { types.DISPOSABLE }
+    let can = b.has_interface(d, ty, by)
+    if can {
+        let s = b.dispose_of(d, b.local(v, id), waits, id)
+        if b.is_value(d, ty) { out.push(s) } else { b.guarded(b.not_null(d, b.local(v, id), id), s, id, mut out) }
+        return
+    }
+    if waits || b.is_ref_like(d, ty) { return }
+    let def = b.f.types.def(ty)
+    if def != types.NO_DEF && b.def(d, def).flags & world.TYPE_SEALED != 0 { return }
+    let t = b.temp(types.DISPOSABLE, 0, id)
+    let all: Vec<u32> = [b.set(t, b.add(bound.AS, types.DISPOSABLE, b.local(v, id), types.DISPOSABLE, 0, id), id)]
+    let x = b.known_target(d, lib.DISPOSE, b.local(t, id), NONE, id)
+    b.guarded(b.not_null(d, b.local(t, id), id), b.effect(x, id), id, mut all)
+    out.push(b.block_of(b.list([t]), all, id))
+}
+
+// ---- using, lock, try ----
+
+/// `body` with the resource in `v` disposed of after it.
+priv fn bound.Body.disposing(mut b: bound.Body, d: code.Program, v: u32, body: [u32], waits: bool, id: u32) -> u32 {
+    let ty = b.vars[v.to_u64()].ty
+    let end: Vec<u32> = []
+    let own = b.own_dispose(d, v, waits, id)
+    if own != NONE {
+        if b.is_value(d, ty) { end.push(own) } else { b.guarded(b.not_null(d, b.local(v, id), id), own, id, mut end) }
+    }
+    else if b.is_nullable(d, ty) {
+        let check = b.nullable_call(d, lib.NULLABLE_HAS, b.local(v, id), id)
+        let it = b.nullable_call(d, lib.NULLABLE_OR_DEFAULT, b.local(v, id), id)
+        let s = b.dispose_of(d, it, waits, id)
+        b.guarded(check, s, id, mut end)
+    } else {
+        let s = b.dispose_of(d, b.local(v, id), waits, id)
+        if b.is_value(d, ty) { end.push(s) } else { b.guarded(b.not_null(d, b.local(v, id), id), s, id, mut end) }
+    }
+    b.try_finally(body, end, id)
+}
+
+/// Declared resources around `body`, the first outermost.
+priv fn bound.Body.used(mut b: bound.Body, d: code.Program, made: Vec<Made>, body: Vec<u32>, waits: bool, id: u32) -> Vec<u32> {
+    let all = body.clone()
+    let i = made.len()
+    while i > 0 {
+        i -= 1
+        let m = made[i]
+        let value = b.node(b.node(b.node(m.start).a).b)
+        b.nodes[m.start.to_u64()].flags |= bound.LATE
+        let next: Vec<u32> = [m.start]
+        if value.op == bound.LITERAL { next.push(b.block_of(NONE, all, id)) }
+        else { next.push(b.disposing(d, m.var, all, waits, id)) }
+        all = [b.block_of(NONE, next, id)]
+    }
+    all
+}
+
+priv fn bound.Body.using(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    let u = d.units[b.at.file.to_u64()]
+    let waits = u.token(u.node(id).first) == kind.C_AWAIT
+    let kids = u.kids(id)
+    let s = b.open()
+    if u.kind(kids[0]) == node.VARIABLE_DECLARATION {
+        let made = b.declarations(d, kids[0])
+        let body: Vec<u32> = []
+        b.embedded(d, kids[1], mut body)
+        let locals = b.close(s)
+        if b.stop { return }
+        let all = b.used(d, made, body, waits, id)
+        out.push(b.block_of(locals, all, id))
+        return
+    }
+    let e = b.value(d, kids[0])
+    if b.stop { return }
+    if b.ty(e) == types.DYNAMIC { let _ = b.give_up("dynamic", id); return }
+    let x = b.lower(d, e, true)
+    let body: Vec<u32> = []
+    b.embedded(d, kids[1], mut body)
+    let locals = b.close(s)
+    if b.stop { return }
+    if b.op(x) == bound.LITERAL { b.put(locals, body, id, mut out); return }
+    let v = b.long_temp(b.ty(x), id)
+    let start = b.set(v, x, id)
+    start = b.point(start)
+    b.nodes[start.to_u64()].flags |= bound.LATE
+    let rest = b.disposing(d, v, body, waits, id)
+    let inner = b.block_of(b.list([v]), [start, rest], id)
+    b.put(locals, [inner], id, mut out)
+}
+
+priv fn bound.Body.lock(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    let e = b.value(d, kids[0])
+    if b.stop { return }
+    let def = b.f.types.def(b.ty(e))
+    let special = def != types.NO_DEF && std.slice.eq(d.names.text(b.def(d, def).name), "Lock") && std.slice.eq(d.names.text(d.w.spaces[b.def(d, def).space.to_u64()].name), "Threading")
+    let x = b.lower(d, e, true)
+    let body: Vec<u32> = []
+    b.embedded(d, kids[1], mut body)
+    if b.stop { return }
+    if special {
+        // `System.Threading.Lock` has a scope to dispose.
+        let own = b.simple_method(d, b.ty(x), d.names.find("EnterScope"))
+        if own.method == NONE { let _ = b.wrong("Lock without EnterScope", id); return }
+        let call = b.call_target(d, own, x, NONE, id)
+        let v = b.long_temp(b.ty(call), id)
+        let start = b.point(b.set(v, call, id))
+        let rest = b.disposing(d, v, body, false, id)
+        out.push(b.block_of(b.list([v]), [start, rest], id))
+        return
+    }
+    let object = b.long_temp(b.ty(x), id)
+    let taken = b.long_temp(types.BOOL, id)
+    let enter = b.known_target(d, lib.ENTER_2, NONE, b.arg_list([b.local(object, id), b.local(taken, id)], [0, world.REF]), id)
+    let within: Vec<u32> = [b.effect(enter, id)]
+    for s in body { within.push(s) }
+    let exit = b.known_target(d, lib.EXIT, NONE, b.list([b.local(object, id)]), id)
+    let end: Vec<u32> = []
+    b.guarded(b.local(taken, id), b.effect(exit, id), id, mut end)
+    let load = b.set(object, x, id)
+    let all: Vec<u32> = [b.point(load), b.set(taken, b.bool(false, id), id), b.try_finally(within, end, id)]
+    out.push(b.block_of(b.list([object, taken]), all, id))
+}
+
+/// Does a statement do anything at all?
+priv fn bound.Body.acts(b: bound.Body, s: u32) -> bool {
+    let n = b.node(s)
+    if n.op == bound.NOTHING { return false }
+    if n.op != bound.BLOCK { return true }
+    for x in b.items(n.b) { if b.acts(x) { return true } }
+    false
+}
+
+priv fn bound.Body.try_at(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id).to_vec()
+    let body = b.block_at(d, kids[0])
+    let catches: Vec<u32> = []
+    let end = NONE
+    for i in 1..kids.len() {
+        if b.stop { return }
+        let k = kids[i]
+        if u.kind(k) == node.FINALLY_CLAUSE { end = b.block_at(d, u.kid(k, 0)); continue }
+        let c = b.catch_at(d, k)
+        if c != NONE { catches.push(c) }
+    }
+    if b.stop { return }
+    if !b.acts(body) { catches.clear() }
+    if end != NONE && !b.acts(end) { end = NONE }
+    if catches.len() == 0 && end == NONE { out.push(body); return }
+    out.push(b.add(bound.TRY, 0, body, if catches.len() == 0 { NONE } else { b.list(catches) }, end, id))
+}
+
+/// A CATCH, or NONE if its filter is never true.
+priv fn bound.Body.catch_at(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let s = b.open()
+    let ty: u32 = 0
+    let to = NONE
+    let what = u.find(id, node.CATCH_DECLARATION)
+    if what != NONE {
+        ty = b.type_at(d, u.kid(what, 0))
+        if b.stop { return NONE }
+        let main = u.node(what).main
+        if u.token(main) != kind.CLOSE_PAREN {
+            let v = b.declare(u.name(what), ty, what)
+            to = b.local(v, what)
+        }
+    }
+    let when = u.find(id, node.CATCH_FILTER_CLAUSE)
+    let filter = NONE
+    if when != NONE { filter = b.check(d, u.kid(when, 0)) }
+    let body = b.block_at(d, u.find(id, node.BLOCK))
+    let locals = b.close(s)
+    if b.stop || filter != NONE && b.op(filter) == bound.LITERAL && b.constant_of(filter).bits == 0 { return NONE }
+    b.catches.push(bound.Catch { ty, prologue: NONE, filter, body })
+    b.add(bound.CATCH, 0, locals, to, b.catches.len().to_u32() - 1, id)
+}
+
+// ---- Whole bodies ----
+
+/// The body `id` of the current method: a block or `=> e`. `before` runs first.
+pub fn bound.Body.whole(mut b: bound.Body, d: code.Program, id: u32, before: [u32]) -> u32 {
+    let all: Vec<u32> = before.to_vec()
+    let locals = NONE
+    if id != NONE {
+        let u = d.units[b.at.file.to_u64()]
+        let s = b.open()
+        let here: Vec<u32> = []
+        if u.kind(id) != node.BLOCK {
+            let e = if u.kind(id) == node.ARROW_EXPRESSION_CLAUSE { u.kid(id, 0) } else { id }
+            if b.me.ret == types.VOID && !lambda.is_statement(u, e) { return b.wrong("no statement", e) }
+            if b.me.ret == types.VOID { b.s.arrow = true; b.effect_at(d, e, mut here) } else { here.push(b.result(d, e, e)) }
+        } else {
+            let ids = u.kids(id).to_vec()
+            let was = b.s.body
+            b.s.body = id
+            b.local_functions(d, ids)
+            b.statements(d, ids, mut here)
+            b.s.body = was
+        }
+        let extra = std.mem.take(mut b.s.extra)
+        if before.len() == 0 { for v in extra { b.s.locals.push(v) } }
+        locals = b.close(s)
+        if before.len() > 0 && locals != NONE {
+            all.push(b.block_of(locals, here, id))
+            locals = b.list(extra)
+        } else { for x in here { all.push(x) } }
+    }
+    if b.s.locals.len() > 0 && before.len() > 0 {
+        // What the call of the other constructor declares is there for the whole body.
+        let k = before.len() - 1
+        let one = b.block_of(b.list(b.s.locals), all[k..all.len()], id)
+        all.truncate(k)
+        all.push(one)
+    }
+    let waits = b.functions[b.s.function.to_u64()].waits
+    if b.me.ret == types.VOID && !b.stop && (!waits || b.may_finish(b.block_of(NONE, all, id))) { all.push(b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id)) }
+    let r = b.block_of(locals, all, id)
+    if b.functions[b.s.function.to_u64()].iterates && !b.stop && b.may_finish(r) {
+        all.push(b.implied_end(id))
+        r = b.block_of(locals, all, id)
+    }
+    if b.s.spilling && !b.stop { b.unspill(d, r) }
+    if waits && !b.stop { r = b.free_handlers(d, r) }
+    r
+}

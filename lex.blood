@@ -1,0 +1,787 @@
+/// The C# lexer: UTF-8 bytes in, parallel token arrays out. No trivia is stored: it is whatever
+/// lies between two tokens, and only tools that ask for it pay for it.
+namespace lex
+
+/// `kinds` ends with this many extra END_OF_FILE, so the parser can look ahead unchecked.
+pub const LOOKAHEAD: u64 = 8
+
+pub struct Tokens {
+    pub kinds: Vec<u8>
+    pub starts: Vec<u32>
+    pub ends: Vec<u32>
+    /// Interned id for identifiers and keywords, else 0.
+    pub names: Vec<u32>
+}
+
+pub fn Tokens.clear(mut t: Tokens) {
+    t.kinds.clear()
+    t.starts.clear()
+    t.ends.clear()
+    t.names.clear()
+}
+
+/// The number of tokens, END_OF_FILE included.
+pub fn Tokens.count(t: Tokens) -> u64 { t.starts.len() }
+
+pub fn Tokens.new(cap: u64) -> Tokens {
+    Tokens { kinds: Vec.with_capacity(cap), starts: Vec.with_capacity(cap), ends: Vec.with_capacity(cap), names: Vec.with_capacity(cap) }
+}
+
+@inline
+priv fn Tokens.add(mut t: Tokens, k: u8, a: u64, b: u64, name: u32) {
+    t.kinds.push(k)
+    t.starts.push(a.to_u32())
+    t.ends.push(b.to_u32())
+    t.names.push(name)
+}
+
+/// Bytes every source buffer carries after its text, all zero.
+pub const PADDING: u64 = 64
+
+// Character classes.
+priv const C_BAD: u8 = 0
+priv const C_WS: u8 = 1
+priv const C_NL: u8 = 2
+priv const C_ID: u8 = 3
+priv const C_NUM: u8 = 4
+priv const C_ONE: u8 = 5
+priv const C_OP: u8 = 6
+priv const C_HIGH: u8 = 7
+
+priv fn build_class() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for c in 0..256 {
+        let b = c.to_u8()
+        t[c] = if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' { C_ID }
+            else if b >= '0' && b <= '9' { C_NUM }
+            else if b == ' ' || b == '\t' || b == 11 || b == 12 || b == 26 { C_WS }
+            else if b == '\n' || b == '\r' { C_NL }
+            else if b >= 128 { C_HIGH }
+            else { C_BAD }
+    }
+    for b in b"(){}[],;~" { t[b.to_u64()] = C_ONE }
+    for b in b"\"'/.:!=*?+-%&^|<>@$#\\" { t[b.to_u64()] = C_OP }
+    t
+}
+priv const CLASS: [u8; 256] = build_class()
+
+/// 1 for a byte that can continue an identifier. Bytes >= 0x80 are settled separately.
+priv fn build_cont() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for c in 0..256 { t[c] = if CLASS[c] == C_ID || CLASS[c] == C_NUM { 1 } else { 0 } }
+    t
+}
+priv const CONT: [u8; 256] = build_cont()
+
+priv fn build_single() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    t['('] = kind.OPEN_PAREN
+    t[')'] = kind.CLOSE_PAREN
+    t['{'] = kind.OPEN_BRACE
+    t['}'] = kind.CLOSE_BRACE
+    t['['] = kind.OPEN_BRACKET
+    t[']'] = kind.CLOSE_BRACKET
+    t[','] = kind.COMMA
+    t[';'] = kind.SEMICOLON
+    t['~'] = kind.TILDE
+    t
+}
+priv const SINGLE: [u8; 256] = build_single()
+
+/// Width of the Unicode white space at `i`, or 0.
+priv fn wide_space(d: [u8], i: u64) -> u64 {
+    let a = d[i]
+    let b = d[i + 1]
+    let c = d[i + 2]
+    if a == 0xC2 && b == 0xA0 { 2 }
+    else if a == 0xE1 && b == 0x9A && c == 0x80 { 3 }
+    else if a == 0xE2 && b == 0x80 && (c <= 0x8A || c == 0xAF) { 3 }
+    else if a == 0xE2 && b == 0x81 && c == 0x9F { 3 }
+    else if a == 0xE3 && b == 0x80 && c == 0x80 { 3 }
+    else if a == 0xEF && b == 0xBB && c == 0xBF { 3 }
+    else { 0 }
+}
+
+/// Is `c` an invisible format character (Unicode category Cf), which identifiers ignore?
+priv fn is_format(c: u32) -> bool {
+    c == 0xAD || c >= 0x600 && c <= 0x605 || c == 0x61C || c == 0x6DD || c == 0x70F || c == 0x8E2 || c == 0x180E
+        || c >= 0x200B && c <= 0x200F || c >= 0x202A && c <= 0x202E || c >= 0x2060 && c <= 0x206F && c != 0x2065
+        || c == 0xFEFF || c >= 0xFFF9 && c <= 0xFFFB || c == 0x110BD || c >= 0x1D173 && c <= 0x1D17A || c == 0xE0001 || c >= 0xE0020 && c <= 0xE007F
+}
+
+/// Width of the line break U+0085, U+2028 or U+2029 at `i`, or 0.
+priv fn wide_newline(d: [u8], i: u64) -> u64 {
+    let a = d[i]
+    let b = d[i + 1]
+    if a == 0xC2 && b == 0x85 { 2 }
+    else if a == 0xE2 && b == 0x80 && (d[i + 2] == 0xA8 || d[i + 2] == 0xA9) { 3 }
+    else { 0 }
+}
+
+@inline
+priv fn is_ascii_newline(c: u8) -> bool { c == '\n' || c == '\r' }
+
+/// The end of the line holding `i`: the position of its line break, or `n`.
+priv fn line_end(d: [u8], from: u64, n: u64) -> u64 {
+    let i = from
+    let cr = std.simd.u8x32.splat('\r')
+    let lf = std.simd.u8x32.splat('\n')
+    while i < n {
+        let v = std.simd.u8x32.load(d, i)
+        let wide = (v >= std.simd.u8x32.splat(128)).bitmask()
+        let m = (v == cr).bitmask() | (v == lf).bitmask()
+        if wide != 0 {
+            // U+0085, U+2028 and U+2029 end a line too.
+            let k = i
+            while k < i + 32 && !is_ascii_newline(d[k]) {
+                if d[k] >= 128 && wide_newline(d, k) != 0 { return std.num.min(k, n) }
+                k += 1
+            }
+        }
+        if m != 0 { return std.num.min(i + std.u32.trailing_zeros(m).to_u64(), n) }
+        i += 32
+    }
+    n
+}
+
+priv fn skip_spaces(d: [u8], from: u64) -> u64 {
+    let i = from
+    while d[i] == ' ' || d[i] == '\t' { i += 1 }
+    i
+}
+
+/// Just past the `*/` that closes the comment opened at `i`.
+priv fn block_comment_end(d: [u8], i: u64, n: u64) -> u64 {
+    let k = i + 2
+    while k < n {
+        if d[k] == '*' && d[k + 1] == '/' { return k + 2 }
+        k += 1
+    }
+    n
+}
+
+priv fn run(d: [u8], i: u64, c: u8) -> u64 {
+    let k = i
+    while d[k] == c { k += 1 }
+    k - i
+}
+
+@inline
+priv fn utf8_suffix(d: [u8], i: u64) -> u64 {
+    if (d[i] == 'u' || d[i] == 'U') && d[i + 1] == '8' { i + 2 } else { i }
+}
+
+// A regular string or character literal opening at `i`.
+priv fn quoted_end(d: [u8], i: u64, n: u64, q: u8) -> u64 {
+    let k = i + 1
+    while true {
+        let c = d[k]
+        if c == q { return k + 1 }
+        if c == '\\' {
+            k += if is_ascii_newline(d[k + 1]) { 1 } else { 2 }
+        } else if is_ascii_newline(c) || k >= n {
+            return std.num.min(k, n)
+        } else { k += 1 }
+    }
+    n
+}
+
+// `i` is just past the opening quote.
+priv fn verbatim_end(d: [u8], i: u64, n: u64) -> u64 {
+    let k = i
+    while k < n {
+        if d[k] == '"' {
+            if d[k + 1] != '"' { return k + 1 }
+            k += 2
+        } else { k += 1 }
+    }
+    n
+}
+
+@derive(Copy)
+priv struct Raw { end: u64, multi: bool }
+
+/// A raw string whose `quotes` opening quotes start at `i`.
+priv fn raw_end(d: [u8], i: u64, n: u64, quotes: u64) -> Raw {
+    let k = skip_spaces(d, i + quotes)
+    let multi = is_ascii_newline(d[k])
+    while k < n {
+        let c = d[k]
+        if c == '"' {
+            let r = run(d, k, '"')
+            k += r
+            if r >= quotes { return Raw { end: k, multi } }
+        } else if !multi && is_ascii_newline(c) {
+            return Raw { end: k, multi }
+        } else { k += 1 }
+    }
+    Raw { end: n, multi }
+}
+
+/// Does an interpolated or verbatim string open at `i` (which holds `$` or `@`)?
+priv fn opens_string(d: [u8], i: u64) -> bool {
+    let k = i
+    while d[k] == '$' || d[k] == '@' { k += 1 }
+    d[k] == '"'
+}
+
+/// The end of the interpolated string opening at `i`, holes included.
+priv fn interpolated_end(d: [u8], i: u64, n: u64) -> u64 {
+    let at: u64 = 0
+    let dollars: u64 = 0
+    let k = i
+    while d[k] == '$' || d[k] == '@' {
+        if d[k] == '$' { dollars += 1 } else { at += 1 }
+        k += 1
+    }
+    let quotes = run(d, k, '"')
+    if at > 0 { return holed_text_end(d, k + 1, n, true, 1, 1) }
+    if quotes < 3 { return if quotes == 2 { k + 2 } else { holed_text_end(d, k + 1, n, false, 1, 1) } }
+    holed_text_end(d, k + quotes, n, false, quotes, dollars)
+}
+
+/// Text with `{holes}` up to and past its closing quote run. `quotes >= 3` means raw.
+priv fn holed_text_end(d: [u8], i: u64, n: u64, verbatim: bool, quotes: u64, dollars: u64) -> u64 {
+    let raw = quotes >= 3
+    let k = i
+    let multi = raw && is_ascii_newline(d[skip_spaces(d, i)])
+    while k < n {
+        let c = d[k]
+        if c == '"' {
+            if raw {
+                let r = run(d, k, '"')
+                k += r
+                if r >= quotes { return k }
+            } else if verbatim && d[k + 1] == '"' { k += 2 } else { return k + 1 }
+        } else if c == '{' {
+            if raw {
+                let r = run(d, k, '{')
+                k += r
+                if r >= dollars {
+                    k = hole_end(d, k, n, verbatim, true).end
+                    k += std.num.min(run(d, k, '}'), dollars)
+                }
+            } else if d[k + 1] == '{' { k += 2 } else {
+                k = hole_end(d, k + 1, n, verbatim, false).end
+                if d[k] == '}' { k += 1 }
+            }
+        } else if c == '\\' && !raw && !verbatim {
+            k += if is_ascii_newline(d[k + 1]) { 1 } else { 2 }
+        } else if is_ascii_newline(c) && !verbatim && !multi {
+            return k
+        } else { k += 1 }
+    }
+    n
+}
+
+/// Where a hole's expression stops, and where the hole does: these differ when there is a `:format`.
+@derive(Copy)
+priv struct Hole { code: u64, end: u64 }
+
+/// The hole whose expression starts at `i`; `end` is the position of its `}`.
+priv fn hole_end(d: [u8], i: u64, n: u64, verbatim: bool, raw: bool) -> Hole {
+    let k = i
+    let depth: u64 = 0
+    while k < n {
+        let c = d[k]
+        if c == '"' {
+            let q = run(d, k, '"')
+            k = if q >= 3 { raw_end(d, k, n, q).end } else { quoted_end(d, k, n, '"') }
+        } else if c == '\'' {
+            k = quoted_end(d, k, n, '\'')
+        } else if (c == '$' || c == '@') && opens_string(d, k) {
+            k = string_at(d, k, n)
+        } else if c == '/' && d[k + 1] == '/' {
+            k = line_end(d, k, n)
+        } else if c == '/' && d[k + 1] == '*' {
+            k = block_comment_end(d, k, n)
+        } else if c == '(' || c == '[' || c == '{' {
+            depth += 1
+            k += 1
+        } else if depth == 0 && c == '}' {
+            return Hole { code: k, end: k }
+        } else if depth == 0 && c == ':' {
+            let code = k
+            k += 1
+            while k < n && d[k] != '}' {
+                if d[k] == '"' {
+                    if !(verbatim && d[k + 1] == '"') { return Hole { code, end: k } }
+                    k += 2
+                } else if d[k] == '\\' && !verbatim && !raw { k += 2 } else { k += 1 }
+            }
+            return Hole { code, end: k }
+        } else {
+            if (c == ')' || c == ']' || c == '}') && depth > 0 { depth -= 1 }
+            k += 1
+        }
+    }
+    Hole { code: n, end: n }
+}
+
+/// The end of the `$`- or `@`-prefixed string at `i`.
+priv fn string_at(d: [u8], i: u64, n: u64) -> u64 {
+    if d[i] == '@' && d[i + 1] == '"' { verbatim_end(d, i + 2, n) } else { interpolated_end(d, i, n) }
+}
+
+priv fn digits(d: [u8], i: u64) -> u64 {
+    let k = i
+    while CLASS[d[k].to_u64()] == C_NUM || d[k] == '_' { k += 1 }
+    k
+}
+
+priv fn integer_suffix(d: [u8], i: u64) -> u64 {
+    let c = d[i] | 32
+    let e = d[i + 1] | 32
+    if c == 'l' { if e == 'u' { i + 2 } else { i + 1 } }
+    else if c == 'u' { if e == 'l' { i + 2 } else { i + 1 } }
+    else { i }
+}
+
+priv fn number_end(d: [u8], i: u64) -> u64 {
+    let x = d[i + 1] | 32
+    if d[i] == '0' && x == 'x' {
+        let k = i + 2
+        while CLASS[d[k].to_u64()] == C_NUM || d[k] == '_' || ((d[k] | 32) >= 'a' && (d[k] | 32) <= 'f') { k += 1 }
+        return integer_suffix(d, k)
+    }
+    if d[i] == '0' && x == 'b' {
+        let k = i + 2
+        while d[k] == '0' || d[k] == '1' || d[k] == '_' { k += 1 }
+        return integer_suffix(d, k)
+    }
+    let k = digits(d, i)
+    if d[k] == '.' && CLASS[d[k + 1].to_u64()] == C_NUM { k = digits(d, k + 1) }
+    if (d[k] | 32) == 'e' {
+        k += 1
+        if d[k] == '+' || d[k] == '-' { k += 1 }
+        k = digits(d, k)
+    }
+    let s = d[k] | 32
+    if s == 'f' || s == 'd' || s == 'm' { k + 1 } else { integer_suffix(d, k) }
+}
+
+// ---- Preprocessor ----
+
+/// Per-file conditional state. Each open `#if` holds whether its parent is live and whether a
+/// branch has been taken.
+priv struct Pre {
+    parent_live: Vec<bool>
+    taken: Vec<bool>
+    live: bool
+    symbols: Vec<str>
+}
+
+@derive(Copy)
+priv struct Expr { at: u64, value: bool }
+
+priv fn word_end(d: [u8], i: u64) -> u64 {
+    let k = i
+    while CONT[d[k].to_u64()] == 1 || d[k] >= 128 || d[k] == '\\' { k += 1 }
+    k
+}
+
+priv fn is_word(d: [u8], a: u64, b: u64, w: str) -> bool { std.slice.eq(d[a..b], w) }
+
+/// A symbol's name. Like Roslyn, only the first 128 characters count.
+priv fn symbol(d: [u8], a: u64, b: u64) -> Vec<u8> {
+    let w = unescaped(d, a, b)
+    w.truncate(128)
+    w
+}
+
+priv fn defined(symbols: Vec<str>, w: [u8]) -> bool {
+    for s in symbols { if std.slice.eq(w, s) { return true } }
+    false
+}
+
+priv fn cond_or(d: [u8], i: u64, p: Pre) -> Expr {
+    let l = cond_and(d, i, p)
+    while true {
+        let k = skip_spaces(d, l.at)
+        if d[k] != '|' || d[k + 1] != '|' { break }
+        let r = cond_and(d, k + 2, p)
+        l = Expr { at: r.at, value: l.value || r.value }
+    }
+    l
+}
+
+priv fn cond_and(d: [u8], i: u64, p: Pre) -> Expr {
+    let l = cond_eq(d, i, p)
+    while true {
+        let k = skip_spaces(d, l.at)
+        if d[k] != '&' || d[k + 1] != '&' { break }
+        let r = cond_eq(d, k + 2, p)
+        l = Expr { at: r.at, value: l.value && r.value }
+    }
+    l
+}
+
+priv fn cond_eq(d: [u8], i: u64, p: Pre) -> Expr {
+    let l = cond_unary(d, i, p)
+    while true {
+        let k = skip_spaces(d, l.at)
+        if (d[k] != '=' && d[k] != '!') || d[k + 1] != '=' { break }
+        let r = cond_unary(d, k + 2, p)
+        l = Expr { at: r.at, value: (l.value == r.value) == (d[k] == '=') }
+    }
+    l
+}
+
+priv fn cond_unary(d: [u8], i: u64, p: Pre) -> Expr {
+    let k = skip_spaces(d, i)
+    if d[k] == '!' {
+        let r = cond_unary(d, k + 1, p)
+        return Expr { at: r.at, value: !r.value }
+    }
+    if d[k] == '(' {
+        let r = cond_or(d, k + 1, p)
+        let c = skip_spaces(d, r.at)
+        return Expr { at: if d[c] == ')' { c + 1 } else { c }, value: r.value }
+    }
+    let e = word_end(d, k)
+    let w = symbol(d, k, e)
+    let v = std.slice.eq(w, "true") || !std.slice.eq(w, "false") && defined(p.symbols, w)
+    Expr { at: e, value: v }
+}
+
+/// Applies the directive whose `#` is at `i` and returns the end of its line.
+priv fn directive(d: [u8], i: u64, n: u64, mut p: Pre) -> u64 {
+    let a = skip_spaces(d, i + 1)
+    let b = word_end(d, a)
+    if is_word(d, a, b, "if") {
+        let v = p.live && cond_or(d, b, p).value
+        p.parent_live.push(p.live)
+        p.taken.push(v)
+        p.live = v
+    } else if p.taken.len() > 0 && (is_word(d, a, b, "elif") || is_word(d, a, b, "else")) {
+        let top = p.taken.len() - 1
+        let open = p.parent_live[top] && !p.taken[top]
+        let v = open && (b - a == 4 && d[a + 2] == 's' || cond_or(d, b, p).value)
+        if v { p.taken[top] = true }
+        p.live = v
+    } else if p.taken.len() > 0 && is_word(d, a, b, "endif") {
+        let top = p.taken.len() - 1
+        p.live = p.parent_live[top]
+        p.taken.truncate(top)
+        p.parent_live.truncate(top)
+    } else if p.live && (is_word(d, a, b, "define") || is_word(d, a, b, "undef")) {
+        let s = skip_spaces(d, b)
+        let e = word_end(d, s)
+        let w = symbol(d, s, e)
+        if d[a] == 'd' {
+            p.symbols.push(w.to_str() ?? "")
+        } else {
+            p.symbols.retain { x => !std.slice.eq(w, x) }
+        }
+    }
+    line_end(d, a, n)
+}
+
+/// From inside a dead branch, the `#` of the next directive, or `n`.
+priv fn next_directive(d: [u8], from: u64, n: u64) -> u64 {
+    let i = from
+    while i < n {
+        let k = skip_spaces(d, i)
+        if d[k] == '#' { return k }
+        i = line_end(d, k, n) + 1
+    }
+    n
+}
+
+// ---- Main scanner ----
+
+/// Lexes `d[..n]`, appending to `out`. `d` must have `PADDING` zero bytes after `n`.
+pub fn lex(d: [u8], n: u64, symbols: Vec<str>, mut names: intern.Names, mut out: Tokens) {
+    let p = Pre { parent_live: [], taken: [], live: true, symbols: symbols.clone() }
+    let from = if n >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF { 3 } else { 0 }
+    scan(d, from, n, true, mut p, mut names, mut out)
+    out.add(kind.END_OF_FILE, n, n, 0)
+    for _ in 0..LOOKAHEAD { out.kinds.push(kind.END_OF_FILE) }
+}
+
+/// Lexes `d[from..n]`: a whole file, or the code in one interpolation hole.
+priv fn scan(d: [u8], from: u64, n: u64, line_start: bool, mut p: Pre, mut names: intern.Names, mut out: Tokens) {
+    let i = from
+    let fresh_line = line_start
+    let spaces = std.simd.u8x32.splat(' ')
+    while i < n {
+        let c = d[i]
+        let class = CLASS[c.to_u64()]
+        if class == C_WS {
+            i += 1
+        } else if class == C_ID {
+            let k = i + 1
+            while CONT[d[k].to_u64()] == 1 { k += 1 }
+            if d[k] >= 128 || d[k] == '\\' {
+                k = long_word_end(d, k)
+                out.long_word(d, i, i, k, mut names)
+                i = k
+                fresh_line = false
+                continue
+            }
+            let id = names.intern(d, i, k - i)
+            out.add(if id < kind.KNOWN { kind.OF_WORD[id.to_u64()] } else { kind.IDENTIFIER }, i, k, id)
+            i = k
+            fresh_line = false
+        } else if class == C_ONE {
+            out.add(SINGLE[c.to_u64()], i, i + 1, 0)
+            i += 1
+            fresh_line = false
+        } else if class == C_NL {
+            // Indentation follows most line breaks; step over it 32 columns at a time.
+            i += 1
+            fresh_line = true
+            let m = (std.simd.u8x32.load(d, i) == spaces).bitmask()
+            i += std.u32.trailing_zeros(m ^ std.u32.MAX).to_u64()
+        } else if class == C_NUM {
+            let k = number_end(d, i)
+            out.add(kind.NUMERIC_LITERAL, i, k, 0)
+            i = k
+            fresh_line = false
+        } else if class == C_OP {
+            if c == '/' && d[i + 1] == '/' {
+                i = line_end(d, i, n)
+            } else if c == '/' && d[i + 1] == '*' {
+                i = block_comment_end(d, i, n)
+                fresh_line = false
+            } else if c == '#' {
+                if fresh_line {
+                    i = directive(d, i, n, mut p)
+                    while !p.live && i < n {
+                        i = next_directive(d, i, n)
+                        if i < n { i = directive(d, i, n, mut p) }
+                    }
+                } else { i = line_end(d, i, n) }
+            } else {
+                i = operator(d, i, n, mut p, mut names, mut out)
+                fresh_line = false
+            }
+        } else if class == C_HIGH {
+            let w = wide_space(d, i) + wide_newline(d, i)
+            if w > 0 { i += w } else {
+                let k = long_word_end(d, i)
+                out.add(kind.IDENTIFIER, i, k, names.intern(d, i, k - i))
+                i = k
+                fresh_line = false
+            }
+        } else {
+            out.add(kind.BAD, i, i + 1, 0)
+            i += 1
+        }
+    }
+}
+
+/// Lexes the interpolated string at `i` as its parts: INTERPOLATED_STRING for `$"`, then
+/// INTERPOLATED_TEXT and holes, then INTERPOLATED_END for the closing quote. A hole is HOLE_OPEN,
+/// its own tokens, HOLE_FORMAT for a `:format`, and HOLE_CLOSE.
+priv fn interpolated(d: [u8], i: u64, n: u64, mut p: Pre, mut names: intern.Names, mut out: Tokens) -> u64 {
+    let at: u64 = 0
+    let dollars: u64 = 0
+    let k = i
+    while d[k] == '$' || d[k] == '@' {
+        if d[k] == '$' { dollars += 1 } else { at += 1 }
+        k += 1
+    }
+    let end = interpolated_end(d, i, n)
+    let run_length = run(d, k, '"')
+    let raw = at == 0 && run_length >= 3
+    let verbatim = at > 0
+    let quotes = if raw { run_length } else { 1 }
+    let braces = if raw { dollars } else { 1 }
+    k += quotes
+    // The closing quote; in a multi-line raw string its line break and indentation belong to it.
+    let close = if end >= k + quotes && d[end - 1] == '"' { end - quotes } else { end }
+    if raw {
+        let s = skip_spaces(d, k)
+        if is_ascii_newline(d[s]) {
+            k = s + if d[s] == '\r' && d[s + 1] == '\n' { 2 } else { 1 }
+            while close > k && (d[close - 1] == ' ' || d[close - 1] == '\t') { close -= 1 }
+            if close > k && d[close - 1] == '\n' { close -= 1 }
+            if close > k && d[close - 1] == '\r' { close -= 1 }
+        }
+    }
+    out.add(kind.INTERPOLATED_STRING, i, k, 0)
+    let text = k
+    while k < close {
+        let c = d[k]
+        if c == '{' {
+            let r = run(d, k, '{')
+            if !raw && r >= 2 { k += 2 } else if r < braces { k += r } else {
+                k += r
+                if k - braces > text { out.add(kind.INTERPOLATED_TEXT, text, k - braces, 0) }
+                out.add(kind.HOLE_OPEN, k - braces, k, 0)
+                let h = hole_end(d, k, close, verbatim, raw)
+                scan(d, k, h.code, false, mut p, mut names, mut out)
+                if h.end > h.code { out.add(kind.HOLE_FORMAT, h.code, h.end, 0) }
+                k = h.end + std.num.min(run(d, h.end, '}'), braces)
+                out.add(kind.HOLE_CLOSE, h.end, k, 0)
+                text = k
+            }
+        } else if c == '\\' && !raw && !verbatim { k += 2 } else { k += 1 }
+    }
+    if close > text { out.add(kind.INTERPOLATED_TEXT, text, close, 0) }
+    out.add(kind.INTERPOLATED_END, close, end, 0)
+    end
+}
+
+/// The rest of an identifier holding non-ASCII letters or `\u` escapes. Accepts every non-space
+/// code point >= U+0080; Unicode category checks are still to do.
+priv fn long_word_end(d: [u8], i: u64) -> u64 {
+    let k = i
+    while true {
+        if CONT[d[k].to_u64()] == 1 { k += 1 }
+        else if d[k] >= 128 && wide_space(d, k) + wide_newline(d, k) == 0 { k += 1 }
+        else if d[k] == '\\' && d[k + 1] == 'u' { k += 6 }
+        else if d[k] == '\\' && d[k + 1] == 'U' { k += 10 }
+        else { break }
+    }
+    k
+}
+
+/// Adds the identifier `d[at..end]`, whose token starts at `i`. A keyword written with `@` or an
+/// escape is a plain identifier.
+priv fn Tokens.long_word(mut out: Tokens, d: [u8], i: u64, at: u64, end: u64, mut names: intern.Names) {
+    for k in at..end {
+        if d[k] == '\\' {
+            let word = unescaped(d, at, end)
+            let len = word.len()
+            for _ in 0..PADDING { word.push(0) }
+            return out.add(kind.IDENTIFIER, i, end, names.intern(word, 0, len))
+        }
+    }
+    out.add(kind.IDENTIFIER, i, end, names.intern(d, at, end - at))
+}
+
+/// `d[at..end]` with each `\uXXXX` and `\UXXXXXXXX` replaced by its character in UTF-8, and
+/// without format characters. Ones not written as escapes are still to do.
+priv fn unescaped(d: [u8], at: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = at
+    while i < end {
+        if d[i] != '\\' {
+            out.push(d[i])
+            i += 1
+            continue
+        }
+        let stop = std.num.min(i + (if d[i + 1] == 'U' { 10 } else { 6 }), end)
+        let c: u32 = 0
+        for k in i + 2..stop {
+            let h = d[k]
+            c = (c & 0xFFFFFFF) << 4 | (if h <= '9' { h & 15 } else { (h & 7) + 9 }).to_u32()
+        }
+        if is_format(c) {
+        } else if c < 0x80 { out.push(c.to_u8()) }
+        else if c < 0x800 {
+            out.push((0xC0 | c >> 6).to_u8())
+            out.push((0x80 | c & 63).to_u8())
+        } else {
+            if c < 0x10000 { out.push((0xE0 | c >> 12).to_u8()) }
+            else {
+                out.push((0xF0 | c >> 18 & 7).to_u8())
+                out.push((0x80 | c >> 12 & 63).to_u8())
+            }
+            out.push((0x80 | c >> 6 & 63).to_u8())
+            out.push((0x80 | c & 63).to_u8())
+        }
+        i = stop
+    }
+    out
+}
+
+@inline
+priv fn Tokens.op(mut out: Tokens, k: u8, i: u64, width: u64) -> u64 {
+    out.add(k, i, i + width, 0)
+    i + width
+}
+
+priv fn operator(d: [u8], i: u64, n: u64, mut p: Pre, mut names: intern.Names, mut out: Tokens) -> u64 {
+    let c = d[i]
+    let e = d[i + 1]
+    let eq = e == '='
+    match c {
+        '.' => {
+            if CLASS[e.to_u64()] == C_NUM && !(i > 0 && d[i - 1] == '.') {
+                let k = number_end(d, i)
+                out.add(kind.NUMERIC_LITERAL, i, k, 0)
+                k
+            } else { out.op(kind.DOT, i, 1) }
+        }
+        '=' => if eq { out.op(kind.EQUALS_EQUALS, i, 2) } else if e == '>' { out.op(kind.EQUALS_GREATER_THAN, i, 2) } else { out.op(kind.EQUALS, i, 1) }
+        '"' => {
+            let q = run(d, i, '"')
+            if q >= 3 {
+                let r = raw_end(d, i, n, q)
+                let k = utf8_suffix(d, r.end)
+                let u = k != r.end
+                out.add(if r.multi { if u { kind.UTF8_MULTI_LINE_RAW_STRING_LITERAL } else { kind.MULTI_LINE_RAW_STRING_LITERAL } } else if u { kind.UTF8_SINGLE_LINE_RAW_STRING_LITERAL } else { kind.SINGLE_LINE_RAW_STRING_LITERAL }, i, k, 0)
+                k
+            } else { out.string(d, i, quoted_end(d, i, n, '"')) }
+        }
+        '\'' => {
+            let k = quoted_end(d, i, n, '\'')
+            out.add(kind.CHARACTER_LITERAL, i, k, 0)
+            k
+        }
+        '<' => if eq { out.op(kind.LESS_THAN_EQUALS, i, 2) } else if e == '<' { if d[i + 2] == '=' { out.op(kind.LESS_THAN_LESS_THAN_EQUALS, i, 3) } else { out.op(kind.LESS_THAN_LESS_THAN, i, 2) } } else { out.op(kind.LESS_THAN, i, 1) }
+        '>' => if eq { out.op(kind.GREATER_THAN_EQUALS, i, 2) } else { out.op(kind.GREATER_THAN, i, 1) }
+        '!' => if eq { out.op(kind.EXCLAMATION_EQUALS, i, 2) } else { out.op(kind.EXCLAMATION, i, 1) }
+        ':' => if e == ':' { out.op(kind.COLON_COLON, i, 2) } else { out.op(kind.COLON, i, 1) }
+        '?' => if e == '?' { if d[i + 2] == '=' { out.op(kind.QUESTION_QUESTION_EQUALS, i, 3) } else { out.op(kind.QUESTION_QUESTION, i, 2) } } else { out.op(kind.QUESTION, i, 1) }
+        '&' => if eq { out.op(kind.AMPERSAND_EQUALS, i, 2) } else if e == '&' { out.op(kind.AMPERSAND_AMPERSAND, i, 2) } else { out.op(kind.AMPERSAND, i, 1) }
+        '|' => if eq { out.op(kind.BAR_EQUALS, i, 2) } else if e == '|' { out.op(kind.BAR_BAR, i, 2) } else { out.op(kind.BAR, i, 1) }
+        '+' => if eq { out.op(kind.PLUS_EQUALS, i, 2) } else if e == '+' { out.op(kind.PLUS_PLUS, i, 2) } else { out.op(kind.PLUS, i, 1) }
+        '-' => if eq { out.op(kind.MINUS_EQUALS, i, 2) } else if e == '-' { out.op(kind.MINUS_MINUS, i, 2) } else if e == '>' { out.op(kind.MINUS_GREATER_THAN, i, 2) } else { out.op(kind.MINUS, i, 1) }
+        '*' => if eq { out.op(kind.ASTERISK_EQUALS, i, 2) } else { out.op(kind.ASTERISK, i, 1) }
+        '/' => if eq { out.op(kind.SLASH_EQUALS, i, 2) } else { out.op(kind.SLASH, i, 1) }
+        '%' => if eq { out.op(kind.PERCENT_EQUALS, i, 2) } else { out.op(kind.PERCENT, i, 1) }
+        '^' => if eq { out.op(kind.CARET_EQUALS, i, 2) } else { out.op(kind.CARET, i, 1) }
+        _ => {
+            // `$`, `@` and `\`.
+            if c != '\\' && opens_string(d, i) {
+                if c == '@' && e == '"' { return out.string(d, i, verbatim_end(d, i + 2, n)) }
+                return interpolated(d, i, n, mut p, mut names, mut out)
+            }
+            let at = if c == '@' { i + 1 } else { i }
+            let k = long_word_end(d, at)
+            if k == at { return out.op(kind.BAD, i, 1) }
+            out.long_word(d, i, at, k, mut names)
+            k
+        }
+    }
+}
+
+priv fn Tokens.string(mut out: Tokens, d: [u8], i: u64, end: u64) -> u64 {
+    let k = utf8_suffix(d, end)
+    out.add(if k != end { kind.UTF8_STRING_LITERAL } else { kind.STRING_LITERAL }, i, k, 0)
+    k
+}
+
+priv fn kinds_of(src: str, symbols: Vec<str>) -> Vec<u8> {
+    let d: Vec<u8> = std.bytes.of_str(src)
+    let n = d.len()
+    for _ in 0..PADDING { d.push(0) }
+    let t = Tokens.new(16)
+    let names = intern.Names.new()
+    lex(d, n, symbols, mut names, mut t)
+    t.kinds.truncate(t.count())
+    move t.kinds
+}
+
+test "strings nest inside interpolation holes" {
+    let k = kinds_of("x = $$\"a{f(\"}\", '\\'')}b{y:X2}\" + 1;", [])
+    assert k == [kind.IDENTIFIER, kind.EQUALS, kind.INTERPOLATED_STRING, kind.INTERPOLATED_TEXT,
+        kind.HOLE_OPEN, kind.IDENTIFIER, kind.OPEN_PAREN, kind.STRING_LITERAL, kind.COMMA, kind.CHARACTER_LITERAL, kind.CLOSE_PAREN, kind.HOLE_CLOSE,
+        kind.INTERPOLATED_TEXT, kind.HOLE_OPEN, kind.IDENTIFIER, kind.HOLE_FORMAT, kind.HOLE_CLOSE,
+        kind.INTERPOLATED_END, kind.PLUS, kind.NUMERIC_LITERAL, kind.SEMICOLON, kind.END_OF_FILE]
+}
+
+test "dead branches produce no tokens" {
+    let src = "#if A && !B\na\n#elif C\nb c\n#else\nd e f\n#endif\n;"
+    assert kinds_of(src, ["A"]).len() == 3
+    assert kinds_of(src, ["A", "B", "C"]).len() == 4
+    assert kinds_of(src, []).len() == 5
+}
+
+test "a range is not a fraction" {
+    assert kinds_of("a[1..2]", []) == [kind.IDENTIFIER, kind.OPEN_BRACKET, kind.NUMERIC_LITERAL, kind.DOT, kind.DOT, kind.NUMERIC_LITERAL, kind.CLOSE_BRACKET, kind.END_OF_FILE]
+}

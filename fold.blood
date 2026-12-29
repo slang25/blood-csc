@@ -1,0 +1,127 @@
+/// Arithmetic on constants, as C# defines it.
+namespace fold
+
+@inline
+priv fn signed(x: u64) -> i64 { x.cast_signed() }
+
+/// Cuts an integer result to its type and extends it again the way constants are kept.
+pub fn wrap(ty: u32, x: u64) -> u64 {
+    match ty {
+        types.SBYTE => ((x & 0xFF ^ 0x80).cast_signed() - 0x80).cast_unsigned()
+        types.SHORT => ((x & 0xFFFF ^ 0x8000).cast_signed() - 0x8000).cast_unsigned()
+        types.INT | types.NINT => ((x & 0xFFFFFFFF ^ 0x80000000).cast_signed() - 0x80000000).cast_unsigned()
+        types.BYTE => x & 0xFF
+        types.USHORT | types.CHAR => x & 0xFFFF
+        types.UINT | types.NUINT => x & 0xFFFFFFFF
+        types.BOOL => x & 1
+        _ => x
+    }
+}
+
+priv fn is_real(ty: u32) -> bool { ty == types.FLOAT || ty == types.DOUBLE }
+
+/// An integer constant as a real number.
+priv fn real_of(ty: u32, x: u64) -> f64 {
+    if is_real(ty) { return std.f64.from_bits(x) }
+    if types.is_unsigned(ty) { x.to_f64() } else { signed(x).to_f64() }
+}
+
+@overflow(wrap)
+priv fn integer_of(x: f64, to: u32) -> u64 {
+    if to == types.ULONG { return if x >= 9223372036854775808.0 { (x - 9223372036854775808.0).to_i64().cast_unsigned() ^ 0x8000000000000000 } else { x.to_i64().cast_unsigned() } }
+    wrap(to, x.to_i64().cast_unsigned())
+}
+
+/// A number of one type as another; `to` and `from` are numeric types or `bool`.
+pub fn convert(from: u32, x: u64, to: u32) -> u64 {
+    if from == to { return x }
+    if is_real(to) {
+        let r = real_of(from, x)
+        return std.f64.to_bits(if to == types.FLOAT { r.to_f32().to_f64() } else { r })
+    }
+    if is_real(from) { return integer_of(std.f64.from_bits(x), to) }
+    wrap(to, x)
+}
+
+/// What an operator gives; `known` is false if it has no constant value.
+@derive(Copy)
+pub struct Result { pub known: bool, pub bits: u64 }
+
+priv const UNKNOWN: Result = Result { known: false, bits: 0 }
+@inline
+priv fn some(bits: u64) -> Result { Result { known: true, bits } }
+@inline
+priv fn yes(b: bool) -> Result { Result { known: true, bits: if b { 1 } else { 0 } } }
+
+@overflow(wrap)
+pub fn negated(x: u64) -> u64 { 0 - x }
+@overflow(wrap)
+priv fn times(x: u64, y: u64) -> u64 { x * y }
+@overflow(wrap)
+priv fn plus(x: u64, y: u64) -> u64 { x + y }
+@overflow(wrap)
+priv fn minus(x: u64, y: u64) -> u64 { x - y }
+
+/// `x op y` on two operands of the numeric type `ty` (or `bool`). `y` of a shift is an `int`.
+pub fn binary(o: u8, ty: u32, x: u64, y: u64) -> Result {
+    if is_real(ty) {
+        let a = std.f64.from_bits(x)
+        let b = std.f64.from_bits(y)
+        match o {
+            bound.EQ => return yes(a == b)
+            bound.NE => return yes(a != b)
+            bound.LT => return yes(a < b)
+            bound.LE => return yes(a <= b)
+            bound.GT => return yes(a > b)
+            bound.GE => return yes(a >= b)
+            _ => {}
+        }
+        let r = match o { bound.ADD => a + b, bound.SUB => a - b, bound.MUL => a * b, bound.DIV => a / b, bound.REM => a % b, _ => return UNKNOWN }
+        return some(std.f64.to_bits(if ty == types.FLOAT { r.to_f32().to_f64() } else { r }))
+    }
+    let u = types.is_unsigned(ty)
+    let wide = ty == types.LONG || ty == types.ULONG
+    match o {
+        bound.EQ => yes(x == y)
+        bound.NE => yes(x != y)
+        bound.LT => yes(if u { x < y } else { signed(x) < signed(y) })
+        bound.LE => yes(if u { x <= y } else { signed(x) <= signed(y) })
+        bound.GT => yes(if u { x > y } else { signed(x) > signed(y) })
+        bound.GE => yes(if u { x >= y } else { signed(x) >= signed(y) })
+        bound.ADD => some(wrap(ty, plus(x, y)))
+        bound.SUB => some(wrap(ty, minus(x, y)))
+        bound.MUL => some(wrap(ty, times(x, y)))
+        bound.DIV | bound.REM => {
+            if y == 0 { return UNKNOWN }
+            if u { return some(if o == bound.DIV { x / y } else { x % y }) }
+            if y == 0xFFFFFFFFFFFFFFFF { return if x == 0x8000000000000000 { UNKNOWN } else { some(if o == bound.DIV { wrap(ty, minus(0, x)) } else { 0 }) } }
+            some(wrap(ty, (if o == bound.DIV { signed(x) / signed(y) } else { signed(x) % signed(y) }).cast_unsigned()))
+        }
+        bound.AND | bound.AND_ALSO => some(x & y)
+        bound.OR | bound.OR_ELSE => some(x | y)
+        bound.XOR => some(wrap(ty, x ^ y))
+        bound.SHL => some(wrap(ty, x << (y & if wide { 63 } else { 31 })))
+        bound.SHR => {
+            let n = y & if wide { 63 } else { 31 }
+            some(if u { x >> n } else { (signed(x) >> n.to_i64()).cast_unsigned() })
+        }
+        bound.SHR_UN => {
+            let n = y & if wide { 63 } else { 31 }
+            some(wrap(ty, if wide || u { x >> n } else { (x & 0xFFFFFFFF) >> n }))
+        }
+        _ => UNKNOWN
+    }
+}
+
+pub fn unary(o: u8, ty: u32, x: u64) -> Result {
+    match o {
+        bound.PLUS => some(x)
+        bound.NEGATE => {
+            if is_real(ty) { return some(x ^ 0x8000000000000000) }
+            some(wrap(ty, minus(0, x)))
+        }
+        bound.COMPLEMENT => some(wrap(ty, x ^ 0xFFFFFFFFFFFFFFFF))
+        bound.NOT => some(x ^ 1)
+        _ => UNKNOWN
+    }
+}

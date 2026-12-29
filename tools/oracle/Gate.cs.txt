@@ -1,0 +1,55 @@
+using System.Diagnostics;using System.Reflection;using Microsoft.CodeAnalysis;using Microsoft.CodeAnalysis.CSharp;using Microsoft.CodeAnalysis.CSharp.Syntax;using Microsoft.CodeAnalysis.Text;using Microsoft.CodeAnalysis.Emit;
+static class Gate{
+ // Replaces the bodies that a bail list names by `throw null`, in place.
+ public static void Stub(string bail,CSharpParseOptions po){
+  int changed=0,left=0;
+  foreach(var g in File.ReadAllLines(bail).Select(l=>l.Split('\t')).Where(p=>p.Length>2).Select(p=>{int k=p[1].LastIndexOf('(');return (path:p[1][..k],line:int.Parse(p[1][(k+1)..^1]),what:p[0],sig:p[2]);}).GroupBy(x=>x.path)){
+   var text=SourceText.From(File.ReadAllText(g.Key));var root=CSharpSyntaxTree.ParseText(text,po).GetRoot();var hit=new HashSet<SyntaxNode>();
+   foreach(var x in g){if(x.line>text.Lines.Count)continue;var span=text.Lines[x.line-1].Span;
+    int at=span.Start;while(at<span.End&&char.IsWhiteSpace(text[at]))at++;
+    SyntaxNode best=null;
+    foreach(var tok in root.DescendantTokens(TextSpan.FromBounds(at,Math.Max(at+1,span.End))).Where(t=>t.SpanStart>=at&&t.SpanStart<=span.End)){
+     for(var n=tok.Parent;n!=null;n=n.Parent){
+      if(n is AccessorDeclarationSyntax a&&(a.Body!=null||a.ExpressionBody!=null)||n is BaseMethodDeclarationSyntax m&&(m.Body!=null||m.ExpressionBody!=null)||n is PropertyDeclarationSyntax p&&(p.ExpressionBody!=null||p.Initializer!=null)||n is IndexerDeclarationSyntax ix&&ix.ExpressionBody!=null||n is VariableDeclaratorSyntax{Initializer:not null,Parent.Parent:FieldDeclarationSyntax}){if(best==null||n.Span.Length<best.Span.Length)best=n;break;}
+     }}
+    if(best==null){Console.WriteLine($"no member {x.path}({x.line}) {x.what} {x.sig}");left++;}else hit.Add(best);}
+   hit.RemoveWhere(n=>n.Ancestors().Any(hit.Contains));
+   var thrw=SyntaxFactory.ParseStatement("throw null;\n");var block=SyntaxFactory.Block(thrw).WithTrailingTrivia(SyntaxFactory.EndOfLine("\n"));
+   var arrow=SyntaxFactory.ArrowExpressionClause(SyntaxFactory.ParseExpression(" throw null\n"));
+   var nul=SyntaxFactory.EqualsValueClause(SyntaxFactory.ParseExpression("default!\n"));
+   var r=root.ReplaceNodes(hit,(o,n)=>{changed++;SyntaxNode q=n switch{
+     AccessorDeclarationSyntax a=>a.Body!=null?a.WithBody(block):a.WithExpressionBody(arrow),
+     BaseMethodDeclarationSyntax m=>m.Body!=null?m.WithBody(block):m.WithExpressionBody(arrow),
+     PropertyDeclarationSyntax p=>p.ExpressionBody!=null?p.WithExpressionBody(arrow):p.WithInitializer(nul),
+     IndexerDeclarationSyntax p=>p.WithExpressionBody(arrow),
+     VariableDeclaratorSyntax v=>v.WithInitializer(nul),_=>throw new Exception()};
+     q=q.WithTrailingTrivia(o.GetTrailingTrivia());if(q is MethodDeclarationSyntax md&&md.Modifiers.Any(SyntaxKind.AsyncKeyword))q=md.WithModifiers(SyntaxFactory.TokenList(md.Modifiers.Where(t=>!t.IsKind(SyntaxKind.AsyncKeyword))));
+     return q;});
+   File.WriteAllText(g.Key,r.ToFullString());}
+  Console.WriteLine($"{changed} replaced, {left} not found");}
+ // Times binding, lowering and emitting of all bodies, without writing the assembly.
+ public static void Time(string[] files,CSharpCommandLineArguments cl,int n,bool nonull){
+  var po=cl.ParseOptions;if(nonull)po=po.WithFeatures(po.Features.Append(new("run-nullable-analysis","never")));
+  var bf=BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public;
+  var trees=files.Select(f=>{using var s=File.OpenRead(f);return CSharpSyntaxTree.ParseText(SourceText.From(s),po,f);}).ToArray();
+  foreach(var t in trees)t.GetRoot();
+  var refs=cl.MetadataReferences.Select(r=>(MetadataReference)MetadataReference.CreateFromFile(r.Reference,r.Properties)).ToArray();
+  var all=new List<double>();
+  for(int it=0;it<n;it++){
+   var comp=CSharpCompilation.Create("Microsoft.CodeAnalysis.CSharp",trees,refs,cl.CompilationOptions.WithConcurrentBuild(false).WithStrongNameProvider(new DesktopStrongNameProvider()).WithGeneralDiagnosticOption(ReportDiagnostic.Default));
+   var sw=Stopwatch.StartNew();var dd=comp.GetDeclarationDiagnostics();var decl=sw.Elapsed.TotalMilliseconds;
+   var bagT=typeof(Compilation).Assembly.GetType("Microsoft.CodeAnalysis.DiagnosticBag");var bag=Activator.CreateInstance(bagT,true);
+   var mk=typeof(Compilation).GetMethods(bf).First(m=>m.Name=="CheckOptionsAndCreateModuleBuilder");
+   var opt=new EmitOptions();
+   var ma=mk.GetParameters().Select(p=>p.ParameterType==bagT?bag:p.ParameterType==typeof(EmitOptions)?opt:p.ParameterType==typeof(CancellationToken)?default(CancellationToken):(object)null).ToArray();
+   var mod=mk.Invoke(comp,ma);
+   var cm=typeof(CSharpCompilation).GetMethods(bf).First(m=>m.Name=="CompileMethods");
+   var ca=cm.GetParameters().Select(p=>p.ParameterType==bagT?bag:p.ParameterType==typeof(bool)?false:p.ParameterType==typeof(CancellationToken)?default(CancellationToken):p.Name.StartsWith("module")?mod:(object)null).ToArray();
+   GC.Collect();var g0=GC.GetTotalPauseDuration();sw.Restart();var ok=cm.Invoke(comp,ca);var ms=sw.Elapsed.TotalMilliseconds;all.Add(ms);
+   var errs=((System.Collections.IEnumerable)bagT.GetMethod("AsEnumerable").Invoke(bag,null)).Cast<Diagnostic>().Where(d=>d.Severity==DiagnosticSeverity.Error).ToArray();
+   var c2=CSharpCompilation.Create("Microsoft.CodeAnalysis.CSharp",trees,refs,comp.Options);c2.GetDeclarationDiagnostics();GC.Collect();sw.Restart();c2.GetMethodBodyDiagnostics();Console.Write($"diagnostics only={sw.Elapsed.TotalMilliseconds:F0} ");
+   Console.WriteLine($"#{it} decl={decl:F0} bodies={ms:F0} gc={(GC.GetTotalPauseDuration()-g0).TotalMilliseconds:F0} ok={ok} errors={errs.Length+dd.Count(d=>d.Severity==DiagnosticSeverity.Error)}");
+   if(it==0)foreach(var e in dd.Where(d=>d.Severity==DiagnosticSeverity.Error).Concat(errs).Take(12))Console.WriteLine(e);
+  }
+  all.Sort();Console.WriteLine($"best {all[0]:F0} ms, median {all[all.Count/2]:F0} ms");}
+}

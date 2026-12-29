@@ -1,0 +1,865 @@
+/// What one worker knows about the method body it is compiling: the bound tree and its tables.
+/// Nodes go into one flat array that is emptied after each method.
+namespace bound
+
+pub const NONE: u32 = 0xFFFFFFFF
+
+// ---- Expressions that the emitter knows. Most use `a`, `b`, `c` for operands in evaluation order. ----
+
+/// Something wrong or not supported; `Body.bail` says what.
+pub const BAD: u8 = 0
+/// `value` is an index into `values`.
+pub const LITERAL: u8 = 1
+/// `a` is an index into `vars`.
+pub const LOCAL: u8 = 2
+pub const PARAM: u8 = 3
+pub const THIS: u8 = 4
+pub const BASE: u8 = 5
+/// The mode of a THIS that goes into the frame of a closure.
+pub const FOR_FRAME: u8 = 1
+/// `a` the receiver or NONE, `b` the field, `c` the type it is looked at in.
+pub const FIELD: u8 = 6
+/// `a` the receiver or NONE, `b` an index into `targets`, `c` an argument list.
+pub const CALL: u8 = 7
+/// The mode of a CALL in an expression tree that is `f(x)`, where `f` is a delegate.
+pub const AS_DELEGATE: u8 = 1
+/// `b` target, `c` arguments; until lowered `a` is the initializer.
+pub const NEW: u8 = 8
+/// `a` the receiver or NONE, `b` target.
+pub const NEW_DELEGATE: u8 = 9
+/// `a` list of sizes, `b` ARRAY_INIT or NONE.
+pub const NEW_ARRAY: u8 = 10
+/// `a` list.
+pub const ARRAY_INIT: u8 = 11
+/// `a` the operand, `mode` the kind of conversion; a user-defined one has its target in `b` until lowered.
+pub const CONVERT: u8 = 12
+/// `a` the array, `b` list of indexes.
+pub const ELEMENT: u8 = 13
+pub const LENGTH: u8 = 14
+/// The value that a reference leads to; `mode` how it refers.
+pub const REF_ACCESS: u8 = 15
+/// A copy of what is on the stack; put in by the optimizer.
+pub const DUP: u8 = 16
+pub const BY_COPY: u8 = 17
+/// `a` list of locals, `b` list of side effects, `c` the value.
+pub const SEQUENCE: u8 = 18
+/// `mode` the operator.
+pub const UNARY: u8 = 19
+/// `mode` the operator, `c` the kind of its operands.
+pub const BINARY: u8 = 20
+pub const COALESCE: u8 = 21
+/// `a` the operand, `b` the type.
+pub const IS: u8 = 22
+pub const AS: u8 = 23
+pub const DEFAULT: u8 = 24
+/// `a` the type.
+pub const TYPE_OF: u8 = 25
+pub const SIZE_OF: u8 = 26
+pub const CONDITIONAL: u8 = 27
+pub const ADDRESS_OF: u8 = 28
+pub const DEREF: u8 = 29
+/// `a` the receiver, `b` the value if it is not null, `c` index of a `Access`.
+pub const ACCESS: u8 = 30
+/// The receiver inside such a value; `a` is the index of its `Access`.
+pub const RECEIVER: u8 = 31
+/// `a` for a value type, `b` for a reference type.
+pub const COMPLEX_RECEIVER: u8 = 32
+pub const THROW_VALUE: u8 = 33
+/// `a` target, `b` source, `flags & BY_REF` for `ref =`.
+pub const ASSIGN: u8 = 34
+/// `a` the array; a ReadOnlySpan over constant data.
+pub const SPAN_OF_ARRAY: u8 = 35
+/// `a` the count, `b` ARRAY_INIT or NONE.
+pub const STACK_ALLOC: u8 = 36
+/// `b` target.
+pub const FUNCTION: u8 = 37
+/// `a` the pointer, `c` arguments.
+pub const CALL_POINTER: u8 = 38
+/// `a` list of locals, `b` list of statements that come first, `c` the value.
+pub const SPILL: u8 = 39
+/// A delegate for a lambda; `a` is an index into `functions`.
+pub const CLOSURE: u8 = 40
+/// An expression tree: `a` its lambda in `functions`, `b` the calls that build it. Gone once closures are made.
+pub const TREE: u8 = 41
+/// The place in a TREE of `a`, which is a variable or `this` from outside of it.
+pub const QUOTED: u8 = 42
+/// The method `b`, a target, as an object.
+pub const METHOD_INFO: u8 = 43
+/// The field `b` of the type `c` as an object.
+pub const FIELD_INFO: u8 = 44
+
+// ---- Statements that the emitter knows. ----
+
+/// `a` list of locals or NONE, `b` list of statements.
+pub const BLOCK: u8 = 50
+pub const EXPRESSION: u8 = 51
+/// `a` the value or NONE; `mode` how it is returned.
+pub const RETURN: u8 = 52
+/// `a` the label.
+pub const GOTO: u8 = 53
+pub const LABEL: u8 = 54
+/// `a` condition, `b` label, `flags & WHEN_TRUE`.
+pub const BRANCH: u8 = 55
+/// `a` the exception or NONE.
+pub const THROW: u8 = 56
+/// `a` block, `b` list of catches, `c` finally block or NONE.
+pub const TRY: u8 = 57
+/// `a` list of locals, `b` where the exception goes or NONE, `c` index of a `Catch`.
+pub const CATCH: u8 = 58
+/// `a` the value, `b` list of value index, label pairs, `c` the label for all others.
+pub const SWITCH: u8 = 59
+pub const NOTHING: u8 = 60
+/// Like BLOCK, for locals that an outer block declares.
+pub const SCOPE: u8 = 61
+/// No arm of a switch expression matched `a`, an object or NONE.
+pub const THROW_SWITCH: u8 = 62
+/// Where the local function `a` is declared.
+pub const FUNCTION_HERE: u8 = 63
+/// `yield return a`, or `yield break` if that is NONE. Gone once iterators are classes.
+pub const YIELD: u8 = 64
+
+/// The `mode` of a TRY whose `finally` runs only after an exception.
+pub const FAULT: u8 = 1
+/// The `mode` of a BLOCK: a `finally` with an `await` that was moved out of its `try`.
+pub const FREED: u8 = 1
+
+// ---- What the binder makes and lowering takes away. ----
+
+/// A type or a namespace `a` as an expression.
+pub const TYPE: u8 = 100
+pub const SPACE: u8 = 101
+/// `a` receiver or NONE, `b` index into `groups`.
+pub const GROUP: u8 = 102
+/// `a` receiver or NONE, `b` index into `targets` (the property in `method`), `c` arguments.
+pub const PROPERTY: u8 = 103
+pub const EVENT: u8 = 104
+/// `a` index into `lambdas`.
+pub const LAMBDA: u8 = 105
+pub const DEFAULT_LITERAL: u8 = 106
+/// `a` target, `b` value, `c` index of a `Compound`.
+pub const COMPOUND: u8 = 107
+/// `mode` the operator, `c` index of a `Compound`.
+pub const INCREMENT: u8 = 108
+/// `a` the receiver, `b` the access on RECEIVER, `c` its number.
+pub const CONDITIONAL_ACCESS: u8 = 109
+/// `a` list of elements.
+pub const TUPLE: u8 = 110
+/// `x is P`: `a` the value, `b` the pattern.
+pub const IS_PATTERN: u8 = 111
+/// `a` the value, `b` list of arms.
+pub const SWITCH_VALUE: u8 = 112
+/// `a` list of parts.
+pub const INTERPOLATED: u8 = 113
+pub const COALESCE_ASSIGN: u8 = 114
+/// `out var x` before its type is known: `a` the syntax node.
+pub const OUT_VAR: u8 = 115
+pub const DISCARD: u8 = 116
+pub const NAMELESS_NEW: u8 = 117
+pub const COLLECTION: u8 = 118
+/// `a` the call of `GetAwaiter`, `b` index into `awaits`. Gone once async methods are state machines.
+pub const AWAIT: u8 = 119
+pub const FROM_END: u8 = 120
+pub const RANGE: u8 = 121
+/// `a` list of assignments and `Add` calls on PLACEHOLDER.
+pub const INITIALIZER: u8 = 122
+/// Stands for a value that lowering puts in: `a` its number, 0 for the object being initialized. `mode` 1: used once.
+pub const PLACEHOLDER: u8 = 123
+/// `a` a TUPLE of targets, `b` the value, `c` index into `steps`; EXPLICIT if the whole has a use.
+pub const DECONSTRUCT: u8 = 124
+/// `&&` and `||` on a type of its own: `c` index of a `Compound`.
+pub const USER_LOGICAL: u8 = 125
+/// A binary operator, both sides possibly null: `c` operand kind, `value` a target if that is ON_USER.
+pub const LIFTED_BINARY: u8 = 126
+pub const LIFTED_UNARY: u8 = 127
+/// `x!` keeps nothing; parentheses neither.
+pub const DYNAMIC_OP: u8 = 128
+/// `a` indexed by the `Index` or `Range` `b`, `c` index into `implicit_accesses`.
+pub const IMPLICIT_INDEX: u8 = 129
+/// Part of an INTERPOLATED: `a` the value, `b` alignment and `c` format, or NONE.
+pub const HOLE: u8 = 130
+/// A string built by a handler: `a` its NEW, `b` list of calls on PLACEHOLDER `c`, `value` the PLACEHOLDER for
+/// its `out bool` or 0. Before the calls stand `mode` pairs: the number of a PLACEHOLDER and the argument it stands
+/// for, NONE for the receiver. EXPLICIT if the string is the result, WHEN_TRUE if the calls give `bool`.
+pub const HANDLER: u8 = 131
+/// `.. a` in a collection: `b` the PLACEHOLDER for an item, `c` what is made of that.
+pub const SPREAD: u8 = 132
+/// A collection whose type is known: `mode` its kind, `a` list of elements, `b` a NEW it starts with or NONE, `c` the
+/// type of the elements.
+pub const MADE_COLLECTION: u8 = 133
+/// `a with b`, an INITIALIZER, where `a` is not a class.
+pub const WITH: u8 = 134
+/// `a` the parameter or the member of one that holds a variable of a query.
+pub const QUERY_VARIABLE: u8 = 135
+/// `==` or `!=`, which is `mode`, of two tuples: `c` index into `compares`.
+pub const TUPLE_EQUAL: u8 = 136
+
+@derive(Copy)
+pub struct Node { pub op: u8, pub mode: u8, pub flags: u16, pub ty: u32, pub a: u32, pub b: u32, pub c: u32, pub value: u32, pub syntax: u32 }
+
+// Node flags.
+pub const CHECKED: u16 = 1
+pub const BY_REF: u16 = 2
+pub const WHEN_TRUE: u16 = 4
+/// A cast written in the source.
+pub const EXPLICIT: u16 = 8
+/// Do not dispatch virtually: the receiver is `base`.
+pub const NOT_VIRTUAL: u16 = 0x10
+/// NEW_DELEGATE of an extension method.
+pub const EXTENSION: u16 = 0x20
+/// ADDRESS_OF for a reference rather than a pointer.
+pub const MANAGED: u16 = 0x40
+/// DUP: the local stays on the stack after this.
+pub const ALIVE: u16 = 0x80
+/// Not written by the programmer.
+pub const GENERATED: u16 = 0x100
+/// Nested in `( )`.
+pub const IN_PARENTHESES: u16 = 0x200
+/// `x!`
+pub const SUPPRESSED: u16 = 0x400
+/// Arguments expand a `params` parameter.
+pub const EXPANDED: u16 = 0x800
+pub const LIFTED: u16 = 0x1000
+/// On a conversion to a span: the type was inferred, so says nothing about null.
+pub const INFERRED: u16 = 0x1000
+/// Or a parameter that does say something wants it.
+pub const TOLD: u16 = 0x2000
+/// On the creation of an array: a span of it is not kept in a field.
+pub const UNCACHED: u16 = 0x1000
+/// FIELD of a value rather than a variable.
+pub const BY_VALUE: u16 = 0x2000
+/// ASSIGN of a value with a debug point of its own, which is never made right in the target.
+pub const POINT: u16 = 0x4000
+/// CONDITIONAL and COALESCE: the first or second value says something else about null than the result.
+pub const CAST_FIRST: u16 = 0x2000
+pub const CAST_SECOND: u16 = 0x4000
+/// NEW_DELEGATE of a static method, to be made only once.
+pub const CACHED: u16 = 0x8000
+/// The EXPRESSION sets what a `using` holds; the rest of the block is its body.
+pub const LATE: u16 = 0x8000
+
+// Conversions.
+pub const NO_CONVERSION: u8 = 0
+pub const IDENTITY: u8 = 1
+pub const NUMERIC: u8 = 2
+pub const NUMERIC_EXPLICIT: u8 = 3
+pub const REFERENCE: u8 = 4
+pub const REFERENCE_EXPLICIT: u8 = 5
+pub const BOXING: u8 = 6
+pub const UNBOXING: u8 = 7
+/// The literal 0 to an enum.
+pub const ENUMERATION: u8 = 8
+pub const ENUMERATION_EXPLICIT: u8 = 9
+pub const NULL_LITERAL: u8 = 10
+pub const TO_DEFAULT: u8 = 11
+pub const NULLABLE: u8 = 12
+pub const NULLABLE_EXPLICIT: u8 = 13
+/// A constant that fits: `byte b = 1`.
+pub const CONSTANT: u8 = 14
+pub const USER: u8 = 15
+pub const USER_EXPLICIT: u8 = 16
+pub const METHOD_GROUP: u8 = 17
+pub const ANONYMOUS: u8 = 18
+pub const TUPLE_LITERAL: u8 = 19
+pub const TUPLE_CONVERSION: u8 = 20
+pub const TO_DYNAMIC: u8 = 21
+pub const FROM_DYNAMIC: u8 = 22
+pub const POINTER_TO_VOID: u8 = 23
+pub const POINTER_TO_POINTER: u8 = 24
+pub const POINTER_TO_INTEGER: u8 = 25
+pub const INTEGER_TO_POINTER: u8 = 26
+pub const NULL_TO_POINTER: u8 = 27
+pub const PINNED_TO_POINTER: u8 = 28
+pub const OBJECT_NEW: u8 = 29
+pub const CONDITIONAL_TARGET: u8 = 30
+pub const SWITCH_TARGET: u8 = 31
+pub const INTERPOLATION: u8 = 32
+pub const COLLECTION_TARGET: u8 = 33
+pub const THROWING: u8 = 34
+pub const SPAN: u8 = 35
+pub const INTERPOLATION_HANDLER: u8 = 36
+pub const STACK_TARGET: u8 = 37
+
+// Operators, for UNARY, BINARY, COMPOUND and INCREMENT.
+pub const ADD: u8 = 1
+pub const SUB: u8 = 2
+pub const MUL: u8 = 3
+pub const DIV: u8 = 4
+pub const REM: u8 = 5
+pub const SHL: u8 = 6
+pub const SHR: u8 = 7
+pub const SHR_UN: u8 = 8
+pub const AND: u8 = 9
+pub const OR: u8 = 10
+pub const XOR: u8 = 11
+pub const EQ: u8 = 12
+pub const NE: u8 = 13
+pub const LT: u8 = 14
+pub const LE: u8 = 15
+pub const GT: u8 = 16
+pub const GE: u8 = 17
+pub const AND_ALSO: u8 = 18
+pub const OR_ELSE: u8 = 19
+pub const NOT: u8 = 20
+pub const NEGATE: u8 = 21
+pub const PLUS: u8 = 22
+pub const COMPLEMENT: u8 = 23
+pub const PRE_INC: u8 = 24
+pub const PRE_DEC: u8 = 25
+pub const POST_INC: u8 = 26
+pub const POST_DEC: u8 = 27
+pub const IS_TRUE: u8 = 28
+pub const IS_FALSE: u8 = 29
+
+/// Kinds of operand for BINARY.c. For the numeric ones and `bool` it is the id of the type.
+pub const ON_ENUM: u32 = 100
+pub const ON_ENUM_UNDER: u32 = 101
+pub const ON_UNDER_ENUM: u32 = 102
+pub const ON_STRING: u32 = 103
+pub const ON_STRING_OBJECT: u32 = 104
+pub const ON_OBJECT_STRING: u32 = 105
+pub const ON_OBJECT: u32 = 106
+pub const ON_DELEGATE: u32 = 107
+pub const ON_POINTER: u32 = 108
+/// Pointer and integer, the latter in either place; unsigned unless the pointer comes second.
+pub const ON_POINTER_INT: u32 = 109
+pub const ON_INT_POINTER: u32 = 110
+/// `x == null` with a Nullable: no operator at all.
+pub const ON_NULL: u32 = 111
+pub const ON_USER: u32 = 112
+pub const ON_TUPLE: u32 = 113
+pub const ON_UTF8: u32 = 114
+pub const ON_DYNAMIC: u32 = 115
+
+// Kinds of variable.
+pub const PARAMETER: u8 = 0
+pub const USER_LOCAL: u8 = 1
+/// Made by lowering; its slot can be used again.
+pub const TEMP: u8 = 2
+/// Made by lowering but lives across statements, as in `foreach`; also reusable.
+pub const LONG_TEMP: u8 = 3
+pub const CONST_LOCAL: u8 = 4
+/// An object that holds captured variables.
+pub const FRAME: u8 = 5
+/// Made to keep a value until after statements that had to go first; also reusable.
+pub const SPILL_TEMP: u8 = 6
+/// The original `this` in an iterator, which is never null.
+pub const THIS_LOCAL: u8 = 7
+
+@derive(Copy)
+pub struct Var {
+    pub name: u32
+    pub ty: u32
+    pub ref_kind: u8
+    pub kind: u8
+    pub pinned: bool
+    /// `IsKnownToReferToTempIfReferenceType`.
+    pub refers_temp: bool
+    /// The function it belongs to: 0 the method itself, else a lambda or local function.
+    pub function: u16
+    pub captured: bool
+    /// It cannot be assigned: the variable of a `foreach` or `using`.
+    pub fixed: bool
+    /// Parameters: the argument number. Locals: the slot once the emitter gave it one.
+    pub slot: u32
+    /// Optimizer: index into its table.
+    pub uses: u32
+    /// The value of a constant.
+    pub value: u32
+    pub syntax: u32
+}
+
+/// A method as called: in which type, with which type arguments (a LIST type or 0).
+@derive(Copy)
+pub struct Target { pub method: u32, pub owner: u32, pub args: u32, pub ret: u32, pub ret_ref: u8 }
+
+/// The rest of an ACCESS.
+@derive(Copy)
+pub struct Access { pub has_value: u32, pub when_null: u32, pub force_copy: bool }
+
+@derive(Copy)
+pub struct Catch { pub ty: u32, pub prologue: u32, pub filter: u32, pub body: u32 }
+
+/// The parts of `x op= y` beyond target and value. `left` converts what is read, which PLACEHOLDER
+/// `from` stands for in it; `result` converts what the operator gives, with `out`.
+@derive(Copy)
+pub struct Compound { pub kind: u32, pub target: u32, pub lifted: bool, pub from: u32, pub left: u32, pub out: u32, pub out_ty: u32, pub result: u32 }
+
+// What a symbol in the instructions stands for.
+pub const S_TYPE: u8 = 1
+/// `a` field, `b` the type it is in.
+pub const S_FIELD: u8 = 2
+/// `a` method, `b` the type it is in, `c` its type arguments.
+pub const S_METHOD: u8 = 3
+/// `a`, `b` range of `text`.
+pub const S_STRING: u8 = 4
+pub const S_ARRAY_NEW: u8 = 5
+pub const S_ARRAY_GET: u8 = 6
+pub const S_ARRAY_SET: u8 = 7
+pub const S_ARRAY_ADDRESS: u8 = 8
+pub const S_SIGNATURE: u8 = 9
+/// Constant data: `a`, `b` range of `data`, `c` alignment.
+pub const S_DATA: u8 = 10
+/// The field that keeps an array of constants: `a`, `b` a range of `data` that is hashed, `c` the code of the element type.
+pub const S_CACHE: u8 = 12
+
+@derive(Copy)
+pub struct Symbol { pub kind: u8, pub a: u32, pub b: u32, pub c: u32 }
+
+pub struct Body {
+    pub f: find.Finder
+    /// Which reference conversions exist: 1 or 0 for `from << 32 | to`.
+    pub converts: world.Table
+    pub nodes: Vec<Node>
+    /// Lists: the length, then the entries. Argument lists have ref kinds after that if ARGS_REFS is set.
+    pub lists: Vec<u32>
+    pub vars: Vec<Var>
+    pub targets: Vec<Target>
+    pub accesses: Vec<Access>
+    pub catches: Vec<Catch>
+    pub awaits: Vec<wait.Await>
+    pub compounds: Vec<Compound>
+    pub steps: Vec<deconstruct.Step>
+    pub compares: Vec<equal.Compare>
+    pub implicit_accesses: Vec<ranges.Access>
+    /// Constants; index 0 stands for none. Strings are in `text`, decimals in `decimals`.
+    pub values: Vec<world.Const>
+    pub text: Vec<u16>
+    pub decimals: Vec<world.Decimal>
+    pub symbols: Vec<Symbol>
+    symbol_index: world.Table
+    pub data: Vec<u8>
+    pub data_symbols: Vec<u32>
+    /// Labels, counted; the emitter's come after those of the tree.
+    pub labels: u32
+    /// Where this body is: file, scope, type and method.
+    pub at: code.Context
+    /// The method that all of it is part of.
+    pub home: u32
+    /// Why the method cannot be compiled yet, or "".
+    pub bail: str
+    /// Set with `bail`, or when an answer is needed first: nothing more needs binding.
+    pub stop: bool
+    /// The constant field whose value must be worked out before this can go on, or NONE.
+    pub need: u32
+    pub bail_node: u32
+    /// The method turned out to do nothing, and so is not made.
+    pub nothing: bool
+    /// The function being emitted.
+    pub me: Function
+    pub il: il.Builder
+    pub e: emit.State
+    /// Methods that names stand for; a GROUP has a range of them.
+    pub found: Vec<Method>
+    pub groups: Vec<Group>
+    pub s: bind.State
+    pub pats: Vec<pattern.Pat>
+    /// Decision graphs not in use, to be filled again.
+    pub dags: Vec<dag.Dag>
+    /// The method itself and what it has of lambdas and local functions, those only tried among them.
+    pub functions: Vec<lambda.Function>
+    pub lambdas: Vec<lambda.Lambda>
+    pub lambda_params: Vec<lambda.Param>
+    pub tries: Vec<lambda.Try>
+    /// Names that lambdas see.
+    pub seen: Vec<bind.Name>
+    /// Variables of queries that lambdas find inside a parameter.
+    pub hidden: Vec<lambda.Hidden>
+    /// Expressions that lambdas return, not converted.
+    pub results: Vec<u32>
+    /// Why a lambda last did not fit.
+    pub failure: str
+    pub failure_node: u32
+    /// Is there a delegate to be made only once?
+    /// Which of the generated types and methods the bodies need; see `generated`.
+    pub used: u32
+    /// The attributes of `generated.EMBEDDED` that are written, as bits.
+    pub embedded: u32
+    pub caching: bool
+    /// Methods that lambdas and local functions became.
+    pub outputs: Vec<closure.Output>
+    /// How many of them, and how many frames, this method has.
+    pub numbered: u32
+    pub frames: u32
+    /// `function << 32 | type` for types that keep the delegates of a generic function.
+    pub generic_caches: Vec<u64>
+    pub per_type: closure.PerType
+    /// By type of the source, what it implements explicitly; empty until asked for.
+    pub explicit: Vec<Vec<world.Impl>>
+    pub past: past.Past
+}
+
+/// A method in a type, not yet called.
+@derive(Copy)
+pub struct Method { pub method: u32, pub owner: u32 }
+
+/// A method group. `ty` is the type it was looked up in and `args` the type arguments given (a LIST
+/// or 0). `color` is the type that the receiver's name may stand for as well, or 0.
+@derive(Copy)
+pub struct Group { pub name: u32, pub from: u32, pub to: u32, pub ty: u32, pub args: u32, pub arity: u32, pub color: u32, pub statically: bool }
+
+/// What the emitter must know about the function it is in.
+@derive(Copy)
+pub struct Function {
+    /// The type it is in, with that type's own parameters.
+    pub ty: u32
+    pub is_static: bool
+    pub is_ctor: bool
+    pub is_cctor: bool
+    /// Cannot write to a struct's `this`.
+    pub is_readonly: bool
+    pub is_init: bool
+    pub ret: u32
+    pub ret_ref: u8
+}
+
+pub const NO_FUNCTION: Function = Function { ty: 0, is_static: true, is_ctor: false, is_cctor: false, is_readonly: false, is_init: false, ret: 0, ret_ref: 0 }
+
+pub fn Body.new(move f: find.Finder) -> Body {
+    Body {
+        f: move f, converts: world.Table.new(1 << 12), nodes: [], lists: [], vars: [], targets: [], accesses: [], catches: [], awaits: [], compounds: [], steps: [], compares: [], implicit_accesses: [], values: [world.Const { ty: 0, bits: 0 }], text: [], decimals: [],
+        symbols: [], symbol_index: world.Table.new(1 << 10), data: [], data_symbols: [], labels: 0, at: code.Context { file: 0, scope: 0, def: NONE, method: NONE }, home: NONE, bail: "", stop: false, need: NONE, bail_node: NONE, nothing: false,
+        me: NO_FUNCTION, il: il.Builder.new(), e: emit.State.new(), found: [], groups: [], s: bind.State.new(), pats: [], dags: [], functions: [], lambdas: [], lambda_params: [], tries: [], seen: [], hidden: [], results: [], failure: "", failure_node: NONE, caching: false, used: 0, embedded: 0, outputs: [], numbered: 0, frames: 0, generic_caches: [], per_type: closure.PerType.new(), explicit: [], past: past.Past.new(),
+    }
+}
+
+/// Forgets the last method. Symbols stay: they are what the assembly is written from.
+pub fn Body.reset(mut b: Body) {
+    b.past.clear()
+    b.nodes.clear()
+    b.lists.clear()
+    b.vars.clear()
+    b.targets.clear()
+    b.accesses.clear()
+    b.catches.clear()
+    b.awaits.clear()
+    b.compounds.clear()
+    b.steps.clear()
+    b.compares.clear()
+    b.implicit_accesses.clear()
+    b.values.truncate(1)
+    b.found.clear()
+    b.groups.clear()
+    b.pats.clear()
+    b.functions.clear()
+    b.functions.push(lambda.Function { method: NONE, syntax: NONE, file: 0, block: NONE, body: NONE, first: 0, count: 0, ret: 0, ret_ref: 0, is_lambda: false, is_static: false, parent: NONE, iterates: false, waits: false })
+    b.lambdas.clear()
+    b.lambda_params.clear()
+    b.tries.clear()
+    b.seen.clear()
+    b.hidden.clear()
+    b.results.clear()
+    b.caching = false
+    b.outputs.clear()
+    b.numbered = 0
+    b.frames = 0
+    b.generic_caches.clear()
+    b.s.clear()
+    b.labels = 0
+    b.bail = ""
+    b.stop = false
+    b.need = NONE
+    b.bail_node = NONE
+    b.nothing = false
+}
+
+/// Gives up on this method, for the first reason met.
+@cold
+pub fn Body.give_up(mut b: Body, why: str, syntax: u32) -> u32 {
+    if b.bail.len() == 0 {
+        b.bail = why.clone()
+        b.bail_node = syntax
+    }
+    b.stop = true
+    b.s.unsupported = true
+    b.add(BAD, types.ERROR, 0, 0, 0, syntax)
+}
+
+/// Something that valid code would not do, as far as we understand it. While trying out what fits
+/// it only ends the attempt.
+@cold
+pub fn Body.wrong(mut b: Body, why: str, syntax: u32) -> u32 {
+    if b.bail.len() == 0 {
+        b.bail = why.clone()
+        b.bail_node = syntax
+    }
+    b.stop = true
+    b.add(BAD, types.ERROR, 0, 0, 0, syntax)
+}
+
+// ---- Definitions, those made for this body among them ----
+
+@inline
+pub fn Body.def(b: Body, d: code.Program, id: u32) -> world.Def { d.w.any_def(b.f.types, id) }
+@inline
+pub fn Body.method(b: Body, d: code.Program, id: u32) -> world.Method { d.w.any_method(b.f.types, id) }
+@inline
+pub fn Body.field_row(b: Body, d: code.Program, id: u32) -> world.Field { d.w.any_field(b.f.types, id) }
+@inline
+pub fn Body.param(b: Body, d: code.Program, m: world.Method, i: u32) -> world.Param { d.w.any_param(b.f.types, m, i) }
+@inline
+pub fn Body.type_param_row(b: Body, d: code.Program, i: u32) -> world.TypeParam { d.w.any_type_param(b.f.types, i) }
+
+// ---- Making nodes ----
+
+@inline
+pub fn Body.add(mut b: Body, op: u8, ty: u32, x: u32, y: u32, z: u32, syntax: u32) -> u32 {
+    b.nodes.push(Node { op, mode: 0, flags: 0, ty, a: x, b: y, c: z, value: 0, syntax })
+    b.nodes.len().to_u32() - 1
+}
+
+@inline
+pub fn Body.add_as(mut b: Body, op: u8, mode: u8, flags: u16, ty: u32, x: u32, y: u32, z: u32, syntax: u32) -> u32 {
+    b.nodes.push(Node { op, mode, flags, ty, a: x, b: y, c: z, value: 0, syntax })
+    b.nodes.len().to_u32() - 1
+}
+
+@inline
+pub fn Body.push(mut b: Body, n: Node) -> u32 {
+    b.nodes.push(n)
+    b.nodes.len().to_u32() - 1
+}
+
+@inline
+pub fn Body.node(b: Body, id: u32) -> Node { b.nodes[id.to_u64()] }
+@inline
+pub fn Body.ty(b: Body, id: u32) -> u32 { b.nodes[id.to_u64()].ty }
+@inline
+pub fn Body.op(b: Body, id: u32) -> u8 { b.nodes[id.to_u64()].op }
+
+/// Ref kinds follow the arguments; they start after the ids.
+pub const ARGS_REFS: u32 = 0x80000000
+
+pub fn Body.list(mut b: Body, items: [u32]) -> u32 {
+    let at = b.lists.len().to_u32()
+    b.lists.push(items.len().to_u32())
+    for i in items { b.lists.push(i) }
+    at
+}
+
+/// A list of arguments; `refs` is empty or has a ref kind for each.
+pub fn Body.arg_list(mut b: Body, items: [u32], refs: [u8]) -> u32 {
+    let any = false
+    for r in refs { if r != 0 { any = true } }
+    if !any { return b.list(items) }
+    let at = b.lists.len().to_u32()
+    b.lists.push(items.len().to_u32() | ARGS_REFS)
+    for i in items { b.lists.push(i) }
+    for r in refs { b.lists.push(r.to_u32()) }
+    at
+}
+
+@inline
+pub fn Body.count(b: Body, list: u32) -> u32 { if list == NONE { 0 } else { b.lists[list.to_u64()] & 0x7FFFFFFF } }
+@inline
+pub fn Body.item(b: Body, list: u32, i: u32) -> u32 { b.lists[(list + 1 + i).to_u64()] }
+pub fn Body.items(b: Body, list: u32) -> [u32] from { b } { if list == NONE { b.lists[0..0] } else { b.lists[list.to_u64() + 1..(list + 1 + b.count(list)).to_u64()] } }
+@inline
+pub fn Body.arg_ref(b: Body, list: u32, i: u32) -> u8 {
+    let n = b.lists[list.to_u64()]
+    if n & ARGS_REFS == 0 { return 0 }
+    (b.lists[(list + 1 + (n & 0x7FFFFFFF) + i).to_u64()] & 0xFF).to_u8()
+}
+
+pub fn Body.label(mut b: Body) -> u32 {
+    b.labels += 1
+    b.labels - 1
+}
+
+pub fn Body.temp(mut b: Body, ty: u32, ref_kind: u8, syntax: u32) -> u32 {
+    b.vars.push(Var { name: 0, ty, ref_kind, kind: TEMP, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false, slot: NONE, uses: NONE, value: 0, syntax })
+    b.vars.len().to_u32() - 1
+}
+
+pub fn Body.local(mut b: Body, var: u32, syntax: u32) -> u32 {
+    let ty = b.vars[var.to_u64()].ty
+    b.add(LOCAL, ty, var, 0, 0, syntax)
+}
+
+pub fn Body.assign(mut b: Body, left: u32, right: u32, by_ref: bool, syntax: u32) -> u32 {
+    let ty = b.ty(left)
+    b.add_as(ASSIGN, 0, if by_ref { BY_REF } else { 0 }, ty, left, right, 0, syntax)
+}
+
+// ---- Constants ----
+
+pub fn Body.constant(mut b: Body, ty: u32, value_ty: u32, bits: u64, syntax: u32) -> u32 {
+    b.values.push(world.Const { ty: value_ty, bits })
+    let v = b.values.len().to_u32() - 1
+    b.nodes.push(Node { op: LITERAL, mode: 0, flags: 0, ty, a: 0, b: 0, c: 0, value: v, syntax })
+    b.nodes.len().to_u32() - 1
+}
+
+pub fn Body.int(mut b: Body, x: i32, syntax: u32) -> u32 { b.constant(types.INT, types.INT, x.to_i64().cast_unsigned(), syntax) }
+pub fn Body.bool(mut b: Body, x: bool, syntax: u32) -> u32 { b.constant(types.BOOL, types.BOOL, if x { 1 } else { 0 }, syntax) }
+pub fn Body.null(mut b: Body, ty: u32, syntax: u32) -> u32 { b.constant(ty, types.NULL, 0, syntax) }
+
+pub fn Body.string(mut b: Body, s: [u16], syntax: u32) -> u32 {
+    let at = b.text.len()
+    for c in s { b.text.push(c) }
+    b.constant(types.STRING, types.STRING, at << 32 | s.len(), syntax)
+}
+
+pub fn Body.constant_of(b: Body, id: u32) -> world.Const { b.values[b.nodes[id.to_u64()].value.to_u64()] }
+/// The text of a string constant.
+pub fn Body.string_of(b: Body, c: world.Const) -> [u16] from { b } { b.text[c.bits >> 32..(c.bits >> 32) + (c.bits & 0xFFFFFFFF)] }
+
+/// Is the constant null, zero, false or the like?
+pub fn Body.is_default(b: Body, c: world.Const) -> bool {
+    match c.ty {
+        types.STRING => false
+        types.DECIMAL => {
+            let d = b.decimals[c.bits]
+            d.lo == 0 && d.hi == 0 && d.scale == 0 && !d.negative
+        }
+        _ => c.bits == 0
+    }
+}
+
+// ---- Symbols ----
+
+@overflow(wrap)
+pub fn Body.symbol(mut b: Body, kind: u8, x: u32, y: u32, z: u32) -> u32 {
+    let k = (x.to_u64() * 0x9E3779B97F4A7C15 ^ y.to_u64() << 29 ^ z.to_u64()) * 0xBF58476D1CE4E5B9 ^ kind.to_u64()
+    while true {
+        let i = b.symbol_index.get(k)
+        if i == NONE { break }
+        let s = b.symbols[i.to_u64()]
+        if s.kind == kind && s.a == x && s.b == y && s.c == z { return i }
+        k += 1
+    }
+    let i = b.symbols.len().to_u32()
+    b.symbols.push(Symbol { kind, a: x, b: y, c: z })
+    b.symbol_index.set(k, i)
+    i
+}
+
+pub fn Body.type_symbol(mut b: Body, ty: u32) -> u32 { b.symbol(S_TYPE, b.f.types.plain(ty), 0, 0) }
+pub fn Body.field_symbol(mut b: Body, field: u32, owner: u32) -> u32 { b.symbol(S_FIELD, field, b.f.types.plain(owner), 0) }
+pub fn Body.method_symbol(mut b: Body, t: Target) -> u32 { b.symbol(S_METHOD, t.method, b.f.types.plain(t.owner), if t.args == 0 { 0 } else { b.f.types.plain(t.args) }) }
+
+/// Strings with the same text are the same symbol.
+@overflow(wrap)
+pub fn Body.string_symbol(mut b: Body, c: world.Const) -> u32 {
+    let h: u64 = 0xCBF29CE484222325
+    let from = c.bits >> 32
+    let n = c.bits & 0xFFFFFFFF
+    for i in 0..n { h = (h ^ b.text[from + i].to_u64()) * 0x100000001B3 }
+    while true {
+        let i = b.symbol_index.get(h)
+        if i == NONE { break }
+        let s = b.symbols[i.to_u64()]
+        if s.kind == S_STRING && s.b.to_u64() == n {
+            let same = true
+            for k in 0..n { if b.text[s.a.to_u64() + k] != b.text[from + k] { same = false; break } }
+            if same { return i }
+        }
+        h += 1
+    }
+    let i = b.symbols.len().to_u32()
+    b.symbols.push(Symbol { kind: S_STRING, a: from.to_u32(), b: n.to_u32(), c: 0 })
+    b.symbol_index.set(h, i)
+    i
+}
+
+// ---- Questions about types in the context of this body ----
+
+pub fn Body.type_param(b: Body, d: code.Program, ty: u32) -> world.TypeParam {
+    let t = b.f.types.get(ty)
+    if t.kind == types.VAR { b.type_param_row(d, b.def(d, b.at.def).type_params + t.of) }
+    else { b.type_param_row(d, b.method(d, b.at.method).type_params + t.of) }
+}
+
+@inline
+pub fn Body.is_type_param(b: Body, ty: u32) -> bool {
+    let k = b.f.types.kind(ty)
+    k == types.VAR || k == types.MVAR
+}
+
+/// `kind` of the definition of a named type, else 0.
+pub fn Body.def_kind(b: Body, d: code.Program, ty: u32) -> u8 {
+    let t = b.f.types.get(ty)
+    if t.kind == types.NAMED && t.of != types.NO_DEF { b.def(d, t.of).kind } else { 0 }
+}
+
+pub fn Body.is_enum(b: Body, d: code.Program, ty: u32) -> bool { b.def_kind(d, ty) == world.ENUM }
+pub fn Body.is_interface(b: Body, d: code.Program, ty: u32) -> bool { b.def_kind(d, ty) == world.INTERFACE }
+pub fn Body.is_delegate(b: Body, d: code.Program, ty: u32) -> bool { b.def_kind(d, ty) == world.DELEGATE }
+
+/// Definitely a reference type.
+pub fn Body.is_reference(b: Body, d: code.Program, ty: u32) -> bool {
+    let t = b.f.types.get(ty)
+    match t.kind {
+        types.NAMED => {
+            let k = b.def(d, t.of).kind
+            k != world.STRUCT && k != world.ENUM && ty != types.VOID
+        }
+        types.SZ_ARRAY | types.MD_ARRAY => true
+        types.VAR | types.MVAR => {
+            let g = b.type_param(d, ty)
+            if g.flags & world.MUST_BE_CLASS != 0 { return true }
+            for i in 0..g.bound_count {
+                let u = b.f.types.lists[(g.bounds + i).to_u64()]
+                if b.is_type_param(u) { if b.is_reference(d, u) { return true } }
+                else if !b.is_interface(d, u) && b.is_reference(d, u) && u != types.OBJECT && u != types.VALUE_TYPE && u != types.ENUM { return true }
+            }
+            false
+        }
+        types.SPECIAL => ty == types.DYNAMIC || ty == types.NULL
+        _ => false
+    }
+}
+
+/// Definitely a value type.
+pub fn Body.is_value(b: Body, d: code.Program, ty: u32) -> bool {
+    let t = b.f.types.get(ty)
+    match t.kind {
+        types.NAMED => b.def(d, t.of).kind == world.STRUCT || b.def(d, t.of).kind == world.ENUM || ty == types.VOID
+        types.VAR | types.MVAR => {
+            let g = b.type_param(d, ty)
+            if g.flags & world.MUST_BE_STRUCT != 0 { return true }
+            for i in 0..g.bound_count {
+                let u = b.f.types.lists[(g.bounds + i).to_u64()]
+                if b.is_type_param(u) && b.is_value(d, u) { return true }
+            }
+            false
+        }
+        types.POINTER | types.FN_POINTER => true
+        _ => false
+    }
+}
+
+/// What verification calls a reference: a reference type that is no type parameter.
+@inline
+pub fn Body.is_object(b: Body, d: code.Program, ty: u32) -> bool { !b.is_type_param(ty) && b.is_reference(d, ty) }
+@inline
+pub fn Body.is_struct(b: Body, d: code.Program, ty: u32) -> bool { !b.is_type_param(ty) && b.is_value(d, ty) }
+
+pub fn Body.is_nullable(b: Body, d: code.Program, ty: u32) -> bool {
+    let t = b.f.types.get(ty)
+    t.kind == types.NAMED && t.of == d.w.known[import.NULLABLE.to_u64()]
+}
+
+/// For `T?` the `T`, else the type itself.
+pub fn Body.strip_nullable(b: Body, d: code.Program, ty: u32) -> u32 { if b.is_nullable(d, ty) { b.f.types.arg(ty, 0) } else { ty } }
+
+/// For an enum its integer type, else the type itself.
+pub fn Body.under(b: Body, d: code.Program, ty: u32) -> u32 {
+    let t = b.f.types.get(ty)
+    if t.kind == types.NAMED && b.def(d, t.of).kind == world.ENUM { b.def(d, t.of).under } else { ty }
+}
+
+/// How the runtime sees a type: one of the built-in ones by its id, POINTER, or 0.
+pub const POINTER: u32 = 0xFFFF
+pub fn Body.primitive(b: Body, d: code.Program, ty: u32) -> u32 {
+    let t = b.under(d, ty)
+    if t >= types.BOOL && t <= types.DOUBLE || t == types.STRING { return t }
+    let k = b.f.types.kind(t)
+    if k == types.POINTER || k == types.FN_POINTER { POINTER } else { 0 }
+}
+
+pub fn Body.is_ref_like(b: Body, d: code.Program, ty: u32) -> bool {
+    let t = b.f.types.get(ty)
+    if t.kind == types.NAMED { b.def(d, t.of).marks & world.BYREF_LIKE != 0 }
+    else if t.kind == types.VAR || t.kind == types.MVAR { b.type_param(d, ty).flags & 0x20 != 0 }
+    else { false }
+}

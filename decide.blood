@@ -1,0 +1,1085 @@
+/// From decision graphs to expressions and statements: Roslyn's `PatternLocalRewriter` and the two
+/// ways of lowering an `is` and the ones for `switch`, which must give the same jumps and temporaries.
+namespace decide
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+// ---- Where the values are ----
+
+/// What is known while one graph is lowered.
+pub struct Plan {
+    g: dag.Dag
+    /// The variable or expression that holds the temp with a canonical id, or NONE.
+    homes: Vec<u32>
+    /// The locals made for temps, in order.
+    locals: Vec<u32>
+    /// A label for each node that is jumped to, or NONE.
+    labels: Vec<u32>
+    /// The section that each case label leads to, and the label first asked for in each section.
+    label_section: Vec<u32>
+    first_label: Vec<u32>
+    done: Vec<bool>
+    /// What runs when a case matches, by section.
+    sections: Vec<Vec<u32>>
+    dispatches: Vec<Dispatch>
+    long: bool
+    /// Says which node a shared `when` was reached from, or NONE.
+    from_node: u32
+    /// Are there debug points?
+    points: bool
+}
+
+priv const D_LEAF: u8 = 0
+priv const D_CASES: u8 = 1
+priv const D_RELATION: u8 = 2
+
+/// A tree of comparisons of one value. D_CASES has a `list` of values and labels and leads to `label`
+/// otherwise; D_RELATION compares with `value` by `mode`.
+@derive(Copy)
+priv struct Dispatch { kind: u8, mode: u8, label: u32, list: u32, value: u32, left: u32, right: u32, height: u32 }
+
+priv fn bound.Body.plan(mut b: bound.Body, ty: u32, id: u32, long: bool) -> Plan {
+    let g = b.dags.pop() catch { _ => dag.Dag.new() }
+    g.start(b, ty, id)
+    Plan { g: move g, homes: [], locals: [], labels: [], label_section: [], first_label: [], done: [], sections: [], dispatches: [], long, from_node: NONE, points: false }
+}
+
+priv fn Plan.home_of(p: Plan, temp: u32) -> u32 {
+    let c = p.g.temps[temp.to_u64()].canon.to_u64()
+    if c < p.homes.len() { p.homes[c] } else { NONE }
+}
+
+/// Puts a temp where `e` is, unless it has a place already.
+priv fn Plan.settle(mut p: Plan, temp: u32, e: u32) -> bool {
+    let c = p.g.temps[temp.to_u64()].canon.to_u64()
+    while p.homes.len() <= c { p.homes.push(NONE) }
+    if p.homes[c] != NONE { return false }
+    p.homes[c] = e
+    true
+}
+
+/// The expression for a temp, which gets a local if it has no place yet.
+priv fn Plan.get(mut p: Plan, mut b: bound.Body, temp: u32) -> u32 {
+    let e = p.home_of(temp)
+    if e == NONE {
+        let t = p.g.temps[temp.to_u64()]
+        let v = b.temp(t.ty, 0, t.syntax)
+        if p.long { b.vars[v.to_u64()].kind = bound.LONG_TEMP }
+        p.locals.push(v)
+        e = b.local(v, t.syntax)
+        let _ = p.settle(temp, e)
+    }
+    b.again(e)
+}
+
+priv fn bound.Body.same_variable(b: bound.Body, x: u32, y: u32) -> bool { b.op(x) == b.op(y) && (b.op(x) == bound.LOCAL || b.op(x) == bound.PARAM) && b.node(x).a == b.node(y).a }
+
+/// Finds places for the value that is matched and for the variables of the patterns; `out` gets the
+/// assignment of `input`. Gives an expression for the value as a whole.
+priv fn Plan.share(mut p: Plan, mut b: bound.Body, d: code.Program, input: u32, any_when: bool, mut out: Vec<u32>) -> u32 {
+    let n = b.node(input)
+    if !any_when && (n.op == bound.LOCAL || n.op == bound.PARAM) && b.vars[n.a.to_u64()].ref_kind == 0 { let _ = p.settle(0, input) }
+    for i in p.g.order {
+        let x = p.g.nodes[i.to_u64()]
+        if x.kind != dag.WHEN { continue }
+        for k in x.from..x.to {
+            let v = p.g.bindings[k.to_u64()]
+            let e = b.local(v.var, x.syntax)
+            let _ = p.settle(v.temp, e)
+        }
+    }
+    if n.op == bound.NEW && b.is_tuple(d, n.ty) && !p.whole_used() {
+        for i in 0..b.count(n.c) {
+            let e = b.item(n.c, i)
+            let t = p.element(mut b, d, n.ty, i, n.syntax)
+            let m = b.node(e)
+            if !any_when && (m.op == bound.LOCAL || m.op == bound.PARAM) && b.vars[m.a.to_u64()].ref_kind == 0 && p.settle(t, e) { continue }
+            let left = p.get(mut b, t)
+            out.push(b.assign(left, e, false, n.syntax))
+        }
+        p.g.skip_elements()
+        let items: Vec<u32> = []
+        for i in 0..b.count(n.c) {
+            let t = p.element(mut b, d, n.ty, i, n.syntax)
+            items.push(p.get(mut b, t))
+        }
+        return b.tuple_new(d, n.ty, items, n.syntax)
+    }
+    let e = p.get(mut b, 0)
+    if !b.same_variable(e, input) { out.push(b.assign(b.again(e), input, false, n.syntax)) }
+    e
+}
+
+/// The temp for an element of the tuple that is matched.
+priv fn Plan.element(mut p: Plan, mut b: bound.Body, d: code.Program, ty: u32, i: u32, id: u32) -> u32 {
+    let hold = b.add(bound.PLACEHOLDER, ty, NONE, 0, 0, id)
+    let m = b.item_field(d, hold, ty, i, id)
+    let e = p.g.read(mut b, d, 0, m)
+    p.g.evals[e.to_u64()].out
+}
+
+/// Is the matched value used other than through its elements?
+priv fn Plan.whole_used(p: Plan) -> bool {
+    let root = p.g.temps[0].canon
+    for i in p.g.order {
+        let x = p.g.nodes[i.to_u64()]
+        match x.kind {
+            dag.WHEN => for k in x.from..x.to { if p.g.temps[p.g.bindings[k.to_u64()].temp.to_u64()].canon == root { return true } }
+            dag.TEST => if p.g.temps[p.g.tests[x.probe.to_u64()].input.to_u64()].canon == root { return true }
+            dag.ACT => {
+                let e = p.g.evals[x.probe.to_u64()]
+                if e.kind != dag.FIELD && p.g.temps[e.input.to_u64()].canon == root { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+// ---- Tests and evaluations ----
+
+/// `x != null` or `x == null`, whatever the type.
+priv fn bound.Body.null_check(mut b: bound.Body, d: code.Program, x: u32, equal: bool, id: u32) -> u32 {
+    let ty = b.ty(x)
+    if b.is_nullable(d, ty) {
+        let has = b.nullable_call(d, lib.NULLABLE_HAS, x, id)
+        return if equal { b.not(d, has, id) } else { has }
+    }
+    let k = b.f.types.kind(ty)
+    if k == types.POINTER || k == types.FN_POINTER { return b.give_up("null probe of a pointer in a pattern", id) }
+    let r = b.not_null(d, x, id)
+    if equal { b.nodes[r.to_u64()].mode = bound.EQ }
+    r
+}
+
+priv fn Plan.compare(mut p: Plan, mut b: bound.Body, d: code.Program, input: u32, mode: u8, value: u32, id: u32) -> u32 {
+    let ty = b.ty(input)
+    let c = b.values[value.to_u64()]
+    if c.ty == types.STRING && ty != types.STRING {
+        let read_only = b.f.types.def(ty) == d.w.known[import.READONLY_SPAN.to_u64()]
+        let text = b.library(d, lib.STRING_AS_SPAN, NONE, [b.constant(types.STRING, c.ty, c.bits, id)], id)
+        return b.generic(d, if read_only { lib.RSPAN_SAME } else { lib.SPAN_SAME }, [types.CHAR], [input, text], id)
+    }
+    let u = b.under(d, ty)
+    let literal = b.constant(ty, c.ty, c.bits, id)
+    let left = input
+    let kind = u
+    if u == types.STRING { kind = bound.ON_STRING }
+    else if u == types.SBYTE || u == types.BYTE || u == types.SHORT || u == types.USHORT {
+        kind = types.INT
+        let how = if u == ty { bound.NUMERIC } else { bound.ENUMERATION_EXPLICIT }
+        left = b.add_as(bound.CONVERT, how, 0, types.INT, left, 0, 0, id)
+        literal = b.add_as(bound.CONVERT, how, 0, types.INT, literal, 0, 0, id)
+    } else if u == types.FLOAT || u == types.DOUBLE {
+        let v = std.f64.from_bits(c.bits)
+        if v != v { return b.known_target(d, if u == types.FLOAT { lib.FLOAT_IS_NAN } else { lib.DOUBLE_IS_NAN }, NONE, b.list([left]), id) }
+    } else if u == types.DECIMAL { literal = b.lower(d, literal, true) }
+    b.make_binary(d, lower.Op { mode, flags: 0, kind, target: 0, ty: types.BOOL, syntax: id }, left, literal)
+}
+
+priv fn Plan.probe(mut p: Plan, mut b: bound.Body, d: code.Program, probe: u32) -> u32 {
+    let t = p.g.tests[probe.to_u64()]
+    let input = p.get(mut b, t.input)
+    match t.kind {
+        dag.NOT_NULL => b.null_check(d, input, false, t.syntax)
+        dag.IS_NULL => b.null_check(d, input, true, t.syntax)
+        dag.IS_TYPE => {
+            let e = b.add(bound.IS, types.BOOL, input, t.ty, 0, t.syntax)
+            b.lower(d, e, true)
+        }
+        dag.IS_VALUE => p.compare(mut b, d, input, bound.EQ, t.value, t.syntax)
+        _ => p.compare(mut b, d, input, t.mode, t.value, t.syntax)
+    }
+}
+
+/// The evaluation as an expression.
+priv fn Plan.act(mut p: Plan, mut b: bound.Body, d: code.Program, eval: u32) -> u32 {
+    let e = p.g.evals[eval.to_u64()]
+    let input = p.get(mut b, e.input)
+    match e.kind {
+        dag.FIELD => {
+            let n = b.node(e.member)
+            let x = b.field_of(d, input, n.b, n.c, e.syntax)
+            b.mark_by_value(d, x)
+            b.assign(p.get(mut b, e.out), x, false, e.syntax)
+        }
+        dag.PROPERTY => {
+            let n = b.node(e.member)
+            let x = NONE
+            if n.c != NONE {
+                let how = b.node(b.item(n.c, 0))
+                let me = if how.op == bound.CONVERT { b.conversion(d, input, how.mode, how.flags, how.ty, e.syntax) } else { input }
+                x = b.add(bound.PROPERTY, n.ty, NONE, n.b, b.arg_list([me], [b.arg_ref(n.c, 0)]), e.syntax)
+            } else { x = b.add(bound.PROPERTY, n.ty, input, n.b, NONE, e.syntax) }
+            let y = b.property_get(d, x)
+            if b.stop { return y }
+            b.assign(p.get(mut b, e.out), y, false, e.syntax)
+        }
+        dag.DECONSTRUCT => {
+            let t = b.targets[e.member.to_u64()]
+            b.targets.push(t)
+            let items: Vec<u32> = []
+            let refs: Vec<u8> = []
+            for i in 0..e.count {
+                items.push(p.get(mut b, e.out + i))
+                refs.push(world.OUT)
+            }
+            let list = b.arg_list(items, refs)
+            b.add(bound.CALL, types.VOID, input, b.targets.len().to_u32() - 1, list, e.syntax)
+        }
+        dag.CAST => {
+            let from = b.ty(input)
+            let k = b.kind_between(d, from, e.ty)
+            let value = NONE
+            if k == bound.NO_CONVERSION { value = b.add(bound.AS, e.ty, input, e.ty, 0, e.syntax) }
+            else if k == bound.NULLABLE_EXPLICIT && b.f.types.plain(b.strip_nullable(d, from)) == b.f.types.plain(e.ty) { value = b.nullable_call(d, lib.NULLABLE_OR_DEFAULT, input, e.syntax) }
+            else { value = b.conversion(d, input, k, 0, e.ty, e.syntax) }
+            b.assign(p.get(mut b, e.out), value, false, e.syntax)
+        }
+        dag.ITEM => {
+            let at = NONE
+            if e.x >= 0 { at = b.int(e.x, e.syntax) }
+            else {
+                let length = p.get(mut b, e.length)
+                at = b.make_binary(d, lower.Op { mode: bound.SUB, flags: 0, kind: types.INT, target: 0, ty: types.INT, syntax: e.syntax }, length, b.int(-e.x, e.syntax))
+            }
+            let x = b.index_by(d, input, at, e.syntax)
+            if b.stop { return x }
+            let y = b.property_get(d, x)
+            if b.stop { return y }
+            b.assign(p.get(mut b, e.out), y, false, e.syntax)
+        }
+        _ => b.assign(p.get(mut b, e.target), input, false, e.syntax)
+    }
+}
+
+@derive(Copy)
+priv struct Fused { act: u32, probe: u32 }
+
+/// A type test and the cast after it in one: `(out = input as T) != null`. `act` is NONE if they do
+/// not go together.
+priv fn Plan.fused(mut p: Plan, mut b: bound.Body, d: code.Program, probe: u32, eval: u32) -> Fused {
+    let t = p.g.tests[probe.to_u64()]
+    let e = p.g.evals[eval.to_u64()]
+    let none = Fused { act: NONE, probe: NONE }
+    if e.kind != dag.CAST { return none }
+    let from = p.g.temps[e.input.to_u64()].ty
+    let value = NONE
+    if t.kind == dag.IS_TYPE && b.f.types.plain(t.ty) == b.f.types.plain(e.ty) && p.g.temps[t.input.to_u64()].canon == p.g.temps[e.input.to_u64()].canon && b.is_reference(d, e.ty) {
+        value = b.add(bound.AS, e.ty, p.get(mut b, t.input), e.ty, 0, t.syntax)
+    } else if t.kind == dag.NOT_NULL && t.input == e.input {
+        let k = b.kind_between(d, from, e.ty)
+        if k != bound.IDENTITY && k != bound.REFERENCE && k != bound.BOXING { return none }
+        value = b.conversion(d, p.get(mut b, t.input), k, 0, e.ty, t.syntax)
+    } else { return none }
+    let act = b.assign(p.get(mut b, e.out), value, false, t.syntax)
+    let check = b.add_as(bound.BINARY, bound.NE, 0, types.BOOL, p.get(mut b, e.out), b.null(e.ty, t.syntax), bound.ON_OBJECT, t.syntax)
+    Fused { act, probe: check }
+}
+
+// ---- is ----
+
+/// Does the node, or the leaf after its bindings, lead to `label`?
+priv fn Plan.ends_at(p: Plan, node: u32, label: u32) -> bool {
+    let n = p.g.nodes[node.to_u64()]
+    if n.kind == dag.WHEN { n = p.g.nodes[n.yes.to_u64()] }
+    n.kind == dag.LEAF && n.label == label
+}
+
+/// Is there only one way to `yes`, with every other outcome going straight to `no`?
+priv fn Plan.is_straight(p: Plan, yes: u32, no: u32) -> bool {
+    let at = p.g.order[0]
+    while true {
+        let n = p.g.nodes[at.to_u64()]
+        match n.kind {
+            dag.WHEN | dag.ACT => at = n.yes
+            dag.LEAF => return n.label == yes
+            _ => {
+                let out = p.ends_at(n.no, no)
+                if out == p.ends_at(n.yes, no) { return false }
+                at = if out { n.yes } else { n.no }
+            }
+        }
+    }
+    false
+}
+
+/// Lowers an IS_PATTERN.
+pub fn bound.Body.decide_is(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.node(id)
+    let input = b.lower(d, n.a, true)
+    if b.stop { return id }
+    let pat = n.b
+    let negated = false
+    while b.pat_at(pat).kind == pattern.NOT {
+        negated = !negated
+        pat = b.pat_at(pat).a
+    }
+    if b.op(input) == bound.LITERAL || b.ty(input) == types.DYNAMIC { return b.give_up("pattern on a constant", n.syntax) }
+    let p = b.plan(b.ty(input), n.syntax, false)
+    let yes = b.label()
+    let no = b.label()
+    let _ = p.g.add_case(mut b, d, pat, NONE, yes, n.syntax)
+    if b.stop { return id }
+    p.g.build(mut b, d, no, n.syntax)
+    if b.stop { return id }
+    let r = NONE
+    if p.is_straight(yes, no) { r = p.straight(mut b, d, input, no, n.syntax) }
+    else if p.ends_at(p.g.order[0], no) || p.is_straight(no, yes) && p.few_tests() {
+        negated = !negated
+        r = p.straight(mut b, d, input, yes, n.syntax)
+    } else { r = p.winding(mut b, d, input, yes, no, n.syntax) }
+    if b.stop { return id }
+    b.dags.push(p.g)
+    if negated { b.not(d, r, n.syntax) } else { r }
+}
+
+/// At most three tests and nothing to set.
+priv fn Plan.few_tests(p: Plan) -> bool {
+    let tests: u32 = 0
+    for n in p.g.nodes {
+        if n.kind == dag.TEST { tests += 1 }
+        if n.kind == dag.WHEN && n.from != n.to { return false }
+    }
+    tests <= 3
+}
+
+/// Tests joined with `&&`, for a graph that is straight.
+priv fn Plan.straight(mut p: Plan, mut b: bound.Body, d: code.Program, input: u32, no: u32, id: u32) -> u32 {
+    let acts: Vec<u32> = []
+    let checks: Vec<u32> = []
+    let _ = p.share(mut b, d, input, false, mut acts)
+    if b.stop { return id }
+    let at = p.g.order[0]
+    while !b.stop {
+        let n = p.g.nodes[at.to_u64()]
+        if n.kind == dag.LEAF { break }
+        if n.kind == dag.WHEN {
+            for k in n.from..n.to {
+                let v = p.g.bindings[k.to_u64()]
+                let right = p.get(mut b, v.temp)
+                let left = b.local(v.var, n.syntax)
+                if !b.same_variable(left, right) { acts.push(b.assign(left, right, false, n.syntax)) }
+            }
+            break
+        }
+        if n.kind == dag.ACT {
+            acts.push(p.act(mut b, d, n.probe))
+            at = n.yes
+            continue
+        }
+        let next = p.g.nodes[n.yes.to_u64()]
+        if next.kind == dag.ACT {
+            let f = p.fused(mut b, d, n.probe, next.probe)
+            if f.act != NONE {
+                acts.push(f.act)
+                checks.push(b.sequence([], acts, f.probe, id))
+                acts.clear()
+                at = next.yes
+                continue
+            }
+        }
+        let invert = p.ends_at(n.yes, no)
+        let check = p.probe(mut b, d, n.probe)
+        if b.stop { break }
+        if invert { check = b.not(d, check, id) }
+        checks.push(b.sequence([], acts, check, id))
+        acts.clear()
+        at = if invert { n.no } else { n.yes }
+    }
+    if b.stop { return id }
+    if acts.len() > 0 || checks.len() == 0 { checks.push(b.sequence([], acts, b.bool(true, id), id)) }
+    let r = checks[0]
+    for i in 1..checks.len() { r = b.add_as(bound.BINARY, bound.AND_ALSO, 0, types.BOOL, r, checks[i], types.BOOL, id) }
+    b.sequence(p.locals, [], r, id)
+}
+
+/// Statements that find the answer, then the answer.
+priv fn Plan.winding(mut p: Plan, mut b: bound.Body, d: code.Program, input: u32, yes: u32, no: u32, id: u32) -> u32 {
+    let first: Vec<u32> = []
+    let _ = p.share(mut b, d, input, false, mut first)
+    let out: Vec<u32> = []
+    for e in first { out.push(b.effect(e, id)) }
+    p.sections = [[]]
+    let steps: Vec<u32> = []
+    p.steps(mut b, d, mut steps)
+    if b.stop { return id }
+    let result = b.temp(types.BOOL, 0, id)
+    let after = b.label()
+    out.push(b.block_of(NONE, steps, id))
+    if p.sections[0].len() > 0 { out.push(b.block_of(NONE, p.sections[0], id)) }
+    out.push(b.mark(yes, id))
+    out.push(b.set(result, b.bool(true, id), id))
+    out.push(b.jump(after, id))
+    out.push(b.mark(no, id))
+    out.push(b.set(result, b.bool(false, id), id))
+    out.push(b.mark(after, id))
+    p.locals.push(result)
+    b.spill(p.locals, out, b.local(result, id), id)
+}
+
+/// A value that needs statements before it.
+pub fn bound.Body.spill(mut b: bound.Body, locals: [u32], statements: [u32], value: u32, id: u32) -> u32 {
+    b.s.spilling = true
+    let x = if locals.len() == 0 { NONE } else { b.list(locals) }
+    let y = b.list(statements)
+    b.add(bound.SPILL, b.ty(value), x, y, value, id)
+}
+
+// ---- Statements ----
+
+priv fn Plan.section_of(p: Plan, label: u32) -> u32 { if label.to_u64() < p.label_section.len() { p.label_section[label.to_u64()] } else { NONE } }
+
+/// The label of a node, which may not have needed one before.
+priv fn Plan.label_for(mut p: Plan, mut b: bound.Body, node: u32) -> u32 {
+    let n = p.g.nodes[node.to_u64()]
+    if n.kind == dag.LEAF {
+        // All ways into a section of a `switch` go to the same place.
+        let s = p.section_of(n.label)
+        if s == NONE { return n.label }
+        if p.first_label[s.to_u64()] == NONE { p.first_label[s.to_u64()] = n.label }
+        return p.first_label[s.to_u64()]
+    }
+    if p.labels[node.to_u64()] == NONE {
+        let l = b.label()
+        p.labels[node.to_u64()] = l
+    }
+    p.labels[node.to_u64()]
+}
+
+priv fn Plan.find_labels(mut p: Plan, mut b: bound.Body) {
+    p.labels = Vec.filled(p.g.nodes.len(), NONE)
+    p.done = Vec.filled(p.g.nodes.len(), false)
+    let seen: Vec<bool> = Vec.filled(p.g.nodes.len(), false)
+    for i in p.g.order.clone() {
+        let n = p.g.nodes[i.to_u64()]
+        match n.kind {
+            dag.WHEN => {
+                let _ = p.label_for(mut b, i)
+                if n.no != NONE { let _ = p.label_for(mut b, n.no) }
+            }
+            dag.ACT => p.came_from(mut b, n.yes, mut seen)
+            dag.TEST => {
+                p.came_from(mut b, n.yes, mut seen)
+                p.came_from(mut b, n.no, mut seen)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn Plan.came_from(mut p: Plan, mut b: bound.Body, node: u32, mut seen: Vec<bool>) {
+    if seen[node.to_u64()] { let _ = p.label_for(mut b, node) }
+    seen[node.to_u64()] = true
+}
+
+/// The statements for the graph; those of matching cases go to `sections`.
+priv fn Plan.steps(mut p: Plan, mut b: bound.Body, d: code.Program, mut out: Vec<u32>) {
+    p.find_labels(mut b)
+    let first = p.g.order[0]
+    let kind = p.g.nodes[first.to_u64()].kind
+    if kind == dag.WHEN || kind == dag.LEAF {
+        let l = p.label_for(mut b, first)
+        out.push(b.jump(l, p.g.nodes[first.to_u64()].syntax))
+    }
+    p.matches(mut b, d)
+    let todo: Vec<u32> = []
+    for i in p.g.order { if p.g.nodes[i.to_u64()].kind >= dag.ACT { todo.push(i) } }
+    for i in 0..todo.len() {
+        if b.stop { return }
+        let at = todo[i]
+        let n = p.g.nodes[at.to_u64()]
+        let label = p.labels[at.to_u64()]
+        let was = p.done[at.to_u64()]
+        if was && label == NONE { continue }
+        if label != NONE { out.push(b.mark(label, n.syntax)) }
+        if !was && p.dispatched(mut b, d, at, mut out) { continue }
+        let next = if i + 1 < todo.len() && !p.done[todo[i + 1].to_u64()] { todo[i + 1] } else { NONE }
+        if n.kind == dag.ACT {
+            out.push(b.effect(p.act(mut b, d, n.probe), n.syntax))
+            if p.points { out.push(b.idle(2, n.syntax)) }
+            if n.yes != next {
+                let l = p.label_for(mut b, n.yes)
+                out.push(b.jump(l, n.syntax))
+            }
+            continue
+        }
+        let after = p.g.nodes[n.yes.to_u64()]
+        if after.kind == dag.ACT {
+            let f = p.fused(mut b, d, n.probe, after.probe)
+            if f.act != NONE {
+                let alone = p.labels[n.yes.to_u64()] == NONE
+                if alone { p.done[n.yes.to_u64()] = true }
+                let follows = if i + 2 < todo.len() && alone && todo[i + 1] == n.yes && !p.done[todo[i + 2].to_u64()] { todo[i + 2] } else { NONE }
+                out.push(b.effect(f.act, n.syntax))
+                p.fork(mut b, f.probe, after.yes, n.no, follows, n.syntax, mut out)
+                continue
+            }
+        }
+        let check = p.probe(mut b, d, n.probe)
+        if b.stop { return }
+        p.fork(mut b, check, n.yes, n.no, next, n.syntax, mut out)
+    }
+}
+
+/// Goes to `yes` or `no`, one of which may come `next`.
+priv fn Plan.fork(mut p: Plan, mut b: bound.Body, check: u32, yes: u32, no: u32, next: u32, id: u32, mut out: Vec<u32>) {
+    if no == next {
+        let l = p.label_for(mut b, yes)
+        out.push(b.branch(check, true, l, id))
+    } else if yes == next {
+        let l = p.label_for(mut b, no)
+        out.push(b.branch(check, false, l, id))
+    } else {
+        let l = p.label_for(mut b, yes)
+        out.push(b.branch(check, true, l, id))
+        let m = p.label_for(mut b, no)
+        out.push(b.jump(m, id))
+    }
+}
+
+/// Sets the variables of the cases that match and checks their conditions.
+priv fn Plan.matches(mut p: Plan, mut b: bound.Body, d: code.Program) {
+    let all: Vec<u32> = []
+    for i in p.g.order { if p.g.nodes[i.to_u64()].kind == dag.WHEN { all.push(i) } }
+    let shared: Vec<u32> = []
+    let shared_labels: Vec<u32> = []
+    for i in all {
+        let n = p.g.nodes[i.to_u64()]
+        let uses: u32 = 0
+        if n.when != NONE { for k in all { if p.g.nodes[k.to_u64()].when == n.when { uses += 1 } } }
+        let s = p.section_index(n)
+        let at = p.label_for(mut b, i)
+        let mark = b.mark(at, n.syntax)
+        p.sections[s].push(mark)
+        if uses > 1 {
+            // Remembers where to go on if the condition fails.
+            let k: u64 = 0
+            while k < shared.len() && shared[k] != n.when { k += 1 }
+            if k == shared.len() {
+                shared.push(n.when)
+                shared_labels.push(b.label())
+            }
+            if p.from_node == NONE {
+                p.from_node = b.temp(types.INT, 0, n.syntax)
+                if p.long { b.vars[p.from_node.to_u64()].kind = bound.LONG_TEMP }
+            }
+            let number: i32 = 0
+            for o in all {
+                if o == i { break }
+                if p.g.nodes[o.to_u64()].when != NONE { number += 1 }
+            }
+            let store = b.set(p.from_node, b.int(number, n.syntax), n.syntax)
+            p.sections[s].push(store)
+            let go = b.jump(shared_labels[k], n.syntax)
+            p.sections[s].push(go)
+            continue
+        }
+        p.set_variables(mut b, n, s)
+        let yes = p.label_for(mut b, n.yes)
+        if n.when == NONE {
+            let go = b.jump(yes, n.syntax)
+            p.sections[s].push(go)
+        } else {
+            let check = b.branch(n.when, true, yes, n.syntax)
+            p.sections[s].push(b.point(check))
+            let l = p.label_for(mut b, n.no)
+            let go = b.jump(l, n.syntax)
+            p.sections[s].push(b.point(go))
+        }
+    }
+    for k in 0..shared.len() {
+        let first = NONE
+        let list: Vec<u32> = []
+        let number: i32 = 0
+        let jumps: Vec<u32> = [NONE]
+        let end = b.label()
+        for i in all {
+            let n = p.g.nodes[i.to_u64()]
+            if n.when != shared[k] { if n.when != NONE { number += 1 }; continue }
+            if first == NONE { first = i }
+            let l = p.label_for(mut b, n.no)
+            list.push(b.node(b.int(number, n.syntax)).value)
+            let here = b.label()
+            list.push(here)
+            jumps.push(b.mark(here, n.syntax))
+            jumps.push(b.jump(l, n.syntax))
+            number += 1
+        }
+        let n = p.g.nodes[first.to_u64()]
+        let s = p.section_index(n)
+        let mark = b.mark(shared_labels[k], n.syntax)
+        p.sections[s].push(mark)
+        p.set_variables(mut b, n, s)
+        let yes = p.label_for(mut b, n.yes)
+        let check = b.branch(n.when, true, yes, n.syntax)
+        p.sections[s].push(b.point(check))
+        jumps.push(b.mark(end, n.syntax))
+        let key = b.local(p.from_node, n.syntax)
+        let cases = b.list(list)
+        jumps[0] = b.add(bound.SWITCH, 0, key, cases, end, n.syntax)
+        let go = b.block_of(NONE, jumps, n.syntax)
+        p.sections[s].push(b.point(go))
+    }
+}
+
+priv fn Plan.section_index(p: Plan, n: dag.Node) -> u64 {
+    let s = p.section_of(p.g.nodes[n.yes.to_u64()].label)
+    if s == NONE { 0 } else { s.to_u64() }
+}
+
+priv fn Plan.set_variables(mut p: Plan, mut b: bound.Body, n: dag.Node, section: u64) {
+    for k in n.from..n.to {
+        let v = p.g.bindings[k.to_u64()]
+        let right = p.get(mut b, v.temp)
+        let left = b.local(v.var, n.syntax)
+        if b.same_variable(left, right) { continue }
+        let s = b.effect(b.assign(left, right, false, n.syntax), n.syntax)
+        p.sections[section].push(s)
+    }
+}
+
+// ---- Many tests of one value ----
+
+/// Writes the tests that start at a node as an IL `switch` if there are at least two of the same value.
+priv fn Plan.dispatched(mut p: Plan, mut b: bound.Body, d: code.Program, node: u32, mut out: Vec<u32>) -> bool {
+    let n = p.g.nodes[node.to_u64()]
+    if n.kind != dag.TEST { return false }
+    let other = if p.g.nodes[n.no.to_u64()].kind == dag.TEST { n.no } else { n.yes }
+    let m = p.g.nodes[other.to_u64()]
+    if m.kind != dag.TEST || p.labels[other.to_u64()] != NONE { return false }
+    let x = p.g.tests[n.probe.to_u64()]
+    let y = p.g.tests[m.probe.to_u64()]
+    if x.kind < dag.IS_VALUE || y.kind < dag.IS_VALUE || !p.same_temp(x.input, y.input) { return false }
+    let ty = b.under(d, p.g.temps[x.input.to_u64()].ty)
+    if ty == types.DOUBLE || ty == types.FLOAT { return false }
+    p.dispatches.clear()
+    let top = p.gather(mut b, node, x.input)
+    p.write(mut b, d, top, x.input, n.syntax, mut out)
+    true
+}
+
+priv fn Plan.same_temp(p: Plan, x: u32, y: u32) -> bool { p.g.temps[x.to_u64()].canon == p.g.temps[y.to_u64()].canon }
+
+priv fn Plan.dispatch(mut p: Plan, x: Dispatch) -> u32 {
+    p.dispatches.push(x)
+    p.dispatches.len().to_u32() - 1
+}
+
+priv fn Plan.leaf(mut p: Plan, mut b: bound.Body, node: u32) -> u32 {
+    let label = p.label_for(mut b, node)
+    p.dispatch(Dispatch { kind: D_LEAF, mode: 0, label, list: NONE, value: 0, left: 0, right: 0, height: 1 })
+}
+
+priv fn Plan.gather(mut p: Plan, mut b: bound.Body, node: u32, input: u32) -> u32 {
+    let n = p.g.nodes[node.to_u64()]
+    if p.done[node.to_u64()] || n.kind != dag.TEST { return p.leaf(mut b, node) }
+    let t = p.g.tests[n.probe.to_u64()]
+    if !p.same_temp(t.input, input) || t.kind < dag.IS_VALUE { return p.leaf(mut b, node) }
+    p.done[node.to_u64()] = true
+    if t.kind == dag.RELATION {
+        let yes = p.gather(mut b, n.yes, input)
+        let no = p.gather(mut b, n.no, input)
+        return if t.mode == bound.GT || t.mode == bound.GE { p.balanced(t.mode, t.value, no, yes) } else { p.balanced(t.mode, t.value, yes, no) }
+    }
+    let list: Vec<u32> = [t.value, p.label_for(mut b, n.yes)]
+    let at = n
+    while true {
+        let m = p.g.nodes[at.no.to_u64()]
+        if m.kind != dag.TEST || p.labels[at.no.to_u64()] != NONE || p.done[at.no.to_u64()] { break }
+        let u = p.g.tests[m.probe.to_u64()]
+        if u.kind != dag.IS_VALUE || !p.same_temp(u.input, input) { break }
+        list.push(u.value)
+        list.push(p.label_for(mut b, m.yes))
+        p.done[at.no.to_u64()] = true
+        at = m
+    }
+    let rest = p.gather(mut b, at.no, input)
+    p.pushed(mut b, rest, list)
+}
+
+/// Puts equality tests into the tree, below the relations.
+priv fn Plan.pushed(mut p: Plan, mut b: bound.Body, at: u32, list: Vec<u32>) -> u32 {
+    if list.len() == 0 { return at }
+    let x = p.dispatches[at.to_u64()]
+    match x.kind {
+        D_LEAF => {
+            let cases = b.list(list)
+            p.dispatch(Dispatch { kind: D_CASES, list: cases, ..x })
+        }
+        D_CASES => {
+            let all: Vec<u32> = b.items(x.list).to_vec()
+            for v in list { all.push(v) }
+            let cases = b.list(all)
+            p.dispatch(Dispatch { list: cases, ..x })
+        }
+        _ => {
+            let less: Vec<u32> = []
+            let more: Vec<u32> = []
+            let i: u64 = 0
+            while i < list.len() {
+                let v = p.g.place_at(b, list[i])
+                let w = p.g.place_at(b, x.value)
+                let is_left = if x.mode == bound.LT || x.mode == bound.GE { v < w } else { v <= w }
+                if is_left { less.push(list[i]); less.push(list[i + 1]) } else { more.push(list[i]); more.push(list[i + 1]) }
+                i += 2
+            }
+            let left = p.pushed(mut b, x.left, less)
+            let right = p.pushed(mut b, x.right, more)
+            p.relation(x.mode, x.value, left, right)
+        }
+    }
+}
+
+priv fn Plan.height(p: Plan, at: u32) -> u32 { p.dispatches[at.to_u64()].height }
+
+priv fn Plan.relation(mut p: Plan, mode: u8, value: u32, left: u32, right: u32) -> u32 {
+    let height = std.num.max(p.height(left), p.height(right)) + 1
+    p.dispatch(Dispatch { kind: D_RELATION, mode, label: NONE, list: NONE, value, left, right, height })
+}
+
+/// The same relation over other children.
+priv fn Plan.over(mut p: Plan, x: Dispatch, left: u32, right: u32) -> u32 { p.relation(x.mode, x.value, left, right) }
+
+/// Keeps the tree balanced as an AVL tree is; `left` is where the smaller values go.
+priv fn Plan.balanced(mut p: Plan, mode0: u8, value0: u32, left0: u32, right0: u32) -> u32 {
+    let mode = mode0
+    let value = value0
+    let left = left0
+    let right = right0
+    if p.height(left) > p.height(right) + 1 {
+        let l = p.dispatches[left.to_u64()]
+        let r = p.balanced(mode, value, l.right, right)
+        mode = l.mode
+        value = l.value
+        left = l.left
+        right = r
+    } else if p.height(right) > p.height(left) + 1 {
+        let r = p.dispatches[right.to_u64()]
+        let l = p.balanced(mode, value, left, r.left)
+        mode = r.mode
+        value = r.value
+        left = l
+        right = r.right
+    }
+    if p.height(left) == p.height(right) + 2 {
+        let x = p.dispatches[left.to_u64()]
+        if p.height(x.left) == p.height(right) {
+            let y = p.dispatches[x.right.to_u64()]
+            let p1 = p.over(x, x.left, y.left)
+            let p2 = p.relation(mode, value, y.right, right)
+            return p.over(y, p1, p2)
+        }
+        let p2 = p.relation(mode, value, x.right, right)
+        return p.over(x, x.left, p2)
+    }
+    if p.height(right) == p.height(left) + 2 {
+        let z = p.dispatches[right.to_u64()]
+        if p.height(z.right) == p.height(left) {
+            let y = p.dispatches[z.left.to_u64()]
+            let p1 = p.relation(mode, value, left, y.left)
+            let p2 = p.over(z, y.right, z.right)
+            return p.over(y, p1, p2)
+        }
+        let p1 = p.relation(mode, value, left, z.left)
+        return p.over(z, p1, z.right)
+    }
+    p.relation(mode, value, left, right)
+}
+
+priv fn Plan.write(mut p: Plan, mut b: bound.Body, d: code.Program, at: u32, input: u32, id: u32, mut out: Vec<u32>) {
+    let x = p.dispatches[at.to_u64()]
+    match x.kind {
+        D_LEAF => out.push(b.jump(x.label, id))
+        D_CASES => {
+            let key = p.get(mut b, input)
+            let u = b.under(d, b.ty(key))
+            if u == types.DECIMAL {
+                let cases = b.items(x.list).to_vec()
+                // Few enough to put in order one by one.
+                let sorted: Vec<u32> = []
+                let i: u64 = 0
+                while i < cases.len() {
+                    let v = b.decimals[b.values[cases[i].to_u64()].bits]
+                    let k: u64 = 0
+                    while k < sorted.len() && decimal.compare(b.decimals[b.values[sorted[k].to_u64()].bits], v) <= 0 { k += 2 }
+                    let above = sorted[k..sorted.len()].to_vec()
+                    sorted.truncate(k)
+                    sorted.push(cases[i])
+                    sorted.push(cases[i + 1])
+                    for x in above { sorted.push(x) }
+                    i += 2
+                }
+                p.by_halves(mut b, d, input, sorted, x.label, id, mut out)
+                return
+            }
+            if u == types.NINT || u == types.NUINT {
+                let to = if u == types.NINT { types.LONG } else { types.ULONG }
+                let cases = b.items(x.list).to_vec()
+                let i: u64 = 0
+                while i < cases.len() {
+                    b.values.push(world.Const { ty: to, bits: b.values[cases[i].to_u64()].bits })
+                    cases[i] = b.values.len().to_u32() - 1
+                    i += 2
+                }
+                let list = b.list(cases)
+                let wide = b.add_as(bound.CONVERT, bound.NUMERIC, 0, to, key, 0, 0, id)
+                out.push(b.add(bound.SWITCH, 0, wide, list, x.label, id))
+                return
+            }
+            if !(u >= types.BOOL && u <= types.ULONG || u == types.STRING || b.is_char_span(d, b.ty(key))) { let _ = b.give_up("switch on this type", id); return }
+            out.push(b.add(bound.SWITCH, 0, key, x.list, x.label, id))
+        }
+        _ => {
+            let key = p.get(mut b, input)
+            let check = p.compare(mut b, d, key, x.mode, x.value, id)
+            let turned = x.mode == bound.GT || x.mode == bound.GE
+            let yes = if turned { x.right } else { x.left }
+            let no = if turned { x.left } else { x.right }
+            if p.dispatches[yes.to_u64()].kind == D_LEAF {
+                out.push(b.branch(check, true, p.dispatches[yes.to_u64()].label, id))
+                p.write(mut b, d, no, input, id, mut out)
+            } else if p.dispatches[no.to_u64()].kind == D_LEAF {
+                out.push(b.branch(check, false, p.dispatches[no.to_u64()].label, id))
+                p.write(mut b, d, yes, input, id, mut out)
+            } else {
+                let l = b.label()
+                out.push(b.branch(check, false, l, id))
+                p.write(mut b, d, yes, input, id, mut out)
+                out.push(b.mark(l, id))
+                p.write(mut b, d, no, input, id, mut out)
+            }
+        }
+    }
+}
+
+/// Finds the value among `cases`, which are in order, by comparing.
+priv fn Plan.by_halves(mut p: Plan, mut b: bound.Body, d: code.Program, input: u32, cases: [u32], other: u32, id: u32, mut out: Vec<u32>) {
+    let n = cases.len() / 2
+    if n <= 3 {
+        for i in 0..n {
+            let key = p.get(mut b, input)
+            let check = p.compare(mut b, d, key, bound.EQ, cases[i * 2], id)
+            out.push(b.branch(check, true, cases[i * 2 + 1], id))
+        }
+        out.push(b.jump(other, id))
+        return
+    }
+    let half = n / 2
+    let above = b.label()
+    let key = p.get(mut b, input)
+    let check = p.compare(mut b, d, key, bound.LE, cases[half * 2 - 2], id)
+    out.push(b.branch(check, false, above, id))
+    p.by_halves(mut b, d, input, cases[0..half * 2], other, id, mut out)
+    out.push(b.mark(above, id))
+    p.by_halves(mut b, d, input, cases[half * 2..cases.len()], other, id, mut out)
+}
+
+// ---- switch ----
+
+/// Might a `when` change a variable that the patterns look at? Asked before it is lowered.
+pub fn bound.Body.may_assign(b: bound.Body, d: code.Program, id: u32) -> bool {
+    if id == NONE { return false }
+    let n = b.node(id)
+    match n.op {
+        bound.CALL => {
+            let t = b.targets[n.b.to_u64()]
+            if is_local_function(t.method) { return true }
+            for i in 0..b.count(n.c) { if b.arg_ref(n.c, i) != 0 || b.may_assign(d, b.item(n.c, i)) { return true } }
+            b.may_change(d, n.a, t.method, t.owner) || b.may_assign(d, n.a)
+        }
+        bound.PROPERTY => {
+            let t = b.targets[n.b.to_u64()]
+            for i in 0..b.count(n.c) { if b.may_assign(d, b.item(n.c, i)) { return true } }
+            b.may_change(d, n.a, d.w.properties[t.method.to_u64()].getter, t.owner) || b.may_assign(d, n.a)
+        }
+        bound.NEW => {
+            for i in 0..b.count(n.c) { if b.arg_ref(n.c, i) != 0 || b.may_assign(d, b.item(n.c, i)) { return true } }
+            false
+        }
+        bound.ELEMENT => {
+            for i in 0..b.count(n.b) { if b.may_assign(d, b.item(n.b, i)) { return true } }
+            b.may_assign(d, n.a)
+        }
+        bound.TUPLE => {
+            for i in 0..b.count(n.a) { if b.may_assign(d, b.item(n.a, i)) { return true } }
+            false
+        }
+        bound.BINARY | bound.LIFTED_BINARY | bound.COALESCE | bound.CONDITIONAL_ACCESS => b.may_assign(d, n.a) || b.may_assign(d, n.b)
+        bound.CONDITIONAL => b.may_assign(d, n.a) || b.may_assign(d, n.b) || b.may_assign(d, n.c)
+        bound.CONVERT | bound.UNARY | bound.LIFTED_UNARY | bound.IS | bound.AS | bound.FIELD | bound.NEW_DELEGATE | bound.DEREF | bound.IS_PATTERN | bound.THROW_VALUE => b.may_assign(d, n.a)
+        bound.LITERAL | bound.LOCAL | bound.PARAM | bound.THIS | bound.BASE | bound.TYPE_OF | bound.SIZE_OF | bound.DEFAULT | bound.RECEIVER | bound.FUNCTION | bound.METHOD_INFO | bound.FIELD_INFO => false
+        _ => true
+    }
+}
+
+/// Asked before closures are made.
+priv fn is_local_function(method: u32) -> bool { method != NONE && method >= world.MADE }
+
+/// Might the method change the value it is called on?
+priv fn bound.Body.may_change(b: bound.Body, d: code.Program, me: u32, method: u32, owner: u32) -> bool {
+    if me == NONE || method == NONE || b.op(me) == bound.TYPE || !b.is_value(d, b.ty(me)) { return false }
+    let o = b.f.types.def(owner)
+    !(owner >= types.BOOL && owner <= types.DOUBLE || b.method(d, method).marks & world.READONLY != 0 || o != types.NO_DEF && b.def(d, o).marks & world.READONLY != 0)
+}
+
+priv fn Plan.lead(mut p: Plan, label: u32, section: u32) {
+    while p.label_section.len() <= label.to_u64() { p.label_section.push(NONE) }
+    p.label_section[label.to_u64()] = section
+}
+
+/// A `switch` statement whose parts are bound and lowered. `otherwise` is where to go if nothing
+/// matches, `end` where `break` goes; `inner` are the locals that its statements declare.
+pub fn bound.Body.decide_switch(mut b: bound.Body, d: code.Program, value: u32, ty: u32, cases: Vec<pattern.Case>, sections: Vec<pattern.Section>, otherwise: u32, end: u32, inner: Vec<u32>, id: u32, mut out: Vec<u32>) {
+    if b.op(value) == bound.LITERAL || ty == types.DYNAMIC { let _ = b.give_up("switch on a constant", id); return }
+    let p = b.plan(ty, id, d.debug)
+    let any_when = false
+    let changes = false
+    for c in cases {
+        if c.when != NONE {
+            any_when = true
+            if c.changes { changes = true }
+        }
+    }
+    for c in cases {
+        if !p.g.add_case(mut b, d, c.pat, c.when, c.label, c.syntax) { break }
+        if b.stop { return }
+    }
+    p.g.build(mut b, d, otherwise, id)
+    if b.stop { return }
+    p.points = true
+    for i in 0..sections.len() {
+        p.sections.push([b.idle(2, id)])
+        p.first_label.push(NONE)
+        for l in sections[i].labels { p.lead(l, i.to_u32()) }
+    }
+    let first: Vec<u32> = []
+    if changes {
+        let e = p.get(mut b, 0)
+        first.push(b.assign(e, value, false, id))
+    } else { let _ = p.share(mut b, d, value, any_when, mut first) }
+    if b.stop { return }
+    let all: Vec<u32> = []
+    for e in first { all.push(b.effect(e, id)) }
+    all.push(b.idle(if all.len() == 0 { 3 } else { 2 }, id))
+    let steps: Vec<u32> = []
+    p.steps(mut b, d, mut steps)
+    if b.stop { return }
+    all.push(b.block_of(NONE, steps, id))
+    let locals: Vec<u32> = inner.clone()
+    if p.from_node != NONE { locals.push(p.from_node) }
+    for i in 0..sections.len() {
+        let here: Vec<u32> = p.sections[i].clone()
+        for l in sections[i].labels { here.push(b.mark(l, id)) }
+        for s in sections[i].statements { here.push(s) }
+        if sections[i].locals.len() == 0 { for s in here { all.push(s) }; all.push(b.idle(1, id)) }
+        else {
+            for v in sections[i].locals { locals.push(v) }
+            let x = b.list(sections[i].locals)
+            let y = b.list(here)
+            all.push(b.add(bound.SCOPE, 0, x, y, 0, id))
+        }
+    }
+    all.push(b.idle(2, id))
+    all.push(b.mark(end, id))
+    for v in p.locals { locals.push(v) }
+    let r = b.block_of(if locals.len() == 0 { NONE } else { b.list(locals) }, all, id)
+    out.push(b.point(r))
+    b.dags.push(p.g)
+}
+
+/// Lowers a SWITCH_VALUE.
+pub fn bound.Body.decide_value(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.node(id)
+    if n.ty == types.ERROR { return b.wrong("switch expression without a type", n.syntax) }
+    if n.flags & bound.EXPLICIT == 0 { let _ = b.switch_to(d, id, n.ty, n.syntax) }
+    if b.stop { return id }
+    let value = b.lower(d, n.a, true)
+    if b.stop { return id }
+    if b.op(value) == bound.LITERAL || b.ty(value) == types.DYNAMIC { return b.give_up("switch on a constant", n.syntax) }
+    let p = b.plan(b.ty(value), n.syntax, false)
+    p.points = true
+    let any_when = false
+    let changes = false
+    let arms = b.count(n.b) / pattern.ARM
+    let labels: Vec<u32> = []
+    let full = false
+    for i in 0..arms {
+        let at = i * pattern.ARM
+        let when = b.item(n.b, at + 1)
+        if when != NONE {
+            if b.may_assign(d, when) { changes = true }
+            when = b.lower(d, when, true)
+            if b.stop { return id }
+            if b.op(when) == bound.LITERAL {
+                if b.constant_of(when).bits == 0 { return b.give_up("when that is never true", n.syntax) }
+                when = NONE
+            }
+        }
+        if when != NONE {
+            any_when = true
+        }
+        let label = b.label()
+        labels.push(label)
+        p.sections.push([b.idle(2, n.syntax)])
+        p.first_label.push(NONE)
+        p.lead(label, i)
+        if !full { full = !p.g.add_case(mut b, d, b.item(n.b, at), when, label, n.syntax) }
+        if b.stop { return id }
+    }
+    let otherwise = b.label()
+    p.g.build(mut b, d, otherwise, n.syntax)
+    if b.stop { return id }
+    let misses = false
+    for x in p.g.nodes { if x.kind == dag.LEAF && x.label == otherwise { for i in p.g.order { if p.g.nodes[i.to_u64()].kind == dag.LEAF && p.g.nodes[i.to_u64()].label == otherwise { misses = true } } } }
+    let first: Vec<u32> = []
+    let whole = NONE
+    if changes {
+        whole = p.get(mut b, 0)
+        first.push(b.assign(b.again(whole), value, false, n.syntax))
+    } else { whole = p.share(mut b, d, value, any_when, mut first) }
+    if b.stop { return id }
+    let all: Vec<u32> = []
+    for e in first { all.push(b.effect(e, n.syntax)) }
+    let steps: Vec<u32> = []
+    p.steps(mut b, d, mut steps)
+    if b.stop { return id }
+    all.push(b.block_of(NONE, steps, n.syntax))
+    let result = b.temp(n.ty, 0, n.syntax)
+    let after = b.label()
+    let locals: Vec<u32> = []
+    if p.from_node != NONE { locals.push(p.from_node) }
+    for i in 0..arms {
+        let at = i * pattern.ARM
+        let here: Vec<u32> = p.sections[i.to_u64()].clone()
+        here.push(b.mark(labels[i.to_u64()], n.syntax))
+        let v = b.lower(d, b.item(n.b, at + 2), true)
+        if b.stop { return id }
+        // The value has a debug point of its own.
+        let store = b.set(result, v, n.syntax)
+        let set = b.node(store).a
+        b.nodes[set.to_u64()].flags |= bound.POINT
+        here.push(b.point(store))
+        here.push(b.jump(after, n.syntax))
+        let own = b.item(n.b, at + 3)
+        if own == NONE { for s in here { all.push(s) }; all.push(b.idle(1, n.syntax)) }
+        else {
+            for v in b.items(own).to_vec() { locals.push(v) }
+            let y = b.list(here)
+            all.push(b.add(bound.SCOPE, 0, own, y, 0, n.syntax))
+        }
+    }
+    if misses {
+        all.push(b.mark(otherwise, n.syntax))
+        let k = b.implicit(d, b.ty(whole), types.OBJECT)
+        let e = if k == bound.NO_CONVERSION { NONE } else { b.conversion(d, whole, k, 0, types.OBJECT, n.syntax) }
+        let s = b.add(bound.THROW_SWITCH, 0, e, 0, 0, n.syntax)
+        all.push(b.point(s))
+    }
+    all.push(b.idle(2, n.syntax))
+    all.push(b.mark(after, n.syntax))
+    locals.push(result)
+    for v in p.locals { locals.push(v) }
+    b.dags.push(p.g)
+    b.spill(locals, all, b.local(result, n.syntax), n.syntax)
+}

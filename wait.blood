@@ -1,0 +1,75 @@
+/// Binding of `await`, and what an async method gives back.
+namespace wait
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+/// The rest of an AWAIT: indexes into `targets`. A static one is an extension.
+@derive(Copy)
+pub struct Await { pub completed: u32, pub result: u32 }
+
+/// `await e`, for an `e` that is bound: `a` becomes the call of `GetAwaiter`.
+pub fn bound.Body.await_on(mut b: bound.Body, d: code.Program, e: u32, id: u32) -> u32 {
+    if b.stop { return b.bad(id) }
+    if b.ty(e) == types.DYNAMIC { return b.give_up("await of dynamic", id) }
+    let f = b.member_of(d, e, id, import.name_of(import.GET_AWAITER), 0, 0, true, id)
+    let x = b.call_made(d, f, [], id)
+    if b.stop { return b.bad(id) }
+    let ty = b.ty(x)
+    let done = b.getter(d, ty, import.name_of(import.IS_COMPLETED))
+    let get = b.simple_method(d, ty, import.name_of(import.GET_RESULT))
+    if done.method == NONE || get.method == NONE { return b.wrong("not awaitable", id) }
+    let one = b.target_of(d, done)
+    let two = b.target_of(d, get)
+    b.awaits.push(Await { completed: one, result: two })
+    b.add(bound.AWAIT, b.targets[two.to_u64()].ret, x, b.awaits.len().to_u32() - 1, 0, id)
+}
+
+pub fn bound.Body.target_of(mut b: bound.Body, d: code.Program, m: bound.Method) -> u32 {
+    let x = b.method(d, m.method)
+    let ret = b.f.types.subst(x.ret, b.f.types.subst_of(m.owner))
+    b.targets.push(bound.Target { method: m.method, owner: m.owner, args: 0, ret, ret_ref: x.ret_ref })
+    b.targets.len().to_u32() - 1
+}
+
+/// The type that makes tasks of a type of its own, or NONE.
+pub fn task_builder(d: code.Program, def: u32) -> u32 {
+    if def == types.NO_DEF { return NONE }
+    for x in d.w.builders { if x.def == def && x.method == NONE && x.by != NONE { return x.by } }
+    NONE
+}
+
+/// What a `return` gives in an async function that returns `ty`: VOID for nothing, ERROR if it cannot be async.
+pub fn bound.Body.awaited_type(b: bound.Body, d: code.Program, ty: u32) -> u32 {
+    if ty == types.VOID || ty == lambda.GUESS { return ty }
+    let def = b.f.types.def(ty)
+    if def == types.NO_DEF { return types.ERROR }
+    if def == d.w.known[import.TASK.to_u64()] { return types.VOID }
+    if def == d.w.known[import.TASK_T.to_u64()] { return b.f.types.arg(ty, 0) }
+    if task_builder(d, def) == NONE { return types.ERROR }
+    match b.f.types.get(ty).count {
+        0 => types.VOID
+        1 => b.f.types.arg(ty, 0)
+        _ => types.ERROR
+    }
+}
+
+/// The type of the `return`s of a function: that of an async one says what is in the task.
+pub fn bound.Body.result_type(b: bound.Body, d: code.Program, ty: u32, waits: bool) -> u32 {
+    if !waits || ty == lambda.GUESS { return ty }
+    if b.iterated_later(d, ty) != 0 { ty } else { b.awaited_type(d, ty) }
+}
+
+/// The type of what an async iterator that returns `ty` gives, or 0.
+pub fn bound.Body.iterated_later(b: bound.Body, d: code.Program, ty: u32) -> u32 {
+    let def = b.f.types.def(ty)
+    if def != types.NO_DEF && (def == d.w.known[import.ASYNC_ENUMERABLE_T.to_u64()] || def == d.w.known[import.ASYNC_ENUMERATOR_T.to_u64()]) { b.f.types.arg(ty, 0) } else { 0 }
+}
+
+/// The type of an async lambda whose `return`s have type `item`, for a delegate that returns `like`.
+pub fn bound.Body.task_of(mut b: bound.Body, d: code.Program, item: u32, like: u32) -> u32 {
+    if item == types.ERROR { return item }
+    let own = if like == 0 { types.NO_DEF } else { b.f.types.def(like) }
+    let custom = task_builder(d, own) != NONE && b.f.types.get(like).count == if item == types.VOID { 0 } else { 1 }
+    if item == types.VOID { return if custom { like } else { b.def(d, d.w.known[import.TASK.to_u64()]).this } }
+    b.f.types.of_one(if custom { own } else { d.w.known[import.TASK_T.to_u64()] }, item)
+}

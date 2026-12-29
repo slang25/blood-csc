@@ -1,0 +1,618 @@
+/// Values that need statements first, such as `switch` expressions, move out of the expressions they are
+/// in: Roslyn's `SpillSequenceSpiller`. What runs before them must go to temporaries, in the same order.
+namespace spill
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+/// What has to run before an expression. `on` without content still makes a block.
+struct Before { on: bool, locals: Vec<u32>, statements: Vec<u32> }
+
+priv fn nothing() -> Before { Before { on: false, locals: [], statements: [] } }
+
+priv fn Before.include(mut w: Before, other: Before) {
+    if !other.on { return }
+    w.on = true
+    for v in other.locals { w.locals.push(v) }
+    for s in other.statements { w.statements.push(s) }
+}
+
+/// Rewrites the whole body in place.
+pub fn bound.Body.unspill(mut b: bound.Body, d: code.Program, body: u32) { let _ = b.spill_statement(d, body) }
+
+// ---- Statements ----
+
+/// The statement, in a block after what has to run before it.
+priv fn bound.Body.after(mut b: bound.Body, w: Before, id: u32) -> u32 {
+    if !w.on { return id }
+    let n = b.node(id)
+    b.nodes[id.to_u64()].value = 0
+    let all = w.statements.clone()
+    all.push(id)
+    let locals = if w.locals.len() == 0 { NONE } else { b.list(w.locals) }
+    let s = b.block_of(locals, all, n.syntax)
+    b.nodes[s.to_u64()].value = n.value
+    s
+}
+
+priv fn bound.Body.spill_statements(mut b: bound.Body, d: code.Program, list: u32) {
+    for i in 0..b.count(list) {
+        let s = b.spill_statement(d, b.item(list, i))
+        b.lists[(list + 1 + i).to_u64()] = s
+    }
+}
+
+priv fn bound.Body.spill_statement(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    if id == NONE || b.stop { return id }
+    let n = b.node(id)
+    match n.op {
+        bound.BLOCK | bound.SCOPE => b.spill_statements(d, n.b)
+        bound.EXPRESSION | bound.RETURN | bound.THROW | bound.BRANCH | bound.SWITCH | bound.THROW_SWITCH | bound.YIELD => {
+            let w = nothing()
+            let x = b.spill_value(d, n.a, mut w)
+            b.nodes[id.to_u64()].a = x
+            return b.after(w, id)
+        }
+        bound.TRY => {
+            let x = b.spill_statement(d, n.a)
+            b.nodes[id.to_u64()].a = x
+            b.spill_statements(d, n.b)
+            x = b.spill_statement(d, n.c)
+            b.nodes[id.to_u64()].c = x
+        }
+        bound.CATCH => {
+            let c = b.catches[n.c.to_u64()]
+            if c.prologue != NONE { b.spill_statements(d, c.prologue) }
+            let w = nothing()
+            let x = b.spill_value(d, c.filter, mut w)
+            b.catches[n.c.to_u64()].filter = x
+            if w.on {
+                if c.prologue != NONE { return b.give_up("spill in a filter with a prologue", n.syntax) }
+                let locals = b.items(n.a).to_vec()
+                for v in w.locals { locals.push(v) }
+                if locals.len() > 0 { let l = b.list(locals); b.nodes[id.to_u64()].a = l }
+                let l = b.list(w.statements)
+                b.catches[n.c.to_u64()].prologue = l
+            }
+            let y = b.spill_statement(d, c.body)
+            b.catches[n.c.to_u64()].body = y
+        }
+        _ => {}
+    }
+    id
+}
+
+/// `if (check) then; else other;` without debug points; `other` may be NONE.
+pub fn bound.Body.either(mut b: bound.Body, check: u32, then: u32, other: u32, id: u32) -> u32 {
+    let end = b.label()
+    let all: Vec<u32> = []
+    if other == NONE {
+        all.push(b.branch(check, false, end, id))
+        all.push(then)
+    } else {
+        let alt = b.label()
+        all.push(b.branch(check, false, alt, id))
+        all.push(then)
+        all.push(b.jump(end, id))
+        all.push(b.mark(alt, id))
+        all.push(other)
+    }
+    all.push(b.mark(end, id))
+    b.block_of(NONE, all, id)
+}
+
+// ---- Expressions ----
+
+/// The expression without anything that needs statements; those go to `w`.
+priv fn bound.Body.spill_value(mut b: bound.Body, d: code.Program, id: u32, mut w: Before) -> u32 {
+    if id == NONE || b.stop { return id }
+    let n = b.node(id)
+    let i = id.to_u64()
+    match n.op {
+        bound.LITERAL | bound.LOCAL | bound.PARAM | bound.THIS | bound.BASE | bound.TYPE | bound.DEFAULT | bound.TYPE_OF | bound.SIZE_OF | bound.RECEIVER | bound.FUNCTION | bound.CLOSURE | bound.TREE | bound.QUOTED | bound.METHOD_INFO | bound.FIELD_INFO => {}
+        bound.CONVERT | bound.BY_COPY | bound.UNARY | bound.ADDRESS_OF | bound.REF_ACCESS | bound.LENGTH | bound.DEREF | bound.THROW_VALUE | bound.SPAN_OF_ARRAY | bound.IS | bound.AS | bound.FIELD | bound.NEW_DELEGATE | bound.AWAIT => {
+            let x = b.spill_value(d, n.a, mut w)
+            b.nodes[i].a = x
+        }
+        bound.SPILL => {
+            w.on = true
+            for k in 0..b.count(n.b) { w.statements.push(b.spill_statement(d, b.item(n.b, k))) }
+            for v in b.items(n.a) { w.locals.push(v) }
+            return b.spill_value(d, n.c, mut w)
+        }
+        bound.SEQUENCE => {
+            let late = nothing()
+            let x = b.spill_value(d, n.c, mut late)
+            let me = nothing()
+            let effects = b.spill_list(d, n.b, mut me, late.on, true)
+            if !me.on && !late.on { b.nodes[i].c = x; return id }
+            w.on = true
+            for s in me.statements { w.statements.push(s) }
+            for v in me.locals { w.locals.push(v) }
+            // Roslyn makes these long-lived; what counts is only that they are not our own temporaries.
+            for v in b.items(n.a) { w.locals.push(v) }
+            for e in b.items(effects).to_vec() { w.statements.push(b.effect(e, b.node(e).syntax)) }
+            w.include(late)
+            return x
+        }
+        bound.ELEMENT => {
+            let x = b.spill_value(d, n.a, mut w)
+            let late = nothing()
+            let l = b.spill_list(d, n.b, mut late, false, false)
+            if late.on { x = b.spill_out(d, x, 0, false, mut w); w.include(late) }
+            b.nodes[i].a = x
+            b.nodes[i].b = l
+        }
+        bound.NEW_ARRAY => {
+            let late = nothing()
+            let y = b.spill_value(d, n.b, mut late)
+            let l = b.spill_list(d, n.a, mut w, late.on, false)
+            w.include(late)
+            b.nodes[i].a = l
+            b.nodes[i].b = y
+        }
+        bound.ARRAY_INIT => {
+            let l = b.spill_list(d, n.a, mut w, false, false)
+            b.nodes[i].a = l
+        }
+        bound.STACK_ALLOC => {
+            let x = b.spill_value(d, n.a, mut w)
+            b.nodes[i].a = x
+            x = b.spill_value(d, n.b, mut w)
+            b.nodes[i].b = x
+        }
+        bound.ASSIGN => {
+            let late = nothing()
+            let y = b.spill_value(d, n.b, mut late)
+            let x = n.a
+            if !late.on { x = b.spill_value(d, x, mut w) }
+            else {
+                let l = b.node(x)
+                match l.op {
+                    bound.LOCAL | bound.PARAM => {}
+                    bound.FIELD => if !b.is_static_field(d, l) { x = b.spill_field(d, x, true, mut w) }
+                    bound.ELEMENT => b.spill_parts(d, x, mut w)
+                    _ => { x = b.spill_value(d, x, mut w); x = b.spill_out(d, x, world.REF, false, mut w) }
+                }
+                w.include(late)
+            }
+            b.nodes[i].a = x
+            b.nodes[i].b = y
+        }
+        bound.BINARY => {
+            let late = nothing()
+            let y = b.spill_value(d, n.b, mut late)
+            let x = b.spill_value(d, n.a, mut w)
+            if late.on {
+                x = b.spill_out(d, x, 0, false, mut w)
+                if n.mode == bound.AND_ALSO || n.mode == bound.OR_ELSE {
+                    let v = b.spill_temp(n.ty, n.syntax)
+                    w.locals.push(v)
+                    w.statements.push(b.set(v, x, n.syntax))
+                    let check = b.local(v, n.syntax)
+                    if n.mode == bound.OR_ELSE { check = b.add_as(bound.UNARY, bound.NOT, 0, types.BOOL, check, 0, 0, n.syntax) }
+                    let s = b.set(v, y, n.syntax)
+                    s = b.after(late, s)
+                    w.statements.push(b.either(check, s, NONE, n.syntax))
+                    return b.local(v, n.syntax)
+                }
+                w.include(late)
+            }
+            b.nodes[i].a = x
+            b.nodes[i].b = y
+        }
+        bound.CALL => return b.spill_call(d, id, mut w)
+        bound.NEW => {
+            let l = b.spill_list(d, n.c, mut w, false, false)
+            b.nodes[i].c = l
+        }
+        bound.CALL_POINTER => {
+            let late = nothing()
+            let l = b.spill_list(d, n.c, mut late, false, false)
+            let x = b.spill_value(d, n.a, mut w)
+            if late.on { x = b.spill_out(d, x, 0, false, mut w); w.include(late) }
+            b.nodes[i].a = x
+            b.nodes[i].c = l
+        }
+        bound.CONDITIONAL => return b.spill_conditional(d, id, mut w)
+        bound.COALESCE => {
+            let late = nothing()
+            let y = b.spill_value(d, n.b, mut late)
+            let x = b.spill_value(d, n.a, mut w)
+            if late.on {
+                let from = b.ty(x)
+                x = b.spill_out(d, x, 0, false, mut w)
+                let v = b.spill_temp(n.ty, n.syntax)
+                w.locals.push(v)
+                w.statements.push(b.set(v, x, n.syntax))
+                let me = b.local(v, n.syntax)
+                let check = b.add_as(bound.BINARY, bound.EQ, 0, types.BOOL, me, b.null(from, n.syntax), bound.ON_OBJECT, n.syntax)
+                let s = b.set(v, y, n.syntax)
+                s = b.after(late, s)
+                w.statements.push(b.either(check, s, NONE, n.syntax))
+                return b.local(v, n.syntax)
+            }
+            b.nodes[i].a = x
+            b.nodes[i].b = y
+        }
+        bound.ACCESS => return b.spill_access(d, id, mut w)
+        bound.COMPLEX_RECEIVER => {
+            let me = nothing()
+            let x = b.spill_value(d, n.a, mut me)
+            let y = b.spill_value(d, n.b, mut me)
+            if me.on { return b.give_up("spill in a complex receiver", n.syntax) }
+            b.nodes[i].a = x
+            b.nodes[i].b = y
+        }
+        _ => return b.give_up("spill of op ${n.op}", n.syntax)
+    }
+    id
+}
+
+/// The list after visiting its items. If one needs statements, all before it are evaluated before those;
+/// with `force` all are. If they are for their `effects`, what remains is only what is still to run.
+priv fn bound.Body.spill_list(mut b: bound.Body, d: code.Program, list: u32, mut w: Before, force: bool, effects: bool) -> u32 {
+    let n = b.count(list)
+    if n == 0 { return list }
+    let each: Vec<Before> = []
+    let last = if force { n } else { NONE }
+    for i in 0..n {
+        let me = nothing()
+        let x = b.spill_value(d, b.item(list, i), mut me)
+        b.lists[(list + 1 + i).to_u64()] = x
+        if me.on && !force { last = i }
+        each.push(move me)
+    }
+    if last == NONE || b.stop { return list }
+    w.on = true
+    let rest: Vec<u32> = []
+    for i in 0..n {
+        let x = b.item(list, i)
+        if i <= last { w.include(each[i.to_u64()]) }
+        if i < last {
+            let how = if effects { 0 } else { b.arg_ref(list, i) }
+            x = b.spill_out(d, x, how, effects, mut w)
+            if effects { continue }
+        }
+        rest.push(x)
+    }
+    if effects { return b.list(rest) }
+    for i in 0..n { b.lists[(list + 1 + i).to_u64()] = rest[i.to_u64()] }
+    list
+}
+
+priv fn bound.Body.spill_temp(mut b: bound.Body, ty: u32, syntax: u32) -> u32 {
+    let v = b.temp(ty, 0, syntax)
+    b.vars[v.to_u64()].kind = bound.SPILL_TEMP
+    v
+}
+
+pub fn bound.Body.is_static_field(b: bound.Body, d: code.Program, n: bound.Node) -> bool { b.field_row(d, n.b).flags & world.STATIC != 0 }
+
+/// Evaluates it now, in `w`, and gives something that can be used later instead; NONE if there is no value.
+priv fn bound.Body.spill_out(mut b: bound.Body, d: code.Program, id: u32, how: u8, effects: bool, mut w: Before) -> u32 {
+    w.on = true
+    let at = id
+    while !b.stop {
+        let n = b.node(at)
+        let i = at.to_u64()
+        match n.op {
+            bound.ARRAY_INIT => {
+                let l = b.spill_list(d, n.a, mut w, true, false)
+                b.nodes[i].a = l
+                return at
+            }
+            bound.SEQUENCE => if how != 0 || b.is_ref_like(d, n.ty) {
+                for v in b.items(n.a) { w.locals.push(v) }
+                for e in b.items(n.b).to_vec() { w.statements.push(b.effect(e, b.node(e).syntax)) }
+                at = n.c
+                continue
+            }
+            bound.ASSIGN => if n.flags & bound.BY_REF != 0 && !(b.op(n.a) == bound.LOCAL && b.op(n.b) == bound.ELEMENT) {
+                if effects && b.op(n.b) == bound.COMPLEX_RECEIVER { return b.give_up("spill of a complex receiver", n.syntax) }
+                let x = b.spill_out(d, n.a, world.REF, false, mut w)
+                b.nodes[i].a = x
+                x = b.spill_out(d, n.b, world.REF, false, mut w)
+                b.nodes[i].b = x
+            }
+            bound.THIS | bound.BASE => if how != 0 || b.is_reference(d, n.ty) { return at }
+            bound.PARAM => if how != 0 { return at }
+            bound.LOCAL => if how != 0 || b.vars[n.a.to_u64()].kind == bound.SPILL_TEMP { return at }
+            bound.FIELD => {
+                if b.is_static_field(d, n) {
+                    if how != 0 || b.field_row(d, n.b).flags & world.INIT_ONLY != 0 { return at }
+                } else if how != 0 {
+                    let x = b.spill_out(d, n.a, if b.is_value(d, n.c) { how } else { 0 }, false, mut w)
+                    b.nodes[i].a = x
+                    return at
+                }
+            }
+            bound.LITERAL | bound.TYPE | bound.RECEIVER => return at
+            bound.CALL => {
+                let m = b.targets[n.b.to_u64()].method
+                let item = m != NONE && (m == d.lib[lib.SPAN_GET] || m == d.lib[lib.RSPAN_GET])
+                let slice = m != NONE && (m == d.lib[lib.SPAN_SLICE] || m == d.lib[lib.RSPAN_SLICE])
+                if how != 0 && item || how == 0 && slice {
+                    let x = b.spill_out(d, n.a, b.receiver_ref(d, n.a), false, mut w)
+                    b.nodes[i].a = x
+                    b.spill_items(d, n.c, mut w)
+                    return at
+                }
+                if how == 0 && m != NONE && m == d.lib[lib.STRING_TO_SPAN] {
+                    b.spill_items(d, n.c, mut w)
+                    return at
+                }
+            }
+            bound.NEW => {
+                let m = b.targets[n.b.to_u64()].method
+                if how == 0 && m != NONE && m == d.lib[lib.RSPAN_OF_REF] {
+                    b.spill_items(d, n.c, mut w)
+                    return at
+                }
+            }
+            _ => {}
+        }
+        if n.ty == types.VOID || effects {
+            w.statements.push(b.effect(at, n.syntax))
+            return NONE
+        }
+        let stores: Vec<u32> = []
+        let v = b.store(d, at, how, mut stores)
+        b.vars[v.to_u64()].kind = bound.SPILL_TEMP
+        w.locals.push(v)
+        for s in stores { w.statements.push(b.effect(s, n.syntax)) }
+        return b.local(v, n.syntax)
+    }
+    at
+}
+
+priv fn bound.Body.spill_items(mut b: bound.Body, d: code.Program, list: u32, mut w: Before) {
+    for i in 0..b.count(list) {
+        let x = b.spill_out(d, b.item(list, i), b.arg_ref(list, i), false, mut w)
+        b.lists[(list + 1 + i).to_u64()] = x
+    }
+}
+
+/// Evaluates array and indexes of an ELEMENT but not the access.
+priv fn bound.Body.spill_parts(mut b: bound.Body, d: code.Program, id: u32, mut w: Before) {
+    let n = b.node(id)
+    let x = b.spill_value(d, n.a, mut w)
+    x = b.spill_out(d, x, 0, false, mut w)
+    let l = b.spill_list(d, n.b, mut w, true, false)
+    b.nodes[id.to_u64()].a = x
+    b.nodes[id.to_u64()].b = l
+}
+
+/// Evaluates what a field is in. Reading a field of null must fail now, so that is done too.
+priv fn bound.Body.spill_field(mut b: bound.Body, d: code.Program, id: u32, is_target: bool, mut w: Before) -> u32 {
+    let n = b.node(id)
+    if b.is_static_field(d, n) { return id }
+    let x = n.a
+    let dummy = false
+    if !b.is_value(d, n.c) {
+        x = b.spill_value(d, x, mut w)
+        x = b.spill_out(d, x, 0, false, mut w)
+        dummy = !is_target
+    } else {
+        match b.op(x) {
+            bound.ELEMENT => {
+                b.spill_parts(d, x, mut w)
+                let y = b.again(x)
+                let _ = b.spill_out(d, y, 0, true, mut w)
+            }
+            bound.FIELD => x = b.spill_field(d, x, false, mut w)
+            _ => {
+                x = b.spill_value(d, x, mut w)
+                x = b.spill_out(d, x, world.REF, false, mut w)
+            }
+        }
+    }
+    b.nodes[id.to_u64()].a = x
+    if dummy {
+        let y = b.again(id)
+        let _ = b.spill_out(d, y, 0, true, mut w)
+    }
+    id
+}
+
+// ---- Calls ----
+
+/// How to keep the receiver of a call for later: by reference if it may be changed by it.
+priv fn bound.Body.receiver_ref(b: bound.Body, d: code.Program, id: u32) -> u8 {
+    let ty = b.ty(id)
+    if b.is_reference(d, ty) || !b.passes_by_ref(d, id) { return 0 }
+    let t = b.f.types.get(ty)
+    if t.kind == types.NAMED && b.def(d, t.of).marks & world.READONLY != 0 { world.IN } else { world.REF }
+}
+
+/// Is it a variable? Roslyn's `CanBePassedByReference`.
+pub fn bound.Body.passes_by_ref(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let at = id
+    while true {
+        let n = b.node(at)
+        match n.op {
+            bound.PARAM | bound.LOCAL | bound.ELEMENT | bound.THIS | bound.DEREF => return true
+            bound.FIELD => {
+                if b.is_static_field(d, n) || !b.is_value(d, b.ty(n.a)) { return true }
+                at = n.a
+            }
+            bound.SEQUENCE => at = n.c
+            bound.ASSIGN | bound.CONDITIONAL => return n.flags & bound.BY_REF != 0
+            bound.CALL | bound.CALL_POINTER => return b.is_ref(d, at)
+            _ => return false
+        }
+    }
+    false
+}
+
+/// `(object)e == null` or `!=`, by `mode`.
+priv fn bound.Body.against_null(mut b: bound.Body, d: code.Program, e: u32, mode: u8, syntax: u32) -> u32 {
+    let ty = b.ty(e)
+    let x = e
+    if ty != types.OBJECT {
+        let k = b.implicit(d, ty, types.OBJECT)
+        x = b.conversion(d, e, if k == bound.NO_CONVERSION { bound.BOXING } else { k }, 0, types.OBJECT, syntax)
+    }
+    b.add_as(bound.BINARY, mode, 0, types.BOOL, x, b.null(types.OBJECT, syntax), bound.ON_OBJECT, syntax)
+}
+
+priv fn bound.Body.spill_call(mut b: bound.Body, d: code.Program, id: u32, mut w: Before) -> u32 {
+    let n = b.node(id)
+    let i = id.to_u64()
+    let late = nothing()
+    let l = b.spill_list(d, n.c, mut late, false, false)
+    b.nodes[i].c = l
+    if n.a == NONE { w.include(late); return id }
+    if !late.on {
+        let x = b.spill_value(d, n.a, mut w)
+        b.nodes[i].a = x
+        return id
+    }
+    let x = n.a
+    let how = b.receiver_ref(d, x)
+    if how == world.REF && b.op(x) == bound.ELEMENT && !b.is_invariant(d, b.ty(b.node(x).a)) {
+        b.spill_parts(d, x, mut w)
+        let y = b.again(x)
+        let _ = b.spill_out(d, y, 0, true, mut w)
+    } else {
+        x = b.spill_value(d, x, mut w)
+        x = b.spill_out(d, x, how, false, mut w)
+    }
+    if b.stop { return id }
+    let ty = b.ty(x)
+    if how != 0 && b.is_type_param(ty) && !b.is_value(d, ty) && !b.refers_to_temp(d, x) && !b.arguments_are_safe(d, l) {
+        // Which of the two it is only shows at run time.
+        let none = b.add(bound.DEFAULT, ty, 0, 0, 0, n.syntax)
+        let is_class = b.against_null(d, none, bound.EQ, n.syntax)
+        let v = b.temp(ty, 0, n.syntax)
+        w.locals.push(v)
+        let copy = b.again(x)
+        let s = b.set(v, copy, n.syntax)
+        w.statements.push(b.either(is_class, s, NONE, n.syntax))
+        let cache = b.local(v, n.syntax)
+        x = b.add(bound.COMPLEX_RECEIVER, ty, x, cache, 0, n.syntax)
+    }
+    b.nodes[i].a = x
+    w.include(late)
+    id
+}
+
+// ---- Choices ----
+
+priv fn bound.Body.spill_conditional(mut b: bound.Body, d: code.Program, id: u32, mut w: Before) -> u32 {
+    let n = b.node(id)
+    let i = id.to_u64()
+    let check = b.spill_value(d, n.a, mut w)
+    let one = nothing()
+    let x = b.spill_value(d, n.b, mut one)
+    let two = nothing()
+    let y = b.spill_value(d, n.c, mut two)
+    b.nodes[i].a = check
+    b.nodes[i].b = x
+    b.nodes[i].c = y
+    if !one.on && !two.on { return id }
+    w.on = true
+    if n.flags & bound.BY_REF != 0 {
+        let v = b.spill_temp(b.ty(check), n.syntax)
+        w.locals.push(v)
+        w.statements.push(b.set(v, check, n.syntax))
+        for q in one.locals { w.locals.push(q) }
+        for q in two.locals { w.locals.push(q) }
+        let first = b.list(one.statements)
+        let second = b.list(two.statements)
+        let s = b.add(bound.SCOPE, 0, NONE, first, 0, n.syntax)
+        let t = b.add(bound.SCOPE, 0, NONE, second, 0, n.syntax)
+        let c = b.local(v, n.syntax)
+        w.statements.push(b.either(c, s, t, n.syntax))
+        c = b.local(v, n.syntax)
+        b.nodes[i].a = c
+        return id
+    }
+    one.on = true
+    two.on = true
+    if n.ty == types.VOID {
+        let s = b.effect(x, n.syntax)
+        s = b.after(one, s)
+        let t = b.effect(y, n.syntax)
+        t = b.after(two, t)
+        w.statements.push(b.either(check, s, t, n.syntax))
+        return b.add(bound.DEFAULT, types.VOID, 0, 0, 0, n.syntax)
+    }
+    let v = b.spill_temp(n.ty, n.syntax)
+    w.locals.push(v)
+    let s = b.set(v, x, n.syntax)
+    s = b.after(one, s)
+    let t = b.set(v, y, n.syntax)
+    t = b.after(two, t)
+    w.statements.push(b.either(check, s, t, n.syntax))
+    b.local(v, n.syntax)
+}
+
+/// `receiver?.x`
+priv fn bound.Body.spill_access(mut b: bound.Body, d: code.Program, id: u32, mut w: Before) -> u32 {
+    let n = b.node(id)
+    let i = id.to_u64()
+    let access = b.accesses[n.c.to_u64()]
+    let how = b.receiver_ref(d, n.a)
+    let x = b.spill_value(d, n.a, mut w)
+    let one = nothing()
+    let y = b.spill_value(d, n.b, mut one)
+    let two = nothing()
+    let z = b.spill_value(d, access.when_null, mut two)
+    b.nodes[i].a = x
+    b.nodes[i].b = y
+    b.accesses[n.c.to_u64()].when_null = z
+    if !one.on && !two.on || b.stop { return id }
+    w.on = true
+    one.on = true
+    two.on = true
+    let ty = b.ty(x)
+    let check = NONE
+    if b.is_reference(d, ty) || b.is_value(d, ty) || how == 0 {
+        x = b.spill_out(d, x, 0, false, mut w)
+        let me = b.again(x)
+        check = if access.has_value == NONE { b.against_null(d, me, bound.NE, n.syntax) } else {
+            let none = b.list([])
+            b.add(bound.CALL, types.BOOL, me, access.has_value, none, n.syntax)
+        }
+    } else {
+        x = b.spill_out(d, x, world.REF, false, mut w)
+        let clone = b.spill_temp(ty, n.syntax)
+        w.locals.push(clone)
+        let none = b.add(bound.DEFAULT, ty, 0, 0, 0, n.syntax)
+        let not_class = b.against_null(d, none, bound.NE, n.syntax)
+        let copy = b.again(x)
+        let to = b.local(clone, n.syntax)
+        let set = b.assign(to, copy, false, n.syntax)
+        let l = b.list([set])
+        let from = b.local(clone, n.syntax)
+        let not_null = b.against_null(d, from, bound.NE, n.syntax)
+        let both = b.add(bound.SEQUENCE, types.BOOL, NONE, l, not_null, n.syntax)
+        check = b.add_as(bound.BINARY, bound.OR_ELSE, 0, types.BOOL, not_class, both, types.BOOL, n.syntax)
+        let cache = b.local(clone, n.syntax)
+        x = b.add(bound.COMPLEX_RECEIVER, ty, x, cache, 0, n.syntax)
+    }
+    // What stood for the receiver now is it.
+    let count = b.nodes.len()
+    for k in 0..count {
+        let r = b.nodes[k]
+        if r.op == bound.RECEIVER && r.a == n.c {
+            let me = b.again(x)
+            b.nodes[k] = b.node(me)
+        }
+    }
+    if n.ty == types.VOID {
+        let s = b.effect(y, n.syntax)
+        s = b.after(one, s)
+        w.statements.push(b.either(check, s, NONE, n.syntax))
+        return b.add(bound.DEFAULT, types.VOID, 0, 0, 0, n.syntax)
+    }
+    let v = b.spill_temp(n.ty, n.syntax)
+    let s = b.set(v, y, n.syntax)
+    s = b.after(one, s)
+    if z == NONE { z = b.add(bound.DEFAULT, n.ty, 0, 0, 0, n.syntax) }
+    w.locals.push(v)
+    let t = b.set(v, z, n.syntax)
+    t = b.after(two, t)
+    w.statements.push(b.either(check, s, t, n.syntax))
+    b.local(v, n.syntax)
+}

@@ -1,0 +1,635 @@
+/// Which conversions exist between types, and from expressions to types.
+namespace conv
+
+/// A conversion as found. A user-defined one goes through `target`: first to its parameter type
+/// `from`, then from its return type `to`; `lifted` if both are the nullable forms.
+@derive(Copy)
+pub struct Conv { pub kind: u8, pub method: u32, pub owner: u32, pub from: u32, pub to: u32, pub lifted: bool }
+
+pub const NONE: Conv = Conv { kind: bound.NO_CONVERSION, method: world.NONE, owner: 0, from: 0, to: 0, lifted: false }
+
+@inline
+pub fn plain(kind: u8) -> Conv { Conv { kind, method: world.NONE, owner: 0, from: 0, to: 0, lifted: false } }
+
+@inline
+pub fn Conv.exists(c: Conv) -> bool { c.kind != bound.NO_CONVERSION }
+
+// ---- Reference conversions ----
+
+/// Bits `1 << to` for each numeric type that `from` converts to without a cast.
+priv const WIDER: [u32; 18] = [
+    0, 0, 0, 0,
+    // char: ushort int uint long ulong nint nuint float double decimal
+    1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 17,
+    // sbyte: short int long nint float double decimal
+    1 << 7 | 1 << 9 | 1 << 11 | 1 << 13 | 1 << 15 | 1 << 16 | 1 << 17,
+    // byte
+    1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 17,
+    // short
+    1 << 9 | 1 << 11 | 1 << 13 | 1 << 15 | 1 << 16 | 1 << 17,
+    // ushort
+    1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 17,
+    // int
+    1 << 11 | 1 << 13 | 1 << 15 | 1 << 16 | 1 << 17,
+    // uint
+    1 << 11 | 1 << 12 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 17,
+    // long, ulong
+    1 << 15 | 1 << 16 | 1 << 17,
+    1 << 15 | 1 << 16 | 1 << 17,
+    // nint, nuint
+    1 << 11 | 1 << 15 | 1 << 16 | 1 << 17,
+    1 << 12 | 1 << 15 | 1 << 16 | 1 << 17,
+    // float
+    1 << 16,
+    0, 0,
+]
+
+@inline
+pub fn widens(from: u32, to: u32) -> bool { from <= types.DECIMAL && to <= types.DECIMAL && WIDER[from.to_u64()] >> to & 1 != 0 }
+
+/// Does `from`, a class, struct, interface or type parameter, have the interface `to` itself or
+/// one that varies to it?
+pub fn bound.Body.has_interface(mut b: bound.Body, d: code.Program, from: u32, to: u32) -> bool {
+    let at = from
+    while at != 0 {
+        if b.interface_of(d, at, to, false) { return true }
+        at = b.base_of(d, at)
+    }
+    false
+}
+
+/// The type itself (if `itself`) or an interface of its definition's list.
+priv fn bound.Body.interface_of(mut b: bound.Body, d: code.Program, ty: u32, to: u32, itself: bool) -> bool {
+    if itself && b.varies(d, ty, to) { return true }
+    let def = b.f.types.def(ty)
+    if def == types.NO_DEF { return false }
+    let x = b.def(d, def)
+    let s = b.f.types.subst_of(ty)
+    let want = b.f.types.def(to)
+    // Lists hold inherited interfaces too, so one level nearly always does; compare definitions first.
+    for i in 0..x.interface_count {
+        let t = b.f.types.lists[(x.interfaces + i).to_u64()]
+        if b.f.types.def(t) != want { continue }
+        let u = b.f.types.subst(t, s)
+        if b.varies(d, u, to) { return true }
+    }
+    for i in 0..x.interface_count {
+        let t = b.f.types.lists[(x.interfaces + i).to_u64()]
+        if b.def(d, b.f.types.def(t)).interface_count == 0 { continue }
+        let u = b.f.types.subst(t, s)
+        if b.interface_of(d, u, to, false) { return true }
+    }
+    false
+}
+
+/// The base class, or 0. For a type parameter its effective base.
+pub fn bound.Body.base_of(mut b: bound.Body, d: code.Program, ty: u32) -> u32 { d.w.base_of(mut b.f.types, ty) }
+
+/// Two constructions of the same interface or delegate: does the first convert by variance?
+pub fn bound.Body.varies(mut b: bound.Body, d: code.Program, from: u32, to: u32) -> bool {
+    let p = b.f.types.plain(from)
+    let q = b.f.types.plain(to)
+    if p == q { return true }
+    let x = b.f.types.get(p)
+    let y = b.f.types.get(q)
+    if x.kind != types.NAMED || y.kind != types.NAMED || x.of != y.of || x.count == 0 { return false }
+    let def = b.def(d, x.of)
+    if def.kind != world.INTERFACE && def.kind != world.DELEGATE { return false }
+    for i in 0..x.count {
+        let a = b.f.types.arg(p, i)
+        let c = b.f.types.arg(q, i)
+        if a == c { continue }
+        match b.type_param_row(d, def.type_params + i).flags & 3 {
+            1 => if !b.is_reference(d, a) || !b.is_reference(d, c) || !b.references(d, a, c) { return false }
+            2 => if !b.is_reference(d, a) || !b.is_reference(d, c) || !b.references(d, c, a) { return false }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Identity or an implicit reference conversion.
+pub fn bound.Body.references(mut b: bound.Body, d: code.Program, from: u32, to: u32) -> bool {
+    let p = b.f.types.plain(from)
+    let q = b.f.types.plain(to)
+    if p == q { return true }
+    if !b.is_reference(d, p) { return false }
+    if q == types.OBJECT { return true }
+    if p == types.NULL { return b.is_reference(d, q) }
+    b.up(d, p, q)
+}
+
+/// Is `q` a base class, interface or bound of `p`, perhaps by variance? Also right for value types,
+/// where it says whether boxing converts.
+pub fn bound.Body.up(mut b: bound.Body, d: code.Program, p: u32, q: u32) -> bool {
+    let whole = b.f.types.get(p).has | b.f.types.get(q).has == 0
+    let key = p.to_u64() << 32 | q.to_u64()
+    if whole {
+        let known = b.converts.get(key)
+        if known != world.NONE { return known == 1 }
+    }
+    let r = b.look_up(d, p, q)
+    if whole { b.converts.set(key, if r { 1 } else { 0 }) }
+    r
+}
+
+priv fn bound.Body.look_up(mut b: bound.Body, d: code.Program, p: u32, q: u32) -> bool {
+    let x = b.f.types.get(p)
+    let y = b.f.types.get(q)
+    match x.kind {
+        types.VAR | types.MVAR => {
+            if q == types.OBJECT { return true }
+            let g = b.type_param(d, p)
+            if g.flags & world.MUST_BE_STRUCT != 0 && q == types.VALUE_TYPE { return true }
+            for i in 0..g.bound_count {
+                let u = b.f.types.plain(b.f.types.lists[(g.bounds + i).to_u64()])
+                if u == q || b.up(d, u, q) { return true }
+            }
+            return false
+        }
+        types.SZ_ARRAY | types.MD_ARRAY => {
+            if y.kind == x.kind {
+                if x.rank != y.rank { return false }
+                return b.is_reference(d, x.of) && b.is_reference(d, y.of) && b.references(d, x.of, y.of)
+            }
+            if x.kind == types.SZ_ARRAY && y.kind == types.NAMED && y.count == 1 && b.is_array_interface(d, y.of) {
+                let a = b.f.types.arg(q, 0)
+                return b.f.types.plain(x.of) == b.f.types.plain(a) || b.is_reference(d, x.of) && b.is_reference(d, a) && b.references(d, x.of, a)
+            }
+            return q == types.ARRAY || q == types.OBJECT || b.up(d, types.ARRAY, q)
+        }
+        types.NAMED => {}
+        _ => return false
+    }
+    if q == types.OBJECT { return true }
+    if y.kind != types.NAMED { return false }
+    let kind = b.def(d, y.of).kind
+    if kind == world.INTERFACE { return b.varies(d, p, q) || b.has_interface(d, p, q) }
+    if kind == world.DELEGATE { return b.varies(d, p, q) }
+    if kind == world.STRUCT || kind == world.ENUM { return false }
+    let at = b.base_of(d, p)
+    while at != 0 {
+        if b.f.types.plain(at) == q { return true }
+        at = b.base_of(d, at)
+    }
+    false
+}
+
+/// IList<T> and the others that `T[]` has.
+pub fn bound.Body.is_array_interface(b: bound.Body, d: code.Program, def: u32) -> bool {
+    let k = d.w.known
+    def == k[import.ENUMERABLE_T.to_u64()] || def == k[import.ILIST_T.to_u64()] || def == k[import.ICOLLECTION_T.to_u64()] || def == k[import.READONLY_LIST_T.to_u64()] || def == k[import.READONLY_COLLECTION_T.to_u64()]
+}
+
+// ---- Conversions between types ----
+
+/// The implicit conversion that the language itself defines, or NO_CONVERSION.
+pub fn bound.Body.implicit(mut b: bound.Body, d: code.Program, from: u32, to: u32) -> u8 {
+    let p = b.f.types.plain(from)
+    let q = b.f.types.plain(to)
+    if p == q { return bound.IDENTITY }
+    if p <= types.DECIMAL && q <= types.DECIMAL && p >= types.CHAR && q >= types.CHAR { return if widens(p, q) { bound.NUMERIC } else { bound.NO_CONVERSION } }
+    let x = b.f.types.get(p)
+    let y = b.f.types.get(q)
+    if p == types.NULL {
+        if b.is_reference(d, q) || b.is_nullable(d, q) { return bound.NULL_LITERAL }
+        return if y.kind == types.POINTER || y.kind == types.FN_POINTER { bound.NULL_TO_POINTER } else { bound.NO_CONVERSION }
+    }
+    if p == types.VOID || q == types.VOID || p == types.ERROR || q == types.ERROR { return bound.NO_CONVERSION }
+    if y.kind == types.POINTER || x.kind == types.POINTER || y.kind == types.FN_POINTER || x.kind == types.FN_POINTER {
+        return if q == b.void_pointer() && (x.kind == types.POINTER || x.kind == types.FN_POINTER) { bound.POINTER_TO_VOID } else { bound.NO_CONVERSION }
+    }
+    if b.is_nullable(d, q) {
+        let inner = b.f.types.arg(q, 0)
+        let k = b.implicit(d, b.strip_nullable(d, p), inner)
+        return if k == bound.IDENTITY || k == bound.NUMERIC || k == bound.TUPLE_CONVERSION { bound.NULLABLE } else { bound.NO_CONVERSION }
+    }
+    if b.is_reference(d, p) {
+        if q == types.OBJECT || b.up(d, p, q) { return bound.REFERENCE }
+        return if from == types.DYNAMIC { bound.FROM_DYNAMIC } else { b.span_conversion(d, p, q) }
+    }
+    if b.is_tuple(d, p) {
+        if b.is_tuple(d, q) && b.f.types.get(p).count == y.count {
+            for i in 0..y.count { if b.implicit(d, b.f.types.arg(p, i), b.f.types.arg(q, i)) == bound.NO_CONVERSION { return bound.NO_CONVERSION } }
+            return bound.TUPLE_CONVERSION
+        }
+    }
+    if b.is_ref_like(d, p) { return b.span_conversion(d, p, q) }
+    // What is left is a value type or a type parameter that may be one.
+    let boxed = b.strip_nullable(d, p)
+    if q == types.OBJECT || b.up(d, boxed, q) { return bound.BOXING }
+    bound.NO_CONVERSION
+}
+
+pub fn bound.Body.void_pointer(mut b: bound.Body) -> u32 { b.f.types.wrap(types.POINTER, types.VOID) }
+
+pub fn bound.Body.is_tuple(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    let t = b.f.types.get(ty)
+    t.kind == types.NAMED && t.count >= 2 && t.count <= 8 && d.w.tuple_def(t.count) == t.of
+}
+
+/// Arrays, spans and strings to spans.
+priv fn bound.Body.span_conversion(mut b: bound.Body, d: code.Program, p: u32, q: u32) -> u8 {
+    let y = b.f.types.get(q)
+    let k = d.w.known
+    if y.kind != types.NAMED || y.count != 1 { return bound.NO_CONVERSION }
+    let read_only = y.of == k[import.READONLY_SPAN.to_u64()]
+    if !read_only && y.of != k[import.SPAN.to_u64()] { return bound.NO_CONVERSION }
+    let to = b.f.types.arg(q, 0)
+    let x = b.f.types.get(p)
+    if p == types.STRING { return if read_only && to == types.CHAR { bound.SPAN } else { bound.NO_CONVERSION } }
+    let of = x.of
+    if x.kind == types.NAMED {
+        if !read_only || x.count != 1 || x.of != k[import.READONLY_SPAN.to_u64()] && x.of != k[import.SPAN.to_u64()] { return bound.NO_CONVERSION }
+        of = b.f.types.arg(p, 0)
+    } else if x.kind != types.SZ_ARRAY { return bound.NO_CONVERSION }
+    if b.f.types.plain(of) == b.f.types.plain(to) { return bound.SPAN }
+    if read_only && b.is_reference(d, of) && b.is_reference(d, to) && b.references(d, of, to) { bound.SPAN } else { bound.NO_CONVERSION }
+}
+
+/// The conversion that a cast makes without one defined by a type, or NO_CONVERSION.
+pub fn bound.Body.explicit(mut b: bound.Body, d: code.Program, from: u32, to: u32) -> u8 {
+    let easy = b.implicit(d, from, to)
+    if easy != bound.NO_CONVERSION { return easy }
+    let p = b.f.types.plain(from)
+    let q = b.f.types.plain(to)
+    let x = b.f.types.get(p)
+    let y = b.f.types.get(q)
+    let from_number = types.is_numeric(p)
+    let to_number = types.is_numeric(q)
+    if from_number && to_number { return bound.NUMERIC_EXPLICIT }
+    let from_enum = b.is_enum(d, p)
+    let to_enum = b.is_enum(d, q)
+    if (from_number || from_enum) && (to_number || to_enum) { return bound.ENUMERATION_EXPLICIT }
+    let from_pointer = x.kind == types.POINTER || x.kind == types.FN_POINTER
+    let to_pointer = y.kind == types.POINTER || y.kind == types.FN_POINTER
+    if from_pointer && to_pointer { return bound.POINTER_TO_POINTER }
+    if from_pointer { return if types.is_integral(q) { bound.POINTER_TO_INTEGER } else { bound.NO_CONVERSION } }
+    if to_pointer { return if types.is_integral(p) { bound.INTEGER_TO_POINTER } else { bound.NO_CONVERSION } }
+    if from == types.DYNAMIC { return bound.FROM_DYNAMIC }
+    if b.is_nullable(d, p) || b.is_nullable(d, q) {
+        let s = b.strip_nullable(d, p)
+        let t = b.strip_nullable(d, q)
+        if b.is_value(d, s) && b.is_value(d, t) {
+            let k = b.explicit(d, s, t)
+            return if k == bound.IDENTITY || k == bound.NUMERIC || k == bound.NUMERIC_EXPLICIT || k == bound.ENUMERATION_EXPLICIT || k == bound.TUPLE_CONVERSION { bound.NULLABLE_EXPLICIT } else { bound.NO_CONVERSION }
+        }
+    }
+    if b.is_tuple(d, p) && b.is_tuple(d, q) && x.count == y.count {
+        for i in 0..y.count { if b.explicit(d, b.f.types.arg(p, i), b.f.types.arg(q, i)) == bound.NO_CONVERSION { return bound.NO_CONVERSION } }
+        return bound.TUPLE_CONVERSION
+    }
+    if b.is_type_param(p) || b.is_type_param(q) {
+        if !b.param_cast(d, p, q) { return bound.NO_CONVERSION }
+        // From and to a type parameter: about references only if it is one.
+        let g = if b.is_type_param(q) { q } else { p }
+        return if b.is_reference(d, g) { bound.REFERENCE_EXPLICIT } else { bound.UNBOXING }
+    }
+    if b.is_value(d, q) { return if b.is_reference(d, p) && b.up(d, b.strip_nullable(d, q), p) { bound.UNBOXING } else { bound.NO_CONVERSION } }
+    if b.is_reference(d, p) && b.is_reference(d, q) && b.casts(d, p, q) { bound.REFERENCE_EXPLICIT } else { bound.NO_CONVERSION }
+}
+
+priv fn bound.Body.param_cast(mut b: bound.Body, d: code.Program, p: u32, q: u32) -> bool {
+    if b.is_type_param(q) {
+        // From object, a base class or any interface; from a parameter that depends on it.
+        return p == types.OBJECT || b.up(d, q, p) || b.is_interface(d, p)
+    }
+    b.is_interface(d, q)
+}
+
+/// Is a cast between two different reference types allowed that is no implicit conversion?
+priv fn bound.Body.casts(mut b: bound.Body, d: code.Program, p: u32, q: u32) -> bool {
+    if p == types.OBJECT || b.up(d, q, p) { return true }
+    let x = b.f.types.get(p)
+    let y = b.f.types.get(q)
+    if b.f.types.is_array(p) && x.kind == y.kind {
+        if x.rank != y.rank { return false }
+        if b.is_value(d, x.of) || b.is_value(d, y.of) { return false }
+        let k = b.explicit(d, x.of, y.of)
+        return k == bound.IDENTITY || k == bound.REFERENCE || k == bound.REFERENCE_EXPLICIT || k == bound.UNBOXING && b.is_type_param(y.of) || k == bound.BOXING && b.is_type_param(x.of)
+    }
+    if b.f.types.is_array(p) || b.f.types.is_array(q) {
+        let array = if b.f.types.is_array(p) { p } else { q }
+        let other = if array == p { q } else { p }
+        let t = b.f.types.get(other)
+        if t.kind != types.NAMED || t.count != 1 || b.f.types.kind(array) != types.SZ_ARRAY || !b.is_array_interface(d, t.of) { return false }
+        let e = b.explicit(d, b.f.types.get(array).of, b.f.types.arg(other, 0))
+        return e == bound.IDENTITY || e == bound.REFERENCE || e == bound.REFERENCE_EXPLICIT
+    }
+    if x.kind != types.NAMED || y.kind != types.NAMED { return false }
+    let from = b.def(d, x.of)
+    let to = b.def(d, y.of)
+    if from.kind == world.INTERFACE { return to.kind == world.INTERFACE || to.flags & world.TYPE_SEALED == 0 }
+    if to.kind == world.INTERFACE { return from.flags & world.TYPE_SEALED == 0 }
+    from.kind == world.DELEGATE && x.of == y.of
+}
+
+// ---- Conversions that types define ----
+
+@derive(Copy)
+priv struct Operator { method: u32, owner: u32, from: u32, to: u32, lifted: bool }
+
+/// Adds the operators called `name` of `ty` and its bases.
+priv fn bound.Body.gather(mut b: bound.Body, d: code.Program, ty: u32, name: u32, mut out: Vec<Operator>) {
+    let at = b.strip_nullable(d, ty)
+    if b.is_type_param(at) {
+        let g = b.type_param(d, at)
+        for i in 0..g.bound_count {
+            let u = b.f.types.lists[(g.bounds + i).to_u64()]
+            if !b.is_interface(d, u) { b.gather(d, u, name, mut out) }
+        }
+        return
+    }
+    while at != 0 && b.f.types.def(at) != types.NO_DEF && !b.is_interface(d, at) {
+        b.gather_here(d, at, name, mut out)
+        at = b.base_of(d, at)
+    }
+}
+
+/// Adds the operators called `name` that the type itself declares.
+priv fn bound.Body.gather_here(mut b: bound.Body, d: code.Program, at: u32, name: u32, mut out: Vec<Operator>) {
+    let s = b.f.types.subst_of(at)
+    for m in d.w.named(b.f.types.def(at), name) {
+        if world.member_kind(m) != world.METHODS { continue }
+        let i = world.member_index(m)
+        let x = b.method(d, i)
+        // A method may have the name without being one.
+        if x.count != 1 || x.flags & world.SPECIAL_NAME == 0 { continue }
+        let from = b.f.types.subst(b.param(d, x, 0).ty, s)
+        let to = b.f.types.subst(x.ret, s)
+        let seen = false
+        for o in out { if o.method == i && o.owner == at { seen = true } }
+        if !seen { out.push(Operator { method: i, owner: at, from, to, lifted: false }) }
+    }
+}
+
+/// Can one of the types become the other by a standard implicit conversion?
+priv fn bound.Body.encompassed(mut b: bound.Body, d: code.Program, inner: u32, outer: u32) -> bool {
+    if b.is_interface(d, inner) || b.is_interface(d, outer) { return b.f.types.plain(inner) == b.f.types.plain(outer) || b.implicit(d, inner, outer) != bound.NO_CONVERSION }
+    b.implicit(d, inner, outer) != bound.NO_CONVERSION
+}
+
+/// The conversion operator to use from `from`, or from the expression `node` if that is not NONE.
+pub fn bound.Body.user_conversion(mut b: bound.Body, d: code.Program, node: u32, from: u32, to: u32, cast: bool) -> Conv {
+    let s0 = b.strip_nullable(d, from)
+    let t0 = b.strip_nullable(d, to)
+    // Only named types that are not the language's own have any, `decimal` aside.
+    if !b.may_convert(d, s0) && !b.may_convert(d, t0) { return NONE }
+    if from == types.DYNAMIC || to == types.DYNAMIC { return NONE }
+    let all: Vec<Operator> = []
+    for name in [import.OP_IMPLICIT, import.OP_EXPLICIT] {
+        if name == import.OP_EXPLICIT && !cast { break }
+        if from != types.NULL && b.may_convert(d, s0) { b.gather(d, s0, import.name_of(name), mut all) }
+        if b.may_convert(d, t0) { b.gather(d, t0, import.name_of(name), mut all) }
+    }
+    // What the interfaces of type parameters ask for counts only without those.
+    if all.len() == 0 {
+        for name in [import.OP_IMPLICIT, import.OP_EXPLICIT] {
+            if name == import.OP_EXPLICIT && !cast { break }
+            for t in [s0, t0] { if t != types.NULL { for x in b.interfaces_of(d, t) { b.gather_here(d, x, import.name_of(name), mut all) } } }
+        }
+    }
+    if all.len() == 0 { return NONE }
+    let fits: Vec<Operator> = []
+    for o in all {
+        if cast {
+            // Both sides may be Nullable around what the operator has, and are compared as if it had that too.
+            let wrapped = b.is_nullable(d, from) && b.is_value(d, o.from) && !b.is_nullable(d, o.from)
+            let wraps = b.is_nullable(d, to) && b.is_value(d, o.to) && !b.is_nullable(d, o.to)
+            if !(b.reaches(d, node, from, o.from, true) || b.is_nullable(d, from) && b.reaches(d, NOWHERE, s0, o.from, true)) { continue }
+            if !(b.encompassed(d, o.to, to) || b.encompassed(d, to, o.to) || b.is_nullable(d, to) && (b.encompassed(d, o.to, t0) || b.encompassed(d, t0, o.to))) { continue }
+            let lifted = wrapped && (b.is_nullable(d, to) || b.is_reference(d, to))
+            let as_from = if wrapped { b.nullable_of(d, o.from) } else { o.from }
+            let as_to = if wraps || lifted && b.is_value(d, o.to) && !b.is_nullable(d, o.to) { b.nullable_of(d, o.to) } else { o.to }
+            fits.push(Operator { method: o.method, owner: o.owner, from: as_from, to: as_to, lifted })
+            continue
+        }
+        let kept = o
+        let nothing_fits = true
+        if b.reaches(d, node, from, o.from, false) && b.encompassed(d, o.to, to) {
+            fits.push(kept)
+            nothing_fits = false
+        }
+        // The lifted form, for value types on both sides.
+        if nothing_fits && b.is_nullable(d, from) && b.is_value(d, o.from) && !b.is_nullable(d, o.from) {
+            let lifted_from = b.nullable_of(d, o.from)
+            let lifted_to = if b.is_value(d, o.to) && !b.is_nullable(d, o.to) { b.nullable_of(d, o.to) } else { o.to }
+            if b.reaches(d, node, from, lifted_from, false) && b.encompassed(d, lifted_to, to) {
+                fits.push(Operator { method: o.method, owner: o.owner, from: lifted_from, to: lifted_to, lifted: true })
+            }
+        }
+    }
+    if fits.len() == 0 { return NONE }
+    // The most specific source: `from` itself, else what all others encompass (or the reverse for casts).
+    let sx: u32 = 0
+    for o in fits { if b.f.types.plain(o.from) == b.f.types.plain(from) { sx = o.from } }
+    if sx == 0 { sx = b.extreme(d, node, from, fits, true, cast) }
+    let tx: u32 = 0
+    for o in fits { if b.f.types.plain(o.to) == b.f.types.plain(to) { tx = o.to } }
+    if tx == 0 { tx = b.extreme(d, NOWHERE, to, fits, false, cast) }
+    // Among several, the one whose own types are least wrapped.
+    for wraps in 0..3u32 { for o in fits {
+        if b.f.types.plain(o.from) == b.f.types.plain(sx) && b.f.types.plain(o.to) == b.f.types.plain(tx) {
+            let m = b.method(d, o.method)
+            let was = b.f.types.subst_of(o.owner)
+            let more: u32 = if b.f.types.plain(b.f.types.subst(b.param(d, m, 0).ty, was)) != b.f.types.plain(o.from) { 1 } else { 0 }
+            if b.f.types.plain(b.f.types.subst(m.ret, was)) != b.f.types.plain(o.to) { more += 1 }
+            if more != wraps { continue }
+            // Without lifting it is the operator's own types that count.
+            let s = b.f.types.subst_of(o.owner)
+            let source = if cast && !o.lifted { b.f.types.subst(b.param(d, m, 0).ty, s) } else { o.from }
+            let result = if cast && !o.lifted { b.f.types.subst(m.ret, s) } else { o.to }
+            return Conv { kind: if cast { bound.USER_EXPLICIT } else { bound.USER }, method: if b.s.checked { b.twin_of(d, o.owner, o.method) } else { o.method }, owner: o.owner, from: source, to: result, lifted: o.lifted }
+        }
+    } }
+    NONE
+}
+
+priv const NOWHERE: u32 = 0xFFFFFFFF
+
+priv fn bound.Body.may_convert(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    if b.is_type_param(ty) { return true }
+    let t = b.f.types.get(ty)
+    if t.kind != types.NAMED || ty != types.DECIMAL && ty < types.DECIMAL || ty == types.STRING { return false }
+    let k = b.def(d, t.of).kind
+    k == world.CLASS || k == world.STRUCT
+}
+
+priv fn bound.Body.reaches(mut b: bound.Body, d: code.Program, node: u32, from: u32, to: u32, cast: bool) -> bool {
+    if node != NOWHERE { if b.standard(d, node, to).exists() { return true } }
+    else if b.implicit(d, from, to) != bound.NO_CONVERSION { return true }
+    cast && from != types.NULL && b.encompassed(d, to, from)
+}
+
+/// Among the source types (`first`) or target types, the most fitting one.
+priv fn bound.Body.extreme(mut b: bound.Body, d: code.Program, node: u32, ty: u32, fits: Vec<Operator>, first: bool, cast: bool) -> u32 {
+    // Those that the implicit direction reaches come before those that only a cast does.
+    let best: u32 = 0
+    for o in fits {
+        let t = if first { o.from } else { o.to }
+        let easy = if first { b.reaches(d, node, ty, t, false) } else { b.encompassed(d, t, ty) }
+        if !easy { continue }
+        // Closest to `ty`: the most encompassed source, the most encompassing target.
+        if best == 0 || (if first { b.encompassed(d, t, best) } else { b.encompassed(d, best, t) }) { best = t }
+    }
+    if best != 0 || !cast { return best }
+    for o in fits {
+        let t = if first { o.from } else { o.to }
+        if best == 0 || (if first { b.encompassed(d, best, t) } else { b.encompassed(d, t, best) }) { best = t }
+    }
+    best
+}
+
+pub fn bound.Body.nullable_of(mut b: bound.Body, d: code.Program, ty: u32) -> u32 { b.f.types.of_one(d.w.known[import.NULLABLE.to_u64()], ty) }
+
+// ---- Conversions of expressions ----
+
+/// Does the constant fit into the integer type `to`?
+pub fn fits(ty: u32, bits: u64, to: u32) -> bool {
+    if ty == types.ULONG || ty == types.NUINT || ty == types.UINT { return bits <= max_of(to) }
+    let x = bits.cast_signed()
+    if x >= 0 { bits <= max_of(to) } else {
+        match to {
+            types.SBYTE => x >= -128
+            types.SHORT => x >= -32768
+            types.INT | types.NINT => x >= -2147483648
+            types.LONG => true
+            _ => false
+        }
+    }
+}
+
+/// The largest value of an integer type, as constants have it (those of `nint` are 32 bits wide).
+priv fn max_of(ty: u32) -> u64 {
+    match ty {
+        types.SBYTE => 0x7F
+        types.BYTE => 0xFF
+        types.SHORT => 0x7FFF
+        types.USHORT | types.CHAR => 0xFFFF
+        types.INT | types.NINT => 0x7FFFFFFF
+        types.UINT | types.NUINT => 0xFFFFFFFF
+        types.LONG => 0x7FFFFFFFFFFFFFFF
+        types.ULONG => 0xFFFFFFFFFFFFFFFF
+        _ => 0
+    }
+}
+
+/// A standard implicit conversion of the expression: none that a type defines.
+pub fn bound.Body.standard(mut b: bound.Body, d: code.Program, id: u32, to: u32) -> Conv {
+    let n = b.node(id)
+    if (n.op == bound.INTERPOLATED || n.op == bound.LITERAL && n.a != 0) && to != types.STRING {
+        if b.is_handler(d, to) { return plain(bound.INTERPOLATION_HANDLER) }
+        if b.is_formattable(d, to) { return plain(bound.INTERPOLATION) }
+    }
+    match n.op {
+        bound.LITERAL => {
+            let v = b.constant_of(id)
+            if v.ty == types.NULL && n.ty == types.NULL { return plain(b.implicit(d, types.NULL, to)) }
+            let k = b.implicit(d, n.ty, to)
+            if k != bound.NO_CONVERSION { return plain(k) }
+            let t = b.strip_nullable(d, to)
+            let wrapped = t != to
+            if (n.ty == types.INT && types.is_integral(t) && t != types.CHAR || n.ty == types.LONG && t == types.ULONG) && fits(n.ty, v.bits, t) {
+                return plain(if wrapped { bound.NULLABLE } else { bound.CONSTANT })
+            }
+            if types.is_numeric(n.ty) && b.is_enum(d, t) && b.is_default(v) { return plain(if wrapped { bound.NULLABLE } else { bound.ENUMERATION }) }
+            return NONE
+        }
+        bound.DEFAULT_LITERAL => return plain(bound.TO_DEFAULT)
+        bound.THROW_VALUE => return plain(bound.THROWING)
+        bound.NAMELESS_NEW => return plain(bound.OBJECT_NEW)
+        bound.GROUP => return b.group_conversion(d, id, to)
+        bound.LAMBDA => return plain(if b.lambda_converts(d, id, to) { bound.ANONYMOUS } else { bound.NO_CONVERSION })
+        bound.TUPLE => {
+            if n.ty != types.ERROR && b.f.types.plain(n.ty) == b.f.types.plain(to) { return plain(bound.IDENTITY) }
+            let t = b.strip_nullable(d, to)
+            if b.is_tuple(d, t) {
+                let count = b.count(n.a)
+                if b.f.types.get(t).count != count || count > 7 { return NONE }
+                for i in 0..count { if !b.classify(d, b.item(n.a, i), b.f.types.arg(t, i)).exists() { return NONE } }
+                return plain(if t != to { bound.NULLABLE } else { bound.TUPLE_LITERAL })
+            }
+            if n.ty == types.ERROR { return NONE }
+        }
+        bound.CONDITIONAL => {
+            if n.ty == types.ERROR {
+                return plain(if b.classify(d, n.b, to).exists() && b.classify(d, n.c, to).exists() { bound.CONDITIONAL_TARGET } else { bound.NO_CONVERSION })
+            }
+        }
+        bound.SWITCH_VALUE => {
+            if n.ty != types.ERROR && b.f.types.plain(n.ty) == b.f.types.plain(to) { return plain(bound.IDENTITY) }
+        }
+        bound.COLLECTION => return plain(if b.collection_converts(d, id, to) { bound.COLLECTION_TARGET } else { bound.NO_CONVERSION })
+        bound.STACK_ALLOC => {
+            if n.ty == types.ERROR {
+                // As a pointer if that fits, else as a span.
+                if b.implicit(d, b.f.types.wrap(types.POINTER, n.c), to) != bound.NO_CONVERSION { return plain(bound.STACK_TARGET) }
+                let s = b.f.types.of_one(d.w.known[import.SPAN.to_u64()], n.c)
+                let fits = b.implicit(d, s, to) != bound.NO_CONVERSION || b.user_conversion(d, 0xFFFFFFFF, s, to, false).exists()
+                return plain(if fits { bound.STACK_TARGET } else { bound.NO_CONVERSION })
+            }
+        }
+        _ => {}
+    }
+    if n.ty == types.ERROR { return NONE }
+    plain(b.implicit(d, n.ty, to))
+}
+
+/// Does the type take interpolated strings apart by itself?
+pub fn bound.Body.is_handler(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    let def = b.f.types.def(ty)
+    def != types.NO_DEF && b.def(d, def).marks & world.HANDLER != 0
+}
+
+priv fn bound.Body.is_formattable(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    let def = b.f.types.def(ty)
+    if def == types.NO_DEF { return false }
+    let x = b.def(d, def)
+    (x.name == import.name_of(import.FORMATTABLE) || x.name == import.name_of(import.IFORMATTABLE)) && x.space == b.def(d, b.f.types.def(types.OBJECT)).space
+}
+
+/// Any implicit conversion of the expression.
+pub fn bound.Body.classify(mut b: bound.Body, d: code.Program, id: u32, to: u32) -> Conv {
+    let c = b.standard(d, id, to)
+    if c.exists() { return c }
+    let n = b.node(id)
+    if n.op == bound.LAMBDA || n.op == bound.GROUP { return NONE }
+    if n.ty != types.ERROR {
+        let k = b.tuple_converts(d, n.ty, to, false)
+        if k != bound.NO_CONVERSION { return plain(k) }
+        c = b.user_conversion(d, id, n.ty, to, false)
+        if c.exists() { return c }
+    }
+    // Only if nothing converts from the type it has by itself.
+    if n.op == bound.SWITCH_VALUE && n.flags & bound.EXPLICIT == 0 && b.switch_converts(d, id, to) { return plain(bound.SWITCH_TARGET) }
+    NONE
+}
+
+/// Any conversion a cast can make of the expression.
+pub fn bound.Body.classify_cast(mut b: bound.Body, d: code.Program, id: u32, to: u32) -> Conv {
+    let c = b.classify(d, id, to)
+    if c.exists() { return c }
+    let n = b.node(id)
+    if n.ty == types.ERROR { return NONE }
+    let k = b.explicit(d, n.ty, to)
+    if k != bound.NO_CONVERSION { return plain(k) }
+    k = b.tuple_converts(d, n.ty, to, true)
+    if k != bound.NO_CONVERSION { return plain(k) }
+    b.user_conversion(d, id, n.ty, to, true)
+}
+
+/// Does one tuple type convert to another, where elements take conversions that types define?
+pub fn bound.Body.tuple_converts(mut b: bound.Body, d: code.Program, from: u32, to: u32, cast: bool) -> u8 {
+    let p = b.strip_nullable(d, from)
+    let q = b.strip_nullable(d, to)
+    if !b.is_tuple(d, p) || !b.is_tuple(d, q) || b.f.types.get(p).count != b.f.types.get(q).count { return bound.NO_CONVERSION }
+    if p != from && q == to && !cast { return bound.NO_CONVERSION }
+    for i in 0..b.f.types.get(p).count {
+        let x = b.f.types.arg(p, i)
+        let y = b.f.types.arg(q, i)
+        if b.implicit(d, x, y) != bound.NO_CONVERSION || cast && b.explicit(d, x, y) != bound.NO_CONVERSION { continue }
+        if b.tuple_converts(d, x, y, cast) == bound.NO_CONVERSION && !b.user_conversion(d, 0xFFFFFFFF, x, y, cast).exists() { return bound.NO_CONVERSION }
+    }
+    if p == from && q == to { bound.TUPLE_CONVERSION } else if cast { bound.NULLABLE_EXPLICIT } else { bound.NULLABLE }
+}
+

@@ -1,0 +1,1039 @@
+/// Gives expressions their meaning: names, members, operators and conversions. The trees made here
+/// are Roslyn's bound trees in small; `lower` turns them into what the emitter knows.
+namespace expr
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+// ---- Entry points ----
+
+/// Binds an expression. The result can also be a type, namespace, method group or something that
+/// has no type yet; `value` is for places that need a value.
+pub fn bound.Body.expr(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    if b.stop { return b.bad(id) }
+    let u = d.units[b.at.file.to_u64()]
+    let k = u.kind(id)
+    match k {
+        node.IDENTIFIER_NAME | node.GENERIC_NAME => b.simple_name(d, id, false)
+        node.SIMPLE_MEMBER_ACCESS_EXPRESSION | node.QUALIFIED_NAME => b.member_access(d, id, false)
+        node.INVOCATION_EXPRESSION => b.invocation(d, id)
+        node.NUMERIC_LITERAL_EXPRESSION => b.number(u.token_text(u.node(id).main), id)
+        node.STRING_LITERAL_EXPRESSION => {
+            let at = b.text.len()
+            literal.string(u.token_text(u.node(id).main), mut b.text)
+            b.constant(types.STRING, types.STRING, at << 32 | b.text.len() - at, id)
+        }
+        node.CHARACTER_LITERAL_EXPRESSION => {
+            let units: Vec<u16> = []
+            let t = u.token_text(u.node(id).main)
+            literal.escaped(t[1..t.len() - 1], mut units, false)
+            b.constant(types.CHAR, types.CHAR, units[0].to_u64(), id)
+        }
+        node.TRUE_LITERAL_EXPRESSION => b.bool(true, id)
+        node.FALSE_LITERAL_EXPRESSION => b.bool(false, id)
+        node.NULL_LITERAL_EXPRESSION => b.null(types.NULL, id)
+        node.DEFAULT_LITERAL_EXPRESSION => b.add(bound.DEFAULT_LITERAL, types.ERROR, 0, 0, 0, id)
+        node.PARENTHESIZED_EXPRESSION => {
+            let e = b.expr(d, u.kid(id, 0))
+            b.nodes[e.to_u64()].flags |= bound.IN_PARENTHESES
+            e
+        }
+        node.SUPPRESS_NULLABLE_WARNING_EXPRESSION | node.UNCHECKED_EXPRESSION => b.expr(d, u.kid(id, 0))
+        node.CHECKED_EXPRESSION => {
+            let was = b.s.checked
+            b.s.checked = true
+            let e = b.expr(d, u.kid(id, 0))
+            b.s.checked = was
+            e
+        }
+        node.THIS_EXPRESSION => b.this(id)
+        node.BASE_EXPRESSION => {
+            let ty = b.base_of(d, b.me.ty)
+            b.add(bound.BASE, if ty == 0 { types.OBJECT } else { ty }, 0, 0, 0, id)
+        }
+        node.PREDEFINED_TYPE | node.NULLABLE_TYPE | node.ARRAY_TYPE | node.POINTER_TYPE | node.TUPLE_TYPE | node.ALIAS_QUALIFIED_NAME => b.type_node(d, id)
+        node.ADD_EXPRESSION | node.SUBTRACT_EXPRESSION | node.MULTIPLY_EXPRESSION | node.DIVIDE_EXPRESSION | node.MODULO_EXPRESSION
+        | node.LEFT_SHIFT_EXPRESSION | node.RIGHT_SHIFT_EXPRESSION | node.UNSIGNED_RIGHT_SHIFT_EXPRESSION | node.LOGICAL_OR_EXPRESSION
+        | node.LOGICAL_AND_EXPRESSION | node.BITWISE_OR_EXPRESSION | node.BITWISE_AND_EXPRESSION | node.EXCLUSIVE_OR_EXPRESSION
+        | node.EQUALS_EXPRESSION | node.NOT_EQUALS_EXPRESSION | node.LESS_THAN_EXPRESSION | node.LESS_THAN_OR_EQUAL_EXPRESSION
+        | node.GREATER_THAN_EXPRESSION | node.GREATER_THAN_OR_EQUAL_EXPRESSION => b.binary_tree(d, id)
+        node.UNARY_PLUS_EXPRESSION => b.unary(d, bound.PLUS, u.kid(id, 0), id)
+        node.UNARY_MINUS_EXPRESSION => {
+            // -2147483648 and -9223372036854775808 are constants of their own.
+            let inner = u.kid(id, 0)
+            if u.kind(inner) == node.NUMERIC_LITERAL_EXPRESSION {
+                let t = u.token_text(u.node(inner).main)
+                if std.slice.eq(t, "2147483648") { return b.int(-2147483648, id) }
+                if std.slice.eq(t, "9223372036854775808") || std.slice.eq(t, "9223372036854775808L") { return b.constant(types.LONG, types.LONG, 0x8000000000000000, id) }
+            }
+            b.unary(d, bound.NEGATE, inner, id)
+        }
+        node.BITWISE_NOT_EXPRESSION => b.unary(d, bound.COMPLEMENT, u.kid(id, 0), id)
+        node.LOGICAL_NOT_EXPRESSION => b.unary(d, bound.NOT, u.kid(id, 0), id)
+        node.PRE_INCREMENT_EXPRESSION => b.increment(d, bound.PRE_INC, id)
+        node.PRE_DECREMENT_EXPRESSION => b.increment(d, bound.PRE_DEC, id)
+        node.POST_INCREMENT_EXPRESSION => b.increment(d, bound.POST_INC, id)
+        node.POST_DECREMENT_EXPRESSION => b.increment(d, bound.POST_DEC, id)
+        node.SIMPLE_ASSIGNMENT_EXPRESSION => b.assignment(d, id)
+        node.ADD_ASSIGNMENT_EXPRESSION | node.SUBTRACT_ASSIGNMENT_EXPRESSION | node.MULTIPLY_ASSIGNMENT_EXPRESSION | node.DIVIDE_ASSIGNMENT_EXPRESSION
+        | node.MODULO_ASSIGNMENT_EXPRESSION | node.AND_ASSIGNMENT_EXPRESSION | node.EXCLUSIVE_OR_ASSIGNMENT_EXPRESSION | node.OR_ASSIGNMENT_EXPRESSION
+        | node.LEFT_SHIFT_ASSIGNMENT_EXPRESSION | node.RIGHT_SHIFT_ASSIGNMENT_EXPRESSION | node.UNSIGNED_RIGHT_SHIFT_ASSIGNMENT_EXPRESSION => b.compound(d, id)
+        node.COALESCE_ASSIGNMENT_EXPRESSION => b.coalesce_assignment(d, id)
+        node.COALESCE_EXPRESSION => b.coalesce(d, id)
+        node.CONDITIONAL_EXPRESSION => b.conditional(d, id)
+        node.CONDITIONAL_ACCESS_EXPRESSION => b.conditional_access(d, id)
+        node.MEMBER_BINDING_EXPRESSION => b.member_access(d, id, false)
+        node.ELEMENT_BINDING_EXPRESSION | node.ELEMENT_ACCESS_EXPRESSION => b.element_access(d, id)
+        node.CAST_EXPRESSION => {
+            let to = b.type_at(d, u.kid(id, 0))
+            let e = b.expr(d, u.kid(id, 1))
+            b.cast(d, e, to, id)
+        }
+        node.IS_EXPRESSION => b.is_type(d, id)
+        node.IS_PATTERN_EXPRESSION => b.is_pattern(d, id)
+        node.AS_EXPRESSION => {
+            let e = b.value(d, u.kid(id, 0))
+            let ty = b.type_at(d, u.kid(id, 1))
+            b.add(bound.AS, ty, e, ty, 0, id)
+        }
+        node.TYPE_OF_EXPRESSION => {
+            let ty = b.type_at(d, u.kid(id, 0))
+            b.add(bound.TYPE_OF, types.TYPE, ty, 0, 0, id)
+        }
+        node.SIZE_OF_EXPRESSION => b.size_of(d, id)
+        node.DEFAULT_EXPRESSION => {
+            let ty = b.type_at(d, u.kid(id, 0))
+            b.default_of(d, ty, id)
+        }
+        node.OBJECT_CREATION_EXPRESSION => b.creation(d, id)
+        node.IMPLICIT_OBJECT_CREATION_EXPRESSION => b.add(bound.NAMELESS_NEW, types.ERROR, 0, 0, 0, id)
+        node.ARRAY_CREATION_EXPRESSION => b.array_creation(d, id)
+        node.IMPLICIT_ARRAY_CREATION_EXPRESSION => b.implicit_array(d, id)
+        node.THROW_EXPRESSION => {
+            let e = b.thrown(d, u.kid(id, 0))
+            b.add(bound.THROW_VALUE, types.ERROR, e, 0, 0, id)
+        }
+        node.TUPLE_EXPRESSION => b.tuple(d, id)
+        node.SWITCH_EXPRESSION => b.switch_expression(d, id)
+        node.INTERPOLATED_STRING_EXPRESSION => b.interpolated(d, id)
+        node.PARENTHESIZED_LAMBDA_EXPRESSION | node.SIMPLE_LAMBDA_EXPRESSION | node.ANONYMOUS_METHOD_EXPRESSION => b.lambda(d, id)
+        node.REF_EXPRESSION => b.expr(d, u.kid(id, 0))
+        node.DECLARATION_EXPRESSION => b.give_up("declaration expression", id)
+        node.QUERY_EXPRESSION => b.query(d, id)
+        node.AWAIT_EXPRESSION => {
+            let e = b.value(d, u.kid(id, 0))
+            b.await_on(d, e, id)
+        }
+        node.COLLECTION_EXPRESSION => b.collection(d, id)
+        node.WITH_EXPRESSION => b.with_changes(d, id)
+        node.RANGE_EXPRESSION => b.range(d, id)
+        node.INDEX_EXPRESSION => {
+            let e = b.value(d, u.kid(id, 0))
+            b.add(bound.FROM_END, b.def_type(d, d.lib[lib.INDEX_NEW]), e, 0, 0, id)
+        }
+        node.FIELD_EXPRESSION => {
+            let f = b.s.backing
+            if f == NONE { return b.wrong("no backing field", id) }
+            b.field(d, f, b.me.ty, id)
+        }
+        node.ANONYMOUS_OBJECT_CREATION_EXPRESSION => b.anonymous_object(d, id)
+        node.STACK_ALLOC_ARRAY_CREATION_EXPRESSION | node.IMPLICIT_STACK_ALLOC_ARRAY_CREATION_EXPRESSION => b.stack_alloc(d, id)
+        node.UTF8_STRING_LITERAL_EXPRESSION => b.utf8_literal(d, id)
+        node.POINTER_INDIRECTION_EXPRESSION => {
+            let e = b.value(d, u.kid(id, 0))
+            b.add(bound.DEREF, b.f.types.get(b.ty(e)).of, e, 0, 0, id)
+        }
+        node.ADDRESS_OF_EXPRESSION => {
+            let e = b.expr(d, u.kid(id, 0))
+            // What it is converted to says which method.
+            if b.op(e) == bound.GROUP { return e }
+            let ty = b.f.types.wrap(types.POINTER, b.ty(e))
+            b.add(bound.ADDRESS_OF, ty, e, 0, 0, id)
+        }
+        node.POINTER_MEMBER_ACCESS_EXPRESSION => b.member_access(d, id, false)
+        _ => b.give_up("expression kind $k", id)
+    }
+}
+
+/// The type a definition's member belongs to, for library members.
+pub fn bound.Body.def_type(b: bound.Body, d: code.Program, method: u32) -> u32 { if method == NONE { 0 } else { b.def(d, b.method(d, method).owner).this } }
+
+pub fn bound.Body.bad(mut b: bound.Body, id: u32) -> u32 { b.add(bound.BAD, types.ERROR, 0, 0, 0, id) }
+
+/// `"..."u8`: a span over the bytes without the 0 that follows them.
+priv fn bound.Body.utf8_literal(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let units: Vec<u16> = []
+    let u = d.units[b.at.file.to_u64()]
+    literal.string(u.token_text(u.node(id).main), mut units)
+    let bytes = std.bytes.Bytes.with_capacity(units.len())
+    write.utf8(units, mut bytes)
+    let all: Vec<u32> = []
+    for i in 0..bytes.len() { all.push(b.constant(types.BYTE, types.BYTE, bytes.byte(i).to_u64(), id)) }
+    let count = all.len().to_u32()
+    all.push(b.constant(types.BYTE, types.BYTE, 0, id))
+    let ty = b.f.types.array_of(types.BYTE)
+    let init = b.add(bound.ARRAY_INIT, ty, b.list(all), 0, 0, id)
+    let array = b.add(bound.NEW_ARRAY, ty, b.list([b.int(count.cast_signed() + 1, id)]), init, 0, id)
+    let ctor = d.lib[lib.RSPAN_OF_PART]
+    if ctor == NONE { return b.wrong("no span for a utf8 literal", id) }
+    let span = b.f.types.of_one(b.method(d, ctor).owner, types.BYTE)
+    b.targets.push(bound.Target { method: ctor, owner: span, args: 0, ret: types.VOID, ret_ref: 0 })
+    let list = b.list([array, b.int(0, id), b.int(count.cast_signed(), id)])
+    b.add(bound.NEW, span, NONE, b.targets.len().to_u32() - 1, list, id)
+}
+
+/// An expression that must have a value of its own type.
+pub fn bound.Body.value(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let e = b.expr(d, id)
+    b.settle(d, e)
+}
+
+/// Gives a type to what is about to be used without a target type.
+pub fn bound.Body.settle(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
+    let n = b.node(e)
+    match n.op {
+        bound.TYPE | bound.SPACE => b.wrong("a type is no value", n.syntax)
+        bound.INTERPOLATED | bound.CONDITIONAL | bound.SWITCH_VALUE | bound.TUPLE => e
+        bound.BAD => e
+        bound.GROUP | bound.LAMBDA => e
+        _ => e
+    }
+}
+
+/// Binds an expression and converts it to `to` implicitly.
+pub fn bound.Body.expr_as(mut b: bound.Body, d: code.Program, id: u32, to: u32) -> u32 {
+    let e = b.expr(d, id)
+    b.to(d, e, to, id)
+}
+
+/// Converts what is bound already; without a conversion the method is given up.
+pub fn bound.Body.to(mut b: bound.Body, d: code.Program, e: u32, to: u32, syntax: u32) -> u32 {
+    if b.stop { return e }
+    let c = b.classify(d, e, to)
+    if !c.exists() { return b.no_conversion(d, e, to, syntax) }
+    b.convert(d, e, c, to, false, syntax)
+}
+
+@cold
+priv fn bound.Body.no_conversion(mut b: bound.Body, d: code.Program, e: u32, to: u32, syntax: u32) -> u32 {
+    if b.stop { return e }
+    let n = b.node(e)
+    if b.s.trying > 0 { return b.wrong("no conversion", syntax) }
+    let t = std.bytes.Bytes.new()
+    d.w.show_type(b.f.types, d.names, n.ty, mut t)
+    t.push_str(" -> ")
+    d.w.show_type(b.f.types, d.names, to, mut t)
+    b.wrong("no conversion op ${n.op}: ${std.bytes.Bytes.into_str_lossy(move t)}", syntax)
+}
+
+pub fn bound.Body.type_at(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let ty = b.f.ty(d, b.at, id)
+    if ty == types.ERROR { let _ = b.wrong("unknown type", id) }
+    ty
+}
+
+priv fn bound.Body.type_node(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let g = b.f.space_or_type(d, b.at, id, true)
+    if g.ty != 0 { return b.add(bound.TYPE, types.ERROR, g.ty, 0, 0, id) }
+    if g.space != NONE { return b.add(bound.SPACE, types.ERROR, g.space, 0, 0, id) }
+    b.wrong("unknown name", id)
+}
+
+pub fn bound.Body.this(mut b: bound.Body, id: u32) -> u32 {
+    if b.s.function != 0 { b.s.uses_this = true }
+    b.add(bound.THIS, b.me.ty, 0, 0, 0, id)
+}
+
+/// `default(T)`
+pub fn bound.Body.default_of(mut b: bound.Body, d: code.Program, ty: u32, id: u32) -> u32 {
+    if ty == types.DECIMAL {
+        b.decimals.push(world.Decimal { lo: 0, hi: 0, scale: 0, negative: false })
+        return b.constant(ty, ty, b.decimals.len() - 1, id)
+    }
+    let u = b.under(d, ty)
+    if u >= types.BOOL && u <= types.DOUBLE && !(u == types.NINT || u == types.NUINT) { return b.constant(ty, u, 0, id) }
+    if b.is_reference(d, ty) { return b.null(ty, id) }
+    b.add(bound.DEFAULT, ty, 0, 0, 0, id)
+}
+
+// ---- Names ----
+
+/// A name on its own. `invoked` if arguments follow it.
+pub fn bound.Body.simple_name(mut b: bound.Body, d: code.Program, id: u32, invoked: bool) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let name = u.name(id)
+    let args: u32 = 0
+    let arity: u32 = 0
+    if u.kind(id) == node.GENERIC_NAME {
+        let given = b.f.type_args(d, b.at, id)
+        arity = given.len().to_u32()
+        args = b.f.types.list_of(given)
+        for n in b.s.names { if n.name == name && n.kind == bind.LOCAL_FUNCTION { return b.local_group(d, n.index, args, arity, id) } }
+    } else {
+        let i = b.s.names.len()
+        while i > 0 {
+            i -= 1
+            if b.s.names[i].name == name {
+                // Its own constructor uses the field too.
+                if d.captured.len() > 0 && b.s.names[i].kind == bind.VARIABLE && b.vars[b.s.names[i].index.to_u64()].kind == bound.PARAMETER && b.vars[b.s.names[i].index.to_u64()].function == 0 && d.units[b.at.file.to_u64()].kind(b.method(d, b.home).node) == node.PARAMETER_LIST {
+                    let e = b.kept_parameter(d, name, id)
+                    if e != NONE { return e }
+                }
+                return b.named(d, b.s.names[i], id)
+            }
+        }
+    }
+    if arity == 0 && b.at.method != NONE {
+        let m = b.method(d, b.at.method)
+        for k in 0..m.arity {
+            let i = m.arity - 1 - k
+            if b.type_param_row(d, m.type_params + i).name == name {
+                let ty = b.f.types.wrap(types.MVAR, i)
+                return b.add(bound.TYPE, types.ERROR, ty, 0, 0, id)
+            }
+        }
+    }
+    let def = b.at.def
+    while def != NONE {
+        let x = b.def(d, def)
+        if arity == 0 {
+            for i in x.outer_arity..x.arity {
+                if b.type_param_row(d, x.type_params + i).name == name {
+                    let ty = b.f.types.wrap(types.VAR, i)
+                    return b.add(bound.TYPE, types.ERROR, ty, 0, 0, id)
+                }
+            }
+        }
+        // What the type itself is called by one of its own names is found further out.
+        let h = b.member(d, x.this, name, arity, invoked)
+        if h.kind != look.NOTHING {
+            let me = NONE
+            if def == b.at.def && !b.me.is_static && h.kind != world.TYPES && !b.is_static_hit(d, h) { me = b.this(id) }
+            return b.hit(d, h, me, name, args, arity, 0, x.this, id)
+        }
+        if def == b.at.def {
+            let e = b.kept_parameter(d, name, id)
+            if e != NONE { return e }
+        }
+        if d.primary_parameter(def, name) { return b.give_up("primary constructor parameter", id) }
+        def = x.outer
+    }
+    // Types and namespaces cannot be called, so a call looks past them.
+    if invoked { let e = b.through_statics(d, name, args, arity, true, id); if e != NONE || b.stop { return e } }
+    let g = b.f.simple(d, code.Context { file: b.at.file, scope: b.at.scope, def: NONE, method: NONE }, name, if args == 0 { [] } else { b.f.types.listed(args) }, true)
+    if g.ty != 0 { return b.add(bound.TYPE, types.ERROR, g.ty, 0, 0, id) }
+    if g.space != NONE { return b.add(bound.SPACE, types.ERROR, g.space, 0, 0, id) }
+    if !invoked { let e = b.through_statics(d, name, args, arity, false, id); if e != NONE || b.stop { return e } }
+    if arity == 0 {
+        let word = u.token_text(u.node(id).main)
+        if std.slice.eq(word, "nint") { return b.add(bound.TYPE, types.ERROR, types.NINT, 0, 0, id) }
+        if std.slice.eq(word, "nuint") { return b.add(bound.TYPE, types.ERROR, types.NUINT, 0, 0, id) }
+        if std.slice.eq(word, "_") { return b.add(bound.DISCARD, types.ERROR, 0, 0, 0, id) }
+    }
+    b.wrong("unknown name ${d.names.text(name).to_str() ?? ""}", id)
+}
+
+/// Members that `using static` brings in: the methods of all types of one scope stand together. NONE if there are none.
+priv fn bound.Body.through_statics(mut b: bound.Body, d: code.Program, name: u32, args: u32, arity: u32, invoked: bool, id: u32) -> u32 {
+    let s = b.at.scope
+    while s != NONE {
+        let from = b.found.len()
+        for t in d.scopes[s.to_u64()].statics {
+            let start = b.found.len()
+            let h = b.member(d, t, name, arity, invoked)
+            if h.kind == look.NOTHING { continue }
+            if h.kind != world.METHODS { if from == start { return b.hit(d, h, NONE, name, args, arity, 0, t, id) }; continue }
+            // Only what the type has itself, and an extension only as one.
+            let to = start
+            for i in start..b.found.len() {
+                let x = b.found[i]
+                let m = b.method(d, x.method)
+                if x.owner != t || m.flags & world.STATIC == 0 || m.marks & world.EXTENSION != 0 { continue }
+                let known = false
+                for k in from..to { if b.found[k].method == x.method { known = true; break } }
+                if !known { b.found[to] = x; to += 1 }
+            }
+            b.found.truncate(to)
+        }
+        if b.found.len() > from {
+            return b.hit(d, look.Hit { kind: world.METHODS, index: NONE, owner: b.found[from].owner, from: from.to_u32(), to: b.found.len().to_u32() }, NONE, name, args, arity, 0, b.found[from].owner, id)
+        }
+        s = d.scopes[s.to_u64()].parent
+    }
+    NONE
+}
+
+/// The field that keeps a parameter of the primary constructor, or NONE.
+priv fn bound.Body.kept_parameter(mut b: bound.Body, d: code.Program, name: u32, id: u32) -> u32 {
+    for x in d.captured { if x.def == b.at.def && x.name == name { return b.field(d, x.field, b.me.ty, id) } }
+    NONE
+}
+
+/// Is `name` a parameter of the primary constructor of a source type?
+pub fn code.Program.primary_parameter(d: code.Program, def: u32, name: u32) -> bool {
+    if def < d.first { return false }
+    for p in d.parts_of(def) {
+        let u = d.units[p.file.to_u64()]
+        let list = u.find(p.node, node.PARAMETER_LIST)
+        if list == NONE { continue }
+        for k in u.kids(list) { if u.name(k) == name { return true } }
+    }
+    false
+}
+
+/// A local variable, parameter or local function in scope.
+pub fn bound.Body.named(mut b: bound.Body, d: code.Program, n: bind.Name, id: u32) -> u32 {
+    if n.kind == bind.LOCAL_FUNCTION { return b.local_group(d, n.index, 0, 0, id) }
+    if n.kind == bind.HIDDEN { return b.hidden_variable(d, n.index, id) }
+    b.variable(n.index, id)
+}
+
+pub fn bound.Body.variable(mut b: bound.Body, index: u32, id: u32) -> u32 {
+    let v = b.vars[index.to_u64()]
+    if v.kind == bound.CONST_LOCAL {
+        b.nodes.push(bound.Node { op: bound.LITERAL, mode: 0, flags: 0, ty: v.ty, a: 0, b: 0, c: 0, value: v.value, syntax: id })
+        return b.nodes.len().to_u32() - 1
+    }
+    if v.function != b.s.function { b.vars[index.to_u64()].captured = true }
+    if v.ty == types.ERROR && !b.stop { return b.wrong("variable without a type yet", id) }
+    b.add(if v.kind == bound.PARAMETER { bound.PARAM } else { bound.LOCAL }, v.ty, index, 0, 0, id)
+}
+
+pub fn bound.Body.is_static_hit(b: bound.Body, d: code.Program, h: look.Hit) -> bool {
+    match h.kind {
+        world.FIELDS => b.field_row(d, h.index).flags & world.STATIC != 0
+        world.PROPERTIES => d.is_static_property(h.index)
+        world.EVENTS => b.method(d, d.w.events[h.index.to_u64()].adder).flags & world.STATIC != 0
+        _ => false
+    }
+}
+
+pub fn code.Program.is_static_property(d: code.Program, index: u32) -> bool {
+    let p = d.w.properties[index.to_u64()]
+    d.w.method(if p.getter != NONE { p.getter } else { p.setter }).flags & world.STATIC != 0
+}
+
+priv fn bound.Body.is_plain_name(b: bound.Body, d: code.Program, id: u32) -> bool { d.units[b.at.file.to_u64()].kind(id) == node.IDENTIFIER_NAME }
+
+/// The expression for what a lookup found. `me` is the receiver or NONE, `color` a type that the
+/// receiver may mean instead.
+priv fn bound.Body.hit(mut b: bound.Body, d: code.Program, h: look.Hit, me: u32, name: u32, args: u32, arity: u32, color: u32, ty: u32, id: u32) -> u32 {
+    match h.kind {
+        world.METHODS => {
+            b.groups.push(bound.Group { name, from: h.from, to: h.to, ty, args, arity, color, statically: me == NONE })
+            b.add(bound.GROUP, types.ERROR, me, b.groups.len().to_u32() - 1, 0, id)
+        }
+        world.TYPES => {
+            let t = b.f.apply(d, h.index, h.owner, if args == 0 { [] } else { b.f.types.listed(args) })
+            b.add(bound.TYPE, types.ERROR, t, 0, 0, id)
+        }
+        world.FIELDS => {
+            let f = b.field_row(d, h.index)
+            if f.flags & world.LITERAL != 0 || f.value != 0 || f.marks & world.CONST_DECIMAL != 0 { return b.constant_field(d, h.index, h.owner, id) }
+            if f.flags & world.STATIC != 0 { return b.field_of(d, NONE, h.index, h.owner, id) }
+            // Fine if the name turns out to mean its type; lowering complains otherwise.
+            if me == NONE && !b.is_plain_name(d, id) { return b.wrong("instance field without a receiver", id) }
+            b.field_of(d, me, h.index, h.owner, id)
+        }
+        world.PROPERTIES => {
+            let p = d.w.properties[h.index.to_u64()]
+            let s = b.f.types.subst_of(h.owner)
+            let t = b.f.types.subst(p.ty, s)
+            b.targets.push(bound.Target { method: h.index, owner: h.owner, args: 0, ret: t, ret_ref: p.ref_kind })
+            let n = b.targets.len().to_u32() - 1
+            let fixed = d.is_static_property(h.index)
+            if !fixed && me == NONE && !b.is_plain_name(d, id) { return b.wrong("instance property without a receiver", id) }
+            let on = me
+            if fixed { on = b.on_param(d, b.method(d, if p.getter != NONE { p.getter } else { p.setter }), ty, id) }
+            b.add(bound.PROPERTY, t, on, n, NONE, id)
+        }
+        _ => {
+            let e = d.w.events[h.index.to_u64()]
+            let t = b.f.types.subst(e.ty, b.f.types.subst_of(h.owner))
+            let fixed = b.method(d, e.adder).flags & world.STATIC != 0
+            let on = if fixed { b.on_param(d, b.method(d, e.adder), ty, id) } else { NONE }
+            // Inside its type an event is the field behind it, except for `+=` and `-=`.
+            if b.s.raw_event != id && e.field != NONE { return b.field_of(d, if fixed { NONE } else { me }, e.field, h.owner, id) }
+            b.targets.push(bound.Target { method: h.index, owner: h.owner, args: 0, ret: t, ret_ref: 0 })
+            b.add(bound.EVENT, t, if fixed { on } else { me }, b.targets.len().to_u32() - 1, 0, id)
+        }
+    }
+}
+
+/// A field of `this` or a static one.
+pub fn bound.Body.field(mut b: bound.Body, d: code.Program, index: u32, owner: u32, id: u32) -> u32 {
+    let me = if b.field_row(d, index).flags & world.STATIC != 0 { NONE } else { b.this(id) }
+    b.field_of(d, me, index, owner, id)
+}
+
+pub fn bound.Body.field_of(mut b: bound.Body, d: code.Program, me: u32, index: u32, owner: u32, id: u32) -> u32 {
+    let ty = b.f.types.subst(b.field_row(d, index).ty, b.f.types.subst_of(owner))
+    if b.f.types.kind(ty) == types.BYREF { ty = b.f.types.get(ty).of }
+    b.add(bound.FIELD, ty, me, index, owner, id)
+}
+
+/// A constant field as its value; asks for the value if it is not known yet.
+priv fn bound.Body.constant_field(mut b: bound.Body, d: code.Program, index: u32, owner: u32, id: u32) -> u32 {
+    let f = b.field_row(d, index)
+    if f.value == 0 {
+        if b.need == NONE { b.need = index }
+        b.stop = true
+        return b.bad(id)
+    }
+    let ty = b.f.types.subst(f.ty, b.f.types.subst_of(owner))
+    // The members of an enum are numbers to one another.
+    if f.owner == b.at.def && b.def(d, f.owner).kind == world.ENUM { ty = b.under(d, ty) }
+    b.known_constant(d, f.value, ty, id)
+}
+
+/// The value `value` of the program's constants as a literal of type `ty`.
+pub fn bound.Body.known_constant(mut b: bound.Body, d: code.Program, value: u32, ty: u32, id: u32) -> u32 {
+    let c = d.w.consts[value.to_u64()]
+    if c.ty == types.STRING {
+        let from = c.bits >> 32
+        let at = b.text.len()
+        for i in from..from + (c.bits & 0xFFFFFFFF) { b.text.push(d.w.text[i]) }
+        return b.constant(ty, types.STRING, at << 32 | c.bits & 0xFFFFFFFF, id)
+    }
+    if c.ty == types.DECIMAL {
+        b.decimals.push(d.w.decimals[c.bits])
+        return b.constant(ty, types.DECIMAL, b.decimals.len() - 1, id)
+    }
+    b.constant(ty, c.ty, c.bits, id)
+}
+
+// ---- Member access ----
+
+/// `a.b`, `a->b`, or `.b` inside a conditional access.
+pub fn bound.Body.member_access(mut b: bound.Body, d: code.Program, id: u32, invoked: bool) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    let left: u32 = 0
+    let right = kids[kids.len() - 1]
+    if u.kind(id) == node.MEMBER_BINDING_EXPRESSION { left = b.receiver(id) }
+    else {
+        left = b.expr(d, kids[0])
+        if u.kind(id) == node.POINTER_MEMBER_ACCESS_EXPRESSION {
+            let of = b.f.types.get(b.ty(left)).of
+            left = b.add(bound.DEREF, of, left, 0, 0, kids[0])
+        }
+    }
+    if b.stop { return b.bad(id) }
+    let args: u32 = 0
+    let arity: u32 = 0
+    if u.kind(right) == node.GENERIC_NAME {
+        let given = b.f.type_args(d, b.at, right)
+        arity = given.len().to_u32()
+        args = b.f.types.list_of(given)
+    }
+    b.member_of(d, left, kids[0], u.name(right), args, arity, invoked, id)
+}
+
+/// The receiver that `.b` and `[i]` after `?` refer to.
+pub fn bound.Body.receiver(mut b: bound.Body, id: u32) -> u32 {
+    let n = b.s.receivers.len()
+    if n == 0 { return b.wrong("no receiver", id) }
+    let r = b.s.receivers[n - 1]
+    b.add(bound.RECEIVER, r.ty, r.number, 0, 0, id)
+}
+
+pub fn bound.Body.member_of(mut b: bound.Body, d: code.Program, left: u32, left_syntax: u32, name: u32, args: u32, arity: u32, invoked: bool, id: u32) -> u32 {
+    let n = b.node(left)
+    if n.op == bound.SPACE {
+        let g = b.f.inside(d, b.at, find.Found { ty: 0, space: n.a }, name, if args == 0 { [] } else { b.f.types.listed(args) })
+        if g.ty != 0 { return b.add(bound.TYPE, types.ERROR, g.ty, 0, 0, id) }
+        if g.space != NONE { return b.add(bound.SPACE, types.ERROR, g.space, 0, 0, id) }
+        return b.wrong("unknown name in namespace", id)
+    }
+    if n.op == bound.TYPE {
+        let h = b.member(d, n.a, name, arity, invoked)
+        if h.kind == look.NOTHING && !invoked {
+            let e = b.added_property(d, NONE, n.a, name, id)
+            if b.stop { return b.bad(id) }
+            if e != NONE { return e }
+        }
+        if h.kind == look.NOTHING && invoked && d.adds(name) {
+            b.groups.push(bound.Group { name, from: 0, to: 0, ty: n.a, args, arity, color: 0, statically: true })
+            return b.add(bound.GROUP, types.ERROR, NONE, b.groups.len().to_u32() - 1, 0, id)
+        }
+        if h.kind == look.NOTHING { return b.wrong("no static member ${d.names.text(name).to_str() ?? ""}", id) }
+        return b.hit(d, h, NONE, name, args, arity, 0, n.a, id)
+    }
+    if n.op == bound.GROUP || n.op == bound.LAMBDA || n.ty == types.ERROR { return b.wrong("member of something without a type", id) }
+    if n.ty == types.DYNAMIC { return b.give_up("dynamic", id) }
+    // `Color Color`: the name of the receiver may as well mean its type.
+    let color: u32 = 0
+    let u = d.units[b.at.file.to_u64()]
+    if (n.op == bound.PARAM || n.op == bound.LOCAL || n.op == bound.FIELD || n.op == bound.PROPERTY || n.op == bound.LITERAL || n.op == bound.QUERY_VARIABLE) && u.kind(left_syntax) == node.IDENTIFIER_NAME {
+        let def = b.f.types.def(n.ty)
+        if def != types.NO_DEF && b.def(d, def).name == u.name(left_syntax) {
+            let g = b.f.simple(d, b.at, u.name(left_syntax), [], true)
+            if g.ty != 0 && b.f.types.plain(g.ty) == b.f.types.plain(n.ty) { color = g.ty }
+        }
+    }
+    if b.is_tuple(d, n.ty) && (!invoked || b.member(d, n.ty, name, arity, true).kind == look.NOTHING) {
+        let e = b.element_of(d, left, name, id)
+        if e != NONE { return e }
+    }
+    let h = b.member(d, n.ty, name, arity, invoked)
+    if h.kind == look.NOTHING {
+        if !invoked {
+            let e = b.added_property(d, left, n.ty, name, id)
+            if b.stop { return b.bad(id) }
+            if e != NONE { return e }
+        }
+        // Perhaps an extension method.
+        b.groups.push(bound.Group { name, from: 0, to: 0, ty: n.ty, args, arity, color, statically: false })
+        return b.add(bound.GROUP, types.ERROR, left, b.groups.len().to_u32() - 1, 0, id)
+    }
+    if color != 0 && (h.kind == world.TYPES || h.kind != world.METHODS && b.is_static_hit(d, h)) { return b.hit(d, h, NONE, name, args, arity, 0, color, id) }
+    if h.kind == world.METHODS || !b.is_static_hit(d, h) { return b.hit(d, h, left, name, args, arity, color, n.ty, id) }
+    b.wrong("static member through a value", id)
+}
+
+/// `t.Item3` or `t.name`; NONE if the tuple has no such element.
+priv fn bound.Body.element_of(mut b: bound.Body, d: code.Program, tuple: u32, name: u32, id: u32) -> u32 {
+    let at = tuple
+    let ty = b.ty(tuple)
+    let first: u32 = 0
+    while true {
+        let t = b.f.types.get(ty)
+        let own = if t.count == 8 { 7 } else { t.count }
+        for i in 0..own {
+            if t.labels != 0 && b.f.types.lists[(t.labels + i).to_u64()] == name || first == 0 && name == import.name_of(import.ITEM_1 + i) {
+                return b.item_field(d, at, ty, i, id)
+            }
+        }
+        if t.count != 8 { return NONE }
+        let rest = b.f.types.arg(ty, 7)
+        if !b.is_tuple(d, rest) { return NONE }
+        first += 7
+        // Names of later elements are kept with the nested tuple.
+        let inner = b.f.types.get(rest)
+        let has = false
+        for i in 0..inner.count { if inner.labels != 0 && b.f.types.lists[(inner.labels + i).to_u64()] == name { has = true } }
+        if !has { return NONE }
+        at = b.item_field(d, at, ty, 7, id)
+        ty = rest
+    }
+    NONE
+}
+
+/// Field `i` of a tuple with that type; 7 is `Rest`.
+pub fn bound.Body.item_field(mut b: bound.Body, d: code.Program, tuple: u32, ty: u32, i: u32, id: u32) -> u32 {
+    let def = b.f.types.def(ty)
+    for m in d.w.named(def, import.name_of(import.ITEM_1 + i)) {
+        if world.member_kind(m) == world.FIELDS { return b.field_of(d, tuple, world.member_index(m), ty, id) }
+    }
+    b.wrong("no such element", id)
+}
+
+// ---- Conversions ----
+
+/// Applies a conversion that was found.
+pub fn bound.Body.convert(mut b: bound.Body, d: code.Program, e: u32, c: conv.Conv, to: u32, cast: bool, syntax: u32) -> u32 {
+    let n = b.node(e)
+    let kept = if cast { bound.EXPLICIT } else { 0 }
+    if b.s.checked { kept |= bound.CHECKED }
+    match c.kind {
+        bound.IDENTITY => {
+            if n.op == bound.LITERAL && !cast { b.nodes[e.to_u64()].ty = to; return e }
+            if n.op == bound.TUPLE {
+                let r = b.convert_tuple(d, e, to, cast, syntax)
+                if b.stop || b.same_labels(n.ty, to) { return r }
+                b.nodes[r.to_u64()].ty = b.with_labels(d, to, n.ty)
+                return b.add_as(bound.CONVERT, bound.IDENTITY, kept, to, r, 0, 0, syntax)
+            }
+            if n.ty == to && !cast { return e }
+            return b.add_as(bound.CONVERT, bound.IDENTITY, kept, to, e, 0, 0, syntax)
+        }
+        bound.NULL_LITERAL => return if b.is_reference(d, to) { b.null(to, syntax) } else if b.s.tree && cast { b.add_as(bound.CONVERT, bound.NULL_LITERAL, kept, to, b.null(types.OBJECT, syntax), 0, 0, syntax) } else { b.add(bound.DEFAULT, to, 0, 0, 0, syntax) }
+        bound.TO_DEFAULT => return b.default_of(d, to, syntax)
+        bound.THROWING => { b.nodes[e.to_u64()].ty = to; return e }
+        bound.OBJECT_NEW => return b.nameless(d, e, to, syntax)
+        bound.METHOD_GROUP => return b.group_to(d, e, to, syntax)
+        bound.ANONYMOUS => {
+            let r = b.lambda_to(d, e, to, syntax)
+            return if b.s.tree && cast && !b.stop { b.add_as(bound.CONVERT, bound.ANONYMOUS, kept, to, r, 0, 0, syntax) } else { r }
+        }
+        bound.TUPLE_LITERAL => return b.convert_tuple(d, e, to, cast, syntax)
+        bound.SWITCH_TARGET => return b.switch_to(d, e, to, syntax)
+        bound.COLLECTION_TARGET => return b.collection_to(d, e, to, syntax)
+        bound.INTERPOLATION | bound.INTERPOLATION_HANDLER => return b.interpolated_to(d, e, to, c.kind, syntax)
+        bound.STACK_TARGET => {
+            let ptr = b.f.types.wrap(types.POINTER, n.c)
+            b.nodes[e.to_u64()].ty = if b.implicit(d, ptr, to) != bound.NO_CONVERSION { ptr } else { b.f.types.of_one(d.w.known[import.SPAN.to_u64()], n.c) }
+            return b.to(d, e, to, syntax)
+        }
+        bound.CONDITIONAL_TARGET => {
+            let x = b.to(d, n.b, to, syntax)
+            let y = b.to(d, n.c, to, syntax)
+            b.nodes[e.to_u64()].b = x
+            b.nodes[e.to_u64()].c = y
+            b.nodes[e.to_u64()].ty = to
+            b.remember_choice(e, NONE)
+            return e
+        }
+        bound.USER | bound.USER_EXPLICIT => return b.convert_user(d, e, c, to, cast, syntax)
+        bound.FROM_DYNAMIC | bound.TO_DYNAMIC => return b.give_up("dynamic", syntax)
+        _ => {}
+    }
+    if n.op == bound.LITERAL {
+        let folded = b.fold_conversion(d, e, c.kind, to, syntax)
+        if folded != NONE { return folded }
+    }
+    // A tuple literal, conditional or switch that has a type of its own is used as that.
+    let from = if n.op == bound.TUPLE { b.convert_tuple(d, e, n.ty, false, syntax) } else { e }
+    if c.kind == bound.NULLABLE && n.op == bound.TUPLE {
+        let inner = b.convert_tuple(d, e, b.strip_nullable(d, to), cast, syntax)
+        return b.add_as(bound.CONVERT, c.kind, kept, to, inner, 0, 0, syntax)
+    }
+    b.add_as(bound.CONVERT, c.kind, kept, to, from, 0, 0, syntax)
+}
+
+/// Does the expression name a place rather than make a value?
+pub fn bound.Body.is_variable(b: bound.Body, e: u32) -> bool {
+    match b.op(e) {
+        bound.LOCAL | bound.PARAM | bound.FIELD | bound.ELEMENT | bound.THIS | bound.DEREF => true
+        _ => false
+    }
+}
+
+/// `(T)e`
+pub fn bound.Body.cast(mut b: bound.Body, d: code.Program, e: u32, to: u32, syntax: u32) -> u32 {
+    if b.stop { return e }
+    if b.op(e) == bound.LITERAL && b.is_nullable(d, to) && b.ty(e) != types.ERROR && b.ty(e) != types.NULL {
+        // A constant goes to the type inside first, and stays one.
+        let of = b.strip_nullable(d, to)
+        if b.ty(e) != of && (b.implicit(d, b.ty(e), of) != bound.NO_CONVERSION || b.explicit(d, b.ty(e), of) != bound.NO_CONVERSION) {
+            let x = b.cast(d, e, of, syntax)
+            if b.stop { return e }
+            if b.op(x) == bound.LITERAL { return b.cast(d, x, to, syntax) }
+        }
+    }
+    let c = b.classify_cast(d, e, to)
+    if !c.exists() {
+        let n = b.node(e)
+        if n.op == bound.TUPLE { return b.convert_tuple(d, e, to, true, syntax) }
+        return b.no_conversion(d, e, to, syntax)
+    }
+    b.convert(d, e, c, to, true, syntax)
+}
+
+/// Powers of ten.
+priv const TENS: [f64; 29] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28]
+
+pub fn bound.Body.fold_conversion(mut b: bound.Body, d: code.Program, e: u32, kind: u8, to: u32, syntax: u32) -> u32 {
+    let v = b.constant_of(e)
+    let n = b.node(e)
+    match kind {
+        bound.NUMERIC | bound.NUMERIC_EXPLICIT | bound.CONSTANT | bound.ENUMERATION | bound.ENUMERATION_EXPLICIT => {
+            let from = b.under(d, n.ty)
+            let target = b.under(d, to)
+            if v.ty == types.DECIMAL && target != types.DECIMAL {
+                let x = b.decimals[v.bits]
+                if target == types.DOUBLE || target == types.FLOAT {
+                    let r = (x.lo.to_f64() + x.hi.to_f64() * 18446744073709551616.0) / TENS[x.scale.to_u64()]
+                    if x.negative { r = 0.0 - r }
+                    return b.constant(to, target, fold.convert(types.DOUBLE, std.f64.to_bits(r), target), syntax)
+                }
+                let .Some(n) = decimal.truncated(x) else { return NONE }
+                if types.is_integral(target) { return b.constant(to, target, fold.wrap(target, if x.negative { fold.negated(n) } else { n }), syntax) }
+                return NONE
+            }
+            if target == types.DECIMAL {
+                if v.ty == types.DECIMAL { return b.constant(to, target, v.bits, syntax) }
+                if from == types.FLOAT || from == types.DOUBLE {
+                    let .Some(x) = decimal.from_real(v.bits) else { return NONE }
+                    b.decimals.push(x)
+                    return b.constant(to, target, b.decimals.len() - 1, syntax)
+                }
+                let negative = !types.is_unsigned(from) && v.bits.cast_signed() < 0
+                b.decimals.push(world.Decimal { lo: if negative { fold.negated(v.bits) } else { v.bits }, hi: 0, scale: 0, negative })
+                return b.constant(to, target, b.decimals.len() - 1, syntax)
+            }
+            if from == types.DYNAMIC || target == types.ERROR { return NONE }
+            // Whether a native integer holds it is only known when the program runs.
+            if (target == types.NINT || target == types.NUINT) && !conv.fits(from, v.bits, target) { return NONE }
+            b.constant(to, target, fold.convert(from, v.bits, target), syntax)
+        }
+        bound.REFERENCE | bound.REFERENCE_EXPLICIT => if v.ty == types.NULL { b.null(to, syntax) } else { NONE }
+        _ => NONE
+    }
+}
+
+/// Goes through a conversion operator.
+priv fn bound.Body.convert_user(mut b: bound.Body, d: code.Program, e: u32, c: conv.Conv, to: u32, cast: bool, syntax: u32) -> u32 {
+    let first = if cast { b.classify_cast(d, e, c.from) } else { b.standard(d, e, c.from) }
+    // The conversions around it do not cut off digits, as casts alone would.
+    let casts = cast && !b.s.tree
+    let x = b.convert(d, e, first, c.from, casts && !b.is_floating_type(c.from), syntax)
+    b.targets.push(bound.Target { method: c.method, owner: c.owner, args: 0, ret: c.to, ret_ref: 0 })
+    let y = b.add_as(bound.CONVERT, c.kind, (if c.lifted { bound.LIFTED } else { 0 }) | (if b.s.tree && b.s.checked { bound.CHECKED } else { 0 }), c.to, x, b.targets.len().to_u32() - 1, 0, syntax)
+    let last = if cast { b.explicit(d, c.to, to) } else { b.implicit(d, c.to, to) }
+    if casts && !c.lifted && b.is_floating_type(c.to) { y = b.add_as(bound.CONVERT, bound.IDENTITY, bound.EXPLICIT, c.to, y, 0, 0, syntax) }
+    b.convert(d, y, conv.plain(last), to, casts, syntax)
+}
+
+priv fn bound.Body.is_floating_type(b: bound.Body, ty: u32) -> bool { ty == types.FLOAT || ty == types.DOUBLE }
+
+// ---- Tuples ----
+
+priv fn bound.Body.tuple(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let parts: Vec<u32> = []
+    let tys: Vec<u32> = []
+    let labels: Vec<u32> = []
+    let typed = true
+    let named = false
+    for k in u.kids(id) {
+        let inner = u.kids(k)
+        let e = inner[inner.len() - 1]
+        let label: u32 = 0
+        if inner.len() == 2 { label = u.name(u.kid(inner[0], 0)) }
+        else if u.kind(e) == node.IDENTIFIER_NAME { label = u.name(e) }
+        else if u.kind(e) == node.SIMPLE_MEMBER_ACCESS_EXPRESSION { label = u.name(u.kid(e, 1)) }
+        if u.kind(e) == node.DECLARATION_EXPRESSION { return b.give_up("deconstruction", id) }
+        let x = b.expr(d, e)
+        if label != 0 && inner.len() == 1 && label >= import.name_of(import.ITEM_1) && label <= import.name_of(import.REST) { label = 0 }
+        labels.push(label)
+        parts.push(x)
+        tys.push(b.ty(x))
+        if b.ty(x) == types.ERROR || b.ty(x) == types.NULL { typed = false }
+        if label != 0 { named = true }
+    }
+    // Two elements that would get the same name by inference get none.
+    for i in 0..labels.len() { for j in i + 1..labels.len() { if labels[i] == labels[j] && labels[i] != 0 { labels[i] = 0; labels[j] = 0 } } }
+    let ty = if typed { b.f.tuple(d.w, tys, if named { labels } else { [] }) } else { types.ERROR }
+    b.add(bound.TUPLE, ty, b.list(parts), 0, 0, id)
+}
+
+/// Do two tuple types give their elements the same names?
+priv fn bound.Body.same_labels(b: bound.Body, p: u32, q: u32) -> bool {
+    let x = b.f.types.get(p)
+    let y = b.f.types.get(q)
+    if x.labels == 0 || y.labels == 0 { return x.labels == y.labels }
+    for i in 0..x.count { if b.f.types.lists[(x.labels + i).to_u64()] != b.f.types.lists[(y.labels + i).to_u64()] { return false } }
+    true
+}
+
+/// The tuple type `ty` with the element names of another.
+priv fn bound.Body.with_labels(mut b: bound.Body, d: code.Program, ty: u32, names: u32) -> u32 {
+    let parts: Vec<u32> = []
+    let labels: Vec<u32> = []
+    let from = b.f.types.get(names)
+    for i in 0..from.count {
+        parts.push(b.f.types.arg(ty, i))
+        if from.labels != 0 { labels.push(b.f.types.lists[(from.labels + i).to_u64()]) }
+    }
+    b.f.tuple(d.w, parts, labels)
+}
+
+/// Converts the elements of a tuple literal.
+pub fn bound.Body.convert_tuple(mut b: bound.Body, d: code.Program, e: u32, to: u32, cast: bool, syntax: u32) -> u32 {
+    let target = b.strip_nullable(d, to)
+    let count = b.count(b.node(e).a)
+    if !b.is_tuple(d, target) { return b.wrong("tuple to something else", syntax) }
+    if count > 7 { return b.give_up("long tuple", syntax) }
+    let parts: Vec<u32> = []
+    for i in 0..count {
+        let x = b.item(b.node(e).a, i)
+        let ty = b.f.types.arg(target, i)
+        parts.push(if cast { b.cast(d, x, ty, b.node(x).syntax) } else { b.to(d, x, ty, b.node(x).syntax) })
+    }
+    let r = b.add(bound.TUPLE, target, b.list(parts), 1, 0, syntax)
+    if target == to { r } else { b.add_as(bound.CONVERT, bound.NULLABLE, 0, to, r, 0, 0, syntax) }
+}
+
+// ---- Conditions ----
+
+/// A condition, as `bool`.
+pub fn bound.Body.condition(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let e = b.expr(d, id)
+    if b.stop { return e }
+    let c = b.classify(d, e, types.BOOL)
+    if c.exists() { return b.convert(d, e, c, types.BOOL, false, id) }
+    let ops = b.user_unary(d, bound.IS_TRUE, e, id)
+    if ops == NONE { b.no_conversion(d, e, types.BOOL, id) } else { ops }
+}
+
+priv fn bound.Body.conditional(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    let check = b.condition(d, kids[0])
+    let by_ref = u.kind(kids[1]) == node.REF_EXPRESSION
+    let x = b.expr(d, kids[1])
+    let y = b.expr(d, kids[2])
+    if b.stop { return b.bad(id) }
+    let ty = b.one_side(d, x, y)
+    if ty == types.ERROR { return b.add(bound.CONDITIONAL, types.ERROR, check, x, y, id) }
+    x = b.to(d, x, ty, kids[1])
+    y = b.to(d, y, ty, kids[2])
+    if b.op(check) == bound.LITERAL && b.op(x) == bound.LITERAL && b.op(y) == bound.LITERAL { return if b.constant_of(check).bits != 0 { x } else { y } }
+    b.add_as(bound.CONDITIONAL, 0, if by_ref { bound.BY_REF } else { 0 }, ty, check, x, y, id)
+}
+
+/// The type of a choice: that of the one side to which the other converts, or ERROR if it depends on where it is used.
+priv fn bound.Body.one_side(mut b: bound.Body, d: code.Program, x: u32, y: u32) -> u32 {
+    let one = b.ty(x)
+    let two = b.ty(y)
+    if one == types.NULL || two == types.NULL || one == types.ERROR || two == types.ERROR || b.f.types.plain(one) == b.f.types.plain(two) { return b.common(d, [x, y]) }
+    let up = b.classify(d, x, two).exists()
+    let down = b.classify(d, y, one).exists()
+    if up && down {
+        up = b.type_converts(d, one, two)
+        down = b.type_converts(d, two, one)
+    }
+    if up == down { types.ERROR } else if up { two } else { one }
+}
+
+/// The best common type of expressions, or ERROR.
+pub fn bound.Body.common(mut b: bound.Body, d: code.Program, all: [u32]) -> u32 {
+    let best: u32 = 0
+    for e in all {
+        let ty = b.ty(e)
+        if ty == types.NULL { continue }
+        if ty == types.ERROR || ty == best { continue }
+        if best == 0 { best = ty; continue }
+        if b.f.types.plain(ty) == b.f.types.plain(best) { best = b.f.types.merged(best, ty); continue }
+        // The one that everything so far converts to.
+        let up = true
+        for o in all {
+            if o == e { break }
+            if b.ty(o) != types.NULL && b.ty(o) != types.ERROR && !b.type_converts(d, b.ty(o), ty) { up = false }
+        }
+        if up { best = ty }
+    }
+    if best == 0 { return types.ERROR }
+    for e in all {
+        let c = b.classify(d, e, best)
+        if !c.exists() { return types.ERROR }
+    }
+    best
+}
+
+/// Is there an implicit conversion from the type, by an operator too?
+priv fn bound.Body.type_converts(mut b: bound.Body, d: code.Program, from: u32, to: u32) -> bool {
+    b.implicit(d, from, to) != bound.NO_CONVERSION || b.user_conversion(d, NONE, from, to, false).exists()
+}
+
+priv fn bound.Body.coalesce(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    let x = b.value(d, kids[0])
+    let y = b.expr(d, kids[1])
+    if b.stop { return b.bad(id) }
+    let left = b.ty(x)
+    let inner = b.strip_nullable(d, left)
+    // `a ?? b` has the type `A0` if b converts to it, else `A`, else that of b.
+    if inner != left {
+        let c = b.classify(d, y, inner)
+        if c.exists() {
+            let r = b.convert(d, y, c, inner, false, kids[1])
+            return b.coalesced(x, r, bound.IDENTITY, inner, id)
+        }
+    }
+    if left != types.ERROR && left != types.NULL {
+        let c = b.classify(d, y, left)
+        if c.exists() {
+            let r = b.convert(d, y, c, left, false, kids[1])
+            return b.coalesced(x, r, bound.IDENTITY, left, id)
+        }
+    }
+    let right = b.ty(y)
+    if right == types.ERROR { return b.wrong("types of ??", id) }
+    if left == types.NULL || left == types.ERROR {
+        let z = b.to(d, x, right, kids[0])
+        return b.coalesced(z, y, bound.IDENTITY, right, id)
+    }
+    let c = b.implicit(d, inner, right)
+    if c == bound.NO_CONVERSION {
+        let h = b.holder(inner, id)
+        let how = b.classify(d, h, right)
+        if !how.exists() { return b.wrong("types of ??", id) }
+        let r = b.coalesced(x, y, bound.USER, right, id)
+        let tree = b.convert(d, h, how, right, false, id)
+        b.nodes[r.to_u64()].c = tree
+        return r
+    }
+    b.coalesced(x, y, c, right, id)
+}
+
+/// `mode` says how the value of the left side becomes the result.
+priv fn bound.Body.coalesced(mut b: bound.Body, x: u32, y: u32, how: u8, ty: u32, id: u32) -> u32 {
+    b.add_as(bound.COALESCE, how, 0, ty, x, y, 0, id)
+}
+
+priv fn bound.Body.coalesce_assignment(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    let x = b.value(d, kids[0])
+    let y = b.expr(d, kids[1])
+    if b.stop { return b.bad(id) }
+    let left = b.ty(x)
+    let inner = b.strip_nullable(d, left)
+    let ty = left
+    if inner != left && b.classify(d, y, inner).exists() { ty = inner }
+    let r = b.to(d, y, ty, kids[1])
+    b.add(bound.COALESCE_ASSIGN, ty, x, r, 0, id)
+}
+
+// ---- `is`, `sizeof` ----
+
+priv fn bound.Body.is_type(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let e = b.value(d, u.kid(id, 0))
+    // What looks like a type may be a constant.
+    let right = u.kid(id, 1)
+    let t = match u.kind(right) {
+        node.IDENTIFIER_NAME => b.simple_name(d, right, false)
+        node.QUALIFIED_NAME | node.SIMPLE_MEMBER_ACCESS_EXPRESSION => b.member_access(d, right, false)
+        _ => {
+            let ty = b.type_at(d, right)
+            b.add(bound.TYPE, types.ERROR, ty, 0, 0, right)
+        }
+    }
+    if b.stop { return b.bad(id) }
+    if b.op(t) != bound.TYPE { return b.is_constant(d, e, t, id) }
+    b.add(bound.IS, types.BOOL, e, b.node(t).a, 0, id)
+}
+
+/// The size that a type has everywhere, or 0.
+pub fn size_known(ty: u32) -> u32 {
+    match ty {
+        types.BOOL | types.SBYTE | types.BYTE => 1
+        types.CHAR | types.SHORT | types.USHORT => 2
+        types.INT | types.UINT | types.FLOAT => 4
+        types.LONG | types.ULONG | types.DOUBLE => 8
+        types.DECIMAL => 16
+        _ => 0
+    }
+}
+
+priv fn bound.Body.size_of(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let ty = b.type_at(d, d.units[b.at.file.to_u64()].kid(id, 0))
+    let n = size_known(b.under(d, ty))
+    if n != 0 { b.int(n.cast_signed(), id) } else { b.add(bound.SIZE_OF, types.INT, ty, 0, 0, id) }
+}
+
+// ---- Conditional access ----
+
+priv fn bound.Body.conditional_access(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    let x = b.value(d, kids[0])
+    if b.stop { return b.bad(id) }
+    let ty = b.ty(x)
+    if ty == types.DYNAMIC { return b.give_up("dynamic", id) }
+    b.s.accesses += 1
+    let number = b.s.accesses
+    b.s.receivers.push(bind.Receiver { number, ty: b.strip_nullable(d, ty), access: NONE })
+    let y = b.expr(d, kids[1])
+    b.s.receivers.pop() catch { _ => bind.Receiver { number: 0, ty: 0, access: 0 } }
+    if b.stop { return b.bad(id) }
+    let t = b.ty(y)
+    if b.op(y) == bound.NOTHING { return y }
+    let result = if t == types.VOID || b.is_reference(d, t) || b.is_nullable(d, t) { t }
+        else if b.is_value(d, t) && b.f.types.kind(t) != types.POINTER { b.nullable_of(d, t) }
+        else { return b.wrong("type of ?.", id) }
+    b.add(bound.CONDITIONAL_ACCESS, result, x, y, number, id)
+}

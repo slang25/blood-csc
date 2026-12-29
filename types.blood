@@ -1,0 +1,326 @@
+/// Interned types. A type is a `u32`; the same type always has the same id.
+///
+/// Type parameters are positions, as in metadata: `VAR i` is parameter `i` of the enclosing type
+/// (outer types' first) and `MVAR i` of the method, so substituting is indexing.
+namespace types
+
+// Fixed ids. `world` loads these definitions before any other type exists.
+pub const ERROR: u32 = 0
+pub const OBJECT: u32 = 1
+pub const VOID: u32 = 2
+pub const BOOL: u32 = 3
+pub const CHAR: u32 = 4
+pub const SBYTE: u32 = 5
+pub const BYTE: u32 = 6
+pub const SHORT: u32 = 7
+pub const USHORT: u32 = 8
+pub const INT: u32 = 9
+pub const UINT: u32 = 10
+pub const LONG: u32 = 11
+pub const ULONG: u32 = 12
+pub const NINT: u32 = 13
+pub const NUINT: u32 = 14
+pub const FLOAT: u32 = 15
+pub const DOUBLE: u32 = 16
+pub const DECIMAL: u32 = 17
+pub const STRING: u32 = 18
+pub const TYPED_REF: u32 = 19
+pub const VALUE_TYPE: u32 = 20
+pub const ENUM: u32 = 21
+pub const DELEGATE: u32 = 22
+pub const MULTICAST: u32 = 23
+pub const ARRAY: u32 = 24
+pub const EXCEPTION: u32 = 25
+pub const TYPE: u32 = 26
+pub const ATTRIBUTE: u32 = 27
+pub const DATE_TIME: u32 = 28
+pub const DISPOSABLE: u32 = 29
+pub const ENUMERABLE: u32 = 30
+pub const ENUMERATOR: u32 = 31
+pub const MONITOR: u32 = 32
+pub const INTERLOCKED: u32 = 33
+pub const FIXED_COUNT: u64 = 34
+/// Their names, in `System` unless they say otherwise.
+pub const FIXED: [str; 34] = [
+    "", "Object", "Void", "Boolean", "Char", "SByte", "Byte", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64",
+    "IntPtr", "UIntPtr", "Single", "Double", "Decimal", "String", "TypedReference", "ValueType", "Enum", "Delegate",
+    "MulticastDelegate", "Array", "Exception", "Type", "Attribute", "DateTime", "IDisposable",
+    "System.Collections.IEnumerable", "System.Collections.IEnumerator", "System.Threading.Monitor", "System.Threading.Interlocked",
+]
+/// The type of `null`, of a lambda or method group, and others that only expressions have.
+pub const NULL: u32 = 34
+pub const DYNAMIC: u32 = 35
+
+// Kinds.
+pub const NAMED: u8 = 1
+pub const SZ_ARRAY: u8 = 2
+pub const MD_ARRAY: u8 = 3
+pub const POINTER: u8 = 4
+pub const BYREF: u8 = 5
+pub const VAR: u8 = 6
+pub const MVAR: u8 = 7
+/// A method type parameter still being inferred.
+pub const INFER: u8 = 8
+/// `of` is the calling convention; the arguments are the return type, then the parameters.
+pub const FN_POINTER: u8 = 9
+pub const SPECIAL: u8 = 10
+
+// What occurs inside a type.
+pub const HAS_VAR: u8 = 1
+pub const HAS_MVAR: u8 = 2
+pub const HAS_INFER: u8 = 4
+pub const HAS_ERROR: u8 = 8
+
+@derive(Copy)
+pub struct Type {
+    pub kind: u8
+    pub has: u8
+    /// The number of dimensions of an MD_ARRAY.
+    pub rank: u16
+    /// The definition of a NAMED type, the element of an array, pointer or reference, or a
+    /// parameter's position.
+    pub of: u32
+    /// The type arguments: `lists[args..args + count]`.
+    pub args: u32
+    pub count: u32
+    /// Names of tuple elements: where they start in `lists`, or 0. There are `count` of them.
+    pub labels: u32
+    /// The same type without tuple names or `dynamic`. Two types are identical if this is equal.
+    pub plain: u32
+}
+
+/// What to put for each type parameter: ranges of `Types.lists`. An empty range leaves them be.
+@derive(Copy)
+pub struct Subst { pub class_at: u32, pub class_count: u32, pub method_at: u32, pub method_count: u32 }
+
+pub const NOTHING: Subst = Subst { class_at: 0, class_count: 0, method_at: 0, method_count: 0 }
+
+pub struct Types {
+    pub all: Vec<Type>
+    pub lists: Vec<u32>
+    /// Open addressing, power of two; 0 is empty, else id + 1.
+    slots: Vec<u32>
+    hashes: Vec<u32>
+    /// Arguments of types being put together.
+    pub stack: Vec<u32>
+    pub made: world.Made
+}
+
+pub fn Types.new() -> Types { Types { all: [], lists: [0u32], slots: Vec.filled(1 << 16, 0u32), hashes: [], stack: [], made: world.Made.new() } }
+
+@inline
+pub fn Types.get(t: Types, id: u32) -> Type { t.all[id.to_u64()] }
+
+@inline
+pub fn Types.kind(t: Types, id: u32) -> u8 { t.all[id.to_u64()].kind }
+
+@inline
+pub fn Types.plain(t: Types, id: u32) -> u32 { t.all[id.to_u64()].plain }
+
+/// One of two types that differ only in names of tuple elements and `dynamic`: with the names that both have.
+pub fn Types.merged(mut t: Types, p: u32, q: u32) -> u32 {
+    if p == q { return p }
+    let x = t.all[p.to_u64()]
+    let y = t.all[q.to_u64()]
+    if p == DYNAMIC || q == DYNAMIC { return DYNAMIC }
+    if x.kind != y.kind || x.of != y.of && (x.kind == NAMED || x.kind == FN_POINTER) || x.count != y.count { return p }
+    if x.kind == NAMED || x.kind == FN_POINTER || x.kind == LIST {
+        for i in 0..x.count {
+            let a = t.merged(t.lists[(x.args + i).to_u64()], t.lists[(y.args + i).to_u64()])
+            t.stack.push(a)
+        }
+        let at: u32 = 0
+        if x.labels != 0 && y.labels != 0 {
+            let any = false
+            for i in 0..x.count { let l = t.lists[(x.labels + i).to_u64()]; if l != 0 && l == t.lists[(y.labels + i).to_u64()] { any = true } }
+            if any {
+                at = t.lists.len().to_u32()
+                for i in 0..x.count {
+                    let l = t.lists[(x.labels + i).to_u64()]
+                    let both = l == t.lists[(y.labels + i).to_u64()]
+                    t.lists.push(if both { l } else { 0 })
+                }
+            }
+        }
+        return t.make(x.kind, x.rank, x.of, x.count, at)
+    }
+    if x.kind == MD_ARRAY || x.kind == SZ_ARRAY || x.kind == POINTER || x.kind == BYREF {
+        let of = t.merged(x.of, y.of)
+        return t.make(x.kind, x.rank, of, 0, 0)
+    }
+    p
+}
+
+@inline
+pub fn Types.arg(t: Types, id: u32, i: u32) -> u32 { t.lists[(t.all[id.to_u64()].args + i).to_u64()] }
+
+/// The definition of a named type, else `NO_DEF`.
+@inline
+pub fn Types.def(t: Types, id: u32) -> u32 {
+    let x = t.all[id.to_u64()]
+    if x.kind == NAMED { x.of } else { NO_DEF }
+}
+
+pub const NO_DEF: u32 = 0xFFFFFFFF
+
+@inline @overflow(wrap)
+priv fn mix(h: u32, x: u32) -> u32 { (h ^ x) * 0x9E3779B1 ^ (h >> 15) }
+
+/// The type made of the parts given and the top `count` entries of the stack, which are popped.
+pub fn Types.make(mut t: Types, kind: u8, rank: u16, of: u32, count: u32, labels: u32) -> u32 {
+    let base = t.stack.len() - count.to_u64()
+    let h = mix(mix(mix(kind.to_u32(), rank.to_u32()), of), if labels == 0 { 0 } else { t.lists[labels.to_u64()] })
+    for i in base..t.stack.len() { h = mix(h, t.stack[i]) }
+    h = mix(h, count)
+    let mask = t.slots.len() - 1
+    let s = (h ^ h >> 13).to_u64() & mask
+    while t.slots[s] != 0 {
+        let id = t.slots[s] - 1
+        if t.hashes[id.to_u64()] == h && t.same(id, kind, rank, of, count, labels, base) {
+            t.stack.truncate(base)
+            return id
+        }
+        s = (s + 1) & mask
+    }
+    let has: u8 = match kind {
+        VAR => HAS_VAR
+        MVAR => HAS_MVAR
+        INFER => HAS_INFER
+        SZ_ARRAY | MD_ARRAY | POINTER | BYREF => t.all[of.to_u64()].has
+        _ => 0
+    }
+    let args = t.lists.len().to_u32()
+    let as_is = labels == 0 && kind != SPECIAL
+    for i in base..t.stack.len() {
+        let a = t.stack[i]
+        t.lists.push(a)
+        let x = t.all[a.to_u64()]
+        has |= x.has
+        if x.plain != a { as_is = false }
+    }
+    if kind >= SZ_ARRAY && kind <= BYREF && t.plain(of) != of { as_is = false }
+    if of == 0 && kind != VAR && kind != MVAR && kind != INFER && kind != SPECIAL && kind != FN_POINTER && kind != NAMED && kind != LIST { has |= HAS_ERROR }
+    t.stack.truncate(base)
+    let id = t.all.len().to_u32()
+    t.slots[s] = id + 1
+    t.hashes.push(h)
+    t.all.push(Type { kind, has, rank, of, args: if count == 0 { 0 } else { args }, count, labels, plain: id })
+    if t.hashes.len() * 2 > t.slots.len() { t.grow() }
+    if !as_is && kind != SPECIAL {
+        for i in 0..count { t.stack.push(t.plain(t.lists[(args + i).to_u64()])) }
+        let inner = if kind >= SZ_ARRAY && kind <= BYREF { t.plain(of) } else { of }
+        let plain = t.make(kind, rank, inner, count, 0)
+        t.all[id.to_u64()].plain = plain
+    }
+    id
+}
+
+priv fn Types.same(t: Types, id: u32, kind: u8, rank: u16, of: u32, count: u32, labels: u32, base: u64) -> bool {
+    let x = t.all[id.to_u64()]
+    if x.kind != kind || x.of != of || x.rank != rank || x.count != count || (x.labels == 0) != (labels == 0) { return false }
+    for i in 0..count.to_u64() {
+        if t.lists[x.args.to_u64() + i] != t.stack[base + i] { return false }
+        if labels != 0 && t.lists[x.labels.to_u64() + i] != t.lists[labels.to_u64() + i] { return false }
+    }
+    true
+}
+
+priv fn Types.grow(mut t: Types) {
+    let cap = t.slots.len() * 2
+    let next: Vec<u32> = Vec.filled(cap, 0u32)
+    for id in 0..t.hashes.len() {
+        let h = t.hashes[id]
+        let s = (h ^ h >> 13).to_u64() & (cap - 1)
+        while next[s] != 0 { s = (s + 1) & (cap - 1) }
+        next[s] = id.to_u32() + 1
+    }
+    t.slots = move next
+}
+
+@inline
+pub fn Types.wrap(mut t: Types, kind: u8, of: u32) -> u32 { t.make(kind, 0, of, 0, 0) }
+
+/// For the entry added by hand.
+pub fn Types.push_hash(mut t: Types) { t.hashes.push(0) }
+
+pub fn Types.array_of(mut t: Types, of: u32) -> u32 { t.make(SZ_ARRAY, 0, of, 0, 0) }
+
+/// The generic type `def` applied to one argument.
+pub fn Types.of_one(mut t: Types, def: u32, a: u32) -> u32 {
+    t.stack.push(a)
+    t.make(NAMED, 0, def, 1, 0)
+}
+
+/// `def` with its own parameters as arguments.
+pub fn Types.open(mut t: Types, def: u32, arity: u32) -> u32 {
+    for i in 0..arity {
+        let v = t.wrap(VAR, i)
+        t.stack.push(v)
+    }
+    t.make(NAMED, 0, def, arity, 0)
+}
+
+/// Moves the top `count` entries of the stack to `lists` and returns where they start.
+pub fn Types.keep(mut t: Types, count: u32) -> u32 {
+    let base = t.stack.len() - count.to_u64()
+    let at = t.lists.len().to_u32()
+    for i in base..t.stack.len() { t.lists.push(t.stack[i]) }
+    t.stack.truncate(base)
+    at
+}
+
+/// The substitution that `id`'s own arguments make for members of its definition.
+@inline
+pub fn Types.subst_of(t: Types, id: u32) -> Subst {
+    let x = t.all[id.to_u64()]
+    Subst { class_at: x.args, class_count: if x.kind == NAMED { x.count } else { 0 }, method_at: 0, method_count: 0 }
+}
+
+pub fn Types.subst(mut t: Types, id: u32, s: Subst) -> u32 {
+    let x = t.all[id.to_u64()]
+    if x.has & (HAS_VAR | HAS_MVAR) == 0 { return id }
+    match x.kind {
+        VAR => return if x.of < s.class_count { t.lists[(s.class_at + x.of).to_u64()] } else { id }
+        MVAR => return if x.of < s.method_count { t.lists[(s.method_at + x.of).to_u64()] } else { id }
+        NAMED | FN_POINTER | LIST => {
+            for i in 0..x.count {
+                let a = t.subst(t.lists[(x.args + i).to_u64()], s)
+                t.stack.push(a)
+            }
+            return t.make(x.kind, x.rank, x.of, x.count, x.labels)
+        }
+        _ => {
+            let of = t.subst(x.of, s)
+            return t.make(x.kind, x.rank, of, 0, 0)
+        }
+    }
+}
+
+// ---- Questions about types ----
+
+@inline
+pub fn Types.is_array(t: Types, id: u32) -> bool { t.kind(id) == SZ_ARRAY || t.kind(id) == MD_ARRAY }
+
+@inline
+pub fn is_integral(id: u32) -> bool { id >= CHAR && id <= NUINT }
+
+@inline
+pub fn is_numeric(id: u32) -> bool { id >= CHAR && id <= DECIMAL }
+
+@inline
+pub fn is_unsigned(id: u32) -> bool { id == CHAR || id == BYTE || id == USHORT || id == UINT || id == ULONG || id == NUINT }
+
+/// An interned list of types, such as the type arguments of a method: a type of kind LIST.
+pub const LIST: u8 = 11
+pub fn Types.list_of(mut t: Types, items: [u32]) -> u32 {
+    if items.len() == 0 { return 0 }
+    for i in items { t.stack.push(i) }
+    t.make(LIST, 0, 0, items.len().to_u32(), 0)
+}
+
+/// The types of such a list.
+pub fn Types.listed(t: Types, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if id != 0 { for i in 0..t.get(id).count { out.push(t.arg(id, i)) } }
+    out
+}

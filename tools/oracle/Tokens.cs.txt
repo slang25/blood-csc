@@ -1,0 +1,27 @@
+using System.Diagnostics;using Microsoft.CodeAnalysis;using Microsoft.CodeAnalysis.CSharp;using Microsoft.CodeAnalysis.Text;
+var cl=CSharpCommandLineParser.Default.Parse(File.ReadAllLines(args[1]).Select(x=>x.Trim('"')).ToArray(),Directory.GetCurrentDirectory(),null);
+var files=cl.SourceFiles.Select(f=>f.Path).ToArray();
+if(args[0]=="tokens"){ // oracle: u16 kind,u32 start,u32 end in UTF-8 byte offsets
+ Directory.CreateDirectory(args[2]);
+ File.WriteAllLines(args[2]+"/files.txt",files);
+ Parallel.For(0,files.Length,k=>{var txt=File.ReadAllText(files[k]);var raw=File.ReadAllBytes(files[k]);int bom=raw.Length>2&&raw[0]==0xEF&&raw[1]==0xBB?3:0;
+  var map=new int[txt.Length+1];int b=bom;for(int i=0;i<txt.Length;i++){map[i]=b;char c=txt[i];b+=c<0x80?1:c<0x800?2:char.IsSurrogate(c)?2:3;}map[txt.Length]=b;
+  using var w=new BinaryWriter(File.Create($"{args[2]}/{k}.tok"));
+  foreach(var t in SyntaxFactory.ParseTokens(txt,options:cl.ParseOptions)){w.Write((ushort)t.RawKind);w.Write(map[t.SpanStart]);w.Write(map[t.Span.End]);}});
+ return;}
+int n=int.Parse(args[2]);
+if(args[0]=="front"){var tx=files.Select(f=>{using var s=File.OpenRead(f);return SourceText.From(s);}).ToArray();for(int i=0;i<n;i++){var q=Stopwatch.StartNew();foreach(var x in tx)foreach(var t in SyntaxFactory.ParseTokens(x.ToString(),options:cl.ParseOptions)){}var l=q.Elapsed.TotalMilliseconds;for(int k=0;k<tx.Length;k++)CSharpSyntaxTree.ParseText(tx[k],cl.ParseOptions,files[k]);Console.WriteLine($"1thread lex={l:F0} parse(+lex)={q.Elapsed.TotalMilliseconds-l:F0}");}return;}bool par=args[3]=="par";var po=cl.ParseOptions;if(args.Length>4&&args[4]=="nonull")po=po.WithFeatures(po.Features.Append(new("run-nullable-analysis","never")));bool only=args.Length>5||(args.Length>4&&args[4]=="emitonly");
+void For(int c,Action<int> a){if(par)Parallel.For(0,c,a);else for(int i=0;i<c;i++)a(i);}
+for(int it=0;it<n;it++){
+ var g0=GC.GetTotalPauseDuration();var a0=GC.GetTotalAllocatedBytes();var sw=Stopwatch.StartNew();double last=0;double Lap(){var x=sw.Elapsed.TotalMilliseconds;var d=x-last;last=x;return d;}
+ var texts=new SourceText[files.Length];For(files.Length,k=>{using var s=File.OpenRead(files[k]);texts[k]=SourceText.From(s);});var read=Lap();
+ var toks=new int[files.Length];For(files.Length,k=>{int c=0;foreach(var t in SyntaxFactory.ParseTokens(texts[k].ToString(),options:cl.ParseOptions))c++;toks[k]=c;});var lex=Lap();
+ var trees=new SyntaxTree[files.Length];For(files.Length,k=>trees[k]=CSharpSyntaxTree.ParseText(texts[k],po,files[k]));var parse=Lap();
+ var refs=cl.MetadataReferences.Select(r=>(MetadataReference)MetadataReference.CreateFromFile(r.Reference,r.Properties)).ToArray();
+ var comp=CSharpCompilation.Create("Microsoft.CodeAnalysis.CSharp",trees,refs,cl.CompilationOptions.WithConcurrentBuild(par).WithStrongNameProvider(new DesktopStrongNameProvider()).WithGeneralDiagnosticOption(ReportDiagnostic.Default));
+ var o=comp.GetSpecialType(SpecialType.System_Object).GetMembers().Length;var meta=Lap();
+ comp.GetDeclarationDiagnostics();var decl=Lap();
+ if(!only)comp.GetMethodBodyDiagnostics();var body=Lap();
+ var ms=new MemoryStream();var r=comp.Emit(ms,options:cl.EmitOptions.WithDebugInformationFormat(Microsoft.CodeAnalysis.Emit.DebugInformationFormat.Embedded));var emit=Lap();
+ Console.WriteLine($"#{it} read={read:F0} lex={lex:F0} parse(+lex)={parse:F0} refs={meta:F0} decl={decl:F0} bodies={body:F0} fullemit(rebinds)={emit:F0} toks={toks.Sum()} gc={(GC.GetTotalPauseDuration()-g0).TotalMilliseconds:F0} allocMB={(GC.GetTotalAllocatedBytes()-a0)>>20} ok={r.Success}");
+}

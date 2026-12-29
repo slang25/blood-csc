@@ -1,0 +1,12 @@
+using Microsoft.CodeAnalysis;using Microsoft.CodeAnalysis.CSharp;using Microsoft.CodeAnalysis.Text;
+static class Trees{
+ // u16 kind, u16 child nodes, u32 start, u32 end (UTF-8 bytes; 0,0 when zero-width), preorder. Returns files with syntax errors.
+ public static void Dump(string[] files,CSharpParseOptions po,string dir){
+  Directory.CreateDirectory(dir);File.WriteAllLines(dir+"/files.txt",files);var bad=new System.Collections.Concurrent.ConcurrentBag<int>();
+  Parallel.For(0,files.Length,k=>{var txt=File.ReadAllText(files[k]);var raw=File.ReadAllBytes(files[k]);int bom=raw.Length>2&&raw[0]==0xEF&&raw[1]==0xBB?3:0;
+   var map=new int[txt.Length+1];int b=bom;for(int i=0;i<txt.Length;i++){map[i]=b;char c=txt[i];b+=c<0x80?1:c<0x800?2:char.IsSurrogate(c)?2:3;}map[txt.Length]=b;
+   var tree=CSharpSyntaxTree.ParseText(txt,po);if(tree.GetDiagnostics().Any(d=>d.Severity==DiagnosticSeverity.Error))bad.Add(k);
+   using var w=new BinaryWriter(File.Create($"{dir}/{k}.tree"));
+   foreach(var n in tree.GetRoot().DescendantNodesAndSelf()){w.Write((ushort)n.RawKind);w.Write((ushort)Math.Min(65535,n.ChildNodes().Count()));var s=n.Span;if(s.Length==0){w.Write(0);w.Write(0);}else{w.Write(map[s.Start]);w.Write(map[s.End]);}}});
+  File.WriteAllLines(dir+"/bad.txt",bad.OrderBy(x=>x).Select(x=>x.ToString()));Console.WriteLine($"{files.Length} files, {bad.Count} with syntax errors");}
+}

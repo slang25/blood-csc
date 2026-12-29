@@ -1,0 +1,423 @@
+/// What names of types and namespaces mean. It only reads the program, so that every worker can
+/// have a `Finder` with types of its own.
+namespace find
+
+pub struct Finder {
+    pub types: types.Types
+    /// A source type whose bases must be worked out before the last answer is right, or NONE.
+    pub need: u32
+    pub errors: Vec<str>
+}
+
+pub fn Finder.new(move t: types.Types) -> Finder { Finder { types: move t, need: world.NONE, errors: [] } }
+
+/// Says what is wrong, and where. Real diagnostics come later.
+@cold
+pub fn Finder.error(mut f: Finder, d: code.Program, file: u32, id: u32, what: str) {
+    f.errors.push("${d.place(file, id)}: $what")
+}
+
+/// What a dotted name stands for: a type, or a namespace, or neither.
+@derive(Copy)
+pub struct Found { pub ty: u32, pub space: u32 }
+
+priv const NOT_FOUND: Found = Found { ty: 0, space: 0xFFFFFFFF }
+
+/// The type a node names. Unknown ones are reported and become ERROR.
+pub fn Finder.ty(mut f: Finder, d: code.Program, c: code.Context, id: u32) -> u32 {
+    let u = d.units[c.file.to_u64()]
+    match u.kind(id) {
+        node.PREDEFINED_TYPE => predefined(u.token(u.node(id).main))
+        node.NULLABLE_TYPE => {
+            let of = f.ty(d, c, u.kid(id, 0))
+            // On a reference type `?` only informs nullable analysis.
+            if f.is_value_type(d, c, of) { f.types.of_one(d.w.known[import.NULLABLE.to_u64()], of) } else { of }
+        }
+        node.ARRAY_TYPE => {
+            let kids = u.kids(id).to_vec()
+            let ty = f.ty(d, c, kids[0])
+            let i = kids.len()
+            // `int[][,]` is an array of `int[,]`.
+            while i > 1 {
+                i -= 1
+                let rank = d.units[c.file.to_u64()].kids(kids[i]).len()
+                ty = if rank <= 1 { f.types.array_of(ty) } else { f.types.make(types.MD_ARRAY, rank.to_u16(), ty, 0, 0) }
+            }
+            ty
+        }
+        node.POINTER_TYPE => {
+            let of = f.ty(d, c, u.kid(id, 0))
+            f.types.wrap(types.POINTER, of)
+        }
+        node.REF_TYPE | node.SCOPED_TYPE => f.ty(d, c, u.kid(id, 0))
+        node.TUPLE_TYPE => {
+            let kids = u.kids(id).to_vec()
+            let parts: Vec<u32> = []
+            let labels: Vec<u32> = []
+            let named = false
+            for k in kids {
+                let e = d.units[c.file.to_u64()].node(k)
+                let given = e.main < e.end
+                if given { named = true }
+                labels.push(if given { d.units[c.file.to_u64()].tokens.names[e.main.to_u64()] } else { 0 })
+                let inner = d.units[c.file.to_u64()].kid(k, 0)
+                parts.push(f.ty(d, c, inner))
+            }
+            f.tuple(d.w, parts, if named { labels } else { [] })
+        }
+        node.FUNCTION_POINTER_TYPE => {
+            let list = u.find(id, node.FUNCTION_POINTER_PARAMETER_LIST)
+            let kids = u.kids(list).to_vec()
+            let made: Vec<u32> = []
+            for k in kids {
+                let inner = d.units[c.file.to_u64()].kid(k, 0)
+                let t = f.ty(d, c, inner)
+                let v = d.units[c.file.to_u64()]
+                let at = v.node(k).first
+                if v.token(at) == kind.IN_KW || v.token(at) == kind.OUT_KW || v.token(at) == kind.REF_KW && v.token(at + 1) == kind.READONLY_KW { f.error(d, c.file, id, "function pointer with a modifier") }
+                made.push(if v.token(at) == kind.REF_KW { f.types.wrap(types.BYREF, t) } else { t })
+            }
+            let how: u32 = 0
+            let how_at = u.find(id, node.FUNCTION_POINTER_CALLING_CONVENTION)
+            if how_at != world.NONE && std.slice.eq(u.token_text(u.node(how_at).first), "unmanaged") {
+                how = 9
+                if u.kids(how_at).len() > 0 {
+                    let names = u.kids(u.kid(how_at, 0))
+                    let s = u.token_text(u.node(names[0]).main)
+                    how = if names.len() > 1 { 0 } else if std.slice.eq(s, "Cdecl") { 1 } else if std.slice.eq(s, "Stdcall") { 2 } else if std.slice.eq(s, "Thiscall") { 3 } else if std.slice.eq(s, "Fastcall") { 4 } else { 0 }
+                    if how == 0 { f.error(d, c.file, id, "calling convention") }
+                }
+            }
+            f.types.stack.push(made[made.len() - 1])
+            for i in 0..made.len() - 1 { f.types.stack.push(made[i]) }
+            f.types.make(types.FN_POINTER, 0, how, made.len().to_u32(), 0)
+        }
+        _ => {
+            let g = f.space_or_type(d, c, id, true)
+            if g.ty == 0 && f.need == world.NONE { f.error(d, c.file, id, "unknown type ${d.units[c.file.to_u64()].token_text(d.units[c.file.to_u64()].node(id).main).to_str() ?? ""}") }
+            g.ty
+        }
+    }
+}
+
+pub fn predefined(k: u8) -> u32 {
+    match k {
+        kind.OBJECT_KW => types.OBJECT
+        kind.STRING_KW => types.STRING
+        kind.VOID_KW => types.VOID
+        kind.BOOL_KW => types.BOOL
+        kind.CHAR_KW => types.CHAR
+        kind.SBYTE_KW => types.SBYTE
+        kind.BYTE_KW => types.BYTE
+        kind.SHORT_KW => types.SHORT
+        kind.USHORT_KW => types.USHORT
+        kind.INT_KW => types.INT
+        kind.UINT_KW => types.UINT
+        kind.LONG_KW => types.LONG
+        kind.ULONG_KW => types.ULONG
+        kind.FLOAT_KW => types.FLOAT
+        kind.DOUBLE_KW => types.DOUBLE
+        kind.DECIMAL_KW => types.DECIMAL
+        _ => types.ERROR
+    }
+}
+
+/// Names of types that are no keywords but have no definition of that name either.
+priv fn word_type(word: [u8]) -> u32 {
+    if std.slice.eq(word, "dynamic") { types.DYNAMIC } else if std.slice.eq(word, "nint") { types.NINT } else if std.slice.eq(word, "nuint") { types.NUINT } else { 0 }
+}
+
+/// A tuple type; more than seven elements nest.
+pub fn Finder.tuple(mut f: Finder, w: world.World, parts: Vec<u32>, labels: Vec<u32>) -> u32 {
+    let n = parts.len()
+    if n > 7 {
+        let rest = f.tuple(w, parts.slice(7, n), if labels.len() > 0 { labels.slice(7, n) } else { [] })
+        for i in 0..7 { f.types.stack.push(parts[i]) }
+        f.types.stack.push(rest)
+        let at: u32 = 0
+        if labels.len() > 0 {
+            at = f.types.lists.len().to_u32()
+            for i in 0..7 { f.types.lists.push(labels[i]) }
+            f.types.lists.push(0)
+        }
+        return f.types.make(types.NAMED, 0, w.tuple_def(8), 8, at)
+    }
+    let at: u32 = 0
+    if labels.len() > 0 {
+        at = f.types.lists.len().to_u32()
+        for l in labels { f.types.lists.push(l) }
+    }
+    for p in parts { f.types.stack.push(p) }
+    f.types.make(types.NAMED, 0, w.tuple_def(n.to_u32()), n.to_u32(), at)
+}
+
+/// Is a type known to be a value type here? For a type parameter its constraints say.
+pub fn Finder.is_value_type(f: Finder, d: code.Program, c: code.Context, ty: u32) -> bool {
+    let t = f.types.get(ty)
+    match t.kind {
+        types.NAMED => d.w.def(t.of).kind == world.STRUCT || d.w.def(t.of).kind == world.ENUM
+        types.VAR => c.def != world.NONE && d.w.type_params[(d.w.def(c.def).type_params + t.of).to_u64()].flags & world.MUST_BE_STRUCT != 0
+        types.MVAR => c.method != world.NONE && d.w.any_type_param(f.types, d.w.any_method(f.types, c.method).type_params + t.of).flags & world.MUST_BE_STRUCT != 0
+        _ => false
+    }
+}
+
+/// `usings`: also look through the using directives of the innermost scope.
+pub fn Finder.space_or_type(mut f: Finder, d: code.Program, c: code.Context, id: u32, usings: bool) -> Found {
+    let u = d.units[c.file.to_u64()]
+    match u.kind(id) {
+        node.IDENTIFIER_NAME => {
+            let name = u.name(id)
+            let g = f.simple(d, c, name, [], usings)
+            if g.ty == 0 && g.space == world.NONE {
+                let w = word_type(d.units[c.file.to_u64()].token_text(d.units[c.file.to_u64()].node(id).main))
+                if w != 0 { return Found { ty: w, space: world.NONE } }
+            }
+            g
+        }
+        node.GENERIC_NAME => {
+            let name = u.name(id)
+            let args = f.type_args(d, c, id)
+            f.simple(d, c, name, args, usings)
+        }
+        node.QUALIFIED_NAME => {
+            let left = u.kid(id, 0)
+            let right = u.kid(id, 1)
+            let name = u.name(right)
+            let g = f.space_or_type(d, c, left, usings)
+            let args = f.type_args(d, c, right)
+            f.inside(d, c, g, name, args)
+        }
+        node.ALIAS_QUALIFIED_NAME => {
+            let alias = u.kid(id, 0)
+            let right = u.kid(id, 1)
+            let name = u.name(right)
+            let g = Found { ty: 0, space: 0 }
+            if u.token(u.node(alias).main) != kind.C_GLOBAL { g = f.simple(d, c, u.name(alias), [], usings) }
+            let args = f.type_args(d, c, right)
+            f.inside(d, c, g, name, args)
+        }
+        _ => Found { ty: f.ty(d, c, id), space: world.NONE }
+    }
+}
+
+/// The type arguments of a GenericName; none for a plain name. `Name<,>` gives zeros.
+pub fn Finder.type_args(mut f: Finder, d: code.Program, c: code.Context, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let u = d.units[c.file.to_u64()]
+    if u.kind(id) != node.GENERIC_NAME { return out }
+    let kids = u.kids(u.kid(id, 0)).to_vec()
+    for k in kids { out.push(if d.units[c.file.to_u64()].kind(k) == node.OMITTED_TYPE_ARGUMENT { 0 } else { f.ty(d, c, k) }) }
+    out
+}
+
+/// A name looked up inside a namespace or type.
+pub fn Finder.inside(mut f: Finder, d: code.Program, c: code.Context, g: Found, name: u32, args: Vec<u32>) -> Found {
+    if g.ty != 0 { return Found { ty: f.nested(d, c, g.ty, name, args), space: world.NONE } }
+    if g.space == world.NONE { return NOT_FOUND }
+    let def = d.visible(d.w.find_def(g.space, name, args.len().to_u32()), c.file)
+    if def != world.NONE { return Found { ty: f.apply(d, def, 0, args), space: world.NONE } }
+    if args.len() == 0 { return Found { ty: 0, space: d.w.space(g.space, name) } }
+    NOT_FOUND
+}
+
+/// `def` with the arguments of the type it sits in, `container` (0 if none), then its own.
+pub fn Finder.apply(mut f: Finder, d: code.Program, def: u32, container: u32, args: Vec<u32>) -> u32 {
+    let count = args.len().to_u32()
+    if container != 0 {
+        let n = d.w.def(def).outer_arity
+        for i in 0..n { f.types.stack.push(f.types.arg(container, i)) }
+        count += n
+    }
+    for a in args { f.types.stack.push(a) }
+    f.types.make(types.NAMED, 0, def, count, 0)
+}
+
+/// The first of a chain of same-named definitions that this program may use in `file`.
+pub fn code.Program.visible(d: code.Program, first: u32, file: u32) -> u32 {
+    let def = first
+    // Our own types win over those of references.
+    while def != world.NONE {
+        let x = d.w.def(def)
+        if x.image == d.image && (x.marks & world.FILE_LOCAL == 0 || x.row == file) { return def }
+        def = x.twin
+    }
+    def = first
+    while def != world.NONE {
+        let x = d.w.def(def)
+        let access = x.flags & world.ACCESS
+        // Public, or internal to us or to a friend.
+        if x.image != d.image && (access == 1 || access == 2 || access == 4 || access == 7 || d.w.friends[x.image.to_u64()] && access != 3) { return def }
+        def = x.twin
+    }
+    world.NONE
+}
+
+/// The type `name` nested in `ty` or in one of its bases, or 0.
+pub fn Finder.nested(mut f: Finder, d: code.Program, c: code.Context, ty: u32, name: u32, args: Vec<u32>) -> u32 {
+    let at = ty
+    while at != 0 {
+        let def = f.types.def(at)
+        if def == types.NO_DEF { return 0 }
+        let found = d.visible(d.w.find_def(def | world.IN_TYPE, name, args.len().to_u32()), c.file)
+        if found != world.NONE { return f.apply(d, found, at, args) }
+        if d.w.def(def).image == d.image && d.based[(def - d.first).to_u64()] == 0 {
+            f.need = def
+            return 0
+        }
+        let base = d.w.def(def).base
+        if d.w.def(def).kind == world.INTERFACE {
+            for i in 0..d.w.def(def).interface_count {
+                let t = f.types.subst(f.types.lists[(d.w.def(def).interfaces + i).to_u64()], f.types.subst_of(at))
+                let r = f.nested(d, c, t, name, args)
+                if r != 0 { return r }
+            }
+            return 0
+        }
+        at = f.types.subst(base, f.types.subst_of(at))
+    }
+    0
+}
+
+/// A name on its own: type parameters, nested types of the types around, then the scopes.
+pub fn Finder.simple(mut f: Finder, d: code.Program, c: code.Context, name: u32, args: Vec<u32>, usings: bool) -> Found {
+    if args.len() == 0 && c.method != world.NONE {
+        let m = d.w.any_method(f.types, c.method)
+        for k in 0..m.arity { let i = m.arity - 1 - k; if d.w.any_type_param(f.types, m.type_params + i).name == name { return Found { ty: f.types.wrap(types.MVAR, i), space: world.NONE } } }
+    }
+    let def = c.def
+    while def != world.NONE {
+        let x = d.w.def(def)
+        if args.len() == 0 {
+            for i in x.outer_arity..x.arity { if d.w.type_params[(x.type_params + i).to_u64()].name == name { return Found { ty: f.types.wrap(types.VAR, i), space: world.NONE } } }
+        }
+        let t = f.nested(d, c, x.this, name, args)
+        if t != 0 { return Found { ty: t, space: world.NONE } }
+        def = x.outer
+    }
+    let s = c.scope
+    let through = usings
+    while s != world.NONE {
+        let parent = d.scopes[s.to_u64()].parent
+        let space = d.scopes[s.to_u64()].space
+        let stop: u32 = if parent == world.NONE { world.NONE } else { d.scopes[parent.to_u64()].space }
+        let first = true
+        while true {
+            let g = f.inside(d, c, Found { ty: 0, space }, name, args)
+            if g.ty != 0 || g.space != world.NONE { return g }
+            if first {
+                first = false
+                if through {
+                    let g = f.through_usings(d, c, s, name, args)
+                    if g.ty != 0 || g.space != world.NONE { return g }
+                }
+            }
+            if space == 0 { break }
+            space = d.w.spaces[space.to_u64()].parent
+            if space == stop { break }
+        }
+        through = true
+        s = parent
+    }
+    NOT_FOUND
+}
+
+priv fn Finder.through_usings(mut f: Finder, d: code.Program, c: code.Context, scope: u32, name: u32, args: Vec<u32>) -> Found {
+    let s = scope.to_u64()
+    if args.len() == 0 {
+        for a in d.scopes[s].aliases { if a.name == name { return Found { ty: a.ty, space: a.space } } }
+    }
+    let n = args.len().to_u32()
+    for i in 0..d.scopes[s].spaces.len() {
+        let def = d.visible(d.w.find_def(d.scopes[s].spaces[i], name, n), c.file)
+        if def != world.NONE { return Found { ty: f.apply(d, def, 0, args), space: world.NONE } }
+    }
+    for i in 0..d.scopes[s].statics.len() {
+        let t = f.nested(d, c, d.scopes[s].statics[i], name, args)
+        if t != 0 { return Found { ty: t, space: world.NONE } }
+    }
+    NOT_FOUND
+}
+
+/// Writes a type as it appears in the name of an explicit implementation.
+pub fn Finder.display(f: Finder, d: code.Program, c: code.Context, ty: u32, mut out: std.bytes.Bytes) {
+    let t = f.types.get(ty)
+    match t.kind {
+        types.VAR => out.push_bytes(d.names.text(d.w.type_params[(d.w.def(c.def).type_params + t.of).to_u64()].name))
+        types.SZ_ARRAY => { f.display(d, c, t.of, mut out); out.push_str("[]") }
+        types.NAMED => f.display_named(d, c, ty, t.of, mut out)
+        _ => d.w.show_type(f.types, d.names, ty, mut out)
+    }
+}
+
+priv fn Finder.display_named(f: Finder, d: code.Program, c: code.Context, ty: u32, def: u32, mut out: std.bytes.Bytes) {
+    let x = d.w.def(def)
+    if x.outer != world.NONE { f.display_named(d, c, ty, x.outer, mut out); out.push_byte('.') }
+    else if x.space != 0 { d.w.show_space(d.names, x.space, mut out); out.push_byte('.') }
+    if x.marks & world.FILE_LOCAL != 0 { out.push_str(d.w.files[x.row.to_u64()]) }
+    out.push_bytes(d.names.text(x.name))
+    if x.arity == x.outer_arity { return }
+    for i in x.outer_arity..x.arity {
+        out.push_byte(if i == x.outer_arity { '<' } else { ',' })
+        f.display(d, c, f.types.arg(ty, i), mut out)
+    }
+    out.push_byte('>')
+}
+
+
+@derive(Copy)
+pub struct Slot { pub method: u32, pub ty: u32 }
+
+/// The method of a base class that `m` overrides, in the type as the owner of `m` derives from it.
+pub fn world.World.overridden(w: world.World, mut t: types.Types, index: u32) -> Slot {
+    let m = w.method(index)
+    let at = w.base_of(mut t, w.def(m.owner).this)
+    while at != 0 {
+        let s = t.subst_of(at)
+        for i in w.methods_named(t.def(at), m) {
+            let o = w.method(i)
+            if o.flags & (world.VIRTUAL | world.STATIC) != world.VIRTUAL || o.count != m.count || o.arity != m.arity { continue }
+            if w.same_params(mut t, m, o, s) { return Slot { method: i, ty: at } }
+        }
+        at = w.base_of(mut t, at)
+    }
+    Slot { method: world.NONE, ty: 0 }
+}
+
+/// The methods of `def` with the name of `m`; for an accessor, accessors.
+pub fn world.World.methods_named(w: world.World, def: u32, m: world.Method) -> Vec<u32> {
+    let r: Vec<u32> = []
+    if m.marks & world.ACCESSOR == 0 {
+        for x in w.named(def, m.name) { if world.member_kind(x) == world.METHODS { r.push(world.member_index(x)) } }
+        return r
+    }
+    for x in w.members_of(def) {
+        let i = world.member_index(x).to_u64()
+        let two = match world.member_kind(x) {
+            world.PROPERTIES => [w.properties[i].getter, w.properties[i].setter]
+            world.EVENTS => [w.events[i].adder, w.events[i].remover]
+            _ => [world.NONE, world.NONE]
+        }
+        for k in two { if k != world.NONE && w.method(k).name == m.name { r.push(k) } }
+    }
+    r
+}
+
+/// Do the parameters of `o`, with `s` for the arguments of its type, equal those of `m`?
+pub fn world.World.same_params(w: world.World, mut ts: types.Types, m: world.Method, o: world.Method, s: types.Subst) -> bool {
+    for i in 0..m.count {
+        let p = w.param(m, i)
+        let q = w.param(o, i)
+        if (p.ref_kind == 0) != (q.ref_kind == 0) { return false }
+        let t = ts.subst(q.ty, s)
+        if ts.get(t).plain != ts.get(p.ty).plain { return false }
+    }
+    true
+}
+
+/// The base type of a type, or 0.
+pub fn world.World.base_of(w: world.World, mut t: types.Types, ty: u32) -> u32 {
+    let def = t.def(ty)
+    if def == types.NO_DEF { return 0 }
+    t.subst(w.def(def).base, t.subst_of(ty))
+}

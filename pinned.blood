@@ -1,0 +1,171 @@
+/// `fixed (T* p = e) body`: what `p` points into is held by a pinned local for as long as the body runs.
+namespace bind
+
+fn bound.Body.fixed(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id).to_vec()
+    let parts = u.kids(kids[0]).to_vec()
+    let s = b.open()
+    let ty = b.type_at(d, parts[0])
+    let all: Vec<u32> = []
+    let pins: Vec<u32> = []
+    for k in parts[1..] {
+        let init = d.units[b.at.file.to_u64()].find(k, node.EQUALS_VALUE_CLAUSE)
+        if init == NONE { let _ = b.wrong("fixed without a value", k); return }
+        let v = b.declare(d.units[b.at.file.to_u64()].name(k), ty, k)
+        let pin = b.pin(d, v, d.units[b.at.file.to_u64()].kid(init, 0), k, mut all)
+        if b.stop { return }
+        pins.push(pin)
+    }
+    let body: Vec<u32> = []
+    b.embedded(d, kids[1], mut body)
+    let own = b.close(s)
+    if b.stop { return }
+    let leaves = b.leaves(body)
+    for x in body { all.push(x) }
+    all.push(b.idle(1, id))
+    // Dev10 lets go in the order of declaration, and so does Roslyn.
+    let end: Vec<u32> = []
+    for v in pins {
+        let x = b.vars[v.to_u64()]
+        let nothing = if x.ref_kind == 0 { b.null(x.ty, id) } else {
+            let p = b.add(bound.DEFAULT, b.f.types.wrap(types.POINTER, x.ty), 0, 0, 0, id)
+            b.add(bound.DEREF, x.ty, p, 0, 0, id)
+        }
+        end.push(b.set(v, nothing, id))
+    }
+    let locals = b.items(own).to_vec()
+    for v in pins { locals.push(v) }
+    let list = b.list(locals)
+    if leaves || in_try(d.units[b.at.file.to_u64()], id) {
+        let x = b.block_of(NONE, all, id)
+        let y = b.block_of(NONE, end, id)
+        let t = b.add(bound.TRY, 0, x, NONE, y, id)
+        out.push(b.block_of(list, [t], id))
+        return
+    }
+    for x in end { all.push(x) }
+    out.push(b.block_of(list, all, id))
+}
+
+/// Pins what `e` gives and points `v` into it; gives the pinned local.
+priv fn bound.Body.pin(mut b: bound.Body, d: code.Program, v: u32, e: u32, id: u32, mut out: Vec<u32>) -> u32 {
+    let ptr = b.vars[v.to_u64()].ty
+    let x = b.expr(d, e)
+    if b.stop { return NONE }
+    let ty = b.ty(x)
+    if b.op(x) == bound.ADDRESS_OF {
+        let y = b.lower(d, x, true)
+        if b.stop { return NONE }
+        if b.op(y) != bound.ADDRESS_OF { let _ = b.give_up("fixed on this address", id); return NONE }
+        let place = b.node(y).a
+        let t = b.pinned(b.ty(place), world.REF_READONLY, bound.LONG_TEMP, id)
+        let hold = b.set(t, place, id)
+        let p = b.pointer_to(d, b.local(t, id), ptr, id)
+        let start = b.point(b.set(v, p, id))
+        out.push(b.block_of(NONE, [hold, start], id))
+        return t
+    }
+    let k = b.f.types.kind(ty)
+    if k == types.SZ_ARRAY || k == types.MD_ARRAY {
+        let y = b.lower(d, x, true)
+        if b.stop { return NONE }
+        let t = b.pinned(ty, 0, bound.TEMP, id)
+        let some = b.not_null(d, b.assign(b.local(t, id), y, false, id), id)
+        let size = if k == types.SZ_ARRAY { b.add(bound.LENGTH, types.INT, b.local(t, id), 0, 0, id) } else { return b.give_up("fixed on this array", id) }
+        let filled = b.add_as(bound.BINARY, bound.NE, 0, types.BOOL, size, b.int(0, id), types.INT, id)
+        let check = b.add_as(bound.BINARY, bound.AND_ALSO, 0, types.BOOL, some, filled, types.BOOL, id)
+        let first = b.add(bound.ELEMENT, b.f.types.get(ty).of, b.local(t, id), b.list([b.int(0, id)]), 0, id)
+        let yes = b.assign(b.local(v, id), b.pointer_to(d, first, ptr, id), false, id)
+        let no = b.assign(b.local(v, id), b.add_as(bound.CONVERT, bound.NULL_TO_POINTER, 0, ptr, b.null(types.NULL, id), 0, 0, id), false, id)
+        out.push(b.point(b.effect(b.add(bound.CONDITIONAL, ptr, check, yes, no, id), id)))
+        return t
+    }
+    // A method that gives a reference to the first of the elements.
+    let name = d.names.find(std.bytes.of_str("GetPinnableReference"))
+    let own = if name == NONE || ty == types.ERROR || b.is_nullable(d, ty) { bound.Method { method: NONE, owner: 0 } } else { b.simple_method(d, ty, name) }
+    if own.method == NONE { return b.give_up("fixed on this", id) }
+    let y = b.lower(d, x, true)
+    if b.stop { return NONE }
+    let to = b.f.types.subst(b.method(d, own.method).ret, b.f.types.subst_of(own.owner))
+    let t = b.pinned(to, world.REF_READONLY, bound.LONG_TEMP, id)
+    let maybe = !b.is_value(d, ty)
+    let i = b.accesses.len().to_u32()
+    if maybe { b.accesses.push(bound.Access { has_value: NONE, when_null: NONE, force_copy: false }) }
+    let me = if maybe { b.add(bound.RECEIVER, ty, i, 0, 0, id) } else { y }
+    let hold = b.assign(b.local(t, id), b.call_target(d, own, me, NONE, id), true, id)
+    let p = b.pointer_to(d, b.local(t, id), ptr, id)
+    let r = b.add(bound.SEQUENCE, ptr, NONE, b.list([hold]), p, id)
+    if maybe { r = b.add(bound.ACCESS, ptr, y, r, i, id) }
+    out.push(b.point(b.set(v, r, id)))
+    t
+}
+
+priv fn bound.Body.pinned(mut b: bound.Body, ty: u32, ref_kind: u8, kind: u8, id: u32) -> u32 {
+    let t = b.temp(ty, ref_kind, id)
+    b.vars[t.to_u64()].kind = kind
+    b.vars[t.to_u64()].pinned = true
+    t
+}
+
+/// `(to)&place`
+priv fn bound.Body.pointer_to(mut b: bound.Body, d: code.Program, place: u32, to: u32, id: u32) -> u32 {
+    let from = b.f.types.wrap(types.POINTER, b.ty(place))
+    let p = b.add(bound.ADDRESS_OF, from, place, 0, 0, id)
+    let k = b.implicit(d, from, to)
+    if k == bound.IDENTITY { return p }
+    if k == bound.NO_CONVERSION { return b.wrong("fixed pointer of another type", id) }
+    b.conversion(d, p, k, 0, to, id)
+}
+
+/// Does a jump lead out of these statements? A `return` leaves the method, and with it all it pins.
+priv fn bound.Body.leaves(b: bound.Body, all: [u32]) -> bool {
+    let here: Vec<bool> = Vec.filled(b.labels.to_u64(), false)
+    let goals: Vec<u32> = []
+    for x in all { b.jumps_of(x, mut here, mut goals) }
+    for g in goals { if !here[g.to_u64()] { return true } }
+    false
+}
+
+priv fn bound.Body.jumps_of(b: bound.Body, id: u32, mut here: Vec<bool>, mut goals: Vec<u32>) {
+    if id == NONE { return }
+    let n = b.node(id)
+    match n.op {
+        bound.BLOCK | bound.SCOPE => for i in 0..b.count(n.b) { b.jumps_of(b.item(n.b, i), mut here, mut goals) }
+        bound.LABEL => here[n.a.to_u64()] = true
+        bound.GOTO => goals.push(n.a)
+        bound.BRANCH => goals.push(n.b)
+        bound.SWITCH => {
+            goals.push(n.c)
+            for i in 0..b.count(n.b) / 2 { goals.push(b.item(n.b, i * 2 + 1)) }
+        }
+        bound.TRY => {
+            b.jumps_of(n.a, mut here, mut goals)
+            for i in 0..b.count(n.b) { b.jumps_of(b.catches[b.node(b.item(n.b, i)).c.to_u64()].body, mut here, mut goals) }
+            b.jumps_of(n.c, mut here, mut goals)
+        }
+        _ => {}
+    }
+}
+
+/// If something is thrown in the statement, may other code of the method run before its frame is gone? Roslyn
+/// goes by the source alone.
+priv fn in_try(u: code.Unit, id: u32) -> bool {
+    let path = u.path(id)
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        match u.kind(path[i]) {
+            node.TRY_STATEMENT | node.USING_STATEMENT | node.FOR_EACH_STATEMENT | node.FOR_EACH_VARIABLE_STATEMENT => return true
+            node.SIMPLE_LAMBDA_EXPRESSION | node.PARENTHESIZED_LAMBDA_EXPRESSION | node.ANONYMOUS_METHOD_EXPRESSION => return false
+            node.CATCH_CLAUSE => {
+                if i == 0 { return false }
+                i -= 1
+                for k in u.kids(path[i]) { if u.kind(k) == node.FINALLY_CLAUSE { return true } }
+            }
+            node.FINALLY_CLAUSE => if i > 0 { i -= 1 }
+            _ => {}
+        }
+    }
+    false
+}

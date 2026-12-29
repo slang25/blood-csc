@@ -1,0 +1,264 @@
+/// `^i` and `a..b`: as values, and as indexes of types that only know integers.
+namespace ranges
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+/// `e[index]` by way of a length. The trees are over the PLACEHOLDERs numbered `me`, `at` and `size`.
+@derive(Copy)
+pub struct Access { pub me: u32, pub at: u32, pub size: u32, pub length: u32, pub item: u32, pub start_only: u32 }
+
+// How an index becomes a number from the start.
+priv const ZERO: u8 = 0
+priv const LENGTH: u8 = 1
+priv const FROM_LENGTH: u8 = 2
+priv const AS_IS: u8 = 3
+priv const GET_OFFSET: u8 = 4
+
+// ---- Binding ----
+
+pub fn bound.Body.range(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    let parts = u.node(id).parts
+    let index = b.def_type(d, d.lib[lib.INDEX_NEW])
+    let range = b.def_type(d, d.lib[lib.RANGE_NEW])
+    let x = NONE
+    let y = NONE
+    if parts & parse.RANGE_LEFT != 0 { x = b.expr_as(d, kids[0], index) }
+    if parts & parse.RANGE_RIGHT != 0 { y = b.expr_as(d, kids[kids.len() - 1], index) }
+    if b.stop { return b.bad(id) }
+    b.add(bound.RANGE, range, x, y, 0, id)
+}
+
+/// Is it an `Index` (1) or a `Range` (2)?
+pub fn bound.Body.index_kind(b: bound.Body, d: code.Program, e: u32) -> u8 {
+    let ty = b.ty(e)
+    if ty == types.ERROR { return 0 }
+    let of = b.f.types.def(ty)
+    if of == types.NO_DEF { 0 } else if of == d.w.known[import.INDEX.to_u64()] { 1 } else if of == d.w.known[import.RANGE.to_u64()] { 2 } else { 0 }
+}
+
+/// `e[i]` where `i` is an `Index` or `Range` that no indexer takes.
+pub fn bound.Body.index_implicitly(mut b: bound.Body, d: code.Program, e: u32, i: u32, id: u32) -> u32 {
+    let ty = b.ty(e)
+    if b.f.types.kind(ty) == types.SZ_ARRAY && b.index_kind(d, i) == 2 { return b.generic(d, lib.GET_SUB_ARRAY, [b.f.types.get(ty).of], [e, i], id) }
+    let me = b.holder(ty, id)
+    let at = b.holder(types.INT, id)
+    let a = Access { me: b.node(me).a, at: b.node(at).a, size: 0, length: NONE, item: NONE, start_only: NONE }
+    if b.f.types.kind(ty) == types.SZ_ARRAY { a.length = b.add(bound.LENGTH, types.INT, me, 0, 0, id) }
+    else {
+        let m = b.countable(d, ty)
+        if m.method == NONE { return b.wrong("index of something without a length", id) }
+        b.targets.push(bound.Target { method: m.method, owner: m.owner, args: 0, ret: types.INT, ret_ref: 0 })
+        a.length = b.add(bound.PROPERTY, types.INT, me, b.targets.len().to_u32() - 1, NONE, id)
+    }
+    let whole = b.add(bound.PLACEHOLDER, ty, a.me, 0, 0, id)
+    if b.index_kind(d, i) == 1 { a.item = b.index_by(d, whole, at, id) }
+    else {
+        let size = b.holder(types.INT, id)
+        a.size = b.node(size).a
+        let name = if ty == types.STRING { b.method(d, d.lib[lib.SUBSTRING]).name } else { import.name_of(import.SLICE) }
+        a.item = b.slice_call(d, whole, name, [at, size], id)
+        // Only where it is known to mean the same.
+        let of = b.f.types.def(ty)
+        let k = d.w.known
+        if ty == types.STRING || of == k[import.SPAN.to_u64()] || of == k[import.READONLY_SPAN.to_u64()] || of == k[import.MEMORY.to_u64()] || of == k[import.READONLY_MEMORY.to_u64()] {
+            let whole = b.add(bound.PLACEHOLDER, ty, a.me, 0, 0, id)
+            let at = b.add(bound.PLACEHOLDER, types.INT, a.at, 0, 0, id)
+            a.start_only = b.slice_call(d, whole, name, [at], id)
+        }
+    }
+    if b.stop { return b.bad(id) }
+    b.implicit_accesses.push(a)
+    b.add(bound.IMPLICIT_INDEX, b.ty(a.item), e, i, b.implicit_accesses.len().to_u32() - 1, id)
+}
+
+priv fn bound.Body.slice_call(mut b: bound.Body, d: code.Program, me: u32, name: u32, items: [u32], id: u32) -> u32 {
+    let h = b.member(d, b.ty(me), name, 0, true)
+    if h.kind != world.METHODS { return b.wrong("no Slice", id) }
+    for i in h.from..h.to {
+        let m = b.found[i.to_u64()]
+        let x = b.method(d, m.method)
+        if x.count != items.len().to_u32() || x.arity != 0 || x.flags & world.STATIC != 0 { continue }
+        let ints = true
+        for k in 0..x.count { if b.param(d, x, k).ty != types.INT { ints = false } }
+        if !ints { continue }
+        let ret = b.f.types.subst(x.ret, b.f.types.subst_of(m.owner))
+        b.targets.push(bound.Target { method: m.method, owner: m.owner, args: 0, ret, ret_ref: x.ret_ref })
+        let list = b.list(items)
+        return b.add(bound.CALL, ret, me, b.targets.len().to_u32() - 1, list, id)
+    }
+    b.wrong("no Slice with integers", id)
+}
+
+// ---- Lowering ----
+
+/// `^i` by itself.
+pub fn bound.Body.lower_from_end(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.node(id)
+    let x = b.lower(d, n.a, true)
+    if b.stop { return id }
+    b.new_index(d, x, true, n.syntax)
+}
+
+priv fn bound.Body.new_index(mut b: bound.Body, d: code.Program, x: u32, from_end: bool, syntax: u32) -> u32 {
+    b.new_of(d, d.lib[lib.INDEX_NEW], [x, b.bool(from_end, syntax)], syntax)
+}
+
+priv fn bound.Body.new_of(mut b: bound.Body, d: code.Program, ctor: u32, items: [u32], syntax: u32) -> u32 {
+    if ctor == NONE { return b.give_up("missing constructor", syntax) }
+    let ty = b.def_type(d, ctor)
+    b.targets.push(bound.Target { method: ctor, owner: ty, args: 0, ret: types.VOID, ret_ref: 0 })
+    let list = b.list(items)
+    b.add(bound.NEW, ty, NONE, b.targets.len().to_u32() - 1, list, syntax)
+}
+
+/// `a..b` by itself.
+pub fn bound.Body.lower_range(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.node(id)
+    let x = b.lower(d, n.a, true)
+    let y = b.lower(d, n.b, true)
+    if b.stop { return id }
+    if n.a == NONE && n.b == NONE && d.lib[lib.RANGE_ALL] != NONE { return b.library(d, lib.RANGE_ALL, NONE, [], n.syntax) }
+    if n.a == NONE && n.b != NONE && d.lib[lib.RANGE_END_AT] != NONE { return b.library(d, lib.RANGE_END_AT, NONE, [y], n.syntax) }
+    if n.b == NONE && n.a != NONE && d.lib[lib.RANGE_START_AT] != NONE { return b.library(d, lib.RANGE_START_AT, NONE, [x], n.syntax) }
+    if n.a == NONE { x = b.new_index(d, b.int(0, n.syntax), false, n.syntax) }
+    if n.b == NONE { y = b.new_index(d, b.int(0, n.syntax), true, n.syntax) }
+    b.new_of(d, d.lib[lib.RANGE_NEW], [x, y], n.syntax)
+}
+
+/// A lowered number and what to do with it.
+@derive(Copy)
+priv struct Offset { how: u8, x: u32 }
+
+priv fn bound.Body.offset(mut b: bound.Body, d: code.Program, i: u32) -> Offset {
+    let n = b.node(i)
+    if n.op == bound.FROM_END { return Offset { how: FROM_LENGTH, x: b.lower(d, n.a, true) } }
+    if n.op == bound.CONVERT && b.ty(n.a) == types.INT { return Offset { how: AS_IS, x: b.lower(d, n.a, true) } }
+    Offset { how: GET_OFFSET, x: b.lower(d, i, true) }
+}
+
+priv fn bound.Body.from_start(mut b: bound.Body, d: code.Program, o: Offset, length: u32, syntax: u32) -> u32 {
+    if o.how == ZERO { return b.int(0, syntax) }
+    if o.how == LENGTH { return length }
+    if o.how == AS_IS { return o.x }
+    if o.how == GET_OFFSET { return b.library(d, lib.INDEX_OFFSET, o.x, [length], syntax) }
+    if b.op(o.x) == bound.LITERAL && b.constant_of(o.x).bits == 0 { return length }
+    b.minus(length, o.x, syntax)
+}
+
+priv fn bound.Body.minus(mut b: bound.Body, x: u32, y: u32, syntax: u32) -> u32 { b.add_as(bound.BINARY, bound.SUB, 0, types.INT, x, y, types.INT, syntax) }
+
+priv fn bound.Body.kept(mut b: bound.Body, d: code.Program, x: u32, mut locals: Vec<u32>, mut stores: Vec<u32>) -> u32 {
+    if b.op(x) == bound.LITERAL { return x }
+    let v = b.store(d, x, 0, mut stores)
+    locals.push(v)
+    b.local(v, b.node(x).syntax)
+}
+
+/// The receiver in a temporary, by reference if it is a variable of a value type.
+priv fn bound.Body.kept_whole(mut b: bound.Body, d: code.Program, e: u32, mut locals: Vec<u32>, mut stores: Vec<u32>) -> u32 {
+    let x = b.lower(d, e, true)
+    if b.stop { return x }
+    let ty = b.ty(x)
+    if b.is_type_param(ty) { return b.give_up("index of a type parameter", b.node(x).syntax) }
+    let how: u8 = 0
+    if !b.is_reference(d, ty) { how = if b.has_home(d, x, 0) { world.REF } else if b.has_home(d, x, 2) { emit.STRICT_IN } else { 0 } }
+    let v = b.store(d, x, how, mut stores)
+    locals.push(v)
+    v
+}
+
+/// Lowers an IMPLICIT_INDEX by an `Index`; what must run before it goes to `stores`.
+pub fn bound.Body.indexed(mut b: bound.Body, d: code.Program, id: u32, is_place: bool, mut locals: Vec<u32>, mut stores: Vec<u32>) -> u32 {
+    let n = b.node(id)
+    let a = b.implicit_accesses[n.c.to_u64()]
+    let o = b.offset(d, n.b)
+    if b.stop { return id }
+    let v = b.kept_whole(d, n.a, mut locals, mut stores)
+    if b.stop { return id }
+    b.s.holders[a.me.to_u64() - 1] = b.local(v, n.syntax)
+    let length = NONE
+    if o.how != AS_IS {
+        length = b.lower(d, a.length, true)
+        if o.how == FROM_LENGTH && b.op(length) != bound.LENGTH { o.x = b.kept(d, o.x, mut locals, mut stores) }
+    }
+    b.s.holders[a.at.to_u64() - 1] = b.from_start(d, o, length, n.syntax)
+    if is_place { b.lower_place(d, a.item) } else { b.lower(d, a.item, true) }
+}
+
+/// Lowers an IMPLICIT_INDEX; with `is_place` a property on the inside stays one.
+pub fn bound.Body.lower_implicit_index(mut b: bound.Body, d: code.Program, id: u32, is_place: bool) -> u32 {
+    let n = b.node(id)
+    let a = b.implicit_accesses[n.c.to_u64()]
+    let locals: Vec<u32> = []
+    let stores: Vec<u32> = []
+    if b.index_kind(d, n.b) == 1 {
+        let r = b.indexed(d, id, is_place, mut locals, mut stores)
+        if b.stop { return id }
+        return b.always(locals, stores, r, n.syntax)
+    }
+    if b.op(n.b) != bound.RANGE {
+        let v = b.kept_whole(d, n.a, mut locals, mut stores)
+        let whole = b.lower(d, n.b, true)
+        if b.stop { return id }
+        b.s.holders[a.me.to_u64() - 1] = b.local(v, n.syntax)
+        let r = b.store(d, whole, 0, mut stores)
+        locals.push(r)
+        let length = b.kept(d, b.lower(d, a.length, true), mut locals, mut stores)
+        let x = b.library(d, lib.RANGE_START, b.local(r, n.syntax), [], n.syntax)
+        let start = b.kept(d, b.library(d, lib.INDEX_OFFSET, x, [length], n.syntax), mut locals, mut stores)
+        let y = b.library(d, lib.RANGE_END, b.local(r, n.syntax), [], n.syntax)
+        let end = b.library(d, lib.INDEX_OFFSET, y, [b.again(length)], n.syntax)
+        let size = b.kept(d, b.minus(end, b.again(start), n.syntax), mut locals, mut stores)
+        b.s.holders[a.at.to_u64() - 1] = start
+        b.s.holders[a.size.to_u64() - 1] = size
+        let s = b.lower(d, a.item, true)
+        return b.always(locals, stores, s, n.syntax)
+    }
+    let r = b.node(n.b)
+    let v = NONE
+    // The parts are lowered after the receiver here, but only the order of the stores shows.
+    v = b.kept_whole(d, n.a, mut locals, mut stores)
+    if b.stop { return id }
+    let start = if r.a == NONE { Offset { how: ZERO, x: NONE } } else { b.offset(d, r.a) }
+    let end = if r.b == NONE { Offset { how: LENGTH, x: NONE } } else { b.offset(d, r.b) }
+    if b.stop { return id }
+    b.s.holders[a.me.to_u64() - 1] = b.local(v, n.syntax)
+    if r.b == NONE && a.start_only != NONE {
+        let length = NONE
+        if start.how == FROM_LENGTH { start.x = b.kept(d, start.x, mut locals, mut stores) }
+        if start.how == FROM_LENGTH || start.how == GET_OFFSET { length = b.lower(d, a.length, true) }
+        b.s.holders[a.at.to_u64() - 1] = b.from_start(d, start, length, n.syntax)
+        let s = b.lower(d, a.start_only, true)
+        return b.always(locals, stores, s, n.syntax)
+    }
+    let relative = start.how == FROM_LENGTH || start.how == GET_OFFSET
+    let uses = relative || end.how != AS_IS
+    if relative || start.how == AS_IS && end.how == FROM_LENGTH { start.x = b.kept(d, start.x, mut locals, mut stores) }
+    if end.how == FROM_LENGTH || relative && end.how != LENGTH { end.x = b.kept(d, end.x, mut locals, mut stores) }
+    let length = NONE
+    if uses {
+        length = b.lower(d, a.length, true)
+        if relative && end.how != AS_IS {
+            let w = b.store(d, length, 0, mut stores)
+            locals.push(w)
+            length = b.local(w, n.syntax)
+        }
+    }
+    let from = b.from_start(d, start, length, n.syntax)
+    let to = b.from_start(d, end, if relative && length != NONE { b.again(length) } else { length }, n.syntax)
+    if b.stop { return id }
+    let size = to
+    let c = b.op(from) == bound.LITERAL
+    if c && b.constant_of(from).bits == 0 {}
+    else if c && b.op(to) == bound.LITERAL { size = b.int((b.constant_of(to).bits.cast_signed() - b.constant_of(from).bits.cast_signed()).to_i32(), n.syntax) }
+    else {
+        if !c && !(b.op(from) == bound.LOCAL && b.vars[b.node(from).a.to_u64()].kind != bound.USER_LOCAL) { from = b.kept(d, from, mut locals, mut stores) }
+        size = b.minus(to, b.again(from), n.syntax)
+    }
+    b.s.holders[a.at.to_u64() - 1] = from
+    b.s.holders[a.size.to_u64() - 1] = size
+    let s = b.lower(d, a.item, true)
+    b.always(locals, stores, s, n.syntax)
+}

@@ -1,0 +1,177 @@
+/// What `extension` blocks add to other types. A block's members are static methods of the class
+/// around it, with the receiver first; an instance method is an extension method like any other.
+/// Properties and static members are kept apart, each with a *probe*: a method without a body
+/// that has the receiver before the parameters, so that overload resolution can choose among them.
+namespace extend
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+/// `member` is the property, or the method that is called.
+@derive(Copy)
+pub struct Added { pub name: u32, pub kind: u32, pub is_static: bool, pub probe: u32, pub member: u32 }
+
+// Which of them are wanted.
+pub const METHODS: u8 = 0
+pub const PROPERTIES: u8 = 1
+pub const STATIC_PROPERTIES: u8 = 2
+pub const STATIC_METHODS: u8 = 3
+
+pub fn wants(x: Added, what: u8) -> bool {
+    match what {
+        PROPERTIES => x.kind == world.PROPERTIES && !x.is_static
+        STATIC_PROPERTIES => x.kind == world.PROPERTIES && x.is_static
+        _ => x.kind == world.METHODS && x.is_static
+    }
+}
+
+// ---- From references ----
+
+/// Finds the blocks of libraries: nested types `<G>$...`, whose members say what is added, each with
+/// a nested `<M>$...` whose one method takes the receiver.
+pub fn from_references(mut w: world.World, names: intern.Names) {
+    for i in 0..w.defs.len().to_u32() {
+        let x = w.def(i)
+        if x.outer == NONE { continue }
+        let t = names.text(x.name)
+        if t.len() < 4 || t[0] != '<' || t[1] != 'G' || t[2] != '>' || t[3] != '$' { continue }
+        let list = w.members[x.members.to_u64()..(x.members + x.member_count).to_u64()].to_vec()
+        let to = NONE
+        for m in list {
+            if world.member_kind(m) != world.TYPES || to != NONE { continue }
+            let y = w.def(world.member_index(m))
+            for k in w.members[y.members.to_u64()..(y.members + y.member_count).to_u64()] {
+                if world.member_kind(k) == world.METHODS && w.method(world.member_index(k)).count == 1 { to = w.method(world.member_index(k)).params }
+            }
+        }
+        if to == NONE { continue }
+        for m in list {
+            let at = world.member_index(m)
+            if world.member_kind(m) == world.METHODS {
+                let y = w.method(at)
+                if y.flags & world.STATIC == 0 { continue }
+                let made = implementation(mut w, x, y, to)
+                if made != NONE { w.add_probe(x, made, to, world.METHODS, true, y.name, made) }
+            } else if world.member_kind(m) == world.PROPERTIES {
+                let p = w.properties[at.to_u64()]
+                let one = if p.getter != NONE { p.getter } else { p.setter }
+                let is_static = w.method(one).flags & world.STATIC != 0
+                let getter = if p.getter == NONE { NONE } else { implementation(mut w, x, w.method(p.getter), to) }
+                let setter = if p.setter == NONE { NONE } else { implementation(mut w, x, w.method(p.setter), to) }
+                if getter == NONE && setter == NONE { continue }
+                let ty = adapted(mut w, p.ty, x.arity, 0)
+                w.properties.push(world.Property { owner: x.outer, marks: world.EXTENSION, ty, getter, setter, ..p })
+                let index = w.properties.len().to_u32() - 1
+                w.add_probe(x, if getter == NONE { setter } else { getter }, to, world.PROPERTIES, is_static, p.name, index)
+            }
+        }
+    }
+}
+
+/// A type written with the type parameters of the block, for a method that has them as its first ones.
+priv fn adapted(mut w: world.World, ty: u32, arity: u32, own: u32) -> u32 {
+    let blocks: Vec<u32> = []
+    let methods: Vec<u32> = []
+    for i in 0..arity { blocks.push(w.types.wrap(types.MVAR, i)) }
+    for i in 0..own { methods.push(w.types.wrap(types.MVAR, arity + i)) }
+    let one = w.types.list_of(blocks)
+    let two = w.types.list_of(methods)
+    let a = w.types.get(one)
+    let b = w.types.get(two)
+    w.types.subst(ty, types.Subst { class_at: a.args, class_count: a.count, method_at: b.args, method_count: b.count })
+}
+
+/// The static method of the class around the block that does what `y` of the block says.
+priv fn implementation(mut w: world.World, block: world.Def, y: world.Method, receiver: u32) -> u32 {
+    let first: u32 = if y.flags & world.STATIC != 0 { 0 } else { 1 }
+    for m in w.named(block.outer, y.name).to_vec() {
+        if world.member_kind(m) != world.METHODS { continue }
+        let z = w.method(world.member_index(m))
+        if z.flags & world.STATIC == 0 || z.count != y.count + first || z.arity != y.arity + block.arity { continue }
+        let same = true
+        if first == 1 && adapted(mut w, w.params[receiver.to_u64()].ty, block.arity, 0) != w.param(z, 0).ty { same = false }
+        for i in 0..y.count { if adapted(mut w, w.param(y, i).ty, block.arity, y.arity) != w.param(z, i + first).ty { same = false } }
+        if same { return world.member_index(m) }
+    }
+    NONE
+}
+
+priv fn world.World.add_probe(mut w: world.World, block: world.Def, made: u32, receiver: u32, kind: u32, is_static: bool, name: u32, member: u32) {
+    let m = w.method(made)
+    let ty = adapted(mut w, w.params[receiver.to_u64()].ty, block.arity, 0)
+    let all: Vec<world.Param> = [world.Param { ty, ..w.params[receiver.to_u64()] }]
+    if kind == world.METHODS { for i in 0..m.count { all.push(w.param(m, i)) } }
+    let params = w.params.len().to_u32()
+    for p in all { w.params.push(p) }
+    let probe = w.methods.len().to_u32()
+    w.methods.push(world.Method { marks: world.PROBE, params, count: all.len().to_u32(), ..m })
+    w.added.push(Added { name, kind, is_static, probe, member })
+}
+
+// ---- Binding ----
+
+/// Is there anything of that name?
+pub fn code.Program.adds(d: code.Program, name: u32) -> bool {
+    for x in d.w.added { if x.name == name { return true } }
+    false
+}
+
+/// The best one for the arguments from `base` on, the first of which is the receiver.
+priv fn bound.Body.pick_added(mut b: bound.Body, d: code.Program, what: u8, name: u32, args: u32, arity: u32, base: u64) -> call.Pick {
+    let was = b.s.extended
+    b.s.extended = true
+    let scope = b.at.scope
+    let space = d.scopes[scope.to_u64()].space
+    let p = call.NO_PICK
+    while p.method == NONE && !b.stop {
+        let from = b.found.len().to_u32()
+        if !b.extensions(d, what, name, mut scope, mut space, arity) { break }
+        p = b.choose(d, from, b.found.len().to_u32(), args, base)
+    }
+    b.s.extended = was
+    p
+}
+
+priv fn added_by(d: code.Program, probe: u32) -> Added {
+    for x in d.w.added { if x.probe == probe { return x } }
+    Added { name: 0, kind: 0, is_static: false, probe, member: NONE }
+}
+
+/// The property `name` that a block adds to `ty`, of the value `left` or static if that is NONE; NONE if there is none.
+pub fn bound.Body.added_property(mut b: bound.Body, d: code.Program, left: u32, ty: u32, name: u32, id: u32) -> u32 {
+    if !d.adds(name) { return NONE }
+    let is_static = left == NONE
+    let base = b.s.args.len()
+    let me = if is_static { b.add(bound.PLACEHOLDER, ty, 0, 0, 0, id) } else { left }
+    b.s.args.push(call.Arg { node: me, ref_kind: 0, name: 0, syntax: id })
+    let p = b.pick_added(d, if is_static { STATIC_PROPERTIES } else { PROPERTIES }, name, 0, 0, base)
+    b.s.args.truncate(base)
+    if b.stop || p.method == NONE { return NONE }
+    let x = added_by(d, p.method)
+    let s = call.subst_for(b.f.types, p.owner, p.args)
+    let list = NONE
+    if !is_static {
+        let q = b.param(d, b.method(d, p.method), 0)
+        let e = if q.ref_kind == 0 { b.to(d, left, b.f.types.subst(q.ty, s), id) } else { left }
+        list = b.arg_list([e], [q.ref_kind])
+    }
+    let y = d.w.properties[x.member.to_u64()]
+    let t = b.f.types.subst(y.ty, s)
+    b.targets.push(bound.Target { method: x.member, owner: p.owner, args: p.args, ret: t, ret_ref: y.ref_kind })
+    b.add(bound.PROPERTY, t, NONE, b.targets.len().to_u32() - 1, list, id)
+}
+
+/// Calls the static method that a block adds to the type of the group, with the arguments from `base` on; NONE if none fits.
+pub fn bound.Body.added_call(mut b: bound.Body, d: code.Program, g: bound.Group, base: u64, id: u32) -> u32 {
+    if !d.adds(g.name) { return NONE }
+    let me = call.Arg { node: b.add(bound.PLACEHOLDER, g.ty, 0, 0, 0, id), ref_kind: 0, name: 0, syntax: id }
+    b.s.args.push(me)
+    let at = b.s.args.len() - 1
+    while at > base { b.s.args[at] = b.s.args[at - 1]; at -= 1 }
+    b.s.args[base] = me
+    let p = b.pick_added(d, STATIC_METHODS, g.name, g.args, g.arity, base)
+    for i in base + 1..b.s.args.len() { b.s.args[i - 1] = b.s.args[i] }
+    b.s.args.truncate(b.s.args.len() - 1)
+    if b.stop || p.method == NONE { return NONE }
+    p.method = added_by(d, p.method).member
+    b.finish_call(d, p, bound.CALL, NONE, base, id)
+}

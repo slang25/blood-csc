@@ -1,0 +1,370 @@
+/// `==` and `!=` between tuples: bound element by element, and lowered as Roslyn does. All that has effects runs
+/// first, from left to right; the conversions of the elements run late, with the comparison that needs them.
+namespace equal
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+priv const ONE: u8 = 0
+priv const MANY: u8 = 1
+/// `null == null`
+priv const NULLS: u8 = 2
+
+/// How two operands are compared. `left` and `right` are the types they are converted to, or 0. For MANY `parts`
+/// lists the comparisons of the elements. For ONE the operator is `on`, `target` and `ret`; `tree`, unless NONE,
+/// makes a `bool` of what the PLACEHOLDER `number` stands for, and `negate` turns that around.
+@derive(Copy)
+pub struct Compare {
+    kind: u8, left: u32, right: u32, parts: u32
+    on: u32, flags: u16, lifted: bool, target: u32, ret: u32
+    number: u32, tree: u32, negate: bool
+}
+
+priv const NULL_NULL: Compare = Compare { kind: NULLS, left: 0, right: 0, parts: 0, on: 0, flags: 0, lifted: false, target: 0, ret: 0, number: 0, tree: NONE, negate: false }
+
+// ---- Binding ----
+
+pub fn bound.Body.like_tuple(mut b: bound.Body, d: code.Program, e: u32) -> bool { b.op(e) == bound.TUPLE || b.is_tuple(d, b.strip_nullable(d, b.ty(e))) }
+
+/// Binds `x == y` or `x != y` for two tuples, one of which may be `default`.
+pub fn bound.Body.tuple_equality(mut b: bound.Body, d: code.Program, o: u8, x: u32, y: u32, id: u32) -> u32 {
+    let c = b.comparing(d, o, x, y, id)
+    if b.stop { return b.bad(id) }
+    let p = b.as_compared(d, x, c, false)
+    let q = b.as_compared(d, y, c, true)
+    if b.stop { return b.bad(id) }
+    b.add_as(bound.TUPLE_EQUAL, o, 0, types.BOOL, p, q, c, id)
+}
+
+/// The elements of a tuple literal, or what stands for those of a tuple.
+priv fn bound.Body.elements(mut b: bound.Body, d: code.Program, e: u32) -> Vec<u32> {
+    if b.op(e) == bound.TUPLE { return b.items(b.node(e).a).to_vec() }
+    let ty = b.strip_nullable(d, b.ty(e))
+    let all: Vec<u32> = []
+    for i in 0..b.f.types.get(ty).count { let of = b.f.types.arg(ty, i); all.push(b.add(bound.PLACEHOLDER, of, 0, 0, 0, b.node(e).syntax)) }
+    all
+}
+
+/// Finds out how to compare; gives an index into `compares`.
+priv fn bound.Body.comparing(mut b: bound.Body, d: code.Program, o: u8, left: u32, right: u32, id: u32) -> u32 {
+    if b.stop { return 0 }
+    let x = left
+    let y = right
+    if b.ty(x) == types.DYNAMIC || b.ty(y) == types.DYNAMIC { let _ = b.give_up("dynamic", id); return 0 }
+    if b.op(x) == bound.DEFAULT_LITERAL { x = b.default_of(d, b.ty(y), id) }
+    if b.op(y) == bound.DEFAULT_LITERAL { y = b.default_of(d, b.ty(x), id) }
+    if b.like_tuple(d, x) && b.like_tuple(d, y) {
+        let p = b.elements(d, x)
+        let q = b.elements(d, y)
+        if p.len() != q.len() { let _ = b.wrong("tuples of different sizes", id); return 0 }
+        if p.len() > 7 { let _ = b.give_up("long tuple", id); return 0 }
+        let all: Vec<u32> = []
+        let lefts: Vec<u32> = []
+        let rights: Vec<u32> = []
+        for i in 0..p.len() {
+            let c = b.comparing(d, o, p[i], q[i], id)
+            if b.stop { return 0 }
+            all.push(c)
+            lefts.push(b.compares[c.to_u64()].left)
+            rights.push(b.compares[c.to_u64()].right)
+        }
+        let maybe = b.is_nullable(d, b.ty(x)) || b.is_nullable(d, b.ty(y))
+        let c = Compare { kind: MANY, left: b.type_of_all(d, lefts, maybe), right: b.type_of_all(d, rights, maybe), parts: b.list(all), ..NULL_NULL }
+        b.compares.push(c)
+        return b.compares.len().to_u32() - 1
+    }
+    if b.is_null(x) && b.is_null(y) { b.compares.push(NULL_NULL); return b.compares.len().to_u32() - 1 }
+    let c = b.select(d, o, x, y)
+    if b.stop { return 0 }
+    if !c.found { let _ = b.no_operator(d, o, x, y, id); return 0 }
+    let r = Compare { kind: ONE, left: c.left, right: c.right, on: c.kind, flags: b.checks(o, c.kind), lifted: c.lifted, ret: c.ret, ..NULL_NULL }
+    if c.kind == bound.ON_NULL {
+        if !b.is_null(x) { r.left = b.ty(x) }
+        if !b.is_null(y) { r.right = b.ty(y) }
+    }
+    if c.method != NONE {
+        let m = b.method(d, c.method)
+        r.on = bound.ON_USER
+        b.targets.push(bound.Target { method: c.method, owner: c.owner, args: 0, ret: b.f.types.subst(m.ret, b.f.types.subst_of(c.owner)), ret_ref: 0 })
+        r.target = b.targets.len().to_u32() - 1
+    }
+    if c.ret != types.BOOL {
+        let h = b.holder(c.ret, id)
+        r.number = b.node(h).a
+        if b.classify(d, h, types.BOOL).exists() { r.tree = b.to(d, h, types.BOOL, id) } else {
+            r.tree = b.user_unary(d, if o == bound.EQ { bound.IS_FALSE } else { bound.IS_TRUE }, h, id)
+            r.negate = o == bound.EQ
+            if r.tree == NONE { let _ = b.wrong("comparison that is not a condition", id); return 0 }
+        }
+    }
+    b.compares.push(r)
+    b.compares.len().to_u32() - 1
+}
+
+/// The tuple type with these elements, or 0 if one is not known.
+priv fn bound.Body.type_of_all(mut b: bound.Body, d: code.Program, all: Vec<u32>, maybe: bool) -> u32 {
+    for ty in all { if ty == 0 { return 0 } }
+    let ty = b.f.tuple(d.w, all, [])
+    if maybe { b.nullable_of(d, ty) } else { ty }
+}
+
+/// The operand, converted as far as its comparison says.
+priv fn bound.Body.as_compared(mut b: bound.Body, d: code.Program, e: u32, compare: u32, right: bool) -> u32 {
+    if b.stop { return e }
+    let c = b.compares[compare.to_u64()]
+    let to = if right { c.right } else { c.left }
+    let n = b.node(e)
+    if to != 0 { return if n.op != bound.TUPLE && b.f.types.plain(n.ty) == b.f.types.plain(to) { e } else { b.to(d, e, to, n.syntax) } }
+    if c.kind != MANY || n.op != bound.TUPLE { return e }
+    let all: Vec<u32> = []
+    for i in 0..b.count(n.a) { let x = b.as_compared(d, b.item(n.a, i), b.item(c.parts, i), right); all.push(x) }
+    b.add(bound.TUPLE, types.ERROR, b.list(all), 1, 0, n.syntax)
+}
+
+// ---- Lowering ----
+
+pub fn bound.Body.lower_equality(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.node(id)
+    let temps: Vec<u32> = []
+    let stores: Vec<u32> = []
+    let x = b.saved(d, n.a, n.c, mut temps, mut stores)
+    let y = b.saved(d, n.b, n.c, mut temps, mut stores)
+    let r = b.all_equal(d, n.c, x, y, n.mode, mut temps, n.syntax)
+    if b.stop { return id }
+    b.sequence(temps, stores, r, n.syntax)
+}
+
+/// A CONVERT that is still to be lowered, of something that is.
+pub fn bound.Body.pending(mut b: bound.Body, d: code.Program, e: u32, to: u32, flags: u16, syntax: u32) -> u32 {
+    if b.stop { return e }
+    let was = b.s.checked
+    b.s.checked = flags & bound.CHECKED != 0
+    let cast = flags & bound.EXPLICIT != 0 && !b.classify(d, e, to).exists()
+    let r = if cast { b.cast(d, e, to, syntax) } else { b.to(d, e, to, syntax) }
+    b.s.checked = was
+    if b.op(r) == bound.CONVERT { b.nodes[r.to_u64()].flags |= flags & bound.EXPLICIT }
+    r
+}
+
+/// Lowers the conversions at the top; what is below them is lowered already.
+pub fn bound.Body.finished(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
+    let n = b.node(e)
+    if b.stop || n.op != bound.CONVERT { return e }
+    let x = b.finished(d, n.a)
+    if b.stop { return e }
+    if n.mode == bound.USER || n.mode == bound.USER_EXPLICIT { let r = b.user_conversion_call(d, x, n); return b.precise(r, n.flags, n.ty, n.syntax) }
+    b.conversion(d, x, n.mode, n.flags, n.ty, n.syntax)
+}
+
+/// The tuple literal that the expression is, with conversions moved to its elements; or NONE.
+priv fn bound.Body.literal_in(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
+    let n = b.node(e)
+    if n.op == bound.TUPLE { return e }
+    if n.op != bound.CONVERT { return NONE }
+    match n.mode {
+        bound.IDENTITY => return b.literal_in(d, n.a)
+        bound.NULLABLE | bound.NULLABLE_EXPLICIT => return if b.f.types.plain(b.strip_nullable(d, n.ty)) == b.f.types.plain(b.ty(n.a)) { b.literal_in(d, n.a) } else { NONE }
+        bound.TUPLE_CONVERSION | bound.TUPLE_LITERAL => ()
+        _ => return NONE
+    }
+    let t = b.literal_in(d, n.a)
+    if t == NONE { return NONE }
+    let all: Vec<u32> = []
+    let list = b.node(t).a
+    for i in 0..b.count(list) { let to = b.f.types.arg(n.ty, i); all.push(b.pending(d, b.item(list, i), to, n.flags, n.syntax)) }
+    b.add(bound.TUPLE, n.ty, b.list(all), 1, 0, b.node(t).syntax)
+}
+
+/// An implicit conversion between tuple types as a literal of converted elements. One that a cast asks for is
+/// always an explicit one to Roslyn, and stays.
+priv fn bound.Body.pushed_down(mut b: bound.Body, d: code.Program, e: u32, mut temps: Vec<u32>, mut stores: Vec<u32>) -> u32 {
+    let n = b.node(e)
+    if b.stop || n.op != bound.CONVERT || n.mode != bound.TUPLE_CONVERSION || n.flags & bound.EXPLICIT != 0 { return e }
+    if b.implicit(d, b.ty(n.a), n.ty) == bound.NO_CONVERSION && b.tuple_converts(d, b.ty(n.a), n.ty, false) == bound.NO_CONVERSION { return e }
+    let t = NONE
+    if b.op(n.a) == bound.CONVERT && b.node(n.a).mode == bound.TUPLE_CONVERSION {
+        let x = b.lower(d, n.a, true)
+        t = b.settled(d, x, mut temps, mut stores)
+    } else {
+        let x = b.finished(d, n.a)
+        t = b.deferred(d, x, false, mut temps, mut stores)
+    }
+    let all: Vec<u32> = []
+    for i in 0..b.f.types.get(n.ty).count {
+        let x = b.tuple_part(d, t, i)
+        let to = b.f.types.arg(n.ty, i)
+        all.push(b.pending(d, x, to, n.flags, n.syntax))
+    }
+    b.add(bound.TUPLE, n.ty, b.list(all), 1, 0, n.syntax)
+}
+
+/// The operand with a temporary for all that has effects or could change before it is compared.
+priv fn bound.Body.saved(mut b: bound.Body, d: code.Program, e: u32, compare: u32, mut temps: Vec<u32>, mut stores: Vec<u32>) -> u32 {
+    if b.stop { return e }
+    let c = b.compares[compare.to_u64()]
+    let x = e
+    if c.kind == MANY {
+        x = b.pushed_down(d, e, mut temps, mut stores)
+        if b.stop { return e }
+        let t = b.literal_in(d, x)
+        if t != NONE {
+            let n = b.node(t)
+            let all: Vec<u32> = []
+            for i in 0..b.count(n.a) { all.push(b.saved(d, b.item(n.a, i), b.item(c.parts, i), mut temps, mut stores)) }
+            return b.add(bound.TUPLE, n.ty, b.list(all), 1, 0, n.syntax)
+        }
+    }
+    b.deferred(d, x, false, mut temps, mut stores)
+}
+
+/// Lowers what is below the conversions at the top, which wait until the comparison.
+priv fn bound.Body.deferred(mut b: bound.Body, d: code.Program, e: u32, cast: bool, mut temps: Vec<u32>, mut stores: Vec<u32>) -> u32 {
+    if b.stop { return e }
+    let n = b.node(e)
+    if n.op == bound.LITERAL { return b.lower(d, e, true) }
+    if n.op == bound.CONVERT && n.mode != bound.TUPLE_CONVERSION {
+        let told = cast || n.flags & bound.EXPLICIT != 0
+        let early = told && (n.mode == bound.USER || n.mode == bound.USER_EXPLICIT)
+        if !early {
+            n.a = b.deferred(d, n.a, told, mut temps, mut stores)
+            return b.push(n)
+        }
+    }
+    if n.op == bound.NEW && b.is_nullable(d, n.ty) && b.targets[n.b.to_u64()].method == d.lib[lib.NULLABLE_NEW] {
+        let x = b.deferred(d, b.item(n.c, 0), true, mut temps, mut stores)
+        return b.add_as(bound.CONVERT, bound.NULLABLE, 0, n.ty, x, 0, 0, n.syntax)
+    }
+    let x = b.lower(d, e, true)
+    b.settled(d, x, mut temps, mut stores)
+}
+
+priv fn bound.Body.tuple_part(mut b: bound.Body, d: code.Program, e: u32, i: u32) -> u32 {
+    let n = b.node(e)
+    if n.op == bound.TUPLE { return b.item(n.a, i) }
+    if n.op == bound.DEFAULT { let ty = b.f.types.arg(n.ty, i); return b.default_of(d, ty, n.syntax) }
+    let x = b.again(e)
+    b.item_field(d, x, n.ty, i, n.syntax)
+}
+
+@derive(Copy)
+priv struct Opened { has: u32, value: u32, maybe: bool }
+
+/// Whether the operand has a value, and that value.
+priv fn bound.Body.opened(mut b: bound.Body, d: code.Program, e: u32, save: bool, mut temps: Vec<u32>, mut inner: Vec<u32>, mut outer: Vec<u32>) -> Opened {
+    let n = b.node(e)
+    if b.stop || n.op == bound.TUPLE || !b.is_nullable(d, n.ty) {
+        let value = b.pushed_down(d, e, mut temps, mut inner)
+        return Opened { has: b.bool(true, n.syntax), value, maybe: false }
+    }
+    if b.surely_null(d, e) { return Opened { has: b.bool(false, n.syntax), value: b.default_value(b.strip_nullable(d, n.ty), n.syntax), maybe: true } }
+    let known = b.surely_some(d, e)
+    if known != NONE {
+        let x = b.pushed_down(d, known, mut temps, mut inner)
+        return Opened { has: b.bool(true, n.syntax), value: b.finished(d, x), maybe: false }
+    }
+    // Whether it has a value does not depend on conversions of that.
+    let from = e
+    while b.op(from) == bound.CONVERT && (b.node(from).mode == bound.IDENTITY || b.node(from).mode == bound.NULLABLE) && b.is_nullable(d, b.ty(b.node(from).a)) { from = b.node(from).a }
+    let again = b.again(from)
+    let has = b.nullable_call(d, lib.NULLABLE_HAS, again, n.syntax)
+    if save {
+        let v = b.store(d, has, 0, mut outer)
+        temps.push(v)
+        has = b.local(v, n.syntax)
+    }
+    Opened { has, value: b.value_in(d, e, mut temps, mut inner), maybe: true }
+}
+
+priv fn bound.Body.surely_null(b: bound.Body, d: code.Program, e: u32) -> bool {
+    let at = e
+    while b.op(at) == bound.CONVERT && b.is_nullable(d, b.ty(at)) && (b.node(at).mode == bound.NULLABLE || b.node(at).mode == bound.IDENTITY) { at = b.node(at).a }
+    b.never_has(d, at)
+}
+
+priv fn bound.Body.surely_some(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
+    let n = b.node(e)
+    if n.op != bound.CONVERT { return b.always_has(d, e) }
+    let of = b.strip_nullable(d, n.ty)
+    if n.mode != bound.NULLABLE || n.flags & bound.EXPLICIT != 0 { return NONE }
+    let from = b.ty(n.a)
+    if b.f.types.plain(from) == b.f.types.plain(of) { return n.a }
+    if b.is_nullable(d, from) || b.implicit(d, from, of) != bound.TUPLE_CONVERSION && b.tuple_converts(d, from, of, false) != bound.TUPLE_CONVERSION { return NONE }
+    b.add_as(bound.CONVERT, bound.TUPLE_CONVERSION, n.flags, of, n.a, 0, 0, n.syntax)
+}
+
+/// `e.GetValueOrDefault()` in a temporary, or its converted elements.
+priv fn bound.Body.value_in(mut b: bound.Body, d: code.Program, e: u32, mut temps: Vec<u32>, mut stores: Vec<u32>) -> u32 {
+    if b.stop { return e }
+    let n = b.node(e)
+    if n.op == bound.CONVERT && n.mode == bound.IDENTITY { return b.value_in(d, n.a, mut temps, mut stores) }
+    if n.op == bound.CONVERT && n.mode == bound.NULLABLE && b.is_nullable(d, b.ty(n.a)) {
+        let x = b.value_in(d, n.a, mut temps, mut stores)
+        let of = b.strip_nullable(d, n.ty)
+        let all: Vec<u32> = []
+        for i in 0..b.f.types.get(of).count {
+            let y = b.tuple_part(d, x, i)
+            let to = b.f.types.arg(of, i)
+            all.push(b.pending(d, y, to, n.flags, n.syntax))
+        }
+        return b.add(bound.TUPLE, n.ty, b.list(all), 1, 0, n.syntax)
+    }
+    let x = b.value_of(d, e, n.syntax)
+    let v = b.store(d, x, 0, mut stores)
+    temps.push(v)
+    b.local(v, n.syntax)
+}
+
+priv fn bound.Body.raw(mut b: bound.Body, o: u8, x: u32, y: u32, syntax: u32) -> u32 { b.add_as(bound.BINARY, o, 0, types.BOOL, x, y, types.BOOL, syntax) }
+
+/// The comparisons of all elements, one after another.
+priv fn bound.Body.all_equal(mut b: bound.Body, d: code.Program, compare: u32, x: u32, y: u32, o: u8, mut temps: Vec<u32>, syntax: u32) -> u32 {
+    if b.stop { return x }
+    let c = b.compares[compare.to_u64()]
+    let same = o == bound.EQ
+    let inner: Vec<u32> = []
+    let outer: Vec<u32> = []
+    let p = b.opened(d, x, true, mut temps, mut inner, mut outer)
+    let q = b.opened(d, y, false, mut temps, mut inner, mut outer)
+    let r = NONE
+    for i in 0..b.count(c.parts) {
+        if b.stop { return x }
+        let v = b.tuple_part(d, p.value, i)
+        let w = b.tuple_part(d, q.value, i)
+        let next = b.one_equal(d, b.item(c.parts, i), v, w, o, mut temps, syntax)
+        r = if r == NONE { next } else { b.raw(if same { bound.AND_ALSO } else { bound.OR_ELSE }, r, next, syntax) }
+    }
+    if b.stop { return x }
+    let all = b.sequence([], inner, r, syntax)
+    if !p.maybe && !q.maybe { return all }
+    let none_x = b.is_false(p.has)
+    if none_x || b.is_false(q.has) {
+        let has = if none_x && !b.is_false(q.has) { q.has } else { p.has }
+        let v = if same { b.not(d, has, syntax) } else { has }
+        return b.sequence([], outer, v, syntax)
+    }
+    let first = b.again(p.has)
+    let both = b.raw(bound.EQ, first, q.has, syntax)
+    let yes = b.bool(same, syntax)
+    let no = b.bool(!same, syntax)
+    let inside = b.add(bound.CONDITIONAL, types.BOOL, p.has, all, yes, syntax)
+    let v = b.add(bound.CONDITIONAL, types.BOOL, both, inside, no, syntax)
+    b.sequence([], outer, v, syntax)
+}
+
+priv fn bound.Body.is_false(b: bound.Body, e: u32) -> bool { b.op(e) == bound.LITERAL && b.constant_of(e).bits == 0 }
+
+priv fn bound.Body.one_equal(mut b: bound.Body, d: code.Program, compare: u32, x: u32, y: u32, o: u8, mut temps: Vec<u32>, syntax: u32) -> u32 {
+    if b.stop { return x }
+    let c = b.compares[compare.to_u64()]
+    if c.kind == MANY { return b.all_equal(d, compare, x, y, o, mut temps, syntax) }
+    if c.kind == NULLS { return b.bool(o == bound.EQ, syntax) }
+    let p = b.finished(d, x)
+    let q = b.finished(d, y)
+    if b.stop { return x }
+    if b.is_null_constant(p) && b.is_null_constant(q) { return b.bool(o == bound.EQ, syntax) }
+    if c.on == bound.ON_STRING { return b.library(d, if o == bound.EQ { lib.STRING_EQ } else { lib.STRING_NE }, NONE, [p, q], syntax) }
+    let how = lower.Op { mode: o, flags: c.flags, kind: c.on, target: c.target, ty: c.ret, syntax }
+    let r = if c.lifted { b.lifted_binary(d, how, p, q) } else if c.on == bound.ON_USER { b.call_target_of(d, c.target, [p, q], syntax) } else { b.make_binary(d, how, p, q) }
+    if b.stop || c.tree == NONE { return r }
+    r = b.filled(d, c.tree, c.number, r)
+    if c.negate { b.not(d, r, syntax) } else { r }
+}

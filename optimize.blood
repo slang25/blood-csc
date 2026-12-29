@@ -1,0 +1,815 @@
+/// Finds locals that can stay on the evaluation stack instead of in a slot: Roslyn's stack optimizer.
+/// The first pass numbers every node in evaluation order and notes where each local is written and
+/// read; the second replaces the accesses of those that turned out to nest properly.
+namespace optimize
+
+const NONE: u32 = 0xFFFFFFFF
+
+// How the value of an expression is used.
+const NOTHING: u8 = 0
+const EFFECTS: u8 = 1
+const VALUE: u8 = 2
+const ADDRESS: u8 = 3
+const TARGET: u8 = 4
+const BOX: u8 = 5
+
+@derive(Copy)
+struct Span { from: u32, to: u32, info: u32 }
+
+/// A local, or a dummy that stands for the state of the stack at a branch.
+@derive(Copy)
+struct Info {
+    var: u32
+    stack: u32
+    /// Its latest span in `spans`, or NONE; `count` of them.
+    last: u32
+    refuse: bool
+}
+
+@derive(Copy)
+struct Entry { node: u32, how: u8 }
+
+pub struct Pass {
+    spans: Vec<Span>
+    infos: Vec<Info>
+    stack: Vec<Entry>
+    /// For each label the dummy of its first branch, or NONE.
+    labels: Vec<u32>
+    counter: u32
+    how: u8
+    target: u32
+    /// The second pass: for each counter value, does a span start there, and does one also end?
+    starts: Vec<u8>
+}
+
+pub fn Pass.new() -> Pass { Pass { spans: [], infos: [], stack: [], labels: [], counter: 0, how: NOTHING, target: NONE, starts: [] } }
+
+/// Rewrites the tree in place and marks the locals that need no slot.
+pub fn bound.Body.optimize(mut b: bound.Body, d: code.Program, body: u32, mut p: Pass) {
+    let any = false
+    for v in b.vars { if v.kind != bound.PARAMETER && v.kind != bound.CONST_LOCAL { any = true } }
+    if !any { return }
+    p.spans.clear()
+    p.infos.clear()
+    p.stack.clear()
+    p.labels.clear()
+    for _ in 0..b.labels { p.labels.push(NONE) }
+    p.counter = 0
+    p.how = NOTHING
+    p.target = NONE
+    for i in 0..b.vars.len() { b.vars[i].uses = NONE }
+    let _ = p.dummy()
+    p.walk(mut b, d, body)
+    if !p.choose(mut b) { return }
+    p.counter = 0
+    let r = p.rewrite(mut b, d, body)
+    if r != body { let _ = b.give_up("optimizer moved the body", NONE) }
+}
+
+// ---- What happens to locals ----
+
+/// A dummy written now, at the current depth.
+priv fn Pass.dummy(mut p: Pass) -> u32 {
+    p.infos.push(Info { var: NONE, stack: p.stack.len().to_u32(), last: NONE, refuse: false })
+    let i = p.infos.len().to_u32() - 1
+    p.write_span(i)
+    i
+}
+
+@inline
+priv fn Pass.write_span(mut p: Pass, i: u32) {
+    p.spans.push(Span { from: p.counter, to: p.counter, info: i })
+    p.infos[i.to_u64()].last = p.spans.len().to_u32() - 1
+}
+
+@inline
+priv fn Pass.read_span(mut p: Pass, i: u32) {
+    p.spans[p.infos[i.to_u64()].last.to_u64()].to = p.counter
+    p.write_span(i)
+}
+
+/// Nothing but what is on the stack may be there: a read of the first dummy.
+@inline
+priv fn Pass.empty(mut p: Pass) { p.read_span(0) }
+
+priv fn Pass.declare(mut p: Pass, mut b: bound.Body, v: u32, depth: u64) {
+    let x = b.vars[v.to_u64()]
+    if x.kind == bound.PARAMETER || x.kind == bound.CONST_LOCAL || x.pinned { return }
+    if x.uses != NONE {
+        if p.infos[x.uses.to_u64()].stack != depth.to_u32() { p.infos[x.uses.to_u64()].refuse = true }
+        return
+    }
+    p.infos.push(Info { var: v, stack: depth.to_u32(), last: NONE, refuse: false })
+    b.vars[v.to_u64()].uses = p.infos.len().to_u32() - 1
+}
+
+priv fn Pass.refuse(mut p: Pass, b: bound.Body, v: u32) {
+    let i = b.vars[v.to_u64()].uses
+    if i != NONE { p.infos[i.to_u64()].refuse = true }
+}
+
+priv fn Pass.read(mut p: Pass, b: bound.Body, v: u32) {
+    let i = b.vars[v.to_u64()].uses
+    if i == NONE { return }
+    let x = p.infos[i.to_u64()]
+    if x.refuse { return }
+    if x.last == NONE || x.stack != p.stack.len().to_u32() && !p.on_top(b, v) {
+        p.infos[i.to_u64()].refuse = true
+        return
+    }
+    p.read_span(i)
+}
+
+/// Is the topmost entry this local?
+priv fn Pass.on_top(p: Pass, b: bound.Body, v: u32) -> bool {
+    if p.stack.len() == 0 { return false }
+    let t = p.stack[p.stack.len() - 1]
+    if t.node == NONE { return false }
+    let n = b.node(t.node)
+    t.how == (if b.vars[v.to_u64()].ref_kind == 0 { VALUE } else { ADDRESS }) && n.op == bound.LOCAL && n.a == v
+}
+
+priv fn Pass.write(mut p: Pass, b: bound.Body, v: u32) {
+    let i = b.vars[v.to_u64()].uses
+    if i == NONE { return }
+    let x = p.infos[i.to_u64()]
+    if x.refuse { return }
+    if x.stack + 1 != p.stack.len().to_u32() {
+        p.infos[i.to_u64()].refuse = true
+        return
+    }
+    p.write_span(i)
+}
+
+priv fn Pass.branch(mut p: Pass, label: u32) {
+    let i = p.labels[label.to_u64()]
+    if i != NONE { p.read_span(i) } else { let k = p.dummy(); p.labels[label.to_u64()] = k }
+}
+
+priv fn Pass.place(mut p: Pass, label: u32) {
+    let i = p.labels[label.to_u64()]
+    if i == NONE { i = 0; p.labels[label.to_u64()] = 0 }
+    p.read_span(i)
+}
+
+// ---- The first pass ----
+
+@inline
+priv fn Pass.value(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32) { p.expression(mut b, d, id, VALUE) }
+
+priv fn Pass.expression(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32, how: u8) {
+    if id == NONE { return }
+    let before = p.how
+    let depth = p.stack.len()
+    p.how = how
+    let n = b.node(id)
+    if n.op != bound.LITERAL { p.visit(mut b, d, id, n) }
+    p.how = before
+    p.counter += 1
+    // The parts of a target stay until the assignment is done.
+    if how == TARGET { return }
+    p.stack.truncate(depth)
+    if how != EFFECTS { p.stack.push(Entry { node: id, how }) }
+}
+
+priv fn Pass.list(mut p: Pass, mut b: bound.Body, d: code.Program, list: u32) { for i in 0..b.count(list) { p.value(mut b, d, b.item(list, i)) } }
+
+priv fn Pass.arguments(mut p: Pass, mut b: bound.Body, d: code.Program, list: u32) {
+    for i in 0..b.count(list) { p.expression(mut b, d, b.item(list, i), if b.arg_ref(list, i) == 0 { VALUE } else { ADDRESS }) }
+}
+
+priv fn receiver_use(b: bound.Body, d: code.Program, id: u32) -> u8 {
+    let ty = b.ty(id)
+    if b.is_reference(d, ty) { if b.is_type_param(ty) { BOX } else { VALUE } } else { ADDRESS }
+}
+
+priv fn Pass.check_receiver(mut p: Pass, b: bound.Body, d: code.Program, id: u32, args: u32) {
+    let ty = b.ty(id)
+    if !b.is_type_param(ty) || b.is_value(d, ty) || !b.is_ref(d, id) || b.arguments_are_safe(d, args) { return }
+    let n = b.node(id)
+    while n.op == bound.SEQUENCE { n = b.node(n.c) }
+    if n.op == bound.LOCAL && b.vars[n.a.to_u64()].ref_kind != 0 { p.refuse(b, n.a) }
+}
+
+priv fn Pass.visit(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) {
+    let how = p.how
+    match n.op {
+        bound.LOCAL => {
+            let by_ref = b.vars[n.a.to_u64()].ref_kind != 0
+            match how {
+                ADDRESS => if by_ref { p.read(b, n.a) } else { p.refuse(b, n.a) }
+                TARGET => p.target = id
+                EFFECTS => if by_ref { p.read(b, n.a) }
+                _ => p.read(b, n.a)
+            }
+        }
+        bound.CONVERT => {
+            let quiet = match n.mode {
+                bound.IDENTITY | bound.NUMERIC | bound.ENUMERATION | bound.REFERENCE | bound.BOXING => true
+                bound.NUMERIC_EXPLICIT => n.flags & bound.CHECKED == 0
+                _ => false
+            }
+            p.expression(mut b, d, n.a, if how == EFFECTS && quiet { EFFECTS } else { VALUE })
+        }
+        bound.BY_COPY => p.expression(mut b, d, n.a, if how == EFFECTS { EFFECTS } else { VALUE })
+        bound.SEQUENCE => {
+            let depth = p.stack.len()
+            for i in 0..b.count(n.a) {
+                let v = b.item(n.a, i)
+                let nested = how == EFFECTS && p.is_nested(b, d, n, v)
+                p.declare(mut b, v, if nested { depth + 1 } else { depth })
+            }
+            for i in 0..b.count(n.b) { p.expression(mut b, d, b.item(n.b, i), EFFECTS) }
+            p.expression(mut b, d, n.c, how)
+        }
+        bound.ASSIGN => p.assign(mut b, d, id, n)
+        bound.CALL => {
+            // As with emitting, a chain of calls does not nest.
+            let depth = p.stack.len()
+            let chain: Vec<u32> = [id]
+            let first = n.a
+            while first != NONE && b.op(first) == bound.CALL && instance(b, d, chain[chain.len() - 1]) {
+                chain.push(first)
+                first = b.node(first).a
+            }
+            let i = chain.len() - 1
+            let c = b.node(chain[i])
+            if instance(b, d, chain[i]) {
+                p.check_receiver(b, d, c.a, c.c)
+                p.expression(mut b, d, c.a, receiver_use(b, d, c.a))
+            } else { p.counter += 1 }
+            p.arguments(mut b, d, c.c)
+            while i > 0 {
+                i -= 1
+                let up = b.node(chain[i])
+                p.check_receiver(b, d, chain[i + 1], up.c)
+                p.counter += 1
+                p.stack.truncate(depth)
+                p.stack.push(Entry { node: chain[i + 1], how: receiver_use(b, d, chain[i + 1]) })
+                p.arguments(mut b, d, up.c)
+            }
+        }
+        bound.CALL_POINTER => {
+            p.value(mut b, d, n.a)
+            p.arguments(mut b, d, n.c)
+        }
+        bound.NEW => p.arguments(mut b, d, n.c)
+        bound.FIELD => {
+            if b.field_row(d, n.b).flags & world.STATIC != 0 { p.counter += 1; return }
+            let ty = b.ty(n.a)
+            let use = if b.is_type_param(ty) { BOX } else if b.is_value(d, ty) && (how == TARGET || how == ADDRESS || b.must_use_ref(d, ty)) { ADDRESS } else { VALUE }
+            p.expression(mut b, d, n.a, use)
+        }
+        bound.ELEMENT => {
+            p.how = VALUE
+            p.value(mut b, d, n.a)
+            p.list(mut b, d, n.b)
+        }
+        bound.CONDITIONAL => {
+            let depth = p.stack.len()
+            let use = if n.flags & bound.BY_REF != 0 { ADDRESS } else { VALUE }
+            p.value(mut b, d, n.a)
+            let k = p.dummy()
+            p.stack.truncate(depth)
+            p.expression(mut b, d, n.b, use)
+            p.read_span(k)
+            p.stack.truncate(depth)
+            p.expression(mut b, d, n.c, use)
+            p.read_span(k)
+        }
+        bound.BINARY => {
+            let depth = p.stack.len()
+            let chain: Vec<u32> = [id]
+            let left = n.a
+            while b.op(left) == bound.BINARY { chain.push(left); left = b.node(left).a }
+            p.value(mut b, d, left)
+            let i = chain.len()
+            while i > 0 {
+                i -= 1
+                let x = b.node(chain[i])
+                if x.mode == bound.AND_ALSO || x.mode == bound.OR_ELSE {
+                    let k = p.dummy()
+                    p.stack.truncate(depth)
+                    p.value(mut b, d, x.b)
+                    p.read_span(k)
+                } else { p.value(mut b, d, x.b) }
+                if i > 0 {
+                    p.how = how
+                    p.counter += 1
+                    p.stack.truncate(depth)
+                    p.stack.push(Entry { node: chain[i], how: VALUE })
+                }
+            }
+        }
+        bound.COALESCE => {
+            let depth = p.stack.len()
+            p.value(mut b, d, n.a)
+            let k = p.dummy()
+            p.stack.truncate(depth)
+            p.value(mut b, d, n.b)
+            p.read_span(k)
+        }
+        bound.ACCESS => {
+            let depth = p.stack.len()
+            p.expression(mut b, d, n.a, receiver_use(b, d, n.a))
+            let k = p.dummy()
+            p.stack.truncate(depth)
+            p.value(mut b, d, n.b)
+            p.read_span(k)
+            let other = b.accesses[n.c.to_u64()].when_null
+            if other != NONE {
+                p.stack.truncate(depth)
+                p.value(mut b, d, other)
+                p.read_span(k)
+            } else { p.counter += 1 }
+        }
+        bound.COMPLEX_RECEIVER => {
+            p.empty()
+            let depth = p.stack.len()
+            p.stack.push(Entry { node: NONE, how: NOTHING })
+            let k = p.dummy()
+            p.stack.truncate(depth)
+            p.value(mut b, d, n.a)
+            p.read_span(k)
+            p.stack.truncate(depth)
+            let r = b.node(n.b)
+            while r.op == bound.SEQUENCE { r = b.node(r.c) }
+            if r.op == bound.LOCAL { p.refuse(b, r.a) }
+            p.value(mut b, d, n.b)
+            p.read_span(k)
+        }
+        bound.UNARY => {
+            if n.flags & bound.CHECKED != 0 && n.mode == bound.NEGATE { p.stack.push(Entry { node: NONE, how: VALUE }) }
+            p.value(mut b, d, n.a)
+        }
+        bound.STACK_ALLOC => {
+            p.empty()
+            p.value(mut b, d, n.a)
+            if n.b != NONE { p.value(mut b, d, n.b) } else { p.counter += 1 }
+        }
+        bound.NEW_ARRAY => {
+            p.list(mut b, d, n.a)
+            if n.b != NONE { p.value(mut b, d, n.b) } else { p.counter += 1 }
+        }
+        bound.ARRAY_INIT => {
+            p.empty()
+            for i in 0..b.count(n.a) {
+                p.empty()
+                p.value(mut b, d, b.item(n.a, i))
+            }
+        }
+        bound.ADDRESS_OF | bound.REF_ACCESS => p.expression(mut b, d, n.a, ADDRESS)
+        // Types are nodes too, so what holds one counts it.
+        bound.IS | bound.AS => { p.value(mut b, d, n.a); p.type_node() }
+        bound.TYPE_OF | bound.SIZE_OF => p.type_node()
+        bound.NEW_DELEGATE => {
+            if n.a != NONE { p.value(mut b, d, n.a) } else { p.type_node() }
+        }
+        bound.LENGTH | bound.DEREF | bound.THROW_VALUE | bound.SPAN_OF_ARRAY => p.value(mut b, d, n.a)
+        _ => {}
+    }
+}
+
+/// Counts the node Roslyn has where this tree only has a type.
+priv fn Pass.type_node(mut p: Pass) {
+    p.counter += 2
+    p.stack.push(Entry { node: NONE, how: VALUE })
+}
+
+priv fn instance(b: bound.Body, d: code.Program, call: u32) -> bool {
+    let m = b.targets[b.node(call).b.to_u64()].method
+    m == NONE || b.method(d, m).flags & world.STATIC == 0
+}
+
+/// `{ …; target.Field = { … v … }; v }` for its effects only: `v` is then above the target on the stack.
+priv fn Pass.is_nested(p: Pass, b: bound.Body, d: code.Program, n: bound.Node, v: u32) -> bool {
+    if n.c == NONE || b.op(n.c) != bound.LOCAL || b.node(n.c).a != v { return false }
+    let count = b.count(n.b)
+    if count == 0 { return false }
+    let last = b.node(b.item(n.b, count - 1))
+    if last.op != bound.ASSIGN || b.op(last.b) != bound.SEQUENCE { return false }
+    let l = b.node(last.a)
+    if !(if l.op == bound.FIELD { b.field_row(d, l.b).flags & world.STATIC == 0 } else { is_indirect(b, last) }) { return false }
+    for i in 0..count - 1 { if mentions(b, b.item(n.b, i), v) { return false } }
+    !mentions(b, last.a, v)
+}
+
+pub fn mentions(b: bound.Body, id: u32, v: u32) -> bool {
+    if id == NONE { return false }
+    let n = b.node(id)
+    match n.op {
+        bound.LOCAL => n.a == v
+        bound.LITERAL | bound.PARAM | bound.THIS | bound.BASE | bound.TYPE | bound.DEFAULT | bound.TYPE_OF | bound.SIZE_OF | bound.RECEIVER | bound.DUP | bound.FUNCTION | bound.METHOD_INFO | bound.FIELD_INFO => false
+        bound.CALL | bound.CALL_POINTER | bound.NEW => {
+            if n.op != bound.NEW && mentions(b, n.a, v) { return true }
+            for x in b.items(n.c) { if mentions(b, x, v) { return true } }
+            false
+        }
+        bound.SEQUENCE => {
+            for x in b.items(n.b) { if mentions(b, x, v) { return true } }
+            mentions(b, n.c, v)
+        }
+        bound.ELEMENT => {
+            for x in b.items(n.b) { if mentions(b, x, v) { return true } }
+            mentions(b, n.a, v)
+        }
+        bound.NEW_ARRAY => {
+            for x in b.items(n.a) { if mentions(b, x, v) { return true } }
+            mentions(b, n.b, v)
+        }
+        bound.ARRAY_INIT => {
+            for x in b.items(n.a) { if mentions(b, x, v) { return true } }
+            false
+        }
+        bound.CONDITIONAL => mentions(b, n.a, v) || mentions(b, n.b, v) || mentions(b, n.c, v)
+        bound.BINARY | bound.ASSIGN | bound.COALESCE | bound.COMPLEX_RECEIVER => mentions(b, n.a, v) || mentions(b, n.b, v)
+        bound.ACCESS => mentions(b, n.a, v) || mentions(b, n.b, v) || mentions(b, b.accesses[n.c.to_u64()].when_null, v)
+        _ => mentions(b, n.a, v)
+    }
+}
+
+priv fn is_indirect(b: bound.Body, n: bound.Node) -> bool {
+    let l = b.node(n.a)
+    match l.op {
+        bound.PARAM | bound.LOCAL => b.vars[l.a.to_u64()].ref_kind != 0 && n.flags & bound.BY_REF == 0
+        bound.FIELD | bound.ELEMENT | bound.SEQUENCE => false
+        _ => true
+    }
+}
+
+priv fn Pass.assign(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) {
+    let how = p.how
+    if b.op(n.a) == bound.SEQUENCE {
+        // `{ …; x } = y` becomes `{ …; x = y }`.
+        let s = b.node(n.a)
+        let inner = b.push(bound.Node { op: bound.ASSIGN, mode: n.mode, flags: n.flags, ty: n.ty, a: s.c, b: n.b, c: n.c, value: 0, syntax: n.syntax })
+        let whole = bound.Node { op: bound.SEQUENCE, mode: 0, flags: s.flags, ty: s.ty, a: s.a, b: s.b, c: inner, value: 0, syntax: s.syntax }
+        b.nodes[id.to_u64()] = whole
+        // Visited as any value, it seems, whatever it is used for.
+        p.expression(mut b, d, id, VALUE)
+        p.counter -= 1
+        return
+    }
+    p.expression(mut b, d, n.a, if is_indirect(b, n) { ADDRESS } else { TARGET })
+    let target = p.target
+    p.target = NONE
+    let by_ref = n.flags & bound.BY_REF != 0
+    let r = b.node(n.b)
+    let push = n.flags & bound.POINT == 0 && r.op == bound.NEW && b.is_struct(d, r.ty) && b.targets[r.b.to_u64()].method != NONE && b.method(d, b.targets[r.b.to_u64()].method).count != 0
+    if push { p.stack.push(Entry { node: NONE, how: NOTHING }) }
+    p.expression(mut b, d, n.b, if by_ref || how == ADDRESS { ADDRESS } else { VALUE })
+    if push { p.stack.truncate(p.stack.len() - 1) }
+    if target == NONE { return }
+    let v = b.node(target).a
+    let x = b.vars[v.to_u64()]
+    if (x.ref_kind == world.REF_READONLY || x.ref_kind == emit.STRICT_IN) && (how == ADDRESS || how == VALUE) { p.refuse(b, v) }
+    else if r.op == bound.CONVERT && r.mode >= bound.POINTER_TO_VOID && r.mode <= bound.PINNED_TO_POINTER && b.primitive(d, x.ty) == bound.POINTER { p.refuse(b, v) }
+    else if x.ref_kind != 0 && x.kind == bound.USER_LOCAL && may_be_pointer(b, n.b) { p.refuse(b, v) }
+    p.write(b, v)
+}
+
+/// Does a pointer dereference show up outside calls?
+priv fn may_be_pointer(b: bound.Body, id: u32) -> bool {
+    if id == NONE { return false }
+    let n = b.node(id)
+    match n.op {
+        bound.DEREF => true
+        bound.CONDITIONAL => may_be_pointer(b, n.a) || may_be_pointer(b, n.b) || may_be_pointer(b, n.c)
+        bound.ASSIGN | bound.BINARY => may_be_pointer(b, n.a) || may_be_pointer(b, n.b)
+        bound.FIELD | bound.CONVERT | bound.REF_ACCESS | bound.ELEMENT => may_be_pointer(b, n.a)
+        bound.SEQUENCE => may_be_pointer(b, n.c)
+        _ => false
+    }
+}
+
+/// A statement leaves the stack as it was.
+priv fn Pass.walk(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32) {
+    if id == NONE { return }
+    let depth = p.stack.len()
+    let before = p.how
+    let n = b.node(id)
+    match n.op {
+        bound.BLOCK | bound.SCOPE => {
+            // Its instrumentation, which is not there, counts too.
+            if n.op == bound.BLOCK { p.counter += 1 + n.c }
+            if n.op == bound.BLOCK { for i in 0..b.count(n.a) { p.declare(mut b, b.item(n.a, i), 0) } }
+            for i in 0..b.count(n.b) { p.walk(mut b, d, b.item(n.b, i)) }
+        }
+        bound.EXPRESSION => p.expression(mut b, d, n.a, EFFECTS)
+        bound.RETURN => {
+            if n.a != NONE { p.expression(mut b, d, n.a, if n.mode == 0 { VALUE } else { ADDRESS }) } else { p.counter += 1 }
+            p.empty()
+        }
+        bound.GOTO => { p.counter += 2; p.branch(n.a) }
+        bound.NOTHING => p.counter += n.a
+        bound.LABEL => p.place(n.a)
+        bound.BRANCH => {
+            p.value(mut b, d, n.a)
+            p.stack.truncate(p.stack.len() - 1)
+            p.branch(n.b)
+        }
+        bound.THROW => if n.a != NONE { p.value(mut b, d, n.a) } else { p.counter += 1 }
+        // An expression with a call.
+        bound.THROW_SWITCH => {
+            p.counter += 1
+            if n.a != NONE { p.value(mut b, d, n.a) }
+            p.counter += 1
+        }
+        bound.TRY => {
+            p.empty()
+            p.walk(mut b, d, n.a)
+            for i in 0..b.count(n.b) { p.walk(mut b, d, b.item(n.b, i)) }
+            p.empty()
+            if n.c != NONE { p.walk(mut b, d, n.c) } else { p.counter += 1 }
+            p.empty()
+        }
+        bound.CATCH => {
+            let x = b.catches[n.c.to_u64()]
+            p.empty()
+            for i in 0..b.count(n.a) { p.declare(mut b, b.item(n.a, i), 0) }
+            if n.b != NONE {
+                p.stack.push(Entry { node: NONE, how: NOTHING })
+                p.counter += 1
+                if b.op(n.b) == bound.LOCAL { p.write(b, b.node(n.b).a) }
+                else {
+                    let at = p.stack.len()
+                    p.expression(mut b, d, n.b, TARGET)
+                    p.target = NONE
+                    p.stack.truncate(at)
+                }
+                p.stack.truncate(p.stack.len() - 1)
+                p.counter += 1
+            }
+            if x.prologue != NONE {
+                p.empty()
+                let at = p.stack.len()
+                for i in 0..b.count(x.prologue) { p.walk(mut b, d, b.item(x.prologue, i)) }
+                p.stack.truncate(at)
+                p.counter += 1
+            }
+            if x.filter != NONE {
+                p.value(mut b, d, x.filter)
+                p.stack.truncate(p.stack.len() - 1)
+                p.counter += 2
+                p.empty()
+            }
+            p.walk(mut b, d, x.body)
+        }
+        bound.SWITCH => {
+            let v = b.node(n.a)
+            if v.op == bound.LOCAL && b.vars[v.a.to_u64()].ref_kind == 0 { p.refuse(b, v.a) }
+            p.value(mut b, d, n.a)
+            p.stack.truncate(p.stack.len() - 1)
+            p.empty()
+            p.branch(n.c)
+            for i in 0..b.count(n.b) / 2 { p.branch(b.item(n.b, i * 2 + 1)) }
+        }
+        _ => {}
+    }
+    p.how = before
+    p.stack.truncate(depth)
+    p.counter += 1 + n.value
+}
+
+// ---- Choosing ----
+
+@inline
+priv fn contains(x: Span, at: u32) -> bool { x.from < at && x.to > at }
+@inline
+priv fn includes(x: Span, at: u32) -> bool { x.from <= at && x.to >= at }
+
+/// Shorter spans go first; one that overlaps a chosen one without nesting disqualifies its local.
+priv fn Pass.choose(mut p: Pass, mut b: bound.Body) -> bool {
+    let left: u64 = 0
+    for i in p.infos { if i.var != NONE && !i.refuse { left += 1 } }
+    if left == 0 { return false }
+    let chosen: Vec<Span> = []
+    let order: Vec<u64> = []
+    for k in 0..p.spans.len() {
+        let s = p.spans[k]
+        let i = p.infos[s.info.to_u64()]
+        if i.var == NONE { if s.from != s.to { chosen.push(s) } }
+        else if !i.refuse { order.push((s.to - s.from).to_u64() << 42 | s.to.to_u64() << 21 | k) }
+    }
+    let dummies = chosen.len()
+    if p.spans.len() >= 1 << 21 { return false }
+    std.slice.sort_u64(mut order)
+    for o in order {
+        let s = p.spans[o & 0x1FFFFF]
+        if p.infos[s.info.to_u64()].refuse { continue }
+        let clash = chosen.len() > 5000
+        if !clash {
+            for i in 0..chosen.len() {
+                let c = chosen[i]
+                if if i < dummies { includes(s, c.from) != includes(s, c.to) } else { contains(s, c.from) != contains(s, c.to) } { clash = true; break }
+            }
+        }
+        if clash { p.infos[s.info.to_u64()].refuse = true; left -= 1 } else { chosen.push(s) }
+    }
+    if left == 0 { return false }
+    p.starts.clear()
+    for i in p.infos { if i.var != NONE && !i.refuse { b.vars[i.var.to_u64()].slot = emit.ON_STACK } }
+    true
+}
+
+// ---- The second pass ----
+
+/// What the spans of `v` say of the current moment: 1 one starts here, 2 one is only here.
+priv fn Pass.state(p: Pass, b: bound.Body, v: u32) -> u8 {
+    let i = b.vars[v.to_u64()].uses
+    let r: u8 = 0
+    // Spans are in order of their start.
+    let lo: u64 = 0
+    let hi = p.spans.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.spans[mid].from < p.counter { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < p.spans.len() && p.spans[lo].from == p.counter {
+        if p.spans[lo].info == i { r |= if p.spans[lo].to == p.counter { 3 } else { 1 } }
+        lo += 1
+    }
+    r
+}
+
+priv fn Pass.relist(mut p: Pass, mut b: bound.Body, d: code.Program, list: u32) {
+    for i in 0..b.count(list) {
+        let x = p.rewrite(mut b, d, b.item(list, i))
+        b.lists[(list + 1 + i).to_u64()] = x
+    }
+}
+
+/// Rewrites a node; gives the one to use in its place.
+priv fn Pass.rewrite(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    if id == NONE { return id }
+    let n = b.node(id)
+    let r = if n.op == bound.LITERAL { id } else { p.change(mut b, d, id) }
+    p.counter += if n.op >= bound.BLOCK { 1 + n.value } else { 1 }
+    r
+}
+
+priv fn Pass.change(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.node(id)
+    let i = id.to_u64()
+    match n.op {
+        bound.LOCAL => {
+            if b.vars[n.a.to_u64()].slot != emit.ON_STACK { return id }
+            let s = p.state(b, n.a)
+            if s & 2 == 0 { return b.add_as(bound.DUP, b.vars[n.a.to_u64()].ref_kind, if s & 1 != 0 { bound.ALIVE } else { 0 }, n.ty, n.a, 0, 0, n.syntax) }
+        }
+        bound.ASSIGN => {
+            let l = b.node(n.a)
+            if l.op != bound.LOCAL || b.vars[l.a.to_u64()].slot != emit.ON_STACK || b.vars[l.a.to_u64()].ref_kind != 0 && n.flags & bound.BY_REF == 0 {
+                let x = p.rewrite(mut b, d, n.a)
+                b.nodes[i].a = x
+                x = p.rewrite(mut b, d, n.b)
+                b.nodes[i].b = x
+                return id
+            }
+            p.counter += 1
+            let r = p.rewrite(mut b, d, n.b)
+            if p.state(b, l.a) & 2 != 0 {
+                if n.flags & bound.BY_REF != 0 { return b.add_as(bound.REF_ACCESS, b.vars[l.a.to_u64()].ref_kind, 0, b.ty(r), r, 0, 0, n.syntax) }
+                // An expression with a debug point is made in full, also when nobody wants it.
+                if n.flags & bound.POINT != 0 { return b.add_as(bound.BY_COPY, 0, bound.ALIVE, b.ty(r), r, 0, 0, n.syntax) }
+                return if b.is_ref(d, r) { b.add(bound.BY_COPY, b.ty(r), r, 0, 0, n.syntax) } else { r }
+            }
+            b.nodes[i].b = r
+        }
+        bound.CALL => {
+            let chain: Vec<u32> = [id]
+            let first = n.a
+            while first != NONE && b.op(first) == bound.CALL && instance(b, d, chain[chain.len() - 1]) {
+                chain.push(first)
+                first = b.node(first).a
+            }
+            let k = chain.len() - 1
+            if instance(b, d, chain[k]) {
+                let x = p.rewrite(mut b, d, first)
+                b.nodes[chain[k].to_u64()].a = x
+            } else { p.counter += 1 }
+            p.relist(mut b, d, b.node(chain[k]).c)
+            while k > 0 {
+                k -= 1
+                p.counter += 1
+                p.relist(mut b, d, b.node(chain[k]).c)
+            }
+        }
+        bound.CALL_POINTER => {
+            let x = p.rewrite(mut b, d, n.a)
+            b.nodes[i].a = x
+            p.relist(mut b, d, n.c)
+        }
+        bound.NEW => p.relist(mut b, d, n.c)
+        bound.FIELD => {
+            if b.field_row(d, n.b).flags & world.STATIC != 0 { p.counter += 1; return id }
+            let x = p.rewrite(mut b, d, n.a)
+            b.nodes[i].a = x
+        }
+        bound.ELEMENT => {
+            let x = p.rewrite(mut b, d, n.a)
+            b.nodes[i].a = x
+            p.relist(mut b, d, n.b)
+        }
+        bound.BINARY => {
+            let chain: Vec<u32> = [id]
+            let left = n.a
+            while b.op(left) == bound.BINARY { chain.push(left); left = b.node(left).a }
+            let x = p.rewrite(mut b, d, left)
+            let k = chain.len()
+            b.nodes[chain[k - 1].to_u64()].a = x
+            while k > 0 {
+                k -= 1
+                let y = p.rewrite(mut b, d, b.node(chain[k]).b)
+                b.nodes[chain[k].to_u64()].b = y
+                if k > 0 { p.counter += 1 }
+            }
+        }
+        bound.SEQUENCE => {
+            p.relist(mut b, d, n.b)
+            let x = p.rewrite(mut b, d, n.c)
+            b.nodes[i].c = x
+        }
+        bound.CONDITIONAL => {
+            let x = p.rewrite(mut b, d, n.a)
+            b.nodes[i].a = x
+            x = p.rewrite(mut b, d, n.b)
+            b.nodes[i].b = x
+            x = p.rewrite(mut b, d, n.c)
+            b.nodes[i].c = x
+        }
+        bound.COALESCE | bound.COMPLEX_RECEIVER => {
+            let x = p.rewrite(mut b, d, n.a)
+            b.nodes[i].a = x
+            x = p.rewrite(mut b, d, n.b)
+            b.nodes[i].b = x
+        }
+        bound.ACCESS => {
+            let x = p.rewrite(mut b, d, n.a)
+            b.nodes[i].a = x
+            x = p.rewrite(mut b, d, n.b)
+            b.nodes[i].b = x
+            let w = b.accesses[n.c.to_u64()].when_null
+            if w != NONE { x = p.rewrite(mut b, d, w); b.accesses[n.c.to_u64()].when_null = x } else { p.counter += 1 }
+        }
+        bound.NEW_ARRAY => {
+            p.relist(mut b, d, n.a)
+            if n.b != NONE { let _ = p.rewrite(mut b, d, n.b) } else { p.counter += 1 }
+        }
+        bound.STACK_ALLOC => {
+            let x = p.rewrite(mut b, d, n.a)
+            b.nodes[i].a = x
+            if n.b != NONE { let _ = p.rewrite(mut b, d, n.b) } else { p.counter += 1 }
+        }
+        bound.ARRAY_INIT => p.relist(mut b, d, n.a)
+        bound.IS | bound.AS => {
+            let x = p.rewrite(mut b, d, n.a)
+            b.nodes[i].a = x
+            p.counter += 2
+        }
+        bound.TYPE_OF | bound.SIZE_OF => p.counter += 2
+        bound.GOTO => p.counter += 2
+        bound.THROW_SWITCH => {
+            p.counter += 1
+            if n.a != NONE { let x = p.rewrite(mut b, d, n.a); b.nodes[i].a = x }
+            p.counter += 1
+        }
+        bound.NOTHING => p.counter += n.a
+        bound.NEW_DELEGATE => {
+            if n.a != NONE { let x = p.rewrite(mut b, d, n.a); b.nodes[i].a = x } else { p.counter += 2 }
+        }
+        bound.CONVERT | bound.BY_COPY | bound.UNARY | bound.ADDRESS_OF | bound.REF_ACCESS | bound.LENGTH | bound.DEREF | bound.THROW_VALUE | bound.SPAN_OF_ARRAY | bound.EXPRESSION | bound.THROW | bound.BRANCH | bound.RETURN | bound.SWITCH => {
+            if n.a != NONE { let x = p.rewrite(mut b, d, n.a); b.nodes[i].a = x } else { p.counter += 1 }
+        }
+
+        bound.BLOCK | bound.SCOPE => {
+            if n.op == bound.BLOCK { p.counter += 1 + n.c }
+            p.relist(mut b, d, n.b)
+        }
+        bound.TRY => {
+            let _ = p.rewrite(mut b, d, n.a)
+            p.relist(mut b, d, n.b)
+            if n.c != NONE { let _ = p.rewrite(mut b, d, n.c) } else { p.counter += 1 }
+        }
+        bound.CATCH => {
+            let k = n.c.to_u64()
+            let c = b.catches[k]
+            if n.b != NONE {
+                p.counter += 1
+                let s = b.node(n.b)
+                if s.op == bound.LOCAL { if b.vars[s.a.to_u64()].slot == emit.ON_STACK && p.state(b, s.a) & 2 != 0 { b.nodes[i].b = NONE } }
+                else { let x = p.rewrite(mut b, d, n.b); b.nodes[i].b = x }
+                p.counter += 1
+            }
+            if c.prologue != NONE { p.relist(mut b, d, c.prologue); p.counter += 1 }
+            if c.filter != NONE {
+                let x = p.rewrite(mut b, d, c.filter)
+                b.catches[k].filter = x
+                p.counter += 2
+            }
+            let _ = p.rewrite(mut b, d, c.body)
+        }
+        _ => {}
+    }
+    id
+}

@@ -1,0 +1,771 @@
+/// Builds the instructions of one method out of basic blocks, and lays them out exactly as Roslyn's
+/// `ILBuilder` does in release mode: unreachable blocks go, branches get short, reversed or dropped.
+namespace il
+
+const NONE: u32 = 0xFFFFFFFF
+
+// Kinds of scope.
+pub const VARIABLES: u8 = 0
+/// A `try` with all its handlers.
+pub const GUARDED: u8 = 1
+pub const TRY: u8 = 2
+pub const CATCH: u8 = 3
+pub const FILTER: u8 = 4
+pub const FINALLY: u8 = 5
+pub const FAULT: u8 = 6
+
+// Kinds of block; the first block of a handler has the kind of its scope.
+priv const NORMAL: u8 = 0
+priv const SWITCH: u8 = 7
+
+// Whether control gets to a block.
+priv const NO: u8 = 0
+priv const YES: u8 = 1
+/// Only through a `finally` that never ends.
+priv const BLOCKED: u8 = 2
+
+@derive(Copy)
+priv struct Block {
+    /// Its instructions in `code`, and how many `pop`s follow them.
+    from: u32
+    to: u32
+    pops: u32
+    next: u32
+    label: u32
+    /// How it ends: a branch, or NOP to fall through.
+    branch: u16
+    reverse: u16
+    kind: u8
+    reach: u8
+    handler: u32
+    start: i32
+    /// The first block of the next handler of the same `try`.
+    next_handler: u32
+    /// For a switch: its labels in `targets`.
+    targets: u32
+    target_count: u32
+}
+
+@derive(Copy)
+priv struct Label { block: u32, conditional: bool }
+
+@derive(Copy)
+priv struct Scope {
+    kind: u8
+    /// The scope around it, and lists of the scopes in it.
+    parent: u32
+    child: u32
+    last: u32
+    sibling: u32
+    /// For a handler: the scope with the whole `try`. For that one: the handler it is in.
+    outer: u32
+    leader: u32
+    /// GUARDED: the label after everything. FINALLY: where control goes if the block never ends.
+    label: u32
+    filter_end: u32
+    ty: u32
+    begin: i32
+    end: i32
+}
+
+/// One row of the exception table.
+@derive(Copy)
+pub struct Region { pub kind: u8, pub try_from: u32, pub try_to: u32, pub from: u32, pub to: u32, pub ty: u32, pub filter: u32 }
+
+pub struct Builder {
+    code: Vec<u8>
+    blocks: Vec<Block>
+    labels: Vec<Label>
+    targets: Vec<u32>
+    scopes: Vec<Scope>
+    scope: u32
+    current: u32
+    last: u32
+    handler: u32
+    pending: bool
+    stack: i32
+    pub max: i32
+    /// Whether it makes room on the stack; such a body never has the short form.
+    pub grows: bool
+    count: u32
+    at_label: u32
+}
+
+pub fn Builder.new() -> Builder {
+    let b = Builder {
+        code: [], blocks: [], labels: [], targets: [], scopes: [], scope: 0, current: 0, last: NONE, handler: NONE, pending: false,
+        stack: 0, max: 0, grows: false, count: 0, at_label: NONE,
+    }
+    b.reset()
+    b
+}
+
+/// Forgets everything, to start on another method.
+pub fn Builder.reset(mut b: Builder) {
+    b.code.clear()
+    b.grows = false
+    b.blocks.clear()
+    b.labels.clear()
+    b.targets.clear()
+    b.scopes.clear()
+    b.scopes.push(blank_scope(VARIABLES))
+    b.scope = 0
+    b.current = NONE
+    b.last = NONE
+    b.handler = NONE
+    b.pending = false
+    b.stack = 0
+    b.max = 0
+    b.count = 0
+    b.at_label = NONE
+    b.create()
+}
+
+priv fn blank_scope(kind: u8) -> Scope {
+    Scope { kind, parent: NONE, child: NONE, last: NONE, sibling: NONE, outer: NONE, leader: NONE, label: NONE, filter_end: NONE, ty: 0, begin: 0x7FFFFFFF, end: 0 }
+}
+
+// ---- Blocks and instructions ----
+
+priv fn Builder.create(mut b: Builder) {
+    let s = b.scopes[b.scope.to_u64()]
+    let id = b.blocks.len().to_u32()
+    let kind = NORMAL
+    if s.kind >= TRY && s.leader == NONE {
+        kind = s.kind
+        b.scopes[b.scope.to_u64()].leader = id
+    }
+    let at = b.code.len().to_u32()
+    b.blocks.push(Block {
+        from: at, to: at, pops: 0, next: NONE, label: NONE, branch: op.NOP, reverse: op.NOP, kind, reach: NO, handler: b.handler,
+        start: 0, next_handler: NONE, targets: 0, target_count: 0,
+    })
+    if b.last != NONE { b.blocks[b.last.to_u64()].next = id }
+    b.current = id
+    b.pending = false
+}
+
+@inline
+priv fn Builder.here(mut b: Builder) -> u64 {
+    if b.current == NONE { b.create() }
+    b.current.to_u64()
+}
+
+priv fn Builder.end(mut b: Builder) {
+    if b.pending { b.create() }
+    if b.current != NONE {
+        b.blocks[b.current.to_u64()].to = b.code.len().to_u32()
+        b.last = b.current
+        b.current = NONE
+    }
+}
+
+@inline
+pub fn Builder.adjust(mut b: Builder, by: i32) {
+    b.stack += by
+    if b.stack > b.max { b.max = b.stack }
+}
+
+/// Inside a `try`, `catch` or `finally`?
+pub fn Builder.in_handler(b: Builder) -> bool { b.handler != NONE }
+
+pub fn Builder.is_empty(b: Builder) -> bool { b.stack == 0 }
+
+/// Emits an instruction whose operand, if any, follows by `byte`, `int` and the like.
+@inline
+pub fn Builder.op(mut b: Builder, o: u16) { b.op_with(o, op.EFFECT[o.to_u64()].to_i32()) }
+
+@inline
+pub fn Builder.op_with(mut b: Builder, o: u16, effect: i32) {
+    let _ = b.here()
+    if o >= 0x100 { b.code.push(0xFE) }
+    b.code.push((o & 0xFF).to_u8())
+    b.adjust(effect)
+    b.count += 1
+}
+
+@inline
+pub fn Builder.byte(mut b: Builder, x: u8) { b.code.push(x) }
+
+pub fn Builder.int(mut b: Builder, x: u32) {
+    b.code.push((x & 0xFF).to_u8())
+    b.code.push((x >> 8 & 0xFF).to_u8())
+    b.code.push((x >> 16 & 0xFF).to_u8())
+    b.code.push((x >> 24).to_u8())
+}
+
+pub fn Builder.long(mut b: Builder, x: u64) {
+    b.int((x & 0xFFFFFFFF).to_u32())
+    b.int((x >> 32).to_u32())
+}
+
+/// An instruction about a symbol, given by its number in the worker's table of references.
+pub fn Builder.token(mut b: Builder, o: u16, symbol: u32) {
+    b.op(o)
+    b.int(symbol)
+}
+
+pub fn Builder.call(mut b: Builder, o: u16, symbol: u32, effect: i32) {
+    b.op_with(o, effect)
+    b.int(symbol)
+}
+
+pub fn Builder.constant(mut b: Builder, x: i32) {
+    if x >= -1 && x <= 8 { return b.op((x + 0x16).to_u16()) }
+    if x >= -128 && x <= 127 {
+        b.op(op.LDC_I4_S)
+        b.byte((x.cast_unsigned() & 0xFF).to_u8())
+    } else {
+        b.op(op.LDC_I4)
+        b.int(x.cast_unsigned())
+    }
+}
+
+pub fn Builder.constant_long(mut b: Builder, x: i64) {
+    if x >= -0x80000000 && x <= 0x7FFFFFFF {
+        b.constant(x.to_i32())
+        b.op(op.CONV_I8)
+    } else if x >= 0 && x <= 0xFFFFFFFF {
+        b.constant(x.cast_unsigned().to_u32().cast_signed())
+        b.op(op.CONV_U8)
+    } else {
+        b.op(op.LDC_I8)
+        b.long(x.cast_unsigned())
+    }
+}
+
+/// An instruction on a numbered variable: `first` is its form for slot 0, 0 if it has none.
+priv fn Builder.slot(mut b: Builder, slot: u32, first: u16, short: u16, long: u16) {
+    if slot < 4 && first != 0 { return b.op(first + slot.to_u16()) }
+    if slot < 0xFF {
+        b.op(short)
+        b.byte(slot.to_u8())
+    } else {
+        // As Roslyn, which writes four bytes and patches nothing: there are no such methods.
+        b.op(long)
+        b.byte((slot & 0xFF).to_u8())
+        b.byte((slot >> 8 & 0xFF).to_u8())
+    }
+}
+
+pub fn Builder.load_local(mut b: Builder, slot: u32) { b.slot(slot, op.LDLOC_0, op.LDLOC_S, op.LDLOC) }
+pub fn Builder.store_local(mut b: Builder, slot: u32) { b.slot(slot, op.STLOC_0, op.STLOC_S, op.STLOC) }
+pub fn Builder.local_address(mut b: Builder, slot: u32) { b.slot(slot, 0, op.LDLOCA_S, op.LDLOCA) }
+pub fn Builder.load_arg(mut b: Builder, slot: u32) { b.slot(slot, op.LDARG_0, op.LDARG_S, op.LDARG) }
+pub fn Builder.store_arg(mut b: Builder, slot: u32) { b.slot(slot, 0, op.STARG_S, op.STARG) }
+pub fn Builder.arg_address(mut b: Builder, slot: u32) { b.slot(slot, 0, op.LDARGA_S, op.LDARGA) }
+
+// ---- Control ----
+
+pub fn Builder.label(mut b: Builder) -> u32 {
+    b.labels.push(Label { block: NONE, conditional: false })
+    b.labels.len().to_u32() - 1
+}
+
+pub fn Builder.mark(mut b: Builder, label: u32) {
+    b.end()
+    b.labels[label.to_u64()].block = b.here().to_u32()
+    b.at_label = b.count
+}
+
+priv fn is_conditional(o: u16) -> bool { o >= op.BRFALSE_S && o <= op.BLT_UN_S || o >= op.BRFALSE && o <= op.BLT_UN }
+
+pub fn Builder.branch(mut b: Builder, o: u16, label: u32) { b.branch_or(o, label, op.NOP) }
+
+/// `reverse` is the branch to use should the condition need turning around.
+pub fn Builder.branch_or(mut b: Builder, o: u16, label: u32, reverse: u16) {
+    b.adjust(op.EFFECT[o.to_u64()].to_i32())
+    if is_conditional(o) { b.labels[label.to_u64()].conditional = true }
+    let i = b.here()
+    b.blocks[i].label = label
+    b.blocks[i].branch = o
+    b.blocks[i].reverse = reverse
+    if o != op.NOP { b.count += 1 }
+    b.end()
+}
+
+pub fn Builder.switch(mut b: Builder, labels: [u32]) {
+    b.adjust(-1)
+    let from = b.targets.len().to_u32()
+    for l in labels {
+        b.labels[l.to_u64()].conditional = true
+        b.targets.push(l)
+    }
+    b.end()
+    b.create()
+    let i = b.current.to_u64()
+    b.blocks[i].kind = SWITCH
+    b.blocks[i].branch = op.SWITCH
+    b.blocks[i].targets = from
+    b.blocks[i].target_count = labels.len().to_u32()
+    b.end()
+}
+
+priv fn Builder.finish(mut b: Builder, o: u16) {
+    let i = b.here()
+    b.blocks[i].branch = o
+    b.end()
+}
+
+pub fn Builder.ret(mut b: Builder, is_void: bool) {
+    if !is_void { b.adjust(-1) }
+    let _ = b.here()
+    b.count += 1
+    b.finish(op.RET)
+}
+
+pub fn Builder.throw(mut b: Builder, again: bool) {
+    let _ = b.here()
+    if !again { b.adjust(-1) }
+    b.count += 1
+    b.finish(if again { op.RETHROW } else { op.THROW })
+}
+
+pub fn Builder.open(mut b: Builder, kind: u8, ty: u32) {
+    // A `try` must not start right at a label: a branch to it would enter the block.
+    if kind == GUARDED && b.count == b.at_label { b.op(op.NOP) }
+    if kind == FINALLY { b.at_label = b.count }
+    b.end()
+    let s = blank_scope(kind)
+    s.parent = b.scope
+    s.ty = ty
+    s.outer = if kind == GUARDED { b.handler } else { b.scope }
+    if kind == GUARDED { s.label = b.label() }
+    let id = b.scopes.len().to_u32()
+    b.scopes.push(s)
+    let up = b.scope.to_u64()
+    if b.scopes[up].child == NONE { b.scopes[up].child = id } else { b.scopes[b.scopes[up].last.to_u64()].sibling = id }
+    b.scopes[up].last = id
+    b.scope = id
+    if kind >= TRY {
+        b.handler = id
+        b.pending = true
+    }
+}
+
+/// Ends the condition of a filter; the handler follows.
+pub fn Builder.end_filter(mut b: Builder) {
+    let i = b.here().to_u32()
+    b.finish(op.ENDFILTER)
+    b.scopes[b.scope.to_u64()].filter_end = i
+}
+
+pub fn Builder.close(mut b: Builder) {
+    let id = b.scope.to_u64()
+    let s = b.scopes[id]
+    if s.kind == FINALLY || s.kind == FAULT { b.finish(op.ENDFINALLY) }
+    else if s.kind >= TRY { b.branch(op.BR, b.scopes[s.outer.to_u64()].label) }
+    b.end()
+    b.scope = s.parent
+    if s.kind >= TRY { b.handler = b.scopes[s.outer.to_u64()].outer }
+    if s.kind == GUARDED {
+        let h = s.child
+        while b.scopes[h.to_u64()].sibling != NONE {
+            let next = b.scopes[h.to_u64()].sibling
+            b.blocks[b.scopes[h.to_u64()].leader.to_u64()].next_handler = b.scopes[next.to_u64()].leader
+            h = next
+        }
+        b.mark(s.label)
+        let second = b.scopes[s.child.to_u64()].sibling.to_u64()
+        if b.scopes[second].kind == FINALLY {
+            // A block to end in, should the `finally` never do so.
+            b.branch(op.NOP, s.label)
+            b.scopes[second].label = s.label
+        }
+    }
+}
+
+// ---- Layout ----
+
+@inline
+priv fn Builder.target(b: Builder, i: u32) -> u32 {
+    let l = b.blocks[i.to_u64()].label
+    if l == NONE { NONE } else { b.labels[l.to_u64()].block }
+}
+
+priv fn falls_through(o: u16) -> bool { !(o == op.BR || o == op.BR_S || o == op.RET || o == op.THROW || o == op.RETHROW || o == op.LEAVE || o == op.LEAVE_S || o == op.ENDFINALLY) }
+
+priv fn Builder.reach(mut b: Builder) {
+    let work: Vec<u32> = [0u32]
+    while work.len() > 0 {
+        let i = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        while i != NONE && b.blocks[i.to_u64()].reach == NO {
+            b.blocks[i.to_u64()].reach = YES
+            let x = b.blocks[i.to_u64()]
+            if x.branch == op.NOP && x.kind == NORMAL {
+                i = x.next
+                continue
+            }
+            if falls_through(x.branch) { b.visit(x.next, mut work) }
+            else if x.branch == op.ENDFINALLY && x.handler != NONE { b.scopes[x.handler.to_u64()].label = NONE }
+            if x.kind == SWITCH {
+                for k in 0..x.target_count { b.visit(b.labels[b.targets[(x.targets + k).to_u64()].to_u64()].block, mut work) }
+            } else if x.kind == TRY {
+                let h = x.next_handler
+                if b.blocks[h.to_u64()].kind == FINALLY {
+                    if b.blocks[h.to_u64()].reach != YES {
+                        // First find out whether the `finally` ends, then come back.
+                        b.blocks[i.to_u64()].reach = NO
+                        work.push(i)
+                        b.visit(h, mut work)
+                        break
+                    }
+                } else {
+                    while h != NONE {
+                        b.visit(h, mut work)
+                        h = b.blocks[h.to_u64()].next_handler
+                    }
+                }
+                b.follow(i, mut work)
+            } else {
+                if x.kind == FILTER { b.visit(b.scopes[x.handler.to_u64()].filter_end, mut work) }
+                b.follow(i, mut work)
+            }
+            break
+        }
+    }
+}
+
+@inline
+priv fn Builder.visit(b: Builder, i: u32, mut work: Vec<u32>) { if i != NONE && b.blocks[i.to_u64()].reach == NO { work.push(i) } }
+
+priv fn Builder.follow(mut b: Builder, i: u32, mut work: Vec<u32>) {
+    let to = b.target(i)
+    if to == NONE { return }
+    let blocked = b.blocked(i, to)
+    if blocked == NONE { return b.visit(to, mut work) }
+    b.blocks[i.to_u64()].label = blocked
+    let t = b.target(i).to_u64()
+    if b.blocks[t].reach == NO { b.blocks[t].reach = BLOCKED }
+}
+
+/// The label a branch ends up at because a `finally` on its way never ends, or NONE.
+priv fn Builder.blocked(b: Builder, from: u32, to: u32) -> u32 {
+    let src = b.blocks[from.to_u64()].handler
+    let dst = b.blocks[to.to_u64()].handler
+    let stop = if dst == NONE { NONE } else { b.scopes[dst.to_u64()].outer }
+    while src != dst && src != NONE {
+        let s = b.scopes[src.to_u64()]
+        if s.outer == stop { break }
+        if s.kind == TRY {
+            let h = b.blocks[b.blocks[s.leader.to_u64()].next_handler.to_u64()]
+            if h.kind == FINALLY && b.scopes[h.handler.to_u64()].label != NONE { return b.scopes[h.handler.to_u64()].label }
+        }
+        src = b.scopes[s.outer.to_u64()].outer
+    }
+    NONE
+}
+
+@inline
+priv fn Builder.is_bare(b: Builder, i: u32) -> bool { b.blocks[i.to_u64()].from == b.blocks[i.to_u64()].to && b.blocks[i.to_u64()].pops == 0 }
+
+/// Moves labels on empty blocks to where those lead. `leaving` also out of protected blocks.
+priv fn Builder.forward(mut b: Builder, leaving: bool) -> bool {
+    let changed = false
+    while true {
+        let done = true
+        for l in 0..b.labels.len() {
+            let x = b.labels[l]
+            if x.block == NONE || leaving && x.conditional || !b.is_bare(x.block) { continue }
+            let t = b.blocks[x.block.to_u64()]
+            let to = if t.branch == op.BR { b.target(x.block) } else if t.branch == op.NOP { t.next } else { NONE }
+            if to == NONE || to == x.block { continue }
+            let next = b.blocks[to.to_u64()].handler
+            if if leaving { b.can_leave(t.handler, next) } else { t.handler == next } {
+                b.labels[l].block = to
+                changed = true
+                done = false
+            }
+        }
+        if done { return changed }
+    }
+    changed
+}
+
+priv fn Builder.can_leave(b: Builder, from: u32, to: u32) -> bool {
+    if from == to { return true }
+    let h = from
+    if h == NONE { return false }
+    if to == NONE && b.finally_only(b.scopes[h.to_u64()].outer) { return true }
+    while h != NONE {
+        if h == to { return true }
+        let g = b.scopes[h.to_u64()].outer
+        if !b.finally_only(g) { return false }
+        h = b.scopes[g.to_u64()].outer
+    }
+    false
+}
+
+priv fn Builder.finally_only(b: Builder, guarded: u32) -> bool {
+    let g = guarded
+    while true {
+        let second = b.scopes[b.scopes[g.to_u64()].child.to_u64()].sibling
+        if b.scopes[second.to_u64()].kind != FINALLY || b.scopes[second.to_u64()].sibling != NONE { return false }
+        let h = b.scopes[g.to_u64()].outer
+        if h == NONE { return true }
+        g = b.scopes[h.to_u64()].outer
+    }
+    true
+}
+
+priv fn Builder.drop_unreachable(mut b: Builder) -> bool {
+    let dropped = false
+    let i: u64 = 0
+    while b.blocks[i].next != NONE {
+        let n = b.blocks[i].next.to_u64()
+        if b.blocks[n].reach == NO {
+            b.blocks[i].next = b.blocks[n].next
+            dropped = true
+        } else { i = n }
+    }
+    dropped
+}
+
+priv fn Builder.unmark(mut b: Builder) {
+    let i: u32 = 0
+    while i != NONE {
+        b.blocks[i.to_u64()].reach = NO
+        i = b.blocks[i.to_u64()].next
+    }
+}
+
+priv fn branch_size(o: u16) -> i32 {
+    if o == op.NOP { return 0 }
+    if o == op.RET || o == op.THROW || o == op.ENDFINALLY { return 1 }
+    if o == op.RETHROW || o == op.ENDFILTER { return 2 }
+    if op.OPERANDS[o.to_u64()] == 6 { 2 } else { 5 }
+}
+
+priv fn Builder.size(b: Builder, i: u32) -> i32 {
+    let x = b.blocks[i.to_u64()]
+    let n = (x.to - x.from + x.pops).to_i32()
+    if x.kind == SWITCH { n + 5 + 4 * x.target_count.to_i32() } else { n + branch_size(x.branch) }
+}
+
+priv fn short_of(o: u16) -> u16 { if o >= op.BR && o <= op.BLT_UN { o - 13 } else if o == op.LEAVE { op.LEAVE_S } else { o } }
+
+/// Gives every block its offset; returns whether a branch went away, so that code may be unreachable.
+priv fn Builder.adjust_branches(mut b: Builder) -> bool {
+    let i: u32 = 0
+    while b.blocks[i.to_u64()].next != NONE {
+        let n = b.blocks[i.to_u64()].next
+        b.blocks[n.to_u64()].start = b.blocks[i.to_u64()].start + b.size(i)
+        i = n
+    }
+    let optimized = false
+    while true {
+        let delta: i32 = 0
+        i = 0
+        while i != NONE {
+            b.blocks[i.to_u64()].start += delta
+            if b.optimize(i, mut delta) { optimized = true }
+            b.shorten(i, mut delta)
+            i = b.blocks[i.to_u64()].next
+        }
+        if delta >= 0 { return optimized }
+    }
+    optimized
+}
+
+priv fn Builder.shorten(mut b: Builder, i: u32, mut delta: i32) {
+    let x = b.blocks[i.to_u64()]
+    if x.label == NONE || x.branch == op.NOP || op.OPERANDS[x.branch.to_u64()] != 7 { return }
+    let to = b.blocks[b.target(i).to_u64()].start
+    let offset = if to > x.start { to - b.blocks[x.next.to_u64()].start } else { to - (x.start + b.size(i) - 3) }
+    if offset >= -128 && offset <= 127 {
+        b.blocks[i.to_u64()].branch = short_of(x.branch)
+        delta -= 3
+    }
+}
+
+priv fn reversed(x: Block) -> u16 {
+    if x.reverse != op.NOP { return x.reverse }
+    match x.branch {
+        op.BRFALSE | op.BRFALSE_S => op.BRTRUE
+        op.BRTRUE | op.BRTRUE_S => op.BRFALSE
+        op.BEQ | op.BEQ_S => op.BNE_UN
+        op.BNE_UN | op.BNE_UN_S => op.BEQ
+        _ => op.NOP
+    }
+}
+
+priv fn Builder.optimize(mut b: Builder, i: u32, mut delta: i32) -> bool {
+    let x = b.blocks[i.to_u64()]
+    if x.label == NONE || x.branch == op.NOP { return false }
+    let next = x.next
+    while next != NONE && b.blocks[next.to_u64()].branch == op.NOP && b.is_bare(next) { next = b.blocks[next.to_u64()].next }
+    if next == NONE { return false }
+    let n = b.blocks[next.to_u64()]
+    let to = b.target(i)
+    let t = b.blocks[to.to_u64()]
+    let bare = b.is_bare(next)
+    // The next block does nothing but the same branch.
+    if bare && n.branch == x.branch && n.label != NONE && b.blocks[b.target(next).to_u64()].start == t.start && n.handler == x.handler {
+        delta -= branch_size(x.branch)
+        b.blocks[i.to_u64()].label = NONE
+        b.blocks[i.to_u64()].branch = op.NOP
+        if b.is_bare(i) { for l in mut b.labels { if l.block == i { l.block = next } } }
+        return true
+    }
+    if x.branch == op.BR || x.branch == op.BR_S {
+        if t.start == n.start {
+            b.blocks[i.to_u64()].label = NONE
+            b.blocks[i.to_u64()].branch = op.NOP
+            delta -= branch_size(x.branch)
+            return true
+        }
+        if b.is_bare(to) && t.branch == op.RET {
+            b.blocks[i.to_u64()].label = NONE
+            b.blocks[i.to_u64()].branch = op.RET
+            delta -= branch_size(x.branch) - 1
+            return true
+        }
+    }
+    // A branch over a branch: turn the condition around.
+    if bare && n.next != NONE && b.blocks[n.next.to_u64()].start == t.start && (n.branch == op.BR || n.branch == op.BR_S) && b.target(next) != next {
+        let rev = reversed(x)
+        if rev != op.NOP {
+            let gone = x.next
+            while gone != to {
+                b.blocks[gone.to_u64()].reach = NO
+                gone = b.blocks[gone.to_u64()].next
+            }
+            b.blocks[next.to_u64()].reach = NO
+            delta -= b.size(next)
+            if n.branch == op.BR_S { rev = short_of(rev) }
+            b.blocks[i.to_u64()].next = to
+            b.blocks[i.to_u64()].label = n.label
+            b.blocks[i.to_u64()].branch = rev
+            b.blocks[i.to_u64()].reverse = x.branch
+            if is_conditional(rev) { b.labels[n.label.to_u64()].conditional = true }
+            return true
+        }
+    }
+    // Both ways lead to the same.
+    if is_conditional(x.branch) && n.handler == x.handler && (t.start == n.start || b.identical(to, next)) {
+        b.blocks[i.to_u64()].label = NONE
+        b.blocks[i.to_u64()].branch = op.NOP
+        b.blocks[i.to_u64()].pops += 1
+        delta -= branch_size(x.branch) - 1
+        if x.branch != op.BRFALSE && x.branch != op.BRFALSE_S && x.branch != op.BRTRUE && x.branch != op.BRTRUE_S {
+            b.blocks[i.to_u64()].pops += 1
+            delta += 1
+        }
+        return true
+    }
+    false
+}
+
+priv fn Builder.identical(b: Builder, i: u32, j: u32) -> bool {
+    let x = b.blocks[i.to_u64()]
+    let y = b.blocks[j.to_u64()]
+    if x.branch != y.branch || falls_through(x.branch) || x.label != y.label || x.pops != y.pops { return false }
+    std.slice.eq(b.code[x.from.to_u64()..x.to.to_u64()], b.code[y.from.to_u64()..y.to.to_u64()])
+}
+
+/// Lays the method out: its bytes go to `out`, its exception table to `regions`.
+pub fn Builder.realize(mut b: Builder, mut out: Vec<u8>, mut regions: Vec<Region>) {
+    b.end()
+    b.reach()
+    let i: u32 = 0
+    while i != NONE {
+        // The blocks that end a `try` with a `finally`.
+        let x = b.blocks[i.to_u64()]
+        if x.branch == op.NOP && x.label != NONE {
+            if x.reach == BLOCKED { b.blocks[i.to_u64()].branch = op.BR_S } else { b.blocks[i.to_u64()].label = NONE }
+        }
+        i = x.next
+    }
+    let _ = b.drop_unreachable()
+    let moved = b.forward(false)
+    if b.forward(true) { moved = true }
+    if moved {
+        b.unmark()
+        b.reach()
+        let _ = b.drop_unreachable()
+    }
+    i = 0
+    while i != NONE {
+        let to = b.target(i)
+        let x = b.blocks[i.to_u64()]
+        if to != NONE && b.blocks[to.to_u64()].handler != x.handler { b.blocks[i.to_u64()].branch = if x.branch == op.BR_S { op.LEAVE_S } else { op.LEAVE } }
+        i = x.next
+    }
+    while b.adjust_branches() {
+        b.unmark()
+        b.reach()
+        if !b.drop_unreachable() { break }
+    }
+    i = 0
+    let base = out.len()
+    while i != NONE {
+        let x = b.blocks[i.to_u64()]
+        for c in b.code[x.from.to_u64()..x.to.to_u64()] { out.push(c) }
+        for _ in 0..x.pops { out.push(0x26) }
+        let end = x.start + b.size(i)
+        if x.kind == SWITCH {
+            out.push(0x45)
+            push_int(mut out, x.target_count)
+            for k in 0..x.target_count { push_int(mut out, (b.blocks[b.labels[b.targets[(x.targets + k).to_u64()].to_u64()].block.to_u64()].start - end).cast_unsigned()) }
+        } else if x.branch != op.NOP {
+            if x.branch >= 0x100 { out.push(0xFE) }
+            out.push((x.branch & 0xFF).to_u8())
+            if x.label != NONE {
+                let by = (b.blocks[b.target(i).to_u64()].start - end).cast_unsigned()
+                if op.OPERANDS[x.branch.to_u64()] == 6 { out.push((by & 0xFF).to_u8()) } else { push_int(mut out, by) }
+            }
+        }
+        assert out.len() - base == end.to_u64()
+        i = x.next
+    }
+    if b.scopes.len() > 1 { b.write_regions(mut regions) }
+}
+
+priv fn push_int(mut out: Vec<u8>, x: u32) {
+    out.push((x & 0xFF).to_u8())
+    out.push((x >> 8 & 0xFF).to_u8())
+    out.push((x >> 16 & 0xFF).to_u8())
+    out.push((x >> 24).to_u8())
+}
+
+priv fn Builder.write_regions(mut b: Builder, mut regions: Vec<Region>) {
+    let i: u32 = 0
+    while i != NONE {
+        let x = b.blocks[i.to_u64()]
+        let end = x.start + b.size(i)
+        let h = x.handler
+        while h != NONE {
+            let s = b.scopes[h.to_u64()]
+            if x.start < s.begin { b.scopes[h.to_u64()].begin = x.start }
+            if end > s.end { b.scopes[h.to_u64()].end = end }
+            h = b.scopes[s.outer.to_u64()].outer
+        }
+        i = x.next
+    }
+    b.regions_of(0, mut regions)
+}
+
+/// Inner regions come before those around them.
+priv fn Builder.regions_of(b: Builder, scope: u32, mut regions: Vec<Region>) {
+    let s = b.scopes[scope.to_u64()]
+    let c = s.child
+    while c != NONE {
+        b.regions_of(c, mut regions)
+        let h = b.scopes[c.to_u64()]
+        if s.kind == GUARDED {
+            let t = b.scopes[s.child.to_u64()]
+            if c == s.child {
+                if b.blocks[t.leader.to_u64()].reach != YES { return }
+            } else {
+                let r = Region { kind: h.kind, try_from: t.begin.to_u32(), try_to: t.end.to_u32(), from: h.begin.to_u32(), to: h.end.to_u32(), ty: h.ty, filter: 0 }
+                if h.kind == FILTER {
+                    r.filter = r.from
+                    r.from = (b.blocks[h.filter_end.to_u64()].start + b.size(h.filter_end)).to_u32()
+                }
+                regions.push(r)
+            }
+        }
+        c = h.sibling
+    }
+}

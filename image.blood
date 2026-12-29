@@ -1,0 +1,560 @@
+/// The assembly as bytes: walks over the module in Roslyn's order, fills the tables, writes the
+/// instructions, and puts headers around it all.
+namespace write
+
+
+/// `failed` gets the attributes that could not be understood: file and node.
+pub fn assembly(mut b: bound.Body, d: code.Program, kept: Bodies, o: Options, mut failed: Vec<u64>) -> Vec<u8> {
+    let defs = b.f.types.made.defs.len()
+    let fields = b.f.types.made.fields.len()
+    let m = arrange(mut b, d, kept)
+    let x = implemented(mut b, d, m)
+    let r = Refs.new(d, b.f.types)
+    let core = d.w.def(b.f.types.get(types.OBJECT).of).image
+    let _ = r.assembly(d, core)
+    r.own_attributes(mut b, d)
+    r.find_required(d)
+    let said = annotate(mut b, d, m, x)
+    r.on_assembly(mut b, d, m)
+    let secured = o.allow_unsafe && r.on_security(mut b, d, m)
+    r.on_module(mut b, d, m, o.allow_unsafe)
+    r.walked = Vec.filled(m.methods.items.len(), false)
+    r.imported = Vec.filled(d.scopes.len(), false)
+    r.source_fields = compile.fields_of(d)
+    r.walk(mut b, d, m, kept, said, x)
+    if r.embedded != b.embedded {
+        // Now it is known which attributes the library lacks: once more, with them.
+        b.embedded = r.embedded
+        b.f.types.made.defs.truncate(defs)
+        b.f.types.made.fields.truncate(fields)
+        return assembly(mut b, d, kept, o, mut failed)
+    }
+    let il: Vec<u8> = []
+    let places = r.instructions(mut b, d, m, kept, mut il)
+    let data: Vec<u8> = []
+    r.fill(mut b, d, m, x, places, mut data, o, secured)
+    failed = r.a.failed.clone()
+    container(mut r.t, il, data, r.a, o)
+}
+
+// ---- Definitions ----
+
+/// Walks over everything the module defines.
+fn Refs.walk(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, kept: Bodies, said: Said, x: Implemented) {
+    for t in m.types { if d.w.any_def(b.f.types, t).outer == NONE { r.walk_type(mut b, d, m, kept, said, x, t) } }
+}
+
+fn Refs.walk_type(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, kept: Bodies, said: Said, has: Implemented, def: u32) {
+    let x = d.w.any_def(b.f.types, def)
+    let row = m.type_rows.at(def)
+    r.within = def
+    r.on_type(mut b, d, m, said, row)
+    if x.base != 0 { r.visit(d, mut b.f.types, m, x.base, true) }
+    let context = said.around(d, b.f.types, m, def)
+    for e in has.of(row) {
+        let body = metadata.coded(metadata.METHOD_DEF_OR_REF, metadata.METHOD, m.method_rows.at(e.method))
+        let what = r.method(d, mut b.f.types, m, e.target, e.ty, 0)
+        let _ = r.t.add(metadata.METHOD_IMPL, [row, body, metadata.coded(metadata.METHOD_DEF_OR_REF, what >> 24, what & 0xFFFFFF)])
+        // Roslyn goes over the method that implements it right here.
+        if !r.walked[m.method_rows.at(e.method).to_u64() - 1] { r.walk_method(mut b, d, m, kept, said, m.method_rows.at(e.method), context) }
+    }
+    for i in 0..x.interface_count {
+        let t = b.f.types.lists[(x.interfaces + i).to_u64()]
+        r.names(mut b, d, m, ON_INTERFACE, at(row, i), t)
+        if def >= world.MADE || !is_made(d, def) { r.nullable(mut b, d, m, ON_INTERFACE, at(row, i), said.of_base(row, i + 1), context) }
+        r.visit(d, mut b.f.types, m, t, true)
+    }
+    // Those of the types around it are only repeated, but the one for a block says it all again.
+    let outer = if d.is_marker(def) { 0 } else { x.outer_arity }
+    r.walk_bounds(mut b, d, m, said, generic_at(metadata.TYPE_DEF, row, outer), x.type_params + outer, x.arity - outer, context, def, NONE)
+    let next = m.events.from[row.to_u64() - 1]
+    for e in m.events.of(row) { next += 1; r.on_event(mut b, d, m, said, next); r.visit(d, mut b.f.types, m, d.w.events[e.to_u64()].ty, true) }
+    next = m.fields.from[row.to_u64() - 1]
+    for f in m.fields.of(row) {
+        next += 1
+        r.on_field(mut b, d, m, said, next)
+        let y = d.w.any_field(b.f.types, f)
+        if y.marks & world.VOLATILE != 0 { r.visit_known(d, mut b.f.types, m, import.VOLATILE_TYPE) }
+        r.visit(d, mut b.f.types, m, y.ty, false)
+    }
+    next = m.methods.from[row.to_u64() - 1]
+    for i in m.methods.of(row) {
+        next += 1
+        r.on_method(mut b, d, m, said, next, has.slot[next.to_u64() - 1])
+        if r.walked[next.to_u64() - 1] { continue }
+        r.walk_method(mut b, d, m, kept, said, next, context)
+    }
+    for t in m.types_in(row) { r.walk_type(mut b, d, m, kept, said, has, t) }
+    r.within = def
+    next = m.properties.from[row.to_u64() - 1]
+    for p in m.properties.of(row) {
+        next += 1
+        r.on_property(mut b, d, m, said, next)
+        let y = d.w.any_property(b.f.types, p)
+        if y.ref_kind == world.REF_READONLY { r.visit_known(d, mut b.f.types, m, import.IN_TYPE) }
+        r.visit(d, mut b.f.types, m, y.ty, false)
+        let get = d.w.any_method(b.f.types, if y.getter == NONE { y.setter } else { y.getter })
+        for k in 0..y.count { let q = d.w.param(get, k); if q.ref_kind != 0 && marks_in(d, b.f.types, get) { r.visit_mark(d, mut b.f.types, m, get.owner, import.IN_TYPE) }; r.visit(d, mut b.f.types, m, q.ty, false) }
+    }
+}
+
+/// What a method has but for its own attributes: in its signature and its body.
+fn Refs.walk_method(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, kept: Bodies, said: Said, next: u32, context: u8) {
+    let i = m.methods.items[next.to_u64() - 1]
+    r.walked[next.to_u64() - 1] = true
+    r.on_param(mut b, d, m, said, next, 0)
+    let y = d.w.any_method(b.f.types, i)
+    if y.ret_ref == world.REF_READONLY { r.visit_known(d, mut b.f.types, m, import.IN_TYPE) }
+    if y.marks & world.INIT != 0 { r.visit_known(d, mut b.f.types, m, import.EXTERNAL_INIT_TYPE) }
+    let own = said.method_context[next.to_u64() - 1]
+    r.walk_bounds(mut b, d, m, said, generic_at(metadata.METHOD, next, 0), y.type_params, y.arity, if own == notes.NOTHING { context } else { own }, y.owner, i)
+    r.visit(d, mut b.f.types, m, y.ret, false)
+    let marked = marks_in(d, b.f.types, y)
+    for k in 0..y.count {
+        r.on_param(mut b, d, m, said, next, k + 1)
+        let p = d.w.any_param(b.f.types, y, k)
+        if marked && (p.ref_kind == world.IN || p.ref_kind == world.REF_READONLY) { r.visit_known(d, mut b.f.types, m, import.IN_TYPE) }
+        r.visit(d, mut b.f.types, m, p.ty, false)
+    }
+    let body = m.body[m.method_rows.at(i).to_u64() - 1]
+    if body == 0 { return }
+    for s in kept.slots_of(body.to_u64() - 1) { r.visit(d, mut b.f.types, m, s.ty, false) }
+    for c in kept.regions_of(body.to_u64() - 1) { if c.kind == il.CATCH { r.visit(d, mut b.f.types, m, b.symbols[c.ty.to_u64()].a, false) } }
+    // What its file imports, for debuggers, whether or not there is anything for them.
+    let s = if i < world.MADE { compile.imports_of(d, r.source_fields, i) } else { NONE }
+    while s != NONE && !r.imported[s.to_u64()] {
+        r.imported[s.to_u64()] = true
+        for t in d.scopes[s.to_u64()].statics { r.visit(d, mut b.f.types, m, t, true) }
+        let names: Vec<u32> = []
+        for k in 0..d.scopes[s.to_u64()].aliases.len() { if d.scopes[s.to_u64()].aliases[k].ty != 0 { names.push(k.to_u32()) } }
+        for k in 1..names.len() {
+            let at = k
+            while at > 0 && std.slice.cmp(d.names.text(d.scopes[s.to_u64()].aliases[names[at].to_u64()].name), d.names.text(d.scopes[s.to_u64()].aliases[names[at - 1].to_u64()].name)) == .Less { names.swap(at, at - 1); at -= 1 }
+        }
+        for k in names { r.visit(d, mut b.f.types, m, d.scopes[s.to_u64()].aliases[k.to_u64()].ty, true) }
+        s = d.scopes[s.to_u64()].parent
+    }
+}
+
+fn Refs.walk_bounds(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, said: Said, on: u64, first: u32, count: u32, context: u8, def: u32, method: u32) {
+    for i in 0..count {
+        let g = d.w.any_type_param(b.f.types, first + i)
+        let on_ = on + (i.to_u64() << 12)
+        r.on_generic(mut b, d, m, said, on_, first + i, context, def, method)
+        let has = false
+        if g.flags & world.MUST_BE_UNMANAGED != 0 { let _ = r.unmanaged(d, b.f.types, m); r.visit_known(d, mut b.f.types, m, import.UNMANAGED_TYPE); r.visit(d, mut b.f.types, m, types.VALUE_TYPE, false); has = true }
+        for k in 0..g.bound_count { let t = b.f.types.lists[(g.bounds + k).to_u64()]; if t == types.VALUE_TYPE { has = true }; r.on_bound(mut b, d, m, said, on_, first + i, k, t, context); r.visit(d, mut b.f.types, m, t, true) }
+        if g.flags & world.MUST_BE_STRUCT != 0 && !has { r.visit(d, mut b.f.types, m, types.VALUE_TYPE, true) }
+    }
+}
+
+/// `ValueType` with the mark that `unmanaged` leaves on it, as a TypeDefOrRef index.
+fn Refs.unmanaged(mut r: Refs, d: code.Program, ts: types.Types, m: Module) -> u32 {
+    let s: Vec<u8> = []
+    r.modifier(d, ts, m, d.first, import.UNMANAGED_TYPE, mut s)
+    r.type_sig(d, ts, m, types.VALUE_TYPE, mut s)
+    metadata.coded(metadata.TYPE_DEF_OR_REF, metadata.TYPE_SPEC, r.spec_row(s))
+}
+
+// ---- Instructions ----
+
+priv fn put_u16(mut out: Vec<u8>, v: u32) { out.push((v & 0xFF).to_u8()); out.push((v >> 8 & 0xFF).to_u8()) }
+fn put_u32(mut out: Vec<u8>, v: u32) { put_u16(mut out, v & 0xFFFF); put_u16(mut out, v >> 16) }
+priv fn put_text(mut out: Vec<u8>, s: str) { for c in std.bytes.of_str(s) { out.push(c) } }
+priv fn pad(mut out: Vec<u8>, n: u64) { while out.len() % n != 0 { out.push(0) } }
+
+/// Where the instructions start in memory.
+const IL_AT: u32 = 0x2050
+
+/// Writes all bodies; the address of each method's by row, or 0.
+fn Refs.instructions(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, kept: Bodies, mut out: Vec<u8>) -> Vec<u32> {
+    let known: Vec<u32> = Vec.filled(b.symbols.len(), 0u32)
+    let places: Vec<u32> = []
+    let dirty = r.dirty(d, b.f.types, m, kept)
+    for at in 0..m.body.len() {
+        let body = m.body[at]
+        if body == 0 { places.push(0); continue }
+        r.within = d.w.any_method(b.f.types, m.methods.items[at]).owner
+        let i = body.to_u64() - 1
+        let locals: u32 = 0
+        let slots = kept.slots_of(i)
+        if slots.len() > 0 {
+            let s: Vec<u8> = [7u8]
+            tables.push_number(mut s, slots.len())
+            for x in slots {
+                if x.how & 2 != 0 { s.push(0x45) }
+                if x.how & 1 != 0 { s.push(0x10) }
+                r.type_sig(d, b.f.types, m, x.ty, mut s)
+            }
+            locals = metadata.STANDALONE_SIG << 24 | r.signature_row(s)
+        }
+        let code = kept.code_of(i).to_vec()
+        for p in dis.token_places(code) {
+            let s = std.bytes.load_u32_le(code, p)
+            if known[s.to_u64()] == 0 { known[s.to_u64()] = r.symbol(mut b, d, m, s) }
+            let v = known[s.to_u64()]
+            for k in 0..4u32 { code[p + k.to_u64()] = (v >> (k * 8) & 0xFF).to_u8() }
+        }
+        let regions = kept.regions_of(i)
+        if kept.is_tiny(i) {
+            places.push(IL_AT + out.len().to_u32())
+            out.push((code.len() << 2 | 2).to_u8())
+            for c in code { out.push(c) }
+            continue
+        }
+        pad(mut out, 4)
+        places.push(IL_AT + out.len().to_u32())
+        // The body before counted already.
+        let clean: u32 = if dirty.len() > 0 && dirty[places.len() - 1] { 0 } else { 0x10 }
+        put_u16(mut out, (if regions.len() > 0 { 0x300B } else { 0x3003 }) | clean)
+        put_u16(mut out, kept.all[i].max)
+        put_u32(mut out, code.len().to_u32())
+        put_u32(mut out, locals)
+        for c in code { out.push(c) }
+        if regions.len() == 0 { continue }
+        pad(mut out, 4)
+        let small = regions.len() <= 20
+        for x in regions { if x.try_from > 0xFFFF || x.from > 0xFFFF || x.try_to - x.try_from > 0xFF || x.to - x.from > 0xFF { small = false } }
+        let size = (if small { 12 } else { 24 }) * regions.len().to_u32() + 4
+        put_u32(mut out, size << 8 | (if small { 1 } else { 0x41 }))
+        for x in regions {
+            let kind: u32 = match x.kind { il.CATCH => 0, il.FILTER => 1, il.FINALLY => 2, _ => 4 }
+            if small {
+                put_u16(mut out, kind)
+                put_u16(mut out, x.try_from)
+                out.push((x.try_to - x.try_from).to_u8())
+                put_u16(mut out, x.from)
+                out.push((x.to - x.from).to_u8())
+            } else { for v in [kind, x.try_from, x.try_to - x.try_from, x.from, x.to - x.from] { put_u32(mut out, v) } }
+            let last: u32 = 0
+            if x.kind == il.CATCH {
+                let v = metadata.target(metadata.TYPE_DEF_OR_REF, r.type_token(d, b.f.types, m, b.symbols[x.ty.to_u64()].a))
+                last = v.table << 24 | v.row
+            } else if x.kind == il.FILTER { last = x.filter }
+            put_u32(mut out, last)
+        }
+    }
+    places
+}
+
+// ---- Tables ----
+
+fn Refs.text(mut r: Refs, s: [u8]) -> u32 { r.t.strings.add(s) }
+fn Refs.named(mut r: Refs, d: code.Program, ts: types.Types, name: u32) -> u32 { if name == 0 { 0 } else { r.t.strings.add(world.any_name(d.names, ts, name)) } }
+
+/// Fills the tables in the order that gives blobs Roslyn's places.
+fn Refs.fill(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, has: Implemented, places: Vec<u32>, mut data: Vec<u8>, o: Options, secured: bool) {
+    let ts = b.f.types
+    r.a.settle()
+    let param_rows = r.param_rows(d, ts, m)
+    // References first: their rows are there already.
+    let by_row: Vec<u32> = Vec.filled(r.t.count(metadata.ASSEMBLY_REF).to_u64(), 0u32)
+    for i in 0..r.assemblies.len() { if r.assemblies[i] != 0 { by_row[r.assemblies[i].to_u64() - 1] = i.to_u32() } }
+    for i in 0..by_row.len() {
+        let blob = r.t.blobs.add(d.w.assemblies[by_row[i].to_u64()].token)
+        r.t.cells[metadata.ASSEMBLY_REF.to_u64()][i * 9 + 5] = blob
+    }
+    for i in 0..r.t.count(metadata.TYPE_REF).to_u64() {
+        let v = r.t.cells[metadata.TYPE_REF.to_u64()][i * 3]
+        if v & DEF != 0 { r.t.cells[metadata.TYPE_REF.to_u64()][i * 3] = metadata.coded(metadata.RESOLUTION_SCOPE, metadata.ASSEMBLY_REF, r.assembly(d, v - DEF)) }
+    }
+    r.forward(d, ts)
+    let version = version_in(r.a.facts[FACT_VERSION])
+    let key = r.t.blobs.add(o.key)
+    let own_name = r.text(o.file[0..o.file.len() - 4])
+    let culture = std.bytes.Bytes.new()
+    utf8(r.a.facts[FACT_CULTURE], mut culture)
+    let spoken = r.text(culture.view_of())
+    let _ = r.t.add(metadata.ASSEMBLY, [r.a.algorithm, version[0], version[1], version[2], version[3], r.a.flags & 0xFFFFFFFE | (if o.key.len() > 0 { 1 } else { 0 }), key, own_name, spoken])
+    let count = m.types.len().to_u32()
+    let more = r.extra(d, ts, m, param_rows)
+    // Sizes of structs.
+    for row in 1..=count {
+        r.layout(d, ts, m, more, row)
+    }
+    r.constants(d, ts, m, param_rows)
+    if secured { r.security(d, ts) }
+    r.offsets(more, m, param_rows, d, ts)
+    // Events.
+    let next: u32 = 1
+    for row in 1..=count {
+        let n = m.events.of(row).len().to_u32()
+        if n > 0 { let _ = r.t.add(metadata.EVENT_MAP, [row, next]) }
+        next += n
+    }
+    for i in 0..m.events.items.len() {
+        let x = d.w.events[m.events.items[i].to_u64()]
+        let name = r.named(d, ts, x.name)
+        let ty = r.type_token(d, ts, m, x.ty)
+        let _ = r.t.add(metadata.EVENT, [more.events[i], name, ty])
+    }
+    // Fields, and the data of some.
+    for i in 0..m.fields.items.len() {
+        let id = m.fields.items[i]
+        let x = d.w.any_field(ts, id)
+        if id < world.MADE || x.flags & 0x100 == 0 { continue }
+        let s = b.symbols[x.node.to_u64()]
+        let _ = r.t.add(metadata.FIELD_RVA, [data.len().to_u32(), i.to_u32() + 1])
+        for k in s.a.to_u64()..(s.a + s.b).to_u64() { data.push(b.data[k]) }
+        pad(mut data, 8)
+    }
+    for i in 0..m.fields.items.len() {
+        let id = m.fields.items[i]
+        let x = d.w.any_field(ts, id)
+        let name = r.named(d, ts, x.name)
+        let sig = r.field_sig(d, ts, m, id)
+        let _ = r.t.add(metadata.FIELD, [x.flags | more.fields[i], name, sig])
+    }
+    let generics = r.generics(d, ts, m)
+    for row in 1..=count {
+        let x = d.w.any_def(ts, m.types[(row - 1).to_u64()])
+        for i in 0..x.interface_count {
+            let ty = r.type_token(d, ts, m, ts.lists[(x.interfaces + i).to_u64()])
+            let impl = r.t.add(metadata.INTERFACE_IMPL, [row, ty])
+            r.put_attributes(ON_INTERFACE, at(row, i), metadata.INTERFACE_IMPL, impl)
+        }
+    }
+    // Methods and their parameters.
+    let params: u32 = 1
+    let place: u64 = 0
+    for i in 0..m.methods.items.len() {
+        let id = m.methods.items[i]
+        let x = d.w.any_method(ts, id)
+        let name = r.named(d, ts, x.name)
+        let sig = r.method_sig(d, ts, m, id)
+        if has.virtual[i] && x.flags & world.VIRTUAL == 0 { x.flags |= 0x160 }
+        if has.slot[i] { x.flags |= 0x100 }
+        let how: u32 = if d.w.any_def(ts, x.owner).kind == world.DELEGATE { 3 } else { more.how[i] }
+        let _ = r.t.add(metadata.METHOD, [places[i], how, x.flags & ~world.ELSEWHERE | more.methods[i], name, sig, params])
+        for _ in 0..x.count + 1 { if param_rows[place] != 0 { params += 1 }; place += 1 }
+    }
+    next = 1
+    for p in m.properties.items {
+        let x = d.w.any_property(ts, p)
+        for (a, what) in [(x.getter, 2u32), (x.setter, 1u32)] { if a != NONE { let _ = r.t.add(metadata.SEMANTICS, [what, m.method_rows.at(a), metadata.coded(metadata.HAS_SEMANTICS, metadata.PROPERTY, next)]) } }
+        for i in 0..ts.made.seals.len() { if ts.made.seals[i] == p { let _ = r.t.add(metadata.SEMANTICS, [if x.getter == NONE { 2 } else { 1 }, m.method_rows.at(ts.made.sealed[i].method), metadata.coded(metadata.HAS_SEMANTICS, metadata.PROPERTY, next)]) } }
+        next += 1
+    }
+    next = 1
+    for e in m.events.items {
+        let x = d.w.events[e.to_u64()]
+        for (a, what) in [(x.adder, 8u32), (x.remover, 16u32)] { if a != NONE { let _ = r.t.add(metadata.SEMANTICS, [what, m.method_rows.at(a), metadata.coded(metadata.HAS_SEMANTICS, metadata.EVENT, next)]) } }
+        next += 1
+    }
+    r.t.sort(metadata.SEMANTICS, 2, 2)
+    r.t.sort(metadata.METHOD_IMPL, 0, 0)
+    let module = r.text(o.file)
+    let _ = r.t.add(0, [0, module, 1, 0, 0])
+    for row in 1..=count {
+        let x = d.w.any_def(ts, m.types[(row - 1).to_u64()])
+        if x.outer != NONE { let _ = r.t.add(metadata.NESTED_CLASS, [row, m.type_rows.at(x.outer)]) }
+    }
+    place = 0
+    for id in m.methods.items {
+        let x = d.w.any_method(ts, id)
+        if param_rows[place] != 0 { let _ = r.t.add(metadata.PARAM, [more.params[place], 0, 0]) }
+        place += 1
+        for k in 0..x.count {
+            place += 1
+            if param_rows[place - 1] == 0 { continue }
+            let p = d.w.any_param(ts, x, k)
+            // A partial method has the names that its half without a body gives.
+            let name = r.named(d, ts, if id < world.MADE && x.marks & (world.PARTIAL | world.HAS_BODY) == world.PARTIAL | world.HAS_BODY { d.half_name(id, k, p.name) } else { p.name })
+            let flags = match p.ref_kind { world.IN | world.REF_READONLY => 1u32, world.OUT => 2u32, _ => 0u32 }
+            if p.marks & world.OPTIONAL != 0 { flags |= 0x10 }
+            if p.value != 0 && !is_decimal(d, ts, p.value) { flags |= 0x1000 }
+            flags |= more.params[place - 1]
+            let _ = r.t.add(metadata.PARAM, [flags, k + 1, name])
+        }
+    }
+    next = 1
+    for row in 1..=count {
+        let n = m.properties.of(row).len().to_u32()
+        if n > 0 { let _ = r.t.add(metadata.PROPERTY_MAP, [row, next]) }
+        next += n
+    }
+    for i in 0..m.properties.items.len() {
+        let p = m.properties.items[i]
+        let x = d.w.any_property(ts, p)
+        let name = if p < world.MADE && x.file == d.made.file && x.marks & world.EXPLICIT != 0 && x.count > 0 { r.explicit_indexer(d, x.name) } else { r.named(d, ts, x.name) }
+        let s: Vec<u8> = [if x.flags & world.STATIC != 0 { 8u8 } else { 0x28u8 }]
+        tables.push_number(mut s, x.count.to_u64())
+        if x.ref_kind == world.REF_READONLY { r.modifier(d, ts, m, x.owner, import.IN_TYPE, mut s) }
+        if x.ref_kind != 0 { s.push(0x10) }
+        r.type_sig(d, ts, m, x.ty, mut s)
+        let get = d.w.any_method(ts, if x.getter == NONE { x.setter } else { x.getter })
+        for k in 0..x.count {
+            let q = d.w.param(get, k)
+            if q.ref_kind != 0 { if marks_in(d, ts, get) { r.modifier(d, ts, m, x.owner, import.IN_TYPE, mut s) }; s.push(0x10) }
+            r.type_sig(d, ts, m, q.ty, mut s)
+        }
+        let blob = r.t.blobs.add(s)
+        let _ = r.t.add(metadata.PROPERTY, [more.properties[i], name, blob])
+    }
+    let fields: u32 = 1
+    let methods: u32 = 1
+    for row in 1..=count {
+        let id = m.types[(row - 1).to_u64()]
+        let x = d.w.any_def(ts, id)
+        let name = std.bytes.Bytes.new()
+        metadata_name(d, ts, id, mut name)
+        let space = std.bytes.Bytes.new()
+        if x.outer == NONE { space_name(d, x.space, mut space) }
+        let n = r.text(name.view_of())
+        let s = r.text(space.view_of())
+        let base = if x.base == 0 { 0u32 } else { r.type_token(d, ts, m, x.base) }
+        let _ = r.t.add(metadata.TYPE_DEF, [with_layout(type_flags(x, id, m.details), more.types[(row - 1).to_u64()]), n, s, base, fields, methods])
+        fields += m.fields.of(row).len().to_u32()
+        methods += m.methods.of(row).len().to_u32()
+    }
+    // Attributes, but for those on interfaces and bounds, which are there.
+    r.put_attributes(ON_ASSEMBLY, 0, metadata.ASSEMBLY, 1)
+    for i in 1..=m.methods.items.len().to_u32() { r.put_attributes(ON_METHOD, at(i, 0), metadata.METHOD, i) }
+    for i in 1..=m.fields.items.len().to_u32() { r.put_attributes(ON_FIELD, at(i, 0), metadata.FIELD, i) }
+    for i in 1..=count { r.put_attributes(ON_TYPE, at(i, 0), metadata.TYPE_DEF, i) }
+    place = 0
+    for i in 1..=m.methods.items.len().to_u32() {
+        for k in 0..d.w.any_method(ts, m.methods.items[i.to_u64() - 1]).count + 1 { if param_rows[place] != 0 { r.put_attributes(ON_PARAM, at(i, k), metadata.PARAM, param_rows[place]) }; place += 1 }
+    }
+    r.put_attributes(ON_MODULE, 0, 0, 1)
+    for i in 1..=m.properties.items.len().to_u32() { r.put_attributes(ON_PROPERTY, at(i, 0), metadata.PROPERTY, i) }
+    for i in 1..=m.events.items.len().to_u32() { r.put_attributes(ON_EVENT, at(i, 0), metadata.EVENT, i) }
+    for i in 0..generics.len() { r.put_attributes(ON_GENERIC, generics[i], metadata.GENERIC_PARAM, i.to_u32() + 1) }
+    r.t.sort(metadata.ATTRIBUTE, 0, 0)
+}
+
+/// `A.B.Item` is called `A.B.this[]` in the list types that the compiler adds.
+fn Refs.explicit_indexer(mut r: Refs, d: code.Program, name: u32) -> u32 {
+    let text = std.bytes.Bytes.new()
+    let all = d.names.text(name)
+    let at = all.len()
+    while at > 0 && all[at - 1] != '.' { at -= 1 }
+    text.push_bytes(all[0..at])
+    text.push_str("this[]")
+    r.text(text.view_of())
+}
+
+/// Flags with what attributes say; if they say how things lie, only that counts.
+priv fn with_layout(f: u32, more: u32) -> u32 { if more >> 31 != 0 { f & 0xFFFFFFE7 | more & 0x7FFFFFFF } else { f | more } }
+
+priv fn type_flags(x: world.Def, id: u32, details: u32) -> u32 {
+    let f = x.flags
+    if id == details { return 0x100 }
+    // Of those made for bodies only the closures and state machines are private; the rest are not run at all.
+    if id >= world.MADE && f & 7 != 3 || x.marks & world.EXTENSION != 0 && f & 0x400 != 0 { return f }
+    if x.kind != world.ENUM && x.kind != world.DELEGATE && x.marks & world.HAS_CCTOR == 0 { f |= 0x100000 }
+    f
+}
+
+/// The rows of parameters, for each method that of its result first. Those without anything to say have none, which is 0.
+fn Refs.param_rows(r: Refs, d: code.Program, ts: types.Types, m: Module) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let next: u32 = 1
+    let marks = r.a.effects.len() > 0
+    for i in 0..m.methods.items.len() {
+        let x = d.w.any_method(ts, m.methods.items[i])
+        for k in 0..x.count + 1 {
+            let needed = r.a.has(ON_PARAM, at(i.to_u32() + 1, k)) || marks && r.a.is_marshalled(ON_PARAM, at(i.to_u32() + 1, k))
+            if k > 0 && !needed {
+                let p = d.w.any_param(ts, x, k - 1)
+                needed = p.name != 0 && !generated.is_nameless(d, x.owner) || p.value != 0 || p.ref_kind > world.REF || p.marks & world.OPTIONAL != 0
+            }
+            out.push(if needed { next } else { 0 })
+            if needed { next += 1 }
+        }
+    }
+    out
+}
+
+/// The values of constant fields and of parameters.
+fn Refs.constants(mut r: Refs, d: code.Program, ts: types.Types, m: Module, param_rows: Vec<u32>) {
+    for i in 0..m.fields.items.len() {
+        let id = m.fields.items[i]
+        if id >= world.MADE { continue }
+        let x = d.w.field(id)
+        if x.flags & world.LITERAL != 0 { r.constant(d, ts, x.value, metadata.coded(metadata.HAS_CONSTANT, metadata.FIELD, i.to_u32() + 1)) }
+    }
+    let place: u64 = 0
+    for id in m.methods.items {
+        let x = d.w.any_method(ts, id)
+        place += 1
+        for k in 0..x.count {
+            let p = d.w.any_param(ts, x, k)
+            if p.value != 0 && !is_decimal(d, ts, p.value) { r.constant(d, ts, p.value, metadata.coded(metadata.HAS_CONSTANT, metadata.PARAM, param_rows[place])) }
+            place += 1
+        }
+    }
+    r.t.sort(metadata.CONSTANT, 1, 1)
+}
+
+/// Decimals are in attributes, not in the table for constants.
+priv fn is_decimal(d: code.Program, ts: types.Types, value: u32) -> bool { world.any_const(d.w, ts, value).ty == types.DECIMAL }
+
+fn Refs.constant(mut r: Refs, d: code.Program, ts: types.Types, value: u32, parent: u32) {
+    let made = value >= world.MADE
+    let c = world.any_const(d.w, ts, value)
+    let s: Vec<u8> = []
+    let code = primitive(c.ty).to_u32()
+    let size: u32 = 0
+    match c.ty {
+        types.NULL => { code = 0x12; size = 4 }
+        types.STRING => {
+            for i in c.bits >> 32..(c.bits >> 32) + (c.bits & 0xFFFFFFFF) {
+                let x = if made { ts.made.strings[i] } else { d.w.text[i] }
+                s.push((x & 0xFF).to_u8())
+                s.push((x >> 8).to_u8())
+            }
+        }
+        types.BOOL | types.SBYTE | types.BYTE => size = 1
+        types.CHAR | types.SHORT | types.USHORT => size = 2
+        types.INT | types.UINT | types.FLOAT => size = 4
+        types.LONG | types.ULONG | types.DOUBLE => size = 8
+        _ => return
+    }
+    let bits = if c.ty == types.FLOAT { std.f32.to_bits(std.f64.from_bits(c.bits).to_f32()).to_u64() } else { c.bits }
+    for i in 0..size { s.push((bits >> (i * 8) & 0xFF).to_u8()) }
+    let blob = r.t.blobs.add(s)
+    let _ = r.t.add(metadata.CONSTANT, [code, parent, blob])
+}
+
+/// Type parameters, in the order of what they belong to, with their bounds.
+fn Refs.generics(mut r: Refs, d: code.Program, ts: types.Types, m: Module) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    let ids: Vec<u32> = []
+    let from: Vec<u64> = []
+    for i in 0..m.types.len() {
+        let x = d.w.any_def(ts, m.types[i])
+        for k in 0..x.arity { 
+            keys.push(metadata.coded(metadata.TYPE_OR_METHOD, metadata.TYPE_DEF, i.to_u32() + 1).to_u64() << 40 | k.to_u64() << 24 | ids.len())
+            ids.push(x.type_params + k)
+            // Those of the types around are the same parameters.
+            let y = m.types[i]
+            while k < d.w.any_def(ts, y).outer_arity && !d.is_marker(y) { y = d.w.any_def(ts, y).outer }
+            from.push(generic_at(metadata.TYPE_DEF, m.type_rows.at(y), k))
+        }
+    }
+    for i in 0..m.methods.items.len() {
+        let x = d.w.any_method(ts, m.methods.items[i])
+        for k in 0..x.arity { keys.push(metadata.coded(metadata.TYPE_OR_METHOD, metadata.METHOD, i.to_u32() + 1).to_u64() << 40 | k.to_u64() << 24 | ids.len()); ids.push(x.type_params + k); from.push(generic_at(metadata.METHOD, i.to_u32() + 1, k)) }
+    }
+    std.slice.sort_u64(mut keys)
+    let rows: Vec<u64> = []
+    for key in keys {
+        let g = d.w.any_type_param(ts, ids[key & 0xFFFFFF])
+        let id = from[key & 0xFFFFFF]
+        rows.push(id)
+        let name = r.named(d, ts, g.name)
+        let row = r.t.add(metadata.GENERIC_PARAM, [(key >> 24 & 0xFFFF).to_u32(), g.flags & 0x3F, (key >> 40).to_u32(), name])
+        let has = false
+        if g.flags & world.MUST_BE_UNMANAGED != 0 { has = true; let t = r.unmanaged(d, ts, m); let _ = r.t.add(metadata.GENERIC_CONSTRAINT, [row, t]) }
+        for k in 0..g.bound_count {
+            let ty = ts.lists[(g.bounds + k).to_u64()]
+            if ty == types.VALUE_TYPE { has = true }
+            let t = r.type_token(d, ts, m, ty)
+            let bound = r.t.add(metadata.GENERIC_CONSTRAINT, [row, t])
+            r.put_attributes(ON_BOUND, id | k.to_u64(), metadata.GENERIC_CONSTRAINT, bound)
+        }
+        if g.flags & world.MUST_BE_STRUCT != 0 && !has { let t = r.type_token(d, ts, m, types.VALUE_TYPE); let _ = r.t.add(metadata.GENERIC_CONSTRAINT, [row, t]) }
+    }
+    rows
+}

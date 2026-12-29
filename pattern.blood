@@ -1,0 +1,628 @@
+/// Patterns and `switch`: what the source says, bound to types and members. `dag` turns the patterns
+/// into decisions and `decide` turns those into statements.
+namespace pattern
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+// ---- Patterns ----
+
+/// Matches everything.
+pub const DISCARD: u8 = 0
+/// `T x`, or `var x` with IS_VAR.
+pub const DECLARE: u8 = 1
+/// `a` is the constant, a LITERAL.
+pub const CONSTANT: u8 = 2
+pub const TYPE: u8 = 3
+/// `a` lists the positional patterns, `b` property nodes and patterns in turn, `c` is the target of
+/// `Deconstruct` or NONE for a tuple.
+pub const RECURSIVE: u8 = 4
+/// `mode` the operator, `a` the constant.
+pub const RELATIONAL: u8 = 5
+/// `a` the pattern that must not match.
+pub const NOT: u8 = 6
+pub const AND: u8 = 7
+pub const OR: u8 = 8
+/// `a` lists the patterns.
+pub const LIST: u8 = 9
+/// `..`
+pub const SLICE: u8 = 10
+
+pub const IS_VAR: u8 = 1
+/// Asks for nothing but that there is a value.
+pub const EXPLICIT: u8 = 2
+
+/// `ty` is the type asked for, or 0; `input` the type of what is matched and `narrowed` what is known
+/// of it after a match. `var` is the local it declares or NONE.
+@derive(Copy)
+pub struct Pat { pub kind: u8, pub mode: u8, pub flags: u8, pub ty: u32, pub input: u32, pub narrowed: u32, pub a: u32, pub b: u32, pub c: u32, pub var: u32, pub syntax: u32 }
+
+priv fn blank(kind: u8, input: u32, syntax: u32) -> Pat { Pat { kind, mode: 0, flags: 0, ty: 0, input, narrowed: input, a: NONE, b: NONE, c: NONE, var: NONE, syntax } }
+
+priv fn bound.Body.pat(mut b: bound.Body, p: Pat) -> u32 {
+    b.pats.push(p)
+    b.pats.len().to_u32() - 1
+}
+
+pub fn bound.Body.pat_at(b: bound.Body, id: u32) -> Pat { b.pats[id.to_u64()] }
+
+/// The pattern `id` for a value of type `input`.
+pub fn bound.Body.pattern(mut b: bound.Body, d: code.Program, id: u32, input: u32) -> u32 {
+    if b.stop { return b.pat(blank(DISCARD, input, id)) }
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    match u.kind(id) {
+        node.DISCARD_PATTERN => b.pat(blank(DISCARD, input, id))
+        node.PARENTHESIZED_PATTERN => b.pattern(d, kids[0], input)
+        node.VAR_PATTERN => b.var_pattern(d, kids[kids.len() - 1], input)
+        node.DECLARATION_PATTERN => {
+            let ty = b.type_at(d, kids[0])
+            let p = Pat { ty, narrowed: ty, ..blank(DECLARE, input, id) }
+            if u.kind(kids[1]) == node.SINGLE_VARIABLE_DESIGNATION { p.var = b.declare(u.name(kids[1]), ty, kids[1]) }
+            b.pat(p)
+        }
+        node.TYPE_PATTERN => {
+            let ty = b.type_at(d, kids[0])
+            b.type_pattern(ty, input, id)
+        }
+        node.CONSTANT_PATTERN => b.constant_or_type(d, kids[0], input)
+        node.RELATIONAL_PATTERN => {
+            let e = b.expr(d, kids[0])
+            let p = b.constant_pattern(d, e, input, id)
+            if b.stop { return p }
+            b.pats[p.to_u64()].kind = RELATIONAL
+            b.pats[p.to_u64()].mode = match u.token(u.node(id).first) { kind.LESS_THAN => bound.LT, kind.LESS_THAN_EQUALS => bound.LE, kind.GREATER_THAN => bound.GT, _ => bound.GE }
+            p
+        }
+        node.NOT_PATTERN => {
+            let of = b.pattern(d, kids[0], input)
+            b.pat(Pat { a: of, ..blank(NOT, input, id) })
+        }
+        node.AND_PATTERN | node.OR_PATTERN => b.combined(d, id, input)
+        node.RECURSIVE_PATTERN => b.recursive(d, id, input)
+        node.LIST_PATTERN => b.list_pattern(d, id, input)
+        node.SLICE_PATTERN => {
+            if kids.len() > 0 { let _ = b.give_up("slice with a pattern", id) }
+            b.pat(blank(SLICE, input, id))
+        }
+        _ => {
+            let _ = b.give_up("pattern kind ${u.kind(id)}", id)
+            b.pat(blank(DISCARD, input, id))
+        }
+    }
+}
+
+priv fn bound.Body.type_pattern(mut b: bound.Body, ty: u32, input: u32, id: u32) -> u32 {
+    b.pat(Pat { ty, narrowed: ty, flags: if ty == types.OBJECT { EXPLICIT } else { 0 }, ..blank(TYPE, input, id) })
+}
+
+/// The type or constant expression `id` as a pattern.
+priv fn bound.Body.constant_or_type(mut b: bound.Body, d: code.Program, id: u32, input: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let at = id
+    while u.kind(at) == node.PARENTHESIZED_EXPRESSION { at = u.kid(at, 0) }
+    let e = match u.kind(at) {
+        node.IDENTIFIER_NAME => b.simple_name(d, at, false)
+        node.QUALIFIED_NAME | node.SIMPLE_MEMBER_ACCESS_EXPRESSION => b.member_access(d, at, false)
+        node.GENERIC_NAME | node.ALIAS_QUALIFIED_NAME => {
+            let ty = b.type_at(d, at)
+            b.add(bound.TYPE, types.ERROR, ty, 0, 0, at)
+        }
+        _ => b.expr(d, at)
+    }
+    if b.stop { return b.pat(blank(DISCARD, input, id)) }
+    if b.op(e) == bound.TYPE { return b.type_pattern(b.node(e).a, input, id) }
+    b.constant_pattern(d, e, input, id)
+}
+
+/// A bound constant as a pattern.
+priv fn bound.Body.constant_pattern(mut b: bound.Body, d: code.Program, e: u32, input: u32, id: u32) -> u32 {
+    let p = blank(CONSTANT, input, id)
+    if b.stop { return b.pat(p) }
+    let r = e
+    let is_text = b.op(e) == bound.LITERAL && b.ty(e) == types.STRING && b.is_char_span(d, input)
+    if !b.is_null_constant(e) && !is_text && b.f.types.get(input).has & (types.HAS_VAR | types.HAS_MVAR) == 0 {
+        let c = b.classify(d, e, input)
+        if !c.exists() { let _ = b.to(d, e, input, id); return b.pat(p) }
+        match c.kind {
+            bound.NULLABLE => r = b.to(d, e, b.strip_nullable(d, input), id)
+            bound.REFERENCE | bound.BOXING => {}
+            _ => r = b.convert(d, e, c, input, false, id)
+        }
+    }
+    if b.stop { return b.pat(p) }
+    if b.op(r) != bound.LITERAL { let _ = b.wrong("a pattern that is not constant", id); return b.pat(p) }
+    p.a = r
+    p.ty = b.ty(r)
+    if !b.is_null_constant(r) && !is_text { p.narrowed = p.ty }
+    b.pat(p)
+}
+
+/// Span<char> or ReadOnlySpan<char>?
+pub fn bound.Body.is_char_span(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    let t = b.f.types.get(ty)
+    let k = d.w.known
+    t.kind == types.NAMED && (t.of == k[import.SPAN.to_u64()] || t.of == k[import.READONLY_SPAN.to_u64()]) && b.f.types.arg(ty, 0) == types.CHAR
+}
+
+/// `var x`, `var _` or `var (x, y)`.
+priv fn bound.Body.var_pattern(mut b: bound.Body, d: code.Program, id: u32, input: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    match u.kind(id) {
+        node.SINGLE_VARIABLE_DESIGNATION => {
+            let v = b.declare(u.name(id), input, id)
+            b.pat(Pat { ty: input, flags: IS_VAR, var: v, ..blank(DECLARE, input, id) })
+        }
+        node.DISCARD_DESIGNATION => b.pat(blank(DISCARD, input, id))
+        _ => {
+            let of = b.strip_nullable(d, input)
+            let p = Pat { narrowed: of, ..blank(RECURSIVE, input, id) }
+            b.positional(d, u.kids(id).to_vec(), of, true, mut p)
+            b.pat(p)
+        }
+    }
+}
+
+/// The patterns in `( )`, for the elements of a tuple or what `Deconstruct` gives.
+pub fn bound.Body.positional(mut b: bound.Body, d: code.Program, kids: Vec<u32>, of: u32, names: bool, mut p: Pat) {
+    let u = d.units[b.at.file.to_u64()]
+    let tys: Vec<u32> = []
+    if b.is_tuple(d, of) {
+        if b.f.types.get(of).count.to_u64() != kids.len() || kids.len() > 7 { let _ = b.give_up("tuple pattern of another size", p.syntax); return }
+        for i in 0..kids.len().to_u32() { tys.push(b.f.types.arg(of, i)) }
+    } else {
+        p.c = b.deconstructor(d, of, kids.len().to_u32(), p.syntax)
+        if b.stop { return }
+        tys = b.outs(d, p.c)
+    }
+    let items: Vec<u32> = []
+    for i in 0..kids.len() {
+        if names { items.push(b.var_pattern(d, kids[i], tys[i])) }
+        else {
+            let k = u.kids(kids[i])
+            items.push(b.pattern(d, k[k.len() - 1], tys[i]))
+        }
+    }
+    p.a = b.list(items)
+}
+
+/// The method that takes a value of this type apart into `count` parts, as a target.
+pub fn bound.Body.deconstructor(mut b: bound.Body, d: code.Program, ty: u32, count: u32, id: u32) -> u32 {
+    let h = b.member(d, ty, import.name_of(import.DECONSTRUCT), 0, true)
+    if h.kind == world.METHODS {
+        for i in h.from..h.to {
+            let m = b.found[i.to_u64()]
+            let x = b.method(d, m.method)
+            if x.count != count || x.arity != 0 || x.flags & world.STATIC != 0 { continue }
+            let all_out = true
+            for k in 0..count { if b.param(d, x, k).ref_kind != world.OUT { all_out = false } }
+            if !all_out { continue }
+            b.targets.push(bound.Target { method: m.method, owner: m.owner, args: 0, ret: types.VOID, ret_ref: 0 })
+            return b.targets.len().to_u32() - 1
+        }
+    }
+    let _ = b.give_up("Deconstruct method", id)
+    NONE
+}
+
+/// The types of what a `Deconstruct` gives.
+pub fn bound.Body.outs(mut b: bound.Body, d: code.Program, target: u32) -> Vec<u32> {
+    let t = b.targets[target.to_u64()]
+    let m = b.method(d, t.method)
+    let s = b.f.types.subst_of(t.owner)
+    let tys: Vec<u32> = []
+    for k in 0..m.count { tys.push(b.f.types.subst(b.param(d, m, k).ty, s)) }
+    tys
+}
+
+/// `T (..) { .. } x`, each part optional.
+priv fn bound.Body.recursive(mut b: bound.Body, d: code.Program, id: u32, input: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    let p = blank(RECURSIVE, input, id)
+    let at: u64 = 0
+    let first = u.kind(kids[0])
+    if first != node.POSITIONAL_PATTERN_CLAUSE && first != node.PROPERTY_PATTERN_CLAUSE {
+        p.ty = b.type_at(d, kids[0])
+        at = 1
+    }
+    let of = if p.ty != 0 { p.ty } else { b.strip_nullable(d, input) }
+    p.narrowed = of
+    // The variable of the whole comes before those of the parts.
+    let last = kids[kids.len() - 1]
+    let has_name = u.kind(last) == node.SINGLE_VARIABLE_DESIGNATION
+    if has_name { p.var = b.declare(u.name(last), of, last) }
+    let asks = false
+    for i in at..kids.len() {
+        if b.stop { return b.pat(p) }
+        let k = kids[i]
+        if u.kind(k) == node.POSITIONAL_PATTERN_CLAUSE {
+            asks = true
+            b.positional(d, u.kids(k).to_vec(), of, false, mut p)
+        } else if u.kind(k) == node.PROPERTY_PATTERN_CLAUSE {
+            let items: Vec<u32> = []
+            for s in u.kids(k) {
+                let parts = u.kids(s)
+                if parts.len() != 2 { let _ = b.wrong("property pattern without a name", s); return b.pat(p) }
+                let m = b.member_asked(d, u.kid(parts[0], 0), of)
+                if b.stop { return b.pat(p) }
+                let q = b.pattern(d, parts[1], b.ty(m))
+                items.push(m)
+                items.push(q)
+            }
+            if items.len() > 0 {
+                asks = true
+                p.b = b.list(items)
+            }
+        } else { asks = asks || u.kind(k) == node.DISCARD_DESIGNATION }
+    }
+    if p.ty == 0 && !asks && !has_name { p.flags |= EXPLICIT }
+    b.pat(p)
+}
+
+/// `A` or `A.B` in `{ A.B: pattern }`: a FIELD or PROPERTY of a PLACEHOLDER, whose `a` is the member
+/// before it or NONE.
+priv fn bound.Body.member_asked(mut b: bound.Body, d: code.Program, id: u32, input: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let before = NONE
+    let ty = input
+    let name = id
+    if u.kind(id) == node.SIMPLE_MEMBER_ACCESS_EXPRESSION {
+        before = b.member_asked(d, u.kid(id, 0), input)
+        if b.stop { return before }
+        ty = b.ty(before)
+        name = u.kid(id, 1)
+    }
+    let hold = b.add(bound.PLACEHOLDER, b.strip_nullable(d, ty), before, 0, 0, id)
+    let m = b.member_of(d, hold, id, u.name(name), 0, 0, false, id)
+    if b.stop { return m }
+    let n = b.node(m)
+    if n.op == bound.PROPERTY && n.a == NONE && n.c != NONE && d.w.properties[b.targets[n.b.to_u64()].method.to_u64()].marks & world.EXTENSION != 0 {
+        // From an `extension` block: `c` tells how the value becomes the receiver.
+        b.nodes[m.to_u64()].a = hold
+        n.a = hold
+    }
+    if (n.op != bound.FIELD && n.op != bound.PROPERTY) || n.a != hold { return b.give_up("member in a pattern", id) }
+    m
+}
+
+/// `[a, .., b] x`
+priv fn bound.Body.list_pattern(mut b: bound.Body, d: code.Program, id: u32, input: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id).to_vec()
+    let of = b.strip_nullable(d, input)
+    let p = Pat { narrowed: of, ..blank(LIST, input, id) }
+    let count = kids.len()
+    if count > 0 {
+        let k = u.kind(kids[count - 1])
+        if k == node.SINGLE_VARIABLE_DESIGNATION {
+            count -= 1
+            p.var = b.declare(u.name(kids[count]), of, kids[count])
+        } else if k == node.DISCARD_DESIGNATION { count -= 1 }
+    }
+    // What `[0]` would give.
+    let hold = b.add(bound.PLACEHOLDER, of, NONE, 0, 0, id)
+    let zero = b.int(0, id)
+    let item = b.index_by(d, hold, zero, id)
+    if b.stop { return b.pat(p) }
+    if b.length_of(d, of).method == NONE { let _ = b.wrong("list pattern on something without a length", id); return b.pat(p) }
+    p.c = item
+    let items: Vec<u32> = []
+    for i in 0..count { items.push(b.pattern(d, kids[i], if u.kind(kids[i]) == node.SLICE_PATTERN { of } else { b.ty(item) })) }
+    p.a = b.list(items)
+    b.pat(p)
+}
+
+/// The `Length` or `Count` that tells how many items there are, if the type can be indexed.
+pub fn bound.Body.length_of(mut b: bound.Body, d: code.Program, ty: u32) -> bound.Method {
+    let none = bound.Method { method: NONE, owner: 0 }
+    let found = b.countable(d, ty)
+    if found.method == NONE || b.f.types.kind(ty) == types.SZ_ARRAY { return found }
+    let from = b.found.len()
+    b.indexers(d, ty)
+    let can = false
+    for i in from..b.found.len() {
+        let m = b.method(d, b.found[i].method)
+        if m.ret != types.VOID && m.count == 1 && (b.param(d, m, 0).ty == types.INT || b.f.types.def(b.param(d, m, 0).ty) == d.w.known[import.INDEX.to_u64()]) { can = true }
+    }
+    b.found.truncate(from)
+    if can { found } else { none }
+}
+
+/// The `Length` or `Count` of a type.
+pub fn bound.Body.countable(mut b: bound.Body, d: code.Program, ty: u32) -> bound.Method {
+    let k = b.f.types.kind(ty)
+    if k != types.NAMED && k != types.SZ_ARRAY { return bound.Method { method: NONE, owner: 0 } }
+    let found = b.length_named(d, ty, import.LENGTH)
+    if found.method == NONE { b.length_named(d, ty, import.COUNT) } else { found }
+}
+
+pub fn bound.Body.length_named(mut b: bound.Body, d: code.Program, ty: u32, name: u32) -> bound.Method {
+    let h = b.member(d, ty, import.name_of(name), 0, false)
+    if h.kind == world.PROPERTIES {
+        let p = d.w.properties[h.index.to_u64()]
+        if p.ty == types.INT && p.getter != NONE && !d.is_static_property(h.index) { return bound.Method { method: h.index, owner: h.owner } }
+    }
+    bound.Method { method: NONE, owner: 0 }
+}
+
+/// `a and b and c` or `a or b`; long chains lean to the left.
+priv fn bound.Body.combined(mut b: bound.Body, d: code.Program, id: u32, input: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let chain: Vec<u32> = []
+    let at = id
+    while u.kind(at) == node.AND_PATTERN || u.kind(at) == node.OR_PATTERN {
+        chain.push(at)
+        at = u.kid(at, 0)
+    }
+    let left = b.pattern(d, at, input)
+    let seen: Vec<u32> = [b.pat_at(left).narrowed]
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        if b.stop { return left }
+        let x = b.pat_at(left)
+        let either = u.kind(chain[i]) == node.OR_PATTERN
+        let right = b.pattern(d, u.kid(chain[i], 1), if either { x.input } else { x.narrowed })
+        let y = b.pat_at(right)
+        let p = Pat { a: left, b: right, ..blank(if either { OR } else { AND }, x.input, chain[i]) }
+        if either {
+            seen.push(y.narrowed)
+            p.narrowed = b.least_specific(d, seen, x.input)
+        } else {
+            p.narrowed = y.narrowed
+            seen.clear()
+            seen.push(p.narrowed)
+        }
+        left = b.pat(p)
+    }
+    left
+}
+
+/// The type among `all` that every other converts to, or `otherwise`.
+priv fn bound.Body.least_specific(mut b: bound.Body, d: code.Program, all: Vec<u32>, otherwise: u32) -> u32 {
+    let best = all[0]
+    for t in all { if b.widens_to(d, best, t) { best = t } }
+    for t in all { if b.f.types.plain(t) != b.f.types.plain(best) && !b.widens_to(d, t, best) { return otherwise } }
+    best
+}
+
+priv fn bound.Body.widens_to(mut b: bound.Body, d: code.Program, from: u32, to: u32) -> bool {
+    let k = b.implicit(d, from, to)
+    k == bound.IDENTITY || k == bound.REFERENCE || k == bound.BOXING
+}
+
+// ---- is ----
+
+/// `e is pattern`
+pub fn bound.Body.is_pattern(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let e = b.value(d, u.kid(id, 0))
+    if b.stop { return b.bad(id) }
+    if b.ty(e) == types.ERROR { return b.wrong("is on something without a type", id) }
+    let p = b.pattern(d, u.kid(id, 1), b.ty(e))
+    b.add(bound.IS_PATTERN, types.BOOL, e, p, 0, id)
+}
+
+/// `e is t` where `t` turned out to be a constant.
+pub fn bound.Body.is_constant(mut b: bound.Body, d: code.Program, e: u32, t: u32, id: u32) -> u32 {
+    let p = b.constant_pattern(d, t, b.ty(e), id)
+    b.add(bound.IS_PATTERN, types.BOOL, e, p, 0, id)
+}
+
+// ---- switch expressions ----
+
+/// How many entries each arm has in the list of a SWITCH_VALUE: pattern, condition, value, locals.
+pub const ARM: u32 = 4
+
+pub fn bound.Body.switch_expression(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    let e = b.value(d, kids[0])
+    if b.stop { return b.bad(id) }
+    if b.ty(e) == types.ERROR { return b.wrong("switch on something without a type", id) }
+    let arms: Vec<u32> = []
+    let values: Vec<u32> = []
+    for i in 1..kids.len() {
+        let parts = u.kids(kids[i])
+        let s = b.open()
+        let p = b.pattern(d, parts[0], b.ty(e))
+        let when = if parts.len() == 3 { b.condition(d, u.kid(parts[1], 0)) } else { NONE }
+        let value = b.value(d, parts[parts.len() - 1])
+        let locals = b.close(s)
+        if b.stop { return b.bad(id) }
+        arms.push(p)
+        arms.push(when)
+        arms.push(value)
+        arms.push(locals)
+        values.push(value)
+    }
+    let ty = b.common(d, values)
+    let list = b.list(arms)
+    b.add(bound.SWITCH_VALUE, ty, e, list, 0, id)
+}
+
+/// Gives the arms the type `to`.
+pub fn bound.Body.switch_to(mut b: bound.Body, d: code.Program, e: u32, to: u32, id: u32) -> u32 {
+    let n = b.node(e)
+    let i: u32 = 0
+    while i < b.count(n.b) {
+        let v = b.item(n.b, i + 2)
+        let s = b.reopen(b.item(n.b, i + 3))
+        let x = b.to(d, v, to, b.node(v).syntax)
+        let more = b.close(s)
+        if b.stop { return e }
+        if more != NONE {
+            let all: Vec<u32> = if b.item(n.b, i + 3) == NONE { [] } else { b.items(b.item(n.b, i + 3)).to_vec() }
+            for k in 0..b.count(more) { all.push(b.item(more, k)) }
+            b.lists[(n.b + 1 + i + 3).to_u64()] = b.list(all)
+        }
+        b.lists[(n.b + 1 + i + 2).to_u64()] = x
+        i += ARM
+    }
+    b.nodes[e.to_u64()].ty = to
+    b.nodes[e.to_u64()].flags |= bound.EXPLICIT
+    b.remember_choice(e, n.b)
+    e
+}
+
+pub fn bound.Body.switch_converts(mut b: bound.Body, d: code.Program, id: u32, to: u32) -> bool {
+    let n = b.node(id)
+    let i: u32 = 0
+    while i < b.count(n.b) {
+        if !b.classify(d, b.item(n.b, i + 2), to).exists() { return false }
+        i += ARM
+    }
+    true
+}
+
+// ---- switch statements ----
+
+/// One `case`: `label` is where it leads and `section` which section that is in. `changes` if its `when`
+/// might assign a variable.
+@derive(Copy)
+pub struct Case { pub pat: u32, pub when: u32, pub label: u32, pub section: u32, pub changes: bool, pub syntax: u32 }
+
+/// Statements of a section and the variables of its patterns; `first..last` are its labels.
+pub struct Section { pub labels: Vec<u32>, pub statements: Vec<u32>, pub locals: Vec<u32> }
+
+/// A `switch` whose sections are being bound, with the labels that `goto case` may name.
+pub struct Open { ty: u32, values: Vec<world.Const>, labels: Vec<u32>, otherwise: u32 }
+
+/// The type a `switch` goes by; may convert `e` to it.
+priv fn bound.Body.governing(mut b: bound.Body, d: code.Program, mut e: u32) -> u32 {
+    let ty = b.ty(e)
+    let of = b.strip_nullable(d, ty)
+    if of >= types.BOOL && of <= types.ULONG || of == types.STRING || b.is_enum(d, of) { return ty }
+    if b.f.types.def(of) == types.NO_DEF || of < types.FIXED_COUNT { return ty }
+    // A user-defined conversion to one of those types, if there is just one.
+    let found: u32 = 0
+    for t in [types.SBYTE, types.BYTE, types.SHORT, types.USHORT, types.INT, types.UINT, types.LONG, types.ULONG, types.CHAR, types.STRING] {
+        let c = b.classify(d, e, t)
+        if c.kind != bound.USER || c.to != t { continue }
+        if found != 0 { return ty }
+        found = t
+    }
+    if found == 0 { return ty }
+    e = b.to(d, e, found, b.node(e).syntax)
+    found
+}
+
+pub fn bound.Body.case_label(mut b: bound.Body, value: world.Const) -> u32 {
+    let i = b.s.switches.len() - 1
+    for k in 0..b.s.switches[i].values.len() { if b.same_value(b.s.switches[i].values[k], value) { return b.s.switches[i].labels[k] } }
+    let label = b.label()
+    b.s.switches[i].values.push(value)
+    b.s.switches[i].labels.push(label)
+    label
+}
+
+pub fn bound.Body.same_value(b: bound.Body, x: world.Const, y: world.Const) -> bool {
+    if x.ty == types.STRING && y.ty == types.STRING { return std.slice.eq(b.string_of(x), b.string_of(y)) }
+    if x.ty == types.NULL || y.ty == types.NULL { return x.ty == y.ty }
+    x.bits == y.bits
+}
+
+priv fn bound.Body.default_label(mut b: bound.Body) -> u32 {
+    let i = b.s.switches.len() - 1
+    if b.s.switches[i].otherwise == NONE {
+        let l = b.label()
+        b.s.switches[i].otherwise = l
+    }
+    b.s.switches[i].otherwise
+}
+
+/// `goto case e;` or `goto default;`
+pub fn bound.Body.goto_case(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    if b.s.switches.len() == 0 { return b.wrong("goto case outside of a switch", id) }
+    if u.kind(id) == node.GOTO_DEFAULT_STATEMENT {
+        let l = b.default_label()
+        return b.jump(l, id)
+    }
+    let ty = b.s.switches[b.s.switches.len() - 1].ty
+    let e = b.expr(d, u.kid(id, 0))
+    let p = b.constant_pattern(d, e, ty, id)
+    if b.stop { return b.bad(id) }
+    let l = b.case_label(b.constant_of(b.pat_at(p).a))
+    b.jump(l, id)
+}
+
+pub fn bound.Body.switch_statement(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec<u32>) {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(id)
+    let e = b.value(d, kids[0])
+    if b.stop { return }
+    if b.ty(e) == types.ERROR { let _ = b.wrong("switch on something without a type", id); return }
+    let ty = b.governing(d, mut e)
+    let value = b.lower(d, e, true)
+    if b.stop { return }
+    let governs = e
+    let end = b.label()
+    let was = b.s.on_break
+    b.s.on_break = end
+    b.s.switches.push(Open { ty, values: [], labels: [], otherwise: NONE })
+    let all = b.open()
+    let cases: Vec<Case> = []
+    let sections: Vec<Section> = []
+    let otherwise = NONE
+    for i in 1..kids.len() { b.local_functions(d, u.kids(kids[i])) }
+    for i in 1..kids.len() {
+        if b.stop { break }
+        let own = b.open()
+        let s = Section { labels: [], statements: [], locals: [] }
+        let ids: Vec<u32> = []
+        for k in u.kids(kids[i]) {
+            match u.kind(k) {
+                node.DEFAULT_SWITCH_LABEL => {
+                    otherwise = b.default_label()
+                    s.labels.push(otherwise)
+                }
+                node.CASE_SWITCH_LABEL => {
+                    let p = b.constant_or_type(d, u.kid(k, 0), ty)
+                    if b.stop { break }
+                    let x = b.pat_at(p)
+                    let label = if x.kind == CONSTANT { b.case_label(b.constant_of(x.a)) } else { b.label() }
+                    s.labels.push(label)
+                    cases.push(Case { pat: p, when: NONE, label, section: (i - 1).to_u32(), changes: false, syntax: k })
+                }
+                node.CASE_PATTERN_SWITCH_LABEL => {
+                    let p = b.pattern(d, u.kid(k, 0), ty)
+                    b.past.matches.push(governs.to_u64() << 32 | p.to_u64())
+                    let when = NONE
+                    let changes = false
+                    if u.kids(k).len() > 1 {
+                        let e = b.condition(d, u.kid(u.kid(k, 1), 0))
+                        if b.stop { break }
+                        changes = b.may_assign(d, e)
+                        when = b.lower(d, e, true)
+                    }
+                    if b.stop { break }
+                    if when != NONE && b.op(when) == bound.LITERAL {
+                        if b.constant_of(when).bits == 0 { let _ = b.give_up("when that is never true", k) }
+                        when = NONE
+                    }
+                    let label = b.label()
+                    s.labels.push(label)
+                    cases.push(Case { pat: p, when, label, section: (i - 1).to_u32(), changes, syntax: k })
+                }
+                _ => ids.push(k)
+            }
+        }
+        // The variables of the patterns belong to the section, those of its statements to the switch.
+        for v in b.s.locals[own.locals..b.s.locals.len()] { s.locals.push(v) }
+        b.s.locals.truncate(own.locals)
+        let names = b.s.names.len()
+        b.statements(d, ids, mut s.statements)
+        let kept: Vec<bind.Name> = b.s.names[names..b.s.names.len()].to_vec()
+        b.s.names.truncate(own.names)
+        for n in kept { b.s.names.push(n) }
+        sections.push(s)
+    }
+    let locals: Vec<u32> = b.s.locals[all.locals..b.s.locals.len()].to_vec()
+    let _ = b.close(all)
+    b.s.on_break = was
+    b.s.switches.truncate(b.s.switches.len() - 1)
+    if b.stop { return }
+    b.decide_switch(d, value, ty, cases, sections, if otherwise == NONE { end } else { otherwise }, end, locals, id, mut out)
+}
+

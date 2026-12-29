@@ -1,0 +1,391 @@
+/// Attributes that are no attributes in an assembly but flags and rows of their own: how things lie in memory,
+/// and how they get to code outside of .NET.
+namespace write
+
+// Their places in `DROPPED`.
+priv const FORWARDED: u8 = 4
+priv const SPECIAL_NAME: u8 = 5
+priv const NOT_SERIALIZED: u8 = 6
+priv const OFFSET: u8 = 7
+priv const MARSHAL: u8 = 8
+priv const HOW: u8 = 9
+priv const IMPORTED: u8 = 10
+priv const KEEPS_SIGNATURE: u8 = 11
+priv const SECURE: u8 = 12
+priv const COM: u8 = 13
+priv const SERIALIZED: u8 = 14
+priv const LAYOUT: u8 = 15
+priv const MAY_MISS: u8 = 16
+priv const MISSING: u8 = 17
+priv const GOES_IN: u8 = 18
+priv const GOES_OUT: u8 = 19
+/// Not dropped, but it has a say in the flags of all types.
+const DEFAULT_CHARS: u8 = 100
+/// `[SuppressUnmanagedCodeSecurity]`: kept, and a flag besides.
+const TRUSTED: u8 = 102
+/// `[SkipLocalsInit]`: locals start as whatever is there.
+const DIRTY: u8 = 101
+
+/// What can be set in them.
+priv const KEYS: [str; 20] = [
+    "CharSet", "Pack", "Size", "MarshalType", "MarshalTypeRef", "MarshalCookie", "IidParameterIndex", "ArraySubType", "SizeConst", "SizeParamIndex",
+    "SafeArraySubType", "SafeArrayUserDefinedSubType", "EntryPoint", "SetLastError", "ExactSpelling", "PreserveSig", "CallingConvention", "BestFitMapping",
+    "ThrowOnUnmappableChar", "MethodCodeType",
+]
+/// The key of the constructor's argument.
+priv const FIRST: u8 = 255
+
+/// What an attribute says, as `sets[first..last]`; `kind` is its place in `DROPPED`.
+@derive(Copy)
+struct Effect { on: u64, at: u64, kind: u8, first: u32, last: u32 }
+
+/// One argument: a number, or a text in `Attributes.data`.
+@derive(Copy)
+struct Set { key: u8, is_text: bool, bits: u64, from: u32, to: u32 }
+
+/// Remembers what a dropped attribute says. False if that is not known.
+fn Refs.effect(mut r: Refs, mut b: bound.Body, d: code.Program, c: code.Context, on: u64, at: u64, kind: u8, items: Vec<u32>, sets: Vec<u32>) -> bool {
+    let first = r.a.sets.len().to_u32()
+    if items.len() > 0 && !r.set(b, d, FIRST, items[0]) { return false }
+    for k in sets {
+        let u = d.units[c.file.to_u64()]
+        let name = d.names.text(u.name(u.kid(u.kid(k, 0), 0)))
+        let key: u8 = FIRST
+        for i in 0..KEYS.len() { if std.slice.eq(name, std.bytes.of_str(KEYS[i])) { key = i.to_u8() } }
+        if key == FIRST { return false }
+        let e = b.expr(d, u.kid(k, 1))
+        if b.stop || !r.set(b, d, key, e) { return false }
+    }
+    r.a.effects.push(Effect { on, at, kind, first, last: r.a.sets.len().to_u32() })
+    true
+}
+
+priv fn Refs.set(mut r: Refs, b: bound.Body, d: code.Program, key: u8, value: u32) -> bool {
+    let e = value
+    while b.op(e) == bound.CONVERT { e = b.node(e).a }
+    let from = r.a.data.len().to_u32()
+    if b.op(e) == bound.TYPE_OF {
+        let s = std.bytes.Bytes.new()
+        serialized_name(d, b.f.types, b.node(e).a, true, mut s)
+        for x in s.view_of() { r.a.data.push(x) }
+        r.a.sets.push(Set { key, is_text: true, bits: b.f.types.def(b.node(e).a).to_u64(), from, to: r.a.data.len().to_u32() })
+        return true
+    }
+    if b.op(e) != bound.LITERAL { return false }
+    let c = b.constant_of(e)
+    if c.ty == types.STRING {
+        let s = std.bytes.Bytes.new()
+        utf8(b.string_of(c), mut s)
+        for x in s.view_of() { r.a.data.push(x) }
+    }
+    r.a.sets.push(Set { key, is_text: c.ty == types.STRING, bits: c.bits, from, to: r.a.data.len().to_u32() })
+    true
+}
+
+priv fn Attributes.said(a: Attributes, e: Effect, key: u8) -> Option<Set> {
+    let found: Option<Set> = .None
+    for s in a.sets[e.first.to_u64()..e.last.to_u64()] { if s.key == key { found = .Some(s) } }
+    found
+}
+/// A number of 32 bits.
+priv fn Attributes.number(a: Attributes, e: Effect, key: u8, or: u32) -> u32 { match a.said(e, key) { .Some(s) => (s.bits & 0xFFFFFFFF).to_u32(), .None => or } }
+priv fn Attributes.is_set(a: Attributes, e: Effect, key: u8) -> bool { match a.said(e, key) { .Some(_) => true, .None => false } }
+
+/// Is something to be marshalled in another way than by default?
+fn Attributes.is_marshalled(a: Attributes, on: u64, at: u64) -> bool {
+    for e in a.effects { if e.on == on && e.at == at && e.kind == MARSHAL { return true } }
+    false
+}
+
+priv fn marks(all: [Effect], on: u64, at: u64) -> bool {
+    for e in all { if e.on == on && e.at == at { return true } }
+    false
+}
+priv fn chars_of(c: u32) -> u32 { match c { 3 => 0x10000u32, 4 => 0x20000u32, _ => 0u32 } }
+
+/// For each method, if its locals start out dirty; nothing if none do.
+fn Refs.dirty(r: Refs, d: code.Program, ts: types.Types, m: Module, kept: Bodies) -> Vec<bool> {
+    let marked: Vec<Effect> = []
+    for e in r.a.effects { if e.kind == DIRTY { marked.push(e) } }
+    if marked.len() == 0 { return [] }
+    let out: Vec<bool> = []
+    let all = marks(marked, ON_MODULE, 0)
+    for i in 0..m.methods.items.len() {
+        let id = m.methods.items[i]
+        let dirty = all || marks(marked, ON_METHOD, at(i.to_u32() + 1, 0))
+        if id >= world.MADE && m.body[i] != 0 { id = kept.all[m.body[i].to_u64() - 1].from }
+        if id < world.MADE {
+            let row = m.method_rows.at(id)
+            if row != 0 && marks(marked, ON_METHOD, at(row, 0)) { dirty = true }
+            let x = d.w.method(id)
+            if x.marks & world.ACCESSOR != 0 {
+                let p = d.w.property_of(id)
+                for k in 0..m.properties.items.len() { if m.properties.items[k] == p && marks(marked, ON_PROPERTY, at(k.to_u32() + 1, 0)) { dirty = true } }
+                for k in 0..m.events.items.len() { let e = d.w.events[m.events.items[k].to_u64()]; if (e.adder == id || e.remover == id) && marks(marked, ON_EVENT, at(k.to_u32() + 1, 0)) { dirty = true } }
+            }
+            let t = x.owner
+            while t != NONE { if marks(marked, ON_TYPE, at(m.type_rows.at(t), 0)) { dirty = true }; t = d.w.any_def(ts, t).outer }
+            // The lists that the compiler adds do not follow the module.
+            if x.file == d.made.file && x.node != NONE && !is_details(d, x.owner) { dirty = false }
+        }
+        out.push(dirty)
+    }
+    out
+}
+
+/// What attributes add to the flags in the rows of things, by row; for parameters by place.
+struct Extra { types: Vec<u32>, fields: Vec<u32>, methods: Vec<u32>, how: Vec<u32>, params: Vec<u32>, properties: Vec<u32>, events: Vec<u32>, layouts: Vec<u32> }
+
+/// Rows for the libraries whose functions a type and those in it stand for.
+priv fn Refs.modules_of(mut r: Refs, m: Module, row: u32, flags: Vec<u32>, mut modules: Vec<Vec<u8>>) {
+    let first = m.methods.from[row.to_u64() - 1] + 1
+    for k in first..first + m.methods.of(row).len().to_u32() {
+        if flags[(k - 1).to_u64()] & 0x2000 == 0 { continue }
+        for i in 0..r.a.effects.len() {
+            let e = r.a.effects[i]
+            if e.on != ON_METHOD || e.kind != IMPORTED || e.at >> 16 != k.to_u64() { continue }
+            let from = r.a.text_of(e, FIRST)
+            let known = false
+            for x in modules { if std.slice.eq(x, from) { known = true } }
+            if known { continue }
+            let name = r.text(from)
+            let _ = r.t.add(metadata.MODULE_REF, [name])
+            modules.push(move from)
+        }
+    }
+    for t in m.types_in(row).to_vec() { r.modules_of(m, m.type_rows.at(t), flags, mut modules) }
+}
+
+fn Refs.extra(mut r: Refs, d: code.Program, ts: types.Types, m: Module, param_rows: Vec<u32>) -> Extra {
+    let x = Extra {
+        types: Vec.filled(m.types.len(), 0u32), fields: Vec.filled(m.fields.items.len(), 0u32), methods: Vec.filled(m.methods.items.len(), 0u32), how: Vec.filled(m.methods.items.len(), 0u32),
+        params: Vec.filled(param_rows.len(), 0u32), properties: Vec.filled(m.properties.items.len(), 0u32), events: Vec.filled(m.events.items.len(), 0u32), layouts: Vec.filled(m.types.len(), 0u32),
+    }
+    let starts: Vec<u64> = []
+    let next: u64 = 0
+    for id in m.methods.items { starts.push(next); next += d.w.any_method(ts, id).count.to_u64() + 1 }
+    let chars: u32 = 0
+    for e in r.a.effects { if e.kind == DEFAULT_CHARS { chars = r.a.number(e, FIRST, 0) } }
+    for i in 0..x.types.len() { x.types[i] = chars_of(chars) }
+    for i in 0..r.a.effects.len() {
+        let e = r.a.effects[i]
+        if e.kind >= DEFAULT_CHARS && e.kind != TRUSTED || e.at >> 16 == 0 { continue }
+        let row = (e.at >> 16) - 1
+        if e.on == ON_TYPE {
+            match e.kind {
+                SPECIAL_NAME => x.types[row] |= 0x400
+                TRUSTED => x.types[row] |= 0x40000
+                SERIALIZED => x.types[row] |= 0x2000
+                COM => {
+                    x.types[row] |= 0x1000
+                    // Constructors without a body are not done yet.
+                    if d.w.def(m.types[row]).kind == world.CLASS { let p = d.parts_of(m.types[row])[0]; r.a.failed.push(p.file.to_u64() << 32 | p.node.to_u64()) }
+                }
+                LAYOUT => {
+                    x.layouts[row] = i.to_u32() + 1
+                    let kind: u32 = match r.a.number(e, FIRST, 0) { 0 => 8u32, 2 => 0x10u32, _ => 0u32 }
+                    // Bit 31: these say it all.
+                    x.types[row] = x.types[row] & 0x7FFCFFFF | 0x80000000 | kind | chars_of(r.a.number(e, 0, if chars == 0 { 2 } else { chars }))
+                }
+                _ => ()
+            }
+        } else if e.on == ON_FIELD {
+            match e.kind { SPECIAL_NAME => x.fields[row] |= 0x200, NOT_SERIALIZED => x.fields[row] |= 0x80, MARSHAL => x.fields[row] |= 0x1000, _ => () }
+        } else if e.on == ON_METHOD {
+            match e.kind {
+                SPECIAL_NAME => x.methods[row] |= 0x800
+                TRUSTED => x.methods[row] |= 0x4000
+                SECURE => x.methods[row] |= 0x8000
+                HOW => x.how[row] |= r.a.number(e, FIRST, 0) & 0xFFFF | r.a.number(e, 19, 0)
+                KEEPS_SIGNATURE => x.how[row] |= 0x80
+                IMPORTED => { x.methods[row] |= 0x2000; if r.a.number(e, 15, 1) != 0 { x.how[row] |= 0x80 } }
+                _ => ()
+            }
+        } else if e.on == ON_PARAM {
+            let place = starts[row] + (e.at & 0xFFFF)
+            match e.kind { GOES_IN => x.params[place] |= 1, GOES_OUT => x.params[place] |= 2, MAY_MISS => x.params[place] |= 0x10, MARSHAL => x.params[place] |= 0x2000, _ => () }
+        } else if e.on == ON_PROPERTY && e.kind == SPECIAL_NAME { x.properties[row] |= 0x200 } else if e.on == ON_EVENT && e.kind == SPECIAL_NAME { x.events[row] |= 0x200 }
+    }
+    // Functions of other libraries.
+    let modules: Vec<Vec<u8>> = []
+    for row in 1..=m.types.len().to_u32() { if d.w.any_def(ts, m.types[(row - 1).to_u64()]).outer == NONE { r.modules_of(m, row, x.methods, mut modules) } }
+    for row in 0..x.methods.len() {
+        if x.methods[row] & 0x2000 == 0 { continue }
+        for i in 0..r.a.effects.len() {
+            let e = r.a.effects[i]
+            if e.on != ON_METHOD || e.kind != IMPORTED || (e.at >> 16) - 1 != row { continue }
+            let from = r.a.text_of(e, FIRST)
+            let k: u64 = 0
+            while k < modules.len() && !std.slice.eq(modules[k], from) { k += 1 }
+            let flags: u32 = if r.a.number(e, 14, 0) != 0 { 1 } else { 0 }
+            match r.a.number(e, 0, if chars == 0 { 1 } else { chars }) { 2 => flags |= 2, 3 => flags |= 4, 4 => flags |= 6, _ => () }
+            if r.a.number(e, 13, 0) != 0 { flags |= 0x40 }
+            let calls = r.a.number(e, 16, 1)
+            flags |= (if calls >= 1 && calls <= 5 { calls } else { 1 }) << 8
+            if r.a.is_set(e, 18) { flags |= if r.a.number(e, 18, 0) != 0 { 0x1000 } else { 0x2000 } }
+            if r.a.is_set(e, 17) { flags |= if r.a.number(e, 17, 0) != 0 { 0x10 } else { 0x20 } }
+            let name = if r.a.is_set(e, 12) { let own = r.a.text_of(e, 12); r.text(own) } else { r.imported_name(d, ts, d.w.any_method(ts, m.methods.items[row]).name) }
+            let _ = r.t.add(metadata.IMPL_MAP, [flags, metadata.coded(metadata.MEMBER_FORWARDED, metadata.METHOD, row.to_u32() + 1), name, k.to_u32() + 1])
+        }
+    }
+    x
+}
+
+/// The name a function has in its library: a local one goes by that in the source.
+priv fn Refs.imported_name(mut r: Refs, d: code.Program, ts: types.Types, name: u32) -> u32 {
+    let s = world.any_name(d.names, ts, name)
+    if s[0] != '<' { return r.text(s) }
+    let from: u64 = 0
+    while from + 3 < s.len() && !(s[from] == 'g' && s[from + 1] == '_' && s[from + 2] == '_') { from += 1 }
+    let to = from
+    while to < s.len() && s[to] != '|' { to += 1 }
+    if to < s.len() { r.text(s[from + 3..to]) } else { r.text(s) }
+}
+
+/// Rows for the types that this assembly says are in another one now, by their full names.
+fn Refs.forward(mut r: Refs, d: code.Program, ts: types.Types) {
+    let all: Vec<u32> = []
+    for e in r.a.effects {
+        if e.on != ON_ASSEMBLY || e.kind != FORWARDED { continue }
+        if r.a.said(e, FIRST) is .Some(s) {
+            let def = (s.bits & 0xFFFFFFFF).to_u32()
+            let i: u64 = 0
+            while i < all.len() && all[i] != def { i += 1 }
+            if i == all.len() { all.push(def) }
+        }
+    }
+    for i in 1..all.len() {
+        let j = i
+        while j > 0 && sorts_before(d, ts, all[j], all[j - 1]) { all.swap(j, j - 1); j -= 1 }
+    }
+    for def in all { r.forward_one(d, ts, def, 0) }
+}
+
+priv fn Refs.forward_one(mut r: Refs, d: code.Program, ts: types.Types, def: u32, around: u32) {
+    let x = d.w.def(def)
+    if around != 0 && x.flags & 7 == 3 { return }
+    let text = std.bytes.Bytes.new()
+    metadata_name(d, ts, def, mut text)
+    let name = r.text(text.view_of())
+    let space: u32 = 0
+    if around == 0 {
+        let s = std.bytes.Bytes.new()
+        space_name(d, x.space, mut s)
+        space = r.text(s.view_of())
+    }
+    let from = if around != 0 { metadata.coded(metadata.IMPLEMENTATION, metadata.EXPORTED_TYPE, around) } else { metadata.coded(metadata.IMPLEMENTATION, metadata.ASSEMBLY_REF, r.assembly(d, x.image)) }
+    let row = r.t.add(metadata.EXPORTED_TYPE, [if around == 0 { 0x200000 } else { 0 }, 0, name, space, from])
+    for i in 0..d.w.defs.len().to_u32() { if d.w.def(i).outer == def { r.forward_one(d, ts, i, row) } }
+}
+
+/// In the order of words: capitals only matter if all else is equal.
+priv fn sorts_before(d: code.Program, ts: types.Types, x: u32, y: u32) -> bool {
+    let p = std.bytes.Bytes.new()
+    let q = std.bytes.Bytes.new()
+    reflection_name(d, ts, x, mut p)
+    reflection_name(d, ts, y, mut q)
+    let a = p.view_of()
+    let b = q.view_of()
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let s = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32 } else { a[i] }
+        let t = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32 } else { b[i] }
+        if s != t { return s < t }
+    }
+    if a.len() != b.len() { return a.len() < b.len() }
+    std.slice.cmp(b, a) == .Less
+}
+
+priv fn Attributes.text_of(a: Attributes, e: Effect, key: u8) -> Vec<u8> {
+    match a.said(e, key) { .Some(s) => a.data[s.from.to_u64()..s.to.to_u64()].to_vec(), .None => [] }
+}
+
+/// The size and the packing of a type.
+fn Refs.layout(mut r: Refs, d: code.Program, ts: types.Types, m: Module, x: Extra, row: u32) {
+    let id = m.types[row.to_u64() - 1]
+    let t = d.w.any_def(ts, id)
+    let size: u32 = 0
+    let pack: u32 = 0
+    if x.layouts[row.to_u64() - 1] != 0 {
+        let e = r.a.effects[x.layouts[row.to_u64() - 1].to_u64() - 1]
+        pack = r.a.number(e, 1, 0)
+        size = r.a.number(e, 2, 0)
+    } else if id >= world.MADE && t.outer == m.details && m.details != NONE { pack = t.image; size = t.row }
+    else if t.kind == world.STRUCT && t.marks & world.EXTENSION == 0 {
+        // Nothing takes no room at all.
+        size = 1
+        for f in m.fields.of(row) { if d.w.any_field(ts, f).flags & world.STATIC == 0 { size = 0; break } }
+    }
+    if size != 0 || pack != 0 { let _ = r.t.add(metadata.CLASS_LAYOUT, [pack, size, row]) }
+}
+
+/// Where the fields of types lie that say so themselves, and how things are marshalled.
+fn Refs.offsets(mut r: Refs, x: Extra, m: Module, param_rows: Vec<u32>, d: code.Program, ts: types.Types) {
+    if r.a.effects.len() == 0 { return }
+    let offsets: Vec<Effect> = []
+    let marshalled: Vec<Effect> = []
+    for e in r.a.effects { if e.kind == OFFSET { offsets.push(e) }; if e.kind == MARSHAL { marshalled.push(e) } }
+    let next: u32 = 1
+    for row in 1..=m.types.len().to_u32() {
+        for f in m.fields.of(row) {
+            if x.types[row.to_u64() - 1] & 0x80000010 == 0x80000010 && d.w.any_field(ts, f).flags & world.STATIC == 0 {
+                let offset: u32 = 0
+                for e in offsets { if e.at >> 16 == next.to_u64() { offset = r.a.number(e, FIRST, 0) } }
+                let _ = r.t.add(metadata.FIELD_LAYOUT, [offset, next])
+            }
+            next += 1
+        }
+    }
+    if marshalled.len() == 0 { return }
+    for i in 0..x.fields.len() {
+        if x.fields[i] & 0x1000 == 0 { continue }
+        for e in marshalled { if e.on == ON_FIELD && e.at >> 16 == i + 1 { r.marshal(e, metadata.coded(metadata.HAS_MARSHAL, metadata.FIELD, i.to_u32() + 1)) } }
+    }
+    let place: u64 = 0
+    for row in 1..=m.methods.items.len() {
+        for k in 0..d.w.any_method(ts, m.methods.items[row - 1]).count + 1 {
+            if x.params[place] & 0x2000 != 0 { for e in marshalled { if e.on == ON_PARAM && e.at == at(row.to_u32(), k) { r.marshal(e, metadata.coded(metadata.HAS_MARSHAL, metadata.PARAM, param_rows[place])) } } }
+            place += 1
+        }
+    }
+    r.t.sort(metadata.FIELD_MARSHAL, 0, 0)
+}
+
+priv fn put_name(mut out: Vec<u8>, name: Vec<u8>) { tables.push_number(mut out, name.len()); for x in name { out.push(x) } }
+
+priv fn Refs.marshal(mut r: Refs, e: Effect, parent: u32) {
+    let v: Vec<u8> = []
+    let kind = r.a.number(e, FIRST, 0)
+    tables.push_number(mut v, kind.to_u64())
+    let count = r.a.number(e, 8, 0).to_u64()
+    match kind {
+        23 => tables.push_number(mut v, count)
+        25 | 26 | 28 => { if r.a.is_set(e, 6) { tables.push_number(mut v, r.a.number(e, 6, 0).to_u64()) } }
+        29 => {
+            if r.a.is_set(e, 10) {
+                let of = r.a.number(e, 10, 0)
+                tables.push_number(mut v, of.to_u64())
+                if (of == 9 || of == 13 || of == 36) && r.a.is_set(e, 11) { put_name(mut v, r.a.text_of(e, 11)) }
+            }
+        }
+        30 => {
+            tables.push_number(mut v, if r.a.is_set(e, 8) { count } else { 1 })
+            if r.a.is_set(e, 7) { tables.push_number(mut v, r.a.number(e, 7, 0).to_u64()) }
+        }
+        42 => {
+            tables.push_number(mut v, r.a.number(e, 7, 0x50).to_u64())
+            if r.a.is_set(e, 9) {
+                tables.push_number(mut v, r.a.number(e, 9, 0).to_u64())
+                if r.a.is_set(e, 8) { tables.push_number(mut v, count); v.push(1) }
+            } else if r.a.is_set(e, 8) { v.push(0); tables.push_number(mut v, count); v.push(0) }
+        }
+        44 => {
+            v.push(0)
+            v.push(0)
+            put_name(mut v, r.a.text_of(e, if r.a.is_set(e, 3) { 3 } else { 4 }))
+            put_name(mut v, r.a.text_of(e, 5))
+        }
+        _ => ()
+    }
+    let blob = r.t.blobs.add(v)
+    let _ = r.t.add(metadata.FIELD_MARSHAL, [parent, blob])
+}

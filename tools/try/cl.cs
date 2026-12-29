@@ -1,0 +1,8 @@
+using System; using System.Collections.Generic; using System.Linq.Expressions; using static System.Linq.Expressions.Expression; using static SA; using static SB;
+static class SA { public static int Go(int a) => a; public static int Array(int x) => x; public static int Ext(this string s) => 1; } static class SB { public static int Go(string s) => 1; public static int Version() => 2; }
+class U { int A(Expression e) => Go(1) + Go("a") + Array(3) + Version(); Expression B(Expression e) => Convert(Constant(1), typeof(object)); int Call(int a) => a; Array? z; Version? v; }
+class U2 { Expression C(System.Reflection.MethodInfo m, Expression e) => Call(m, e); Array? z; }
+interface ID { void A(); void B() { A(); } int P => 1; int Q { get => 2; set { } } int R { get; set; } event Action E { add { } remove { } } event Action F; private void G() { } sealed void H() { G(); } static void S() { } private int T => 3; protected void V() { } internal void W() { } sealed int X => 4; void Gen<T>() where T : class { } static int Y { get; set; } }
+class CD : ID { public void A() { } int ID.R { get; set; } event Action ID.F { add { } remove { } } public int P => 3; void Z() { ID i = this; i.B(); i.H(); } }
+interface IE : ID { void ID.B() { } int ID.P => 5; abstract void ID.A(); }
+class Num { public static explicit operator char(Num n) => 'a'; public static implicit operator int(Num n) => 1; public static explicit operator decimal(Num n) => 1; char? M(Num n) => (char?)n; char? M2(Num n) => (char?)(char)n; decimal D => 1e5m + 1.5E-3m + 1e28m; int S(Num n) { switch (n) { case 1: return 1; case 2: return 3; default: return 4; } } }

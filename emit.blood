@@ -1,0 +1,3004 @@
+/// Bound trees to instructions. A port of Roslyn's `CodeGenerator` for release builds, function by
+/// function, so that the same tree gives the same bytes. The tree must be lowered first.
+namespace emit
+
+/// `Var.slot` of a local that lives on the evaluation stack.
+pub const ON_STACK: u32 = 0xFFFFFFFE
+const NONE: u32 = 0xFFFFFFFF
+
+// What the result of an expression is for.
+const UNUSED: u8 = 0
+const VALUE: u8 = 1
+const ADDRESS: u8 = 2
+
+// How an address will be used.
+const WRITE: u8 = 0
+const CONSTRAINED: u8 = 1
+const READ: u8 = 2
+const READ_STRICT: u8 = 3
+const NO_ADDRESS: u8 = 255
+
+/// `in` written at the call.
+pub const STRICT_IN: u8 = 5
+
+const CALL: u8 = 0
+const CALL_VIRT: u8 = 1
+const CALL_CONSTRAINED: u8 = 2
+
+/// A local of the method body. `pin` is 1 for a reference, 2 for pinned, 3 for both.
+@derive(Copy)
+pub struct Slot { pub ty: u32, pub how: u8, keep: bool,
+    /// The `try` block a named local was declared in; NONE if it has no name.
+    inside: u32 }
+
+pub struct State {
+    pub slots: Vec<Slot>
+    free: Vec<u32>
+    addressed: Vec<u32>
+    tracking: u32
+    deferred: Vec<u32>
+    deferring: bool
+    /// Slots to free after the statement.
+    temps: Vec<u32>
+    tries: u32
+    /// The innermost `try` block, and how many there were.
+    try_id: u32
+    try_count: u32
+    filters: u32
+    return_label: u32
+    return_temp: u32
+    /// 0 not needed, 1 needed, 2 emitted.
+    indirect: u8
+    body: u32
+}
+
+pub fn State.new() -> State {
+    State { slots: [], free: [], addressed: [], tracking: 0, deferred: [], deferring: false, temps: [], tries: 0, try_id: 0, try_count: 0, filters: 0, return_label: NONE, return_temp: NONE, indirect: 0, body: NONE }
+}
+
+priv fn State.reset(mut s: State) {
+    s.slots.clear()
+    s.free.clear()
+    s.addressed.clear()
+    s.tracking = 0
+    s.deferred.clear()
+    s.deferring = false
+    s.temps.clear()
+    s.tries = 0
+    s.try_id = 0
+    s.try_count = 0
+    s.filters = 0
+    s.return_label = NONE
+    s.return_temp = NONE
+    s.indirect = 0
+}
+
+/// Emits a whole body into `il`; `realize` it after that.
+pub fn bound.Body.emit(mut b: bound.Body, d: code.Program, body: u32) {
+    b.e.reset()
+    b.il.reset()
+    b.e.body = body
+    // The tree's labels have the same numbers here.
+    for _ in 0..b.labels { let _ = b.il.label() }
+    b.e.return_label = b.il.label()
+    if b.at.file == d.made.file && generated.probes(d, b.at.method) {
+        b.il.load_arg(0)
+        b.il.op(op.LDIND_U1)
+        b.il.op(op.POP)
+    }
+    b.statement(d, body)
+    if b.e.indirect == 1 { b.handle_return(d) }
+}
+
+// ---- Slots ----
+
+priv fn State.take(mut s: State, ty: u32, how: u8, reusable: bool) -> u32 {
+    if reusable {
+        let i = s.free.len()
+        while i > 0 {
+            i -= 1
+            let f = s.free[i]
+            let x = s.slots[f.to_u64()]
+            if x.ty == ty && x.how == how {
+                for k in i + 1..s.free.len() { s.free[k - 1] = s.free[k] }
+                s.free.pop() catch { _ => 0 }
+                return f
+            }
+        }
+    }
+    s.slots.push(Slot { ty, how, keep: false, inside: NONE })
+    s.slots.len().to_u32() - 1
+}
+
+priv fn State.release(mut s: State, slot: u32) {
+    if slot == NONE { return }
+    if s.slots[slot.to_u64()].keep { s.slots[slot.to_u64()].keep = false }
+    else if s.deferring { s.deferred.push(slot) }
+    else { s.free.push(slot) }
+}
+
+priv fn bound.Body.new_temp(mut b: bound.Body, ty: u32) -> u32 {
+    b.e.take(ty, 0, true)
+}
+
+priv fn State.track(mut s: State) -> u64 {
+    s.tracking += 1
+    s.addressed.len()
+}
+
+priv fn State.untrack(mut s: State, before: u64, keep: bool) {
+    if keep { for i in before..s.addressed.len() { s.slots[s.addressed[i].to_u64()].keep = true } }
+    s.tracking -= 1
+    s.addressed.truncate(if s.tracking > 0 { before } else { 0 })
+}
+
+/// The address of a slot that may be used again later.
+priv fn bound.Body.temp_address(mut b: bound.Body, slot: u32) {
+    b.il.local_address(slot)
+    if b.e.tracking > 0 { b.e.addressed.push(slot) }
+}
+
+priv fn bound.Body.var_address(mut b: bound.Body, v: u32) {
+    let x = b.vars[v.to_u64()]
+    if x.ref_kind != 0 { b.il.load_local(x.slot) } else { b.il.local_address(x.slot) }
+    if b.e.tracking > 0 && x.kind != bound.USER_LOCAL && x.kind != bound.FRAME { b.e.addressed.push(x.slot) }
+}
+
+/// Gives a local its slot, unless it stays on the stack.
+priv fn bound.Body.define(mut b: bound.Body, d: code.Program, v: u32) {
+    let x = b.vars[v.to_u64()]
+    if x.kind == bound.CONST_LOCAL || x.slot == ON_STACK { return }
+    // Names of tuple elements and `dynamic` keep slots apart.
+    let ty = x.ty
+    let how: u8 = if x.ref_kind != 0 { 1 } else { 0 }
+    if x.pinned {
+        how |= 2
+        if x.ref_kind == 0 && b.f.types.kind(ty) == types.POINTER {
+            how = 3
+            ty = b.f.types.get(ty).of
+            if ty == types.VOID { ty = types.NINT }
+        }
+    }
+    let slot = b.e.take(ty, how, x.kind != bound.USER_LOCAL && x.kind != bound.FRAME)
+    b.vars[v.to_u64()].slot = slot
+    b.e.slots[slot.to_u64()].inside = if x.kind == bound.TEMP { NONE } else { b.e.try_id }
+}
+
+priv fn bound.Body.undefine(mut b: bound.Body, v: u32) {
+    let x = b.vars[v.to_u64()]
+    if (x.kind == bound.TEMP || x.kind == bound.LONG_TEMP || x.kind == bound.SPILL_TEMP) && x.slot != ON_STACK { b.e.release(x.slot) }
+}
+
+@inline
+priv fn bound.Body.on_stack(b: bound.Body, v: u32) -> bool { b.vars[v.to_u64()].slot == ON_STACK }
+
+priv fn bound.Body.keep_temp(mut b: bound.Body, slot: u32) { if slot != NONE { b.e.temps.push(slot) } }
+
+priv fn bound.Body.free_temps(mut b: bound.Body) {
+    let i = b.e.temps.len()
+    while i > 0 {
+        i -= 1
+        b.e.release(b.e.temps[i])
+    }
+    b.e.temps.clear()
+}
+
+// ---- Symbols ----
+
+priv fn bound.Body.op_type(mut b: bound.Body, o: u16, ty: u32) {
+    let s = b.type_symbol(ty)
+    b.il.token(o, s)
+}
+
+priv fn bound.Body.op_field(mut b: bound.Body, d: code.Program, o: u16, n: bound.Node) {
+    if b.field_row(d, n.b).marks & world.VOLATILE != 0 && o != op.LDFLDA && o != op.LDSFLDA { b.il.op(op.VOLATILE) }
+    let s = b.field_symbol(n.b, n.c)
+    b.il.token(o, s)
+}
+
+priv fn bound.Body.emit_call_target(mut b: bound.Body, o: u16, t: bound.Target, effect: i32) {
+    let s = b.method_symbol(t)
+    b.il.call(o, s, effect)
+}
+
+/// Calls a library method that needs no type arguments.
+priv fn bound.Body.call_known(mut b: bound.Body, d: code.Program, which: u64, effect: i32) {
+    let m = d.lib[which]
+    if m == NONE { let _ = b.give_up("missing library method", NONE); return }
+    b.emit_call_target(op.CALL, bound.Target { method: m, owner: b.def(d, b.method(d, m).owner).this, args: 0, ret: 0, ret_ref: 0 }, effect)
+}
+
+/// The object for the handle of a member of `owner`.
+priv fn bound.Body.from_handle(mut b: bound.Body, d: code.Program, which: u64, owner: u32) {
+    let def = b.f.types.def(owner)
+    if def != types.NO_DEF && b.def(d, def).arity == 0 && !d.is_anonymous(def) { return b.call_known(d, which, 0) }
+    b.op_type(op.LDTOKEN, owner)
+    b.call_known(d, which + 1, -1)
+}
+
+// ---- Constants ----
+
+priv fn bound.Body.load_constant(mut b: bound.Body, c: world.Const) {
+    match c.ty {
+        types.NULL => b.il.op(op.LDNULL)
+        types.STRING => {
+            let s = b.string_symbol(c)
+            b.il.token(op.LDSTR, s)
+        }
+        types.BOOL | types.CHAR | types.SBYTE | types.BYTE | types.SHORT | types.USHORT | types.INT | types.UINT =>
+            b.il.constant((c.bits & 0xFFFFFFFF).to_u32().cast_signed())
+        types.LONG | types.ULONG => b.il.constant_long(c.bits.cast_signed())
+        types.NINT => { b.il.constant((c.bits & 0xFFFFFFFF).to_u32().cast_signed()); b.il.op(op.CONV_I) }
+        types.NUINT => {
+            b.il.constant((c.bits & 0xFFFFFFFF).to_u32().cast_signed())
+            b.il.op(if c.bits & 0xFFFFFFFF <= 0x7FFFFFFF { op.CONV_I } else { op.CONV_U })
+        }
+        types.FLOAT => {
+            b.il.op(op.LDC_R4)
+            b.il.int(std.f32.to_bits(std.f64.from_bits(c.bits).to_f32()))
+        }
+        types.DOUBLE => {
+            b.il.op(op.LDC_R8)
+            b.il.long(c.bits)
+        }
+        _ => { let _ = b.give_up("constant of this type", NONE) }
+    }
+}
+
+@inline
+priv fn bound.Body.emit_is_constant(b: bound.Body, id: u32) -> bool { b.nodes[id.to_u64()].op == bound.LITERAL }
+
+pub fn bound.Body.is_default_value(b: bound.Body, id: u32) -> bool {
+    let n = b.node(id)
+    // `decimal.Zero` that lowering put there for a constant still counts as one.
+    n.op == bound.DEFAULT || n.op == bound.LITERAL && b.is_default(b.constant_of(id)) || n.op == bound.FIELD && n.mode == bound.CONSTANT
+}
+
+/// `default(T)` for any type.
+priv fn bound.Body.emit_default_of(mut b: bound.Body, d: code.Program, ty: u32) {
+    let p = b.primitive(d, ty)
+    if p == bound.POINTER || p == types.NUINT { b.il.op(op.LDC_I4_0); return b.il.op(op.CONV_U) }
+    if p == types.NINT { b.il.op(op.LDC_I4_0); return b.il.op(op.CONV_I) }
+    if p == types.STRING || p == 0 && b.is_object(d, ty) { return b.il.op(op.LDNULL) }
+    if p == 0 { return b.init_object(ty) }
+    b.load_constant(world.Const { ty: p, bits: 0 })
+}
+
+priv fn bound.Body.init_object(mut b: bound.Body, ty: u32) {
+    let t = b.new_temp(ty)
+    b.temp_address(t)
+    b.op_type(op.INITOBJ, ty)
+    b.il.load_local(t)
+    b.e.release(t)
+}
+
+// ---- Expressions ----
+
+priv fn bound.Body.pop_unless(mut b: bound.Body, used: bool) { if !used { b.il.op(op.POP) } }
+
+priv fn bound.Body.expression(mut b: bound.Body, d: code.Program, id: u32, used: bool) {
+    if id == NONE { return }
+    let n = b.node(id)
+    match n.op {
+        bound.LITERAL => {
+            if !used { return }
+            let c = b.values[n.value.to_u64()]
+            if c.ty == types.NULL && b.is_type_param(n.ty) { b.init_object(n.ty) } else { b.load_constant(c) }
+        }
+        bound.LOCAL => {
+            let v = b.vars[n.a.to_u64()]
+            let by_ref = v.ref_kind != 0
+            if v.slot == ON_STACK { b.pop_unless(used || by_ref) }
+            else if used || by_ref { b.il.load_local(v.slot) }
+            if by_ref {
+                b.load_indirect(d, v.ty)
+                b.pop_unless(used)
+            }
+        }
+        bound.PARAM => {
+            let v = b.vars[n.a.to_u64()]
+            if !used && v.ref_kind == 0 { return }
+            b.il.load_arg(v.slot)
+            if v.ref_kind != 0 { b.load_indirect(d, v.ty) }
+            b.pop_unless(used)
+        }
+        bound.THIS => {
+            let value = b.is_value(d, n.ty)
+            // A display class or a state machine has nothing that reading it could touch.
+            if !used && (!value || b.f.types.def(n.ty) >= world.MADE) { return }
+            b.il.op(op.LDARG_0)
+            if value { b.load_indirect(d, n.ty) }
+            b.pop_unless(used)
+        }
+        bound.BASE => if used {
+            b.il.op(op.LDARG_0)
+            if b.is_value(d, b.me.ty) {
+                b.load_indirect(d, b.me.ty)
+                b.op_type(op.BOX, b.me.ty)
+            }
+        }
+        bound.CALL => b.call(d, id, if used { VALUE } else { UNUSED })
+        // Reading the original `this` and not using it does nothing.
+        bound.FIELD => if n.mode == bound.CONSTANT && !used { () } else if used || !b.is_captured_this(d, n) { b.load_field(d, id, used) }
+        bound.ASSIGN => b.emit_assignment(d, id, if used { VALUE } else { UNUSED })
+        bound.NEW => b.new_object(d, id, used)
+        bound.NEW_DELEGATE => b.new_delegate(d, n, used)
+        bound.NEW_ARRAY => {
+            b.indexes(d, n.a)
+            let t = b.f.types.get(n.ty)
+            if t.kind == types.SZ_ARRAY { b.op_type(op.NEWARR, t.of) }
+            else {
+                let s = b.symbol(bound.S_ARRAY_NEW, b.f.types.plain(n.ty), 0, 0)
+                b.il.call(op.NEWOBJ, s, 1 - t.rank.to_i32())
+            }
+            if n.b != NONE { b.array_values(d, n.ty, n.b) }
+            b.pop_unless(used)
+        }
+        bound.STACK_ALLOC => {
+            if !used { return b.expression(d, n.a, false) }
+            b.expression(d, n.a, true)
+            b.il.op(op.LOCALLOC)
+            b.il.grows = true
+            if n.b != NONE { b.stack_values(d, b.f.types.get(n.ty).of, n.b) }
+        }
+        bound.SPAN_OF_ARRAY => {
+            if b.constant_span(d, n.ty, n.a, used, NONE, NONE) != 1 {
+                b.expression(d, n.a, used)
+                if used { b.emit_call_target(op.CALL, b.targets[n.b.to_u64()], 0) }
+            }
+        }
+        bound.CONVERT => b.emit_conversion(d, id, used)
+        bound.DUP => {
+            if n.mode == 0 {
+                if used { b.il.op(op.DUP) }
+            } else {
+                b.il.op(op.DUP)
+                b.load_indirect(d, n.ty)
+                b.pop_unless(used)
+            }
+        }
+        bound.BY_COPY => {
+            if !used && (n.flags & bound.ALIVE != 0 || b.is_ref(d, n.a)) {
+                b.expression(d, n.a, true)
+                b.il.op(op.POP)
+            } else { b.expression(d, n.a, used) }
+        }
+        bound.ELEMENT => b.load_element(d, id, used)
+        bound.REF_ACCESS => {
+            let x = b.node(n.a)
+            if used && (x.op != bound.ELEMENT || b.is_invariant(d, b.ty(x.a)) || ref_value_kind(n.mode) >= READ) { return b.expression(d, n.a, true) }
+            b.ref_value(d, n.mode, n.a, used)
+            if used { b.load_indirect(d, n.ty) }
+        }
+        bound.LENGTH => {
+            b.expression(d, n.a, true)
+            b.il.op(op.LDLEN)
+            b.numeric(if types.is_unsigned(n.ty) { types.NUINT } else { types.NINT }, n.ty, false)
+            b.pop_unless(used)
+        }
+        bound.SEQUENCE => {
+            b.define_all(d, n.a)
+            b.effects(d, n.b)
+            if n.c != NONE { b.expression(d, n.c, used) }
+            b.undefine_all(n.a)
+        }
+        bound.UNARY => b.emit_unary(d, id, used)
+        bound.BINARY => b.binary(d, id, used)
+        bound.COALESCE => b.emit_coalesce(d, id, used)
+        bound.IS => b.emit_is_type(d, n, used, false)
+        bound.AS => {
+            b.expression(d, n.a, used)
+            if !used { return }
+            let from = b.ty(n.a)
+            if !b.is_object(d, from) { b.op_type(op.BOX, from) }
+            b.op_type(op.ISINST, n.ty)
+            if !b.is_object(d, n.ty) { b.op_type(op.UNBOX_ANY, n.ty) }
+        }
+        bound.DEFAULT => if used { b.emit_default_of(d, n.ty) }
+        bound.TYPE_OF => if used {
+            b.op_type(op.LDTOKEN, n.a)
+            b.call_known(d, lib.TYPE_FROM_HANDLE, 0)
+        }
+        bound.SIZE_OF => if used { b.op_type(op.SIZEOF, n.a) }
+        bound.METHOD_INFO => if used {
+            let t = b.targets[n.b.to_u64()]
+            let s = b.method_symbol(t)
+            b.il.token(op.LDTOKEN, s)
+            b.from_handle(d, lib.METHOD_OF_HANDLE, t.owner)
+            b.op_type(op.CASTCLASS, n.ty)
+        }
+        bound.FIELD_INFO => if used {
+            let s = b.field_symbol(n.b, n.c)
+            b.il.token(op.LDTOKEN, s)
+            b.from_handle(d, lib.FIELD_OF_HANDLE, n.c)
+        }
+        bound.CONDITIONAL => b.emit_conditional(d, id, used)
+        bound.ADDRESS_OF => {
+            let _ = b.address(d, n.a, READ_STRICT, used)
+            if used && n.flags & bound.MANAGED == 0 { b.il.op(op.CONV_U) }
+        }
+        bound.DEREF => {
+            b.expression(d, n.a, true)
+            b.load_indirect(d, n.ty)
+            b.pop_unless(used)
+        }
+        bound.ACCESS => b.access(d, id, used)
+        bound.RECEIVER => {
+            if !b.is_reference(d, n.ty) { b.load_indirect(d, n.ty) }
+            b.pop_unless(used)
+        }
+        bound.COMPLEX_RECEIVER => {
+            let value = b.il.label()
+            let done = b.il.label()
+            b.init_object(n.ty)
+            b.op_type(op.BOX, n.ty)
+            b.il.branch(op.BRTRUE, value)
+            b.expression(d, n.b, used)
+            b.il.branch(op.BR, done)
+            if used { b.il.adjust(-1) }
+            b.il.mark(value)
+            b.expression(d, n.a, used)
+            b.il.mark(done)
+        }
+        bound.THROW_VALUE => {
+            b.throw(d, n.a)
+            if used { b.emit_default_of(d, n.ty) }
+        }
+        bound.FUNCTION => if used { b.emit_call_target(op.LDFTN, b.targets[n.b.to_u64()], 1) }
+        bound.CALL_POINTER => b.call_pointer(d, id, if used { VALUE } else { UNUSED })
+        _ => { let _ = b.give_up("expression not lowered", n.syntax) }
+    }
+}
+
+priv fn bound.Body.define_all(mut b: bound.Body, d: code.Program, list: u32) {
+    let n = b.count(list)
+    if n == 0 { return }
+    b.il.open(il.VARIABLES, 0)
+    for i in 0..n { b.define(d, b.item(list, i)) }
+}
+
+priv fn bound.Body.undefine_all(mut b: bound.Body, list: u32) {
+    let n = b.count(list)
+    if n == 0 { return }
+    b.il.close()
+    for i in 0..n { b.undefine(b.item(list, i)) }
+}
+
+/// For an address into a sequence: its locals live until the statement ends.
+priv fn bound.Body.define_kept(mut b: bound.Body, d: code.Program, list: u32) {
+    let n = b.count(list)
+    if n == 0 { return }
+    b.il.open(il.VARIABLES, 0)
+    for i in 0..n {
+        let v = b.item(list, i)
+        b.define(d, v)
+        let x = b.vars[v.to_u64()]
+        if x.slot != ON_STACK { b.keep_temp(x.slot) }
+    }
+}
+
+priv fn bound.Body.effects(mut b: bound.Body, d: code.Program, list: u32) { for i in 0..b.count(list) { b.expression(d, b.item(list, i), false) } }
+
+/// Instructions to read through a reference, by primitive type.
+priv fn bound.Body.load_indirect(mut b: bound.Body, d: code.Program, ty: u32) {
+    let o = match b.primitive(d, ty) {
+        types.SBYTE => op.LDIND_I1
+        types.BOOL | types.BYTE => op.LDIND_U1
+        types.SHORT => op.LDIND_I2
+        types.CHAR | types.USHORT => op.LDIND_U2
+        types.INT => op.LDIND_I4
+        types.UINT => op.LDIND_U4
+        types.LONG | types.ULONG => op.LDIND_I8
+        types.NINT | types.NUINT | bound.POINTER => op.LDIND_I
+        types.FLOAT => op.LDIND_R4
+        types.DOUBLE => op.LDIND_R8
+        types.STRING => op.LDIND_REF
+        _ => if b.is_object(d, ty) { op.LDIND_REF } else { return b.op_type(op.LDOBJ, ty) }
+    }
+    b.il.op(o)
+}
+
+priv fn bound.Body.store_indirect(mut b: bound.Body, d: code.Program, ty: u32) {
+    let o = match b.primitive(d, ty) {
+        types.SBYTE | types.BOOL | types.BYTE => op.STIND_I1
+        types.SHORT | types.CHAR | types.USHORT => op.STIND_I2
+        types.INT | types.UINT => op.STIND_I4
+        types.LONG | types.ULONG => op.STIND_I8
+        types.NINT | types.NUINT | bound.POINTER => op.STIND_I
+        types.FLOAT => op.STIND_R4
+        types.DOUBLE => op.STIND_R8
+        types.STRING => op.STIND_REF
+        _ => if b.is_object(d, ty) { op.STIND_REF } else { return b.op_type(op.STOBJ, ty) }
+    }
+    b.il.op(o)
+}
+
+priv fn bound.Body.indexes(mut b: bound.Body, d: code.Program, list: u32) {
+    for i in 0..b.count(list) {
+        let x = b.item(list, i)
+        b.expression(d, x, true)
+        match b.primitive(d, b.ty(x)) {
+            types.LONG => b.il.op(op.CONV_OVF_I)
+            types.ULONG => b.il.op(op.CONV_OVF_I_UN)
+            _ => {}
+        }
+    }
+}
+
+priv fn bound.Body.load_element(mut b: bound.Body, d: code.Program, id: u32, used: bool) {
+    let n = b.node(id)
+    b.expression(d, n.a, true)
+    b.indexes(d, n.b)
+    let array = b.f.types.get(b.ty(n.a))
+    if array.kind != types.SZ_ARRAY {
+        let s = b.symbol(bound.S_ARRAY_GET, b.f.types.plain(b.ty(n.a)), 0, 0)
+        b.il.call(op.CALL, s, 0 - array.rank.to_i32())
+        return b.pop_unless(used)
+    }
+    let o = match b.primitive(d, n.ty) {
+        types.SBYTE => op.LDELEM_I1
+        types.BOOL | types.BYTE => op.LDELEM_U1
+        types.SHORT => op.LDELEM_I2
+        types.CHAR | types.USHORT => op.LDELEM_U2
+        types.INT => op.LDELEM_I4
+        types.UINT => op.LDELEM_U4
+        types.LONG | types.ULONG => op.LDELEM_I8
+        types.NINT | types.NUINT | bound.POINTER => op.LDELEM_I
+        types.FLOAT => op.LDELEM_R4
+        types.DOUBLE => op.LDELEM_R8
+        types.STRING => op.LDELEM_REF
+        _ => if b.is_object(d, n.ty) { op.LDELEM_REF } else { op.NOP }
+    }
+    if o != op.NOP { b.il.op(o) }
+    else if used { b.op_type(op.LDELEM, n.ty) }
+    else {
+        if b.is_type_param(n.ty) { b.il.op(op.READONLY) }
+        b.op_type(op.LDELEMA, n.ty)
+    }
+    b.pop_unless(used)
+}
+
+priv fn bound.Body.store_element(mut b: bound.Body, d: code.Program, array_ty: u32) {
+    let array = b.f.types.get(array_ty)
+    if array.kind != types.SZ_ARRAY {
+        let s = b.symbol(bound.S_ARRAY_SET, b.f.types.plain(array_ty), 0, 0)
+        return b.il.call(op.CALL, s, 0 - array.rank.to_i32() - 2)
+    }
+    let o = match b.primitive(d, array.of) {
+        types.SBYTE | types.BOOL | types.BYTE => op.STELEM_I1
+        types.SHORT | types.CHAR | types.USHORT => op.STELEM_I2
+        types.INT | types.UINT => op.STELEM_I4
+        types.LONG | types.ULONG => op.STELEM_I8
+        types.NINT | types.NUINT | bound.POINTER => op.STELEM_I
+        types.FLOAT => op.STELEM_R4
+        types.DOUBLE => op.STELEM_R8
+        types.STRING => op.STELEM_REF
+        _ => if b.is_object(d, array.of) { op.STELEM_REF } else { return b.op_type(op.STELEM, array.of) }
+    }
+    b.il.op(o)
+}
+
+pub fn bound.Body.is_invariant(b: bound.Body, d: code.Program, array_ty: u32) -> bool {
+    let e = b.f.types.get(array_ty).of
+    if b.is_value(d, e) { return true }
+    let t = b.f.types.get(e)
+    t.kind == types.NAMED && b.def(d, t.of).flags & world.TYPE_SEALED != 0
+}
+
+// ---- Fields ----
+
+@inline
+priv fn field_is_static(b: bound.Body, d: code.Program, field: u32) -> bool { b.field_row(d, field).flags & world.STATIC != 0 }
+
+/// REF for a `ref` field.
+pub fn bound.Body.field_ref(b: bound.Body, d: code.Program, field: u32) -> u8 { if b.f.types.kind(b.field_row(d, field).ty) == types.BYREF { world.REF } else { 0 } }
+
+priv fn bound.Body.reads_through(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let n = b.node(id)
+    match n.op {
+        bound.LOCAL | bound.PARAM | bound.FIELD | bound.DUP => true
+        bound.THIS => b.is_value(d, n.ty)
+        bound.SEQUENCE => b.reads_through(d, n.c)
+        _ => false
+    }
+}
+
+priv fn bound.Body.load_field(mut b: bound.Body, d: code.Program, id: u32, used: bool) {
+    let n = b.node(id)
+    let fixed = field_is_static(b, d, n.b)
+    let by_ref = b.field_ref(d, n.b) != 0
+    if !used && !fixed && !by_ref && b.field_row(d, n.b).marks & world.VOLATILE == 0 && b.is_struct(d, b.ty(n.a)) && (!b.is_ref(d, n.a) || b.reads_through(d, n.a)) {
+        return b.expression(d, n.a, false)
+    }
+    b.load_field_only(d, n, used)
+    if by_ref { b.load_indirect(d, n.ty) }
+    b.pop_unless(used)
+}
+
+priv fn bound.Body.load_field_only(mut b: bound.Body, d: code.Program, n: bound.Node, used: bool) {
+    if field_is_static(b, d, n.b) { return b.op_field(d, op.LDSFLD, n) }
+    let rt = b.ty(n.a)
+    // The field that holds the value of a built-in type.
+    if b.is_value(d, n.ty) && b.f.types.plain(n.ty) == b.f.types.plain(rt) { return b.expression(d, n.a, used) }
+    let temp = NONE
+    if b.must_use_ref(d, rt) || b.prefers_ref(d, n.a) {
+        if !b.load_through(d, n.a) { temp = b.emit_receiver(d, n.a, READ, true) }
+    } else { b.expression(d, n.a, true) }
+    b.e.release(temp)
+    b.op_field(d, op.LDFLD, n)
+}
+
+/// Loads the address inside an unboxed object, if the receiver is one.
+priv fn bound.Body.load_through(mut b: bound.Body, d: code.Program, id: u32) -> bool {
+    let n = b.node(id)
+    if !b.is_value(d, n.ty) { return false }
+    if n.op == bound.CONVERT && n.mode == bound.UNBOXING {
+        b.expression(d, n.a, true)
+        b.op_type(op.UNBOX, n.ty)
+        return true
+    }
+    if n.op == bound.FIELD && !field_is_static(b, d, n.b) && b.load_through(d, n.a) {
+        b.op_field(d, op.LDFLDA, n)
+        return true
+    }
+    false
+}
+
+priv fn bound.Body.prefers_ref(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let n = b.node(id)
+    if !b.is_struct(d, n.ty) { return true }
+    if n.op == bound.CONVERT && n.mode == bound.UNBOXING { return true }
+    if !b.has_home(d, id, READ) { return false }
+    match n.op {
+        bound.PARAM | bound.LOCAL => b.vars[n.a.to_u64()].ref_kind != 0
+        bound.SEQUENCE => b.prefers_ref(d, n.c)
+        bound.FIELD => field_is_static(b, d, n.b) || b.field_ref(d, n.b) != 0 || b.prefers_ref(d, n.a)
+        _ => true
+    }
+}
+
+pub fn bound.Body.must_use_ref(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    if b.is_type_param(ty) || ty >= types.BOOL && ty <= types.DOUBLE || b.is_enum(d, ty) { return true }
+    let t = b.f.types.get(ty)
+    if t.kind != types.NAMED || t.count != 0 { return false }
+    d.handles[0] == t.of || d.handles[1] == t.of || d.handles[2] == t.of || d.handles[3] == t.of
+}
+
+// ---- Calls ----
+
+/// Is what the expression gives a reference that a load must go through?
+pub fn bound.Body.is_ref(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let n = b.node(id)
+    match n.op {
+        bound.LOCAL | bound.PARAM => b.vars[n.a.to_u64()].ref_kind != 0
+        bound.FIELD => b.field_ref(d, n.b) != 0
+        bound.CALL => b.targets[n.b.to_u64()].ret_ref != 0
+        bound.CALL_POINTER => b.f.types.kind(b.f.types.arg(b.ty(n.a), 0)) == types.BYREF
+        bound.DUP => n.mode != 0
+        bound.SEQUENCE => n.c != NONE && b.is_ref(d, n.c)
+        bound.REF_ACCESS => true
+        bound.ASSIGN | bound.CONDITIONAL => n.flags & bound.BY_REF != 0
+        bound.THIS => b.is_value(d, n.ty)
+        _ => false
+    }
+}
+
+priv fn bound.Body.emit_arguments(mut b: bound.Body, d: code.Program, list: u32) {
+    for i in 0..b.count(list) {
+        let x = b.item(list, i)
+        let how = b.arg_ref(list, i)
+        if how == 0 { b.expression(d, x, true) }
+        else {
+            let t = b.address(d, x, if how == world.IN { READ } else if how == STRICT_IN { READ_STRICT } else { WRITE }, true)
+            b.keep_temp(t)
+        }
+    }
+}
+
+/// Could a reference to a temporary passed to the call outlive it?
+priv fn bound.Body.may_escape(b: bound.Body, d: code.Program, t: bound.Target, used: bool, is_new: bool, ret: u32) -> bool {
+    let m = b.method(d, t.method)
+    let into = used && (!is_new && t.ret_ref != 0 || b.is_ref_like(d, ret))
+    let from = false
+    if !is_new && m.flags & world.STATIC == 0 {
+        let owner = b.def(d, m.owner)
+        if owner.kind == world.STRUCT {
+            // `this` is `scoped ref`, unless the struct is itself ref-like.
+            if owner.marks & world.BYREF_LIKE != 0 {
+                from = true
+                if m.marks & world.READONLY == 0 && owner.marks & world.READONLY == 0 { into = true }
+            }
+        }
+        if into && from { return true }
+    }
+    for i in 0..m.count {
+        let p = b.param(d, m, i)
+        // Whether it is ref-like does not depend on the type arguments used here.
+        let like = b.param_is_ref_like(d, m, p.ty)
+        if like && p.marks & world.SCOPED == 0 {
+            from = true
+            if p.ref_kind == world.REF || p.ref_kind == world.OUT { into = true }
+        } else if p.ref_kind != 0 && p.ref_kind != world.OUT && p.marks & world.SCOPED == 0 { from = true }
+        if into && from { return true }
+    }
+    false
+}
+
+priv fn bound.Body.param_is_ref_like(b: bound.Body, d: code.Program, m: world.Method, ty: u32) -> bool {
+    let t = b.f.types.get(ty)
+    match t.kind {
+        types.NAMED => b.def(d, t.of).marks & world.BYREF_LIKE != 0
+        types.VAR => b.type_param_row(d, b.def(d, m.owner).type_params + t.of).flags & 0x20 != 0
+        types.MVAR => b.type_param_row(d, m.type_params + t.of).flags & 0x20 != 0
+        _ => false
+    }
+}
+
+@inline
+priv fn returns_void(b: bound.Body, t: bound.Target) -> bool { t.ret == types.VOID && t.ret_ref == 0 }
+
+priv fn bound.Body.after_call(mut b: bound.Body, d: code.Program, t: bound.Target, use: u8) {
+    if !returns_void(b, t) && use == UNUSED { b.il.op(op.POP) }
+    if use == VALUE && t.ret_ref != 0 { b.load_indirect(d, t.ret) }
+}
+
+@inline
+priv fn is_instance(b: bound.Body, d: code.Program, t: bound.Target) -> bool { t.method == NONE || b.method(d, t.method).flags & world.STATIC == 0 }
+
+priv fn bound.Body.call(mut b: bound.Body, d: code.Program, id: u32, use: u8) {
+    let n = b.node(id)
+    let t = b.targets[n.b.to_u64()]
+    if t.method == NONE {
+        // `this()` in a struct that declares no such constructor.
+        let temp = b.emit_receiver(d, n.a, WRITE, true)
+        b.op_type(op.INITOBJ, t.owner)
+        return b.e.release(temp)
+    }
+    let m = b.method(d, t.method)
+    if m.flags & world.STATIC != 0 {
+        let before = b.e.track()
+        b.emit_arguments(d, n.c)
+        let keep = b.may_escape(d, t, use != UNUSED, false, t.ret)
+        b.e.untrack(before, keep)
+        if m.flags & (world.ABSTRACT | world.VIRTUAL) != 0 { b.op_type(op.CONSTRAINED, b.node(n.a).a) }
+        b.emit_call_target(op.CALL, t, (if returns_void(b, t) { 0i32 } else { 1i32 }) - b.count(n.c).to_i32())
+        return b.after_call(d, t, use)
+    }
+    // A chain `a.F().G()` is walked from its start, so that long ones do not nest here.
+    let chain: Vec<u32> = [id]
+    while true {
+        let x = b.node(chain[chain.len() - 1])
+        let r = b.node(x.a)
+        if r.op != bound.CALL || !is_instance(b, d, b.targets[r.b.to_u64()]) || b.targets[r.b.to_u64()].method == NONE { break }
+        chain.push(x.a)
+    }
+    let before = b.e.track()
+    let at = chain.len() - 1
+    let c = chain[at]
+    let s = b.strategy(d, c)
+    let temp = NONE
+    let first = b.node(c)
+    if s.address == NO_ADDRESS {
+        b.expression(d, first.a, true)
+        if s.box { b.op_type(op.BOX, b.ty(first.a)) }
+    } else {
+        temp = b.emit_receiver(d, first.a, s.address, true)
+        temp = b.clone_receiver(d, c, s.kind, temp)
+    }
+    while at > 0 {
+        at -= 1
+        let up = chain[at]
+        let us = b.strategy(d, up)
+        let rt = b.ty(c)
+        let ct = b.targets[b.node(c).b.to_u64()]
+        let how = VALUE
+        if us.address != NO_ADDRESS {
+            if b.is_type_param(rt) && us.address != CONSTRAINED { us.box = true }
+            else if ct.ret_ref == world.REF || us.address >= READ && ct.ret_ref != 0 { how = ADDRESS }
+        }
+        b.emit_finish_call(d, c, s.kind, how)
+        let keep = b.may_escape(d, ct, true, false, ct.ret)
+        b.e.untrack(before, keep)
+        before = b.e.track()
+        b.e.release(temp)
+        temp = NONE
+        if us.box { b.op_type(op.BOX, rt) }
+        else if us.address != NO_ADDRESS {
+            if how != ADDRESS {
+                temp = b.new_temp(rt)
+                b.il.store_local(temp)
+                b.temp_address(temp)
+            }
+            temp = b.clone_receiver(d, up, us.kind, temp)
+        }
+        c = up
+        s = us
+    }
+    b.emit_finish_call(d, c, s.kind, use)
+    let keep = b.may_escape(d, t, use != UNUSED, false, t.ret)
+    b.e.untrack(before, keep)
+    b.e.release(temp)
+}
+
+@derive(Copy)
+struct Strategy { kind: u8, address: u8, box: bool }
+
+priv fn is_virtual(b: bound.Body, d: code.Program, method: u32) -> bool { b.method(d, method).flags & world.VIRTUAL != 0 }
+
+priv fn bound.Body.strategy(mut b: bound.Body, d: code.Program, id: u32) -> Strategy {
+    let n = b.node(id)
+    let t = b.targets[n.b.to_u64()]
+    let rt = b.ty(n.a)
+    if b.is_object(d, rt) {
+        let direct = n.flags & bound.NOT_VIRTUAL != 0 || b.node(n.a).op == bound.BASE || !is_virtual(b, d, t.method) && b.can_use_call(d, n.a)
+        return Strategy { kind: if direct { CALL } else { CALL_VIRT }, address: NO_ADDRESS, box: false }
+    }
+    if b.is_struct(d, rt) {
+        let m = b.method(d, t.method)
+        let owner = b.def(d, m.owner)
+        if owner.kind == world.STRUCT || owner.kind == world.ENUM {
+            let how = if b.is_readonly_call(d, t.method) { READ } else { WRITE }
+            return Strategy { kind: if b.struct_uses_call(d, t.method) { CALL } else { CALL_CONSTRAINED }, address: how, box: false }
+        }
+        if m.flags & world.VIRTUAL != 0 {
+            let r = b.f.types.get(rt)
+            let readonly = r.kind == types.NAMED && b.def(d, r.of).marks & world.READONLY != 0
+            return Strategy { kind: CALL_CONSTRAINED, address: if readonly { READ } else { WRITE }, box: false }
+        }
+        return Strategy { kind: CALL, address: NO_ADDRESS, box: true }
+    }
+    let by_ref = b.is_ref(d, n.a)
+    let virt = b.is_reference(d, rt) && (!by_ref || !b.refers_to_temp(d, n.a) && !b.arguments_are_safe(d, n.c))
+    Strategy { kind: if virt { CALL_VIRT } else { CALL_CONSTRAINED }, address: if virt { WRITE } else { CONSTRAINED }, box: false }
+}
+
+priv fn bound.Body.emit_finish_call(mut b: bound.Body, d: code.Program, id: u32, how: u8, use: u8) {
+    let n = b.node(id)
+    let t = b.targets[n.b.to_u64()]
+    let real = t
+    let kind = how
+    let m0 = b.method(d, t.method)
+    if kind != CALL && b.method(d, t.method).marks & world.OVERRIDE != 0 { real = b.least_overridden(d, t) }
+    if n.a != NONE && b.op(n.a) == bound.BASE && m0.flags & world.VIRTUAL != 0 { real = b.last_override(d, t, b.ty(n.a)) }
+    let m = b.method(d, real.method)
+    let owner = b.def(d, m.owner)
+    if kind == CALL_CONSTRAINED && (owner.kind == world.STRUCT || owner.kind == world.ENUM) { kind = CALL }
+    if kind == CALL_VIRT {
+        if b.is_this(n.a) && owner.flags & world.TYPE_SEALED != 0 && owner.image == d.image { kind = CALL }
+        else if m.flags & world.FINAL != 0 && m.flags & world.VIRTUAL != 0 && b.can_use_call(d, n.a) { kind = CALL }
+    }
+    b.emit_arguments(d, n.c)
+    let effect = (if returns_void(b, t) { -1i32 } else { 0i32 }) - b.count(n.c).to_i32()
+    match kind {
+        CALL => b.emit_call_target(op.CALL, real, effect)
+        CALL_VIRT => b.emit_call_target(op.CALLVIRT, real, effect)
+        _ => {
+            b.op_type(op.CONSTRAINED, b.ty(n.a))
+            b.emit_call_target(op.CALLVIRT, real, effect)
+        }
+    }
+    b.after_call(d, t, use)
+}
+
+/// What a call of `t` through `base` runs: the override in `ty` or the closest type below `t`'s.
+pub fn bound.Body.last_override(mut b: bound.Body, d: code.Program, t: bound.Target, ty: u32) -> bound.Target {
+    let name = b.method(d, t.method).name
+    let at = ty
+    while at != NONE && at != 0 && b.f.types.def(at) != types.NO_DEF && b.f.types.def(at) != b.method(d, t.method).owner {
+        for x in d.w.members_of(b.f.types.def(at)) {
+            let i = world.member_index(x)
+            let two = match world.member_kind(x) {
+                world.METHODS => [i, NONE]
+                world.PROPERTIES => [d.w.properties[i.to_u64()].getter, d.w.properties[i.to_u64()].setter]
+                world.EVENTS => [d.w.events[i.to_u64()].adder, d.w.events[i.to_u64()].remover]
+                _ => [NONE, NONE]
+            }
+            for m in two {
+                if m == NONE || b.method(d, m).name != name { continue }
+                let up = m
+                while up != NONE && up != t.method && b.method(d, up).marks & world.OVERRIDE != 0 { up = d.w.overridden(mut b.f.types, up).method }
+                if up == t.method { return bound.Target { method: m, owner: at, ..t } }
+            }
+        }
+        at = b.base_of(d, at)
+    }
+    t
+}
+
+/// The method that first declared what `t` overrides, as called on the same type.
+pub fn bound.Body.least_overridden(mut b: bound.Body, d: code.Program, t: bound.Target) -> bound.Target {
+    let r = t
+    while b.method(d, r.method).marks & world.OVERRIDE != 0 {
+        let up = d.w.overridden(mut b.f.types, r.method)
+        if up.method == NONE || b.method(d, r.method).marks & world.COVARIANT != 0 { break }
+        let s = b.f.types.subst_of(r.owner)
+        let owner = b.f.types.subst(up.ty, s)
+        // A covariant return makes a method of its own.
+        let ret = b.f.types.subst(b.method(d, up.method).ret, b.f.types.subst_of(up.ty))
+        if b.f.types.plain(ret) != b.f.types.plain(b.method(d, r.method).ret) { break }
+        r.method = up.method
+        r.owner = owner
+    }
+    r
+}
+
+/// Keeps a reference receiver from changing while the arguments are worked out.
+priv fn bound.Body.clone_receiver(mut b: bound.Body, d: code.Program, id: u32, how: u8, temp: u32) -> u32 {
+    let n = b.node(id)
+    let rt = b.ty(n.a)
+    if how != CALL_CONSTRAINED || temp != NONE || b.is_value(d, rt) || b.refers_to_temp(d, n.a) || b.arguments_are_safe(d, n.c) { return temp }
+    let not_null = NONE
+    if !b.is_reference(d, rt) {
+        b.emit_default_of(d, rt)
+        b.op_type(op.BOX, rt)
+        not_null = b.il.label()
+        b.il.branch(op.BRTRUE, not_null)
+    }
+    b.load_indirect(d, rt)
+    let t = b.new_temp(rt)
+    b.il.store_local(t)
+    b.temp_address(t)
+    if not_null != NONE { b.il.mark(not_null) }
+    t
+}
+
+pub fn bound.Body.refers_to_temp(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let n = b.node(id)
+    while n.op == bound.SEQUENCE { n = b.node(n.c) }
+    n.op == bound.LOCAL && b.vars[n.a.to_u64()].refers_temp || n.op == bound.COMPLEX_RECEIVER || n.op == bound.RECEIVER && !b.is_reference(d, n.ty) && !b.is_value(d, n.ty)
+}
+
+/// Can no argument change what a reference to the receiver leads to?
+pub fn bound.Body.arguments_are_safe(b: bound.Body, d: code.Program, list: u32) -> bool {
+    for i in 0..b.count(list) { if !b.argument_is_safe(d, b.item(list, i)) { return false } }
+    true
+}
+
+priv fn bound.Body.argument_is_safe(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let at = id
+    while true {
+        let n = b.node(at)
+        match n.op {
+            bound.LITERAL | bound.TYPE | bound.PARAM | bound.LOCAL | bound.THIS => return true
+            bound.FIELD => {
+                if n.a == NONE { return true }
+                at = n.a
+            }
+            bound.BY_COPY => at = n.a
+            bound.BINARY => {
+                if !b.argument_is_safe(d, n.b) { return false }
+                at = n.a
+            }
+            bound.CONVERT => {
+                if n.mode == bound.USER || n.mode == bound.USER_EXPLICIT { return false }
+                at = n.a
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn bound.Body.is_this(b: bound.Body, id: u32) -> bool {
+    let n = b.node(id)
+    while n.op == bound.SEQUENCE { n = b.node(n.c) }
+    n.op == bound.THIS
+}
+
+/// Is the receiver known not to be null?
+priv fn bound.Body.can_use_call(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let n = b.node(id)
+    if b.is_type_param(n.ty) { return false }
+    match n.op {
+        bound.LITERAL => b.constant_of(id).ty != types.NULL
+        bound.NEW_ARRAY | bound.NEW | bound.THIS | bound.NEW_DELEGATE | bound.TYPE_OF | bound.RECEIVER => true
+        bound.CONVERT => match n.mode {
+            bound.BOXING | bound.METHOD_GROUP | bound.ANONYMOUS => true
+            bound.REFERENCE | bound.REFERENCE_EXPLICIT => b.can_use_call(d, n.a)
+            _ => false
+        }
+        bound.FIELD => b.is_captured_this(d, n)
+        bound.LOCAL => b.vars[n.a.to_u64()].kind == bound.THIS_LOCAL
+        bound.SEQUENCE => n.c != NONE && b.can_use_call(d, n.c)
+        bound.ASSIGN => b.can_use_call(d, n.b)
+        _ => false
+    }
+}
+
+/// The field of a closure that holds the original `this`. Roslyn does not see that it is if the closure is generic
+/// and looked at from another.
+priv fn bound.Body.is_captured_this(b: bound.Body, d: code.Program, n: bound.Node) -> bool {
+    if n.b < world.MADE { return false }
+    let x = b.field_row(d, n.b)
+    if x.marks & world.IMPLICIT == 0 { return false }
+    // Frames of one method number their type parameters alike, so the types look the same from another one.
+    let f = d.w.any_def(b.f.types, x.owner)
+    let outer = if f.outer == NONE { 0 } else { d.w.any_def(b.f.types, f.outer).arity }
+    if f.this != n.c { return false }
+    if f.arity == outer { return true }
+    let at = b.at.def
+    while at != NONE && at != x.owner { at = d.w.any_def(b.f.types, at).outer }
+    at != NONE
+}
+
+priv fn bound.Body.is_readonly_call(b: bound.Body, d: code.Program, method: u32) -> bool {
+    let m = b.method(d, method)
+    if (m.marks & world.READONLY != 0 || b.def(d, m.owner).marks & world.READONLY != 0) && m.name != import.name_of(import.CTOR) { return true }
+    method == d.lib[lib.NULLABLE_OR_DEFAULT] || method == d.lib[lib.NULLABLE_VALUE] || method == d.lib[lib.NULLABLE_HAS]
+}
+
+/// Does a method declared in a struct need no `constrained`?
+pub fn bound.Body.struct_uses_call(mut b: bound.Body, d: code.Program, method: u32) -> bool {
+    if !is_virtual(b, d, method) { return true }
+    let up = d.w.overridden(mut b.f.types, method)
+    if up.method == NONE || b.method(d, up.method).flags & world.ABSTRACT != 0 { return true }
+    // Special types may be relied on.
+    let owner = b.method(d, method).owner
+    if owner == d.w.known[import.DATE_TIME.to_u64()] { return true }
+    for x in d.handles { if x == owner { return true } }
+    let this = b.def(d, owner).this
+    this >= types.OBJECT && this <= types.TYPED_REF
+}
+
+priv fn bound.Body.call_pointer(mut b: bound.Body, d: code.Program, id: u32, use: u8) {
+    let n = b.node(id)
+    b.expression(d, n.a, true)
+    let ty = b.ty(n.a)
+    let count = b.count(n.c)
+    let temp = NONE
+    if count > 0 {
+        temp = b.new_temp(ty)
+        b.il.store_local(temp)
+    }
+    let before = b.e.track()
+    b.emit_arguments(d, n.c)
+    b.e.untrack(before, false)
+    if temp != NONE {
+        b.il.load_local(temp)
+        b.e.release(temp)
+    }
+    let ret = b.f.types.arg(ty, 0)
+    let s = b.symbol(bound.S_SIGNATURE, b.f.types.plain(ty), 0, 0)
+    b.il.call(op.CALLI, s, (if ret == types.VOID { -1i32 } else { 0i32 }) - count.to_i32())
+    if ret != types.VOID && use == UNUSED { b.il.op(op.POP) }
+    if use == VALUE && b.f.types.kind(ret) == types.BYREF { b.load_indirect(d, n.ty) }
+}
+
+priv fn bound.Body.new_object(mut b: bound.Body, d: code.Program, id: u32, used: bool) {
+    let n = b.node(id)
+    let t = b.targets[n.b.to_u64()]
+    if t.method == NONE {
+        if used { b.init_object(n.ty) }
+        return
+    }
+    if !used && b.is_harmless_constructor(d, t.method) { return b.effects(d, n.c) }
+    if t.method == d.lib[lib.RSPAN_OF_ARRAY] && b.constant_span(d, n.ty, b.item(n.c, 0), used, NONE, NONE) == 1 { return }
+    if t.method == d.lib[lib.RSPAN_OF_PART] && b.emit_is_constant(b.item(n.c, 1)) && b.emit_is_constant(b.item(n.c, 2)) && b.constant_of(b.item(n.c, 1)).bits == 0 && b.constant_span(d, n.ty, b.item(n.c, 0), used, NONE, b.constant_of(b.item(n.c, 2)).bits.to_u32()) == 1 { return }
+    let before = b.e.track()
+    b.emit_arguments(d, n.c)
+    let keep = b.may_escape(d, t, used, true, n.ty)
+    b.e.untrack(before, keep)
+    b.emit_call_target(op.NEWOBJ, t, 1 - b.count(n.c).to_i32())
+    b.pop_unless(used)
+}
+
+/// The constructors of `Nullable` and the value tuples.
+priv fn bound.Body.is_harmless_constructor(b: bound.Body, d: code.Program, method: u32) -> bool {
+    if method == d.lib[lib.NULLABLE_NEW] { return true }
+    let m = b.method(d, method)
+    if m.count == 0 { return false }
+    for i in 0..8u64 { if d.w.known[import.TUPLES.to_u64() + i] == m.owner { return true } }
+    false
+}
+
+priv fn bound.Body.new_delegate(mut b: bound.Body, d: code.Program, n: bound.Node, used: bool) {
+    let t = b.targets[n.b.to_u64()]
+    let m = b.method(d, t.method)
+    let is_static = n.flags & bound.EXTENSION == 0 && m.flags & world.STATIC != 0
+    if !used {
+        if !is_static { b.expression(d, n.a, false) }
+        return
+    }
+    let o = op.LDFTN
+    if is_static {
+        b.il.op(op.LDNULL)
+        if m.flags & (world.ABSTRACT | world.VIRTUAL) != 0 { b.op_type(op.CONSTRAINED, b.node(n.a).a) }
+    } else {
+        b.expression(d, n.a, true)
+        let rt = b.ty(n.a)
+        if !b.is_object(d, rt) { b.op_type(op.BOX, rt) }
+        if (m.flags & (world.STATIC | world.VIRTUAL) == world.VIRTUAL || b.becomes_virtual(d, t.method)) && b.def(d, m.owner).kind != world.DELEGATE && b.node(n.a).op != bound.BASE {
+            b.il.op(op.DUP)
+            o = op.LDVIRTFTN
+            t = b.least_overridden(d, t)
+        }
+    }
+    let s = b.method_symbol(t)
+    b.il.call(o, s, if o == op.LDFTN { 1 } else { 0 })
+    let def = b.f.types.def(n.ty)
+    let ctor = NONE
+    for x in d.w.named(def, import.name_of(import.CTOR)) { if world.member_kind(x) == world.METHODS { ctor = world.member_index(x) } }
+    b.emit_call_target(op.NEWOBJ, bound.Target { method: ctor, owner: n.ty, args: 0, ret: types.VOID, ret_ref: 0 }, -1)
+}
+
+// ---- Assignment ----
+
+priv fn bound.Body.emit_assignment(mut b: bound.Body, d: code.Program, id: u32, use: u8) {
+    if b.assign_in_place(d, id, use != UNUSED) { return }
+    let n = b.node(id)
+    let by_ref = n.flags & bound.BY_REF != 0
+    let on_stack = b.prepare_target(d, n.a, by_ref)
+    if !by_ref { b.expression(d, n.b, true) }
+    else {
+        let before = b.e.temps.len()
+        let l = b.node(n.a)
+        b.ref_value(d, b.ref_kind_of(d, n.a), n.b, true)
+        // A reference that outlives the statement keeps what it refers to.
+        if l.op == bound.LOCAL {
+            let k = b.vars[l.a.to_u64()].kind
+            if k != bound.TEMP { b.e.temps.truncate(before) }
+        }
+    }
+    let temp = NONE
+    if use != UNUSED {
+        b.il.op(op.DUP)
+        if on_stack {
+            let ty = b.ty(n.a)
+            temp = b.e.take(ty, if by_ref { 1 } else { 0 }, true)
+            b.il.store_local(temp)
+        }
+    }
+    b.emit_store(d, n.a, by_ref)
+    if temp != NONE {
+        if use == ADDRESS { b.temp_address(temp) } else { b.il.load_local(temp) }
+        b.e.release(temp)
+    }
+    if use == VALUE && by_ref { b.load_indirect(d, n.ty) }
+}
+
+pub fn bound.Body.ref_kind_of(b: bound.Body, d: code.Program, id: u32) -> u8 {
+    let n = b.node(id)
+    match n.op {
+        bound.LOCAL | bound.PARAM => b.vars[n.a.to_u64()].ref_kind
+        bound.FIELD => b.field_ref(d, n.b)
+        bound.CALL => b.targets[n.b.to_u64()].ret_ref
+        _ => 0
+    }
+}
+
+priv fn ref_value_kind(ref_kind: u8) -> u8 { if ref_kind == world.REF_READONLY || ref_kind == STRICT_IN { READ_STRICT } else { WRITE } }
+
+priv fn bound.Body.ref_value(mut b: bound.Body, d: code.Program, ref_kind: u8, id: u32, used: bool) {
+    let t = b.address(d, id, ref_value_kind(ref_kind), used)
+    b.keep_temp(t)
+}
+
+priv fn bound.Body.not_on_heap(b: bound.Body, id: u32) -> bool {
+    let n = b.node(id)
+    (n.op == bound.PARAM || n.op == bound.LOCAL) && b.vars[n.a.to_u64()].ref_kind == 0
+}
+
+/// `initobj` or a constructor call right on the target.
+priv fn bound.Body.assign_in_place(mut b: bound.Body, d: code.Program, id: u32, used: bool) -> bool {
+    let n = b.node(id)
+    if n.flags & (bound.BY_REF | bound.POINT) != 0 || used && !b.not_on_heap(n.a) { return false }
+    // The cheap question first: most values are references.
+    let r = b.node(n.b)
+    if !b.is_type_param(r.ty) && (b.is_reference(d, r.ty) || r.op == bound.LITERAL) { return false }
+    if r.op != bound.DEFAULT && r.op != bound.LITERAL && r.op != bound.NEW && r.mode != bound.CONSTANT { return false }
+    let l = b.node(n.a)
+    if !b.has_home(d, n.a, WRITE) { return false }
+    if l.op == bound.ELEMENT && b.is_type_param(l.ty) && !b.is_value(d, l.ty) { return false }
+    if l.op == bound.FIELD && b.field_row(d, l.b).marks & world.VOLATILE != 0 { return false }
+    if b.is_default_value(n.b) {
+        let _ = b.address(d, n.a, WRITE, true)
+        b.op_type(op.INITOBJ, l.ty)
+        if used { b.expression(d, n.a, true) }
+        return true
+    }
+    if r.op != bound.NEW { return false }
+    let t = b.targets[r.b.to_u64()]
+    if t.method == NONE { return false }
+    if b.count(r.c) > 0 && b.op(b.item(r.c, 0)) == bound.STACK_ALLOC { return false }
+    if !b.not_on_heap(n.a) { return false }
+    if b.e.tries != 0 && (l.op != bound.LOCAL || b.e.slots[b.vars[l.a.to_u64()].slot.to_u64()].inside != b.e.try_id) { return false }
+    let m = b.method(d, t.method)
+    for i in 0..m.count { if b.param(d, m, i).ref_kind != 0 { return false } }
+    if t.method == d.lib[lib.RSPAN_OF_ARRAY] {
+        let done = b.constant_span(d, r.ty, b.item(r.c, 0), used, n.a, NONE)
+        if done != 0 { return done == 1 }
+    }
+    if t.method == d.lib[lib.RSPAN_OF_PART] && b.emit_is_constant(b.item(r.c, 1)) && b.emit_is_constant(b.item(r.c, 2)) && b.constant_of(b.item(r.c, 1)).bits == 0 {
+        let done = b.constant_span(d, r.ty, b.item(r.c, 0), used, n.a, b.constant_of(b.item(r.c, 2)).bits.to_u32())
+        if done != 0 { return done == 1 }
+    }
+    let _ = b.address(d, n.a, WRITE, true)
+    let before = b.e.track()
+    b.emit_arguments(d, r.c)
+    let keep = b.may_escape(d, t, used, true, r.ty)
+    b.e.untrack(before, keep)
+    b.emit_call_target(op.CALL, t, -1 - b.count(r.c).to_i32())
+    if used { b.expression(d, n.a, true) }
+    true
+}
+
+/// Puts on the stack what the store needs below the value. Is there anything?
+priv fn bound.Body.prepare_target(mut b: bound.Body, d: code.Program, id: u32, by_ref: bool) -> bool {
+    let n = b.node(id)
+    match n.op {
+        bound.FIELD => {
+            if b.field_ref(d, n.b) != 0 && !by_ref { b.load_field_only(d, n, true); return true }
+            if field_is_static(b, d, n.b) { return false }
+            let _ = b.emit_receiver(d, n.a, WRITE, true)
+            true
+        }
+        bound.PARAM => {
+            let v = b.vars[n.a.to_u64()]
+            if v.ref_kind == 0 || by_ref { return false }
+            b.il.load_arg(v.slot)
+            true
+        }
+        bound.LOCAL => {
+            let v = b.vars[n.a.to_u64()]
+            if v.ref_kind == 0 || by_ref { return false }
+            if v.slot != ON_STACK { b.il.load_local(v.slot) }
+            true
+        }
+        bound.ELEMENT => {
+            b.expression(d, n.a, true)
+            b.indexes(d, n.b)
+            true
+        }
+        bound.THIS | bound.DUP | bound.CONDITIONAL => {
+            let _ = b.address(d, id, WRITE, true)
+            true
+        }
+        bound.DEREF => { b.expression(d, n.a, true); true }
+        bound.SEQUENCE => {
+            b.define_kept(d, n.a)
+            b.effects(d, n.b)
+            let r = b.prepare_target(d, n.c, by_ref)
+            if b.count(n.a) > 0 { b.il.close() }
+            r
+        }
+        bound.CALL => { b.call(d, id, ADDRESS); true }
+        bound.CALL_POINTER => { b.call_pointer(d, id, ADDRESS); true }
+        // Roslyn gives false here too.
+        bound.ASSIGN => { b.emit_assignment(d, id, ADDRESS); false }
+        _ => { let _ = b.give_up("assignment target", n.syntax); false }
+    }
+}
+
+priv fn bound.Body.emit_store(mut b: bound.Body, d: code.Program, id: u32, by_ref: bool) {
+    let n = b.node(id)
+    match n.op {
+        bound.FIELD => {
+            if b.field_ref(d, n.b) != 0 && !by_ref { return b.store_indirect(d, n.ty) }
+            b.op_field(d, if field_is_static(b, d, n.b) { op.STSFLD } else { op.STFLD }, n)
+        }
+        bound.LOCAL => {
+            let v = b.vars[n.a.to_u64()]
+            if v.ref_kind != 0 && !by_ref { b.store_indirect(d, v.ty) }
+            else if v.slot != ON_STACK { b.il.store_local(v.slot) }
+        }
+        bound.ELEMENT => b.store_element(d, b.ty(n.a))
+        bound.THIS => b.op_type(op.STOBJ, n.ty)
+        bound.PARAM => {
+            let v = b.vars[n.a.to_u64()]
+            if v.ref_kind != 0 && !by_ref { b.store_indirect(d, v.ty) } else { b.il.store_arg(v.slot) }
+        }
+        bound.SEQUENCE => b.emit_store(d, n.c, by_ref)
+        _ => b.store_indirect(d, n.ty)
+    }
+}
+
+// ---- Addresses ----
+
+/// Can the address of the thing itself be taken, or only of a copy?
+pub fn bound.Body.has_home(b: bound.Body, d: code.Program, id: u32, how: u8) -> bool {
+    let n = b.node(id)
+    match n.op {
+        bound.ELEMENT | bound.DEREF | bound.THROW_VALUE | bound.RECEIVER | bound.COMPLEX_RECEIVER => true
+        bound.THIS => b.is_reference(d, n.ty) || how >= READ || !b.me.is_readonly
+        bound.PARAM => {
+            let r = b.vars[n.a.to_u64()].ref_kind
+            how >= READ || r != world.IN && r != world.REF_READONLY
+        }
+        bound.LOCAL => {
+            let v = b.vars[n.a.to_u64()]
+            if v.slot == ON_STACK && v.ref_kind == 0 { return false }
+            how >= READ || v.ref_kind != world.REF_READONLY && v.ref_kind != STRICT_IN
+        }
+        bound.CALL => {
+            let r = b.targets[n.b.to_u64()].ret_ref
+            r == world.REF || how >= READ && r != 0
+        }
+        bound.CALL_POINTER => b.is_ref(d, id)
+        bound.DUP => n.mode == world.REF || how >= READ && (n.mode == world.REF_READONLY || n.mode == STRICT_IN)
+        bound.FIELD => b.field_has_home(d, n, how)
+        bound.SEQUENCE => n.c != NONE && b.has_home(d, n.c, how)
+        bound.ASSIGN => {
+            if n.flags & bound.BY_REF == 0 { return false }
+            let r = b.ref_kind_of(d, n.a)
+            r == world.REF || how >= READ && r == world.REF_READONLY
+        }
+        bound.REF_ACCESS => {
+            if how < READ && (n.mode == world.REF_READONLY || n.mode == STRICT_IN) { return false }
+            b.has_home(d, n.a, ref_value_kind(n.mode))
+        }
+        bound.CONDITIONAL => n.flags & bound.BY_REF != 0 && b.has_home(d, n.b, how) && b.has_home(d, n.c, how)
+        _ => false
+    }
+}
+
+priv fn bound.Body.field_has_home(b: bound.Body, d: code.Program, n: bound.Node, how: u8) -> bool {
+    // A decimal constant is no place, though it is kept in a field.
+    if n.op == bound.FIELD && n.a == NONE && n.mode != 0 { return false }
+    if b.field_ref(d, n.b) != 0 || how >= READ { return true }
+    let f = b.field_row(d, n.b)
+    // A field of a value that was only computed.
+    if n.flags & bound.BY_VALUE != 0 { return false }
+    if f.flags & world.INIT_ONLY == 0 {
+        if n.a != NONE && b.is_value(d, b.ty(n.a)) { return b.has_home(d, n.a, how) || !b.has_home(d, n.a, READ) }
+        return true
+    }
+    if b.f.types.plain(n.c) != b.f.types.plain(b.me.ty) { return false }
+    if f.flags & world.STATIC != 0 { return b.me.is_cctor }
+    (b.me.is_ctor || b.me.is_init) && b.op(n.a) == bound.THIS
+}
+
+/// Loads the address of an expression; returns the temporary it points to, if there is one.
+priv fn bound.Body.address(mut b: bound.Body, d: code.Program, id: u32, how: u8, used: bool) -> u32 {
+    let n = b.node(id)
+    match n.op {
+        bound.LOCAL => {
+            if !b.has_home(d, id, how) { return b.address_of_copy(d, id, used) }
+            if b.on_stack(n.a) { b.pop_unless(used) }
+            else if used {
+                b.var_address(n.a)
+            }
+            NONE
+        }
+        bound.DUP => {
+            if !b.has_home(d, id, how) { return b.address_of_copy(d, id, used) }
+            if used { b.il.op(op.DUP) }
+            NONE
+        }
+        bound.RECEIVER => { b.pop_unless(used); NONE }
+        bound.COMPLEX_RECEIVER => {
+            let value = b.il.label()
+            let done = b.il.label()
+            b.init_object(n.ty)
+            b.op_type(op.BOX, n.ty)
+            b.il.branch(op.BRTRUE, value)
+            let _ = b.address(d, n.b, how, true)
+            b.il.branch(op.BR, done)
+            b.il.adjust(-1)
+            b.il.mark(value)
+            let _ = b.address(d, n.a, how, true)
+            b.il.mark(done)
+            b.pop_unless(used)
+            NONE
+        }
+        bound.PARAM => {
+            if !b.has_home(d, id, how) { return b.address_of_copy(d, id, used) }
+            let v = b.vars[n.a.to_u64()]
+            if used { if v.ref_kind == 0 { b.il.arg_address(v.slot) } else { b.il.load_arg(v.slot) } }
+            NONE
+        }
+        bound.FIELD => {
+            if !b.has_home(d, id, how) { return b.address_of_copy(d, id, used) }
+            if field_is_static(b, d, n.b) {
+                b.op_field(d, op.LDSFLDA, n)
+                b.pop_unless(used)
+                return NONE
+            }
+            b.field_address(d, n, how, used)
+        }
+        bound.ELEMENT => {
+            let at = b.ty(n.a)
+            if !used && !b.is_type_param(n.ty) && (b.is_invariant(d, at) || how >= READ) { b.load_element(d, id, false); return NONE }
+            b.expression(d, n.a, true)
+            b.indexes(d, n.b)
+            if how == CONSTRAINED || how >= READ && !b.is_value(d, n.ty) { b.il.op(op.READONLY) }
+            let array = b.f.types.get(at)
+            if array.kind == types.SZ_ARRAY { b.op_type(op.LDELEMA, n.ty) }
+            else {
+                let s = b.symbol(bound.S_ARRAY_ADDRESS, b.f.types.plain(at), 0, 0)
+                b.il.call(op.CALL, s, 0 - array.rank.to_i32())
+            }
+            b.pop_unless(used)
+            NONE
+        }
+        bound.THIS => {
+            if !used { return NONE }
+            if !b.is_value(d, n.ty) { b.il.arg_address(0); return NONE }
+            if !b.has_home(d, id, how) { return b.address_of_copy(d, id, used) }
+            b.il.load_arg(0)
+            NONE
+        }
+        bound.BY_COPY => {
+            let x = b.node(n.a)
+            if x.op == bound.SEQUENCE && b.dig_local(d, x.a, x.c) { return b.sequence_address(d, x, how, used) }
+            b.address_of_copy(d, id, used)
+        }
+        bound.SEQUENCE => b.sequence_address(d, n, how, used)
+        bound.DEREF => { b.expression(d, n.a, used); NONE }
+        bound.CALL => {
+            let r = b.targets[n.b.to_u64()].ret_ref
+            if r != world.REF && (how < READ || r == 0) { return b.address_of_copy(d, id, used) }
+            b.call(d, id, ADDRESS)
+            b.pop_unless(used)
+            NONE
+        }
+        bound.CALL_POINTER => {
+            if !b.is_ref(d, id) { return b.address_of_copy(d, id, used) }
+            b.call_pointer(d, id, ADDRESS)
+            b.pop_unless(used)
+            NONE
+        }
+        bound.DEFAULT => {
+            let t = b.new_temp(n.ty)
+            b.temp_address(t)
+            b.il.op(op.DUP)
+            b.op_type(op.INITOBJ, n.ty)
+            b.pop_unless(used)
+            t
+        }
+        bound.CONDITIONAL => {
+            if !b.has_home(d, id, how) { return b.address_of_copy(d, id, used) }
+            let yes = b.il.label()
+            let done = b.il.label()
+            b.branch_if(d, n.a, yes, true)
+            let t = b.address(d, n.c, how, used)
+            b.keep_temp(t)
+            b.il.branch(op.BR, done)
+            if used { b.il.adjust(-1) }
+            b.il.mark(yes)
+            t = b.address(d, n.b, how, used)
+            b.keep_temp(t)
+            b.il.mark(done)
+            NONE
+        }
+        bound.ASSIGN => {
+            if n.flags & bound.BY_REF == 0 || !b.has_home(d, id, how) { return b.address_of_copy(d, id, used) }
+            b.emit_assignment(d, id, if used { ADDRESS } else { UNUSED })
+            NONE
+        }
+        bound.REF_ACCESS => { b.ref_value(d, n.mode, n.a, used); NONE }
+        bound.THROW_VALUE => { b.expression(d, id, used); NONE }
+        _ => b.address_of_copy(d, id, used)
+    }
+}
+
+priv fn bound.Body.sequence_address(mut b: bound.Body, d: code.Program, n: bound.Node, how: u8, used: bool) -> u32 {
+    b.define_kept(d, n.a)
+    b.effects(d, n.b)
+    let t = b.address(d, n.c, how, used)
+    if b.count(n.a) > 0 { b.il.close() }
+    t
+}
+
+/// Is the value one of the sequence's own locals, or a field in it?
+priv fn bound.Body.dig_local(b: bound.Body, d: code.Program, locals: u32, id: u32) -> bool {
+    let n = b.node(id)
+    match n.op {
+        bound.LOCAL => {
+            if b.vars[n.a.to_u64()].ref_kind != 0 { return false }
+            for v in b.items(locals) { if v == n.a { return true } }
+            false
+        }
+        bound.SEQUENCE => b.dig_local(d, locals, n.c)
+        bound.FIELD => n.a != NONE && !b.is_reference(d, b.ty(n.a)) && b.dig_local(d, locals, n.a)
+        _ => false
+    }
+}
+
+priv fn bound.Body.address_of_copy(mut b: bound.Body, d: code.Program, id: u32, used: bool) -> u32 {
+    b.expression(d, id, used)
+    if !used { return NONE }
+    let t = b.new_temp(b.ty(id))
+    b.il.store_local(t)
+    b.temp_address(t)
+    t
+}
+
+/// What a member access needs of its receiver: the reference, or the address of a value.
+priv fn bound.Body.emit_receiver(mut b: bound.Body, d: code.Program, id: u32, how: u8, used: bool) -> u32 {
+    let ty = b.ty(id)
+    if b.is_object(d, ty) {
+        b.expression(d, id, used)
+        return NONE
+    }
+    if b.is_type_param(ty) && how != CONSTRAINED {
+        b.expression(d, id, used)
+        if used && b.op(id) != bound.RECEIVER { b.op_type(op.BOX, ty) }
+        return NONE
+    }
+    b.address(d, id, how, used)
+}
+
+priv fn bound.Body.field_address(mut b: bound.Body, d: code.Program, n: bound.Node, how: u8, used: bool) -> u32 {
+    let by_ref = b.field_ref(d, n.b) != 0
+    let inner = if by_ref { if how != READ_STRICT { READ } else { how } } else if how == CONSTRAINED { WRITE } else { how }
+    if !used && b.is_value(d, b.ty(n.a)) && !b.is_ref(d, n.a) && b.op(n.a) != bound.DEREF { return b.emit_receiver(d, n.a, inner, false) }
+    let t = b.emit_receiver(d, n.a, inner, true)
+    b.op_field(d, if by_ref { op.LDFLD } else { op.LDFLDA }, n)
+    if b.field_row(d, n.b).marks & world.FIXED_BUFFER != 0 { let _ = b.give_up("fixed buffer", n.syntax) }
+    b.pop_unless(used)
+    t
+}
+
+// ---- Operators ----
+
+@inline
+priv fn is_floating(kind: u32) -> bool { kind == types.FLOAT || kind == types.DOUBLE }
+
+priv fn bound.Body.is_unsigned_op(b: bound.Body, d: code.Program, n: bound.Node) -> bool {
+    match n.c {
+        bound.ON_ENUM | bound.ON_ENUM_UNDER => { let u = b.under(d, b.ty(n.a)); u == types.UINT || u == types.ULONG }
+        bound.ON_UNDER_ENUM => { let u = b.under(d, b.ty(n.b)); u == types.UINT || u == types.ULONG }
+        types.UINT | types.NUINT | types.ULONG | bound.ON_POINTER | bound.ON_POINTER_INT => true
+        _ => false
+    }
+}
+
+@inline
+priv fn is_comparison(o: u8) -> bool { o >= bound.EQ && o <= bound.GE }
+
+priv fn is_conditional(n: bound.Node) -> bool {
+    n.mode >= bound.EQ && n.mode <= bound.OR_ELSE || n.mode >= bound.AND && n.mode <= bound.XOR && n.c == types.BOOL
+}
+
+priv fn bound.Body.emit_unary(mut b: bound.Body, d: code.Program, id: u32, used: bool) {
+    let n = b.node(id)
+    if n.flags & bound.CHECKED != 0 && n.mode == bound.NEGATE {
+        b.il.op(op.LDC_I4_0)
+        if n.c == types.LONG { b.il.op(op.CONV_I8) } else if n.c == types.NINT { b.il.op(op.CONV_I) }
+        b.expression(d, n.a, true)
+        b.il.op(op.SUB_OVF)
+        return b.pop_unless(used)
+    }
+    if !used { return b.expression(d, n.a, false) }
+    if n.mode == bound.NOT { return b.emit_condition(d, n.a, false) }
+    b.expression(d, n.a, true)
+    if n.mode == bound.NEGATE { b.il.op(op.NEG) } else if n.mode == bound.COMPLEMENT { b.il.op(op.NOT) }
+}
+
+priv fn bound.Body.binary(mut b: bound.Body, d: code.Program, id: u32, used: bool) {
+    let n = b.node(id)
+    let checked = n.flags & bound.CHECKED != 0
+    if checked { b.arithmetic(d, id) }
+    else {
+        if !used && n.mode != bound.AND_ALSO && n.mode != bound.OR_ELSE && n.mode != bound.DIV && n.mode != bound.REM {
+            b.expression(d, n.a, false)
+            return b.expression(d, n.b, false)
+        }
+        if is_conditional(n) { b.compare(d, id, true) } else { b.arithmetic(d, id) }
+    }
+    b.pop_unless(used)
+}
+
+/// Left operands nest deeply in long sums, so they are walked with a list.
+priv fn bound.Body.arithmetic(mut b: bound.Body, d: code.Program, id: u32) {
+    let chain: Vec<u32> = [id]
+    let left = b.node(id).a
+    while true {
+        let x = b.node(left)
+        if x.op != bound.BINARY || x.flags & bound.CHECKED == 0 && is_conditional(x) { break }
+        chain.push(left)
+        left = x.a
+    }
+    b.expression(d, left, true)
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let n = b.node(chain[i])
+        b.expression(d, n.b, true)
+        b.emit_operation(d, n)
+        let e = match n.c {
+            bound.ON_ENUM => if n.mode == bound.SUB { b.ty(n.a) } else { 0 }
+            bound.ON_ENUM_UNDER => b.ty(n.a)
+            bound.ON_UNDER_ENUM => b.ty(n.b)
+            _ => 0
+        }
+        if e != 0 {
+            let u = b.under(d, e)
+            if u >= types.SBYTE && u <= types.USHORT { b.numeric(types.INT, u, n.flags & bound.CHECKED != 0) }
+        }
+    }
+}
+
+priv fn bound.Body.emit_operation(mut b: bound.Body, d: code.Program, n: bound.Node) {
+    let un = b.is_unsigned_op(d, n)
+    let o = if n.flags & bound.CHECKED != 0 {
+        match n.mode {
+            bound.MUL => if un { op.MUL_OVF_UN } else { op.MUL_OVF }
+            bound.ADD => if un { op.ADD_OVF_UN } else { op.ADD_OVF }
+            _ => if un { op.SUB_OVF_UN } else { op.SUB_OVF }
+        }
+    } else {
+        match n.mode {
+            bound.MUL => op.MUL
+            bound.ADD => op.ADD
+            bound.SUB => op.SUB
+            bound.DIV => if un { op.DIV_UN } else { op.DIV }
+            bound.REM => if un { op.REM_UN } else { op.REM }
+            bound.SHL => op.SHL
+            bound.SHR => if un { op.SHR_UN } else { op.SHR }
+            bound.SHR_UN => op.SHR_UN
+            bound.AND => op.AND
+            bound.XOR => op.XOR
+            _ => op.OR
+        }
+    }
+    b.il.op(o)
+}
+
+priv fn bound.Body.sense(mut b: bound.Body, sense: bool) {
+    if !sense {
+        b.il.op(op.LDC_I4_0)
+        b.il.op(op.CEQ)
+    }
+}
+
+priv fn bound.Body.short_circuit(mut b: bound.Body, d: code.Program, n: bound.Node, sense: bool, stop: bool, value: bool) {
+    let out = b.branch_if(d, n.a, NONE, stop)
+    b.emit_condition(d, n.b, sense)
+    if out == NONE { return }
+    let end = b.il.label()
+    b.il.branch(op.BR, end)
+    b.il.adjust(-1)
+    b.il.mark(out)
+    b.il.constant(if value { 1 } else { 0 })
+    b.il.mark(end)
+}
+
+const COMPARE: [u16; 12] = [op.CLT, op.CGT, op.CGT, op.CLT, op.CLT_UN, op.CGT_UN, op.CGT_UN, op.CLT_UN, op.CLT, op.CGT_UN, op.CGT, op.CLT_UN]
+
+/// A comparison or logical operator, as `bool`; negated unless `yes`.
+priv fn bound.Body.compare(mut b: bound.Body, d: code.Program, id: u32, yes: bool) {
+    let n = b.node(id)
+    let sense = yes
+    let o = op.CEQ
+    match n.mode {
+        bound.AND_ALSO => return if !sense { b.short_circuit(d, n, sense, sense, true) } else { b.short_circuit(d, n, sense, !sense, false) }
+        bound.OR_ELSE => return if sense { b.short_circuit(d, n, sense, sense, true) } else { b.short_circuit(d, n, sense, !sense, false) }
+        bound.AND => o = op.AND
+        bound.OR => o = op.OR
+        bound.XOR => {
+            if sense { o = op.XOR }
+            sense = true
+        }
+        bound.EQ | bound.NE => {
+            if n.mode == bound.NE { sense = !sense }
+            let c = n.a
+            let other = n.b
+            if !b.emit_is_constant(c) { c = n.b; other = n.a }
+            if b.emit_is_constant(c) {
+                let k = b.constant_of(c)
+                if b.is_default(k) {
+                    if !is_floating(k.ty) && k.ty != types.DECIMAL {
+                        b.expression(d, other, true)
+                        let t = b.ty(other)
+                        if b.is_reference(d, t) && !b.is_object(d, t) { b.op_type(op.BOX, t) }
+                        b.load_constant(k)
+                        return b.il.op(if sense { op.CEQ } else { op.CGT_UN })
+                    }
+                } else if k.ty == types.BOOL {
+                    b.expression(d, other, true)
+                    return b.sense(sense)
+                }
+            }
+        }
+        _ => {
+            let i = (n.mode - bound.LT).to_u64()
+            if n.mode == bound.LE || n.mode == bound.GE { sense = !sense }
+            if b.is_unsigned_op(d, n) { i += 4 } else if is_floating(n.c) { i += 8 }
+            o = COMPARE[i]
+        }
+    }
+    b.expression(d, n.a, true)
+    b.expression(d, n.b, true)
+    b.il.op(o)
+    b.sense(sense)
+}
+
+/// A `bool`, negated unless `yes`.
+priv fn bound.Body.emit_condition(mut b: bound.Body, d: code.Program, id: u32, yes: bool) {
+    let sense = yes
+    let at = id
+    let n = b.node(at)
+    while n.op == bound.UNARY {
+        at = n.a
+        n = b.node(at)
+        sense = !sense
+    }
+    if n.op == bound.LITERAL { return b.il.constant(if (b.constant_of(at).bits != 0) == sense { 1 } else { 0 }) }
+    if n.op == bound.BINARY && is_conditional(n) { return b.compare(d, at, sense) }
+    b.expression(d, at, true)
+    b.sense(sense)
+}
+
+/// `cond ? 1 : 0` without a branch, if the condition is a comparison.
+priv fn bound.Body.try_comparison(mut b: bound.Body, d: code.Program, id: u32, yes: bool) -> bool {
+    let sense = yes
+    let at = id
+    let n = b.node(at)
+    while n.op == bound.UNARY {
+        at = n.a
+        n = b.node(at)
+        sense = !sense
+    }
+    if n.op == bound.LITERAL { b.il.constant(if (b.constant_of(at).bits != 0) == sense { 1 } else { 0 }); return true }
+    if n.op == bound.BINARY {
+        if !is_comparison(n.mode) { return false }
+        b.compare(d, at, sense)
+        return true
+    }
+    if n.op == bound.IS {
+        b.emit_is_type(d, n, true, true)
+        b.il.op(op.LDNULL)
+    } else {
+        b.expression(d, at, true)
+        b.il.op(op.LDC_I4_0)
+    }
+    b.il.op(if sense { op.CGT_UN } else { op.CEQ })
+    true
+}
+
+priv fn bound.Body.emit_is_type(mut b: bound.Body, d: code.Program, n: bound.Node, used: bool, raw: bool) {
+    b.expression(d, n.a, used)
+    if !used { return }
+    let t = b.ty(n.a)
+    if !b.is_object(d, t) { b.op_type(op.BOX, t) }
+    b.op_type(op.ISINST, n.b)
+    if !raw {
+        b.il.op(op.LDNULL)
+        b.il.op(op.CGT_UN)
+    }
+}
+
+// ---- Conversions ----
+
+priv fn bound.Body.emit_conversion(mut b: bound.Body, d: code.Program, id: u32, used: bool) {
+    let n = b.node(id)
+    if n.mode == bound.NULL_TO_POINTER {
+        b.il.op(op.LDC_I4_0)
+        b.il.op(op.CONV_U)
+        return b.pop_unless(used)
+    }
+    let quiet = match n.mode {
+        bound.IDENTITY | bound.NUMERIC | bound.ENUMERATION | bound.REFERENCE | bound.BOXING => true
+        bound.NUMERIC_EXPLICIT => n.flags & bound.CHECKED == 0
+        _ => false
+    }
+    if !used && quiet { return b.expression(d, n.a, false) }
+    b.expression(d, n.a, true)
+    let from = b.ty(n.a)
+    let checked = n.flags & bound.CHECKED != 0
+    match n.mode {
+        bound.IDENTITY => if n.flags & bound.EXPLICIT != 0 && (n.ty == types.FLOAT || n.ty == types.DOUBLE) && b.op(n.a) != bound.LITERAL { b.numeric(from, n.ty, checked) }
+        bound.NUMERIC | bound.NUMERIC_EXPLICIT | bound.ENUMERATION | bound.ENUMERATION_EXPLICIT | bound.POINTER_TO_INTEGER | bound.INTEGER_TO_POINTER => {
+            let x = b.primitive(d, from)
+            let y = b.primitive(d, n.ty)
+            b.numeric(x, y, checked)
+        }
+        bound.REFERENCE | bound.BOXING => {
+            if !b.is_object(d, from) { b.op_type(op.BOX, from) }
+            if !b.is_object(d, n.ty) { b.op_type(op.UNBOX_ANY, n.ty) }
+            else if b.f.types.is_array(n.ty) { b.static_cast(n.ty) }
+        }
+        bound.REFERENCE_EXPLICIT | bound.UNBOXING => {
+            if !b.is_object(d, from) { b.op_type(op.BOX, from) }
+            b.op_type(if b.is_object(d, n.ty) { op.CASTCLASS } else { op.UNBOX_ANY }, n.ty)
+        }
+        bound.POINTER_TO_VOID | bound.POINTER_TO_POINTER => {}
+        bound.PINNED_TO_POINTER => b.il.op(op.CONV_U)
+        _ => { let _ = b.give_up("conversion not lowered", n.syntax) }
+    }
+    b.pop_unless(used)
+}
+
+/// A store and load, which gives the verifier the exact type.
+priv fn bound.Body.static_cast(mut b: bound.Body, ty: u32) {
+    let t = b.new_temp(ty)
+    b.il.store_local(t)
+    b.il.load_local(t)
+    b.e.release(t)
+}
+
+priv fn bound.Body.numeric(mut b: bound.Body, from: u32, to: u32, checked: bool) {
+    let un = types.is_unsigned(from) || from == bound.POINTER
+    let small_unsigned = from == types.BYTE || from == types.USHORT || from == types.CHAR
+    let small_signed = from == types.SBYTE || from == types.SHORT
+    let o = match to {
+        types.SBYTE => if from == types.SBYTE { op.NOP } else if checked { if un { op.CONV_OVF_I1_UN } else { op.CONV_OVF_I1 } } else { op.CONV_I1 }
+        types.BYTE => if from == types.BYTE { op.NOP } else if checked { if un { op.CONV_OVF_U1_UN } else { op.CONV_OVF_U1 } } else { op.CONV_U1 }
+        types.SHORT => if small_signed || from == types.BYTE { op.NOP } else if checked { if un { op.CONV_OVF_I2_UN } else { op.CONV_OVF_I2 } } else { op.CONV_I2 }
+        types.CHAR | types.USHORT => if small_unsigned { op.NOP } else if checked { if un { op.CONV_OVF_U2_UN } else { op.CONV_OVF_U2 } } else { op.CONV_U2 }
+        types.INT => {
+            if small_signed || small_unsigned || from == types.INT { op.NOP }
+            else if from == types.UINT { if checked { op.CONV_OVF_I4_UN } else { op.NOP } }
+            else if checked { if un { op.CONV_OVF_I4_UN } else { op.CONV_OVF_I4 } } else { op.CONV_I4 }
+        }
+        types.UINT => {
+            if small_unsigned || from == types.UINT { op.NOP }
+            else if small_signed || from == types.INT { if checked { op.CONV_OVF_U4 } else { op.NOP } }
+            else if checked { if un { op.CONV_OVF_U4_UN } else { op.CONV_OVF_U4 } } else { op.CONV_U4 }
+        }
+        types.NINT => {
+            if from == types.NINT || from == types.NUINT && !checked { op.NOP }
+            else if small_signed || from == types.INT { op.CONV_I }
+            else if small_unsigned { op.CONV_U }
+            else if from == types.UINT { if checked { op.CONV_OVF_I_UN } else { op.CONV_U } }
+            else if from == bound.POINTER && !checked { op.NOP }
+            else if checked { if un { op.CONV_OVF_I_UN } else { op.CONV_OVF_I } } else { op.CONV_I }
+        }
+        types.NUINT => {
+            if from == types.NUINT || from == bound.POINTER || from == types.NINT && !checked { op.NOP }
+            else if small_unsigned || from == types.UINT { op.CONV_U }
+            else if small_signed || from == types.INT { if checked { op.CONV_OVF_U } else { op.CONV_I } }
+            else if checked { if un { op.CONV_OVF_U_UN } else { op.CONV_OVF_U } } else { op.CONV_U }
+        }
+        types.LONG => {
+            if from == types.LONG { op.NOP }
+            else if small_signed || from == types.INT || from == types.NINT { op.CONV_I8 }
+            else if small_unsigned || from == types.UINT { op.CONV_U8 }
+            else if from == bound.POINTER || from == types.NUINT { if checked { op.CONV_OVF_I8_UN } else { op.CONV_U8 } }
+            else if from == types.ULONG { if checked { op.CONV_OVF_I8_UN } else { op.NOP } }
+            else if checked { op.CONV_OVF_I8 } else { op.CONV_I8 }
+        }
+        types.ULONG => {
+            if from == types.ULONG { op.NOP }
+            else if un { op.CONV_U8 }
+            else if small_signed || from == types.INT || from == types.NINT { if checked { op.CONV_OVF_U8 } else { op.CONV_I8 } }
+            else if from == types.LONG { if checked { op.CONV_OVF_U8 } else { op.NOP } }
+            else if checked { op.CONV_OVF_U8 } else { op.CONV_U8 }
+        }
+        types.FLOAT | types.DOUBLE => {
+            if from == types.UINT || from == types.ULONG || from == types.NUINT { b.il.op(op.CONV_R_UN) }
+            if to == types.FLOAT { op.CONV_R4 } else { op.CONV_R8 }
+        }
+        bound.POINTER => {
+            if from == types.NUINT || from == bound.POINTER || from == types.NINT && !checked { op.NOP }
+            else if small_unsigned || from == types.UINT { op.CONV_U }
+            else if checked { if from == types.ULONG { op.CONV_OVF_U_UN } else { op.CONV_OVF_U } }
+            else if from == types.ULONG || from == types.LONG { op.CONV_U } else { op.CONV_I }
+        }
+        _ => { let _ = b.give_up("numeric conversion", NONE); op.NOP }
+    }
+    if o != op.NOP { b.il.op(o) }
+}
+
+// ---- Choices ----
+
+/// The type a value has for the verifier where branches meet, or NONE if it cannot be told.
+priv fn bound.Body.merge_type(b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.node(id)
+    let k = b.def_kind(d, n.ty)
+    if k != world.INTERFACE && k != world.DELEGATE { return n.ty }
+    match n.op {
+        bound.CONVERT => match n.mode {
+            bound.IDENTITY | bound.REFERENCE | bound.BOXING => return b.merge_type(d, n.a)
+            _ => {}
+        }
+        bound.ASSIGN => return b.merge_type(d, n.b)
+        bound.SEQUENCE => return b.merge_type(d, n.c)
+        bound.LOCAL => if b.on_stack(n.a) { return NONE }
+        // A kept delegate whose type says something else than what is around it.
+        bound.COALESCE => if n.flags & bound.CACHED != 0 { return NONE }
+        bound.DUP => return NONE
+        _ => {}
+    }
+    n.ty
+}
+
+priv fn bound.Body.same(b: bound.Body, x: u32, y: u32) -> bool { x != NONE && y != NONE && b.f.types.plain(x) == b.f.types.plain(y) }
+
+priv fn bound.Body.needs_cast(mut b: bound.Body, d: code.Program, to: u32, from: u32) -> bool {
+    if b.same(to, from) { return false }
+    if from == NONE { return true }
+    if b.f.types.is_array(to) { return b.needs_cast(d, b.f.types.get(to).of, if b.f.types.is_array(from) { b.f.types.get(from).of } else { NONE }) }
+    if b.is_delegate(d, to) { return true }
+    b.is_interface(d, to) && b.is_interface(d, from) && !b.has_interface(d, from, to)
+}
+
+/// After one branch; gives the type the value then has.
+priv fn bound.Body.merge(mut b: bound.Body, d: code.Program, ty: u32, id: u32, differs: bool) {
+    let m = b.merge_type(d, id)
+    if differs || b.needs_cast(d, ty, m) || b.is_interface(d, ty) && !b.same(ty, m) { b.static_cast(ty) }
+}
+
+priv fn bound.Body.zero_or_one(b: bound.Body, id: u32) -> u8 {
+    if !b.emit_is_constant(id) { return 2 }
+    let c = b.constant_of(id)
+    if c.ty < types.BOOL || c.ty > types.NUINT { return 2 }
+    if c.bits == 0 { 0 } else if c.bits == 1 { 1 } else { 2 }
+}
+
+priv fn bound.Body.emit_conditional(mut b: bound.Body, d: code.Program, id: u32, used: bool) {
+    let n = b.node(id)
+    if used && n.ty >= types.BOOL && n.ty <= types.DOUBLE {
+        let x = b.zero_or_one(n.b)
+        let y = b.zero_or_one(n.c)
+        if x != 2 && y != 2 && x != y && b.try_comparison(d, n.a, x == 1) {
+            if n.ty != types.BOOL { b.numeric(types.INT, n.ty, false) }
+            return
+        }
+    }
+    let yes = b.il.label()
+    let done = b.il.label()
+    b.branch_to(d, n.a, yes, true)
+    b.expression(d, n.c, used)
+    if used { b.merge(d, n.ty, n.c, n.flags & bound.CAST_SECOND != 0) }
+    b.il.branch(op.BR, done)
+    if used { b.il.adjust(-1) }
+    b.il.mark(yes)
+    b.expression(d, n.b, used)
+    if used { b.merge(d, n.ty, n.b, n.flags & bound.CAST_FIRST != 0) }
+    b.il.mark(done)
+}
+
+priv fn bound.Body.emit_coalesce(mut b: bound.Body, d: code.Program, id: u32, used: bool) {
+    let n = b.node(id)
+    b.expression(d, n.a, true)
+    if used {
+        b.merge(d, n.ty, n.a, n.flags & bound.CAST_FIRST != 0)
+        b.il.op(op.DUP)
+    }
+    if b.is_type_param(n.ty) { b.op_type(op.BOX, n.ty) }
+    let not_null = b.il.label()
+    b.il.branch(op.BRTRUE, not_null)
+    if used { b.il.op(op.POP) }
+    b.expression(d, n.b, used)
+    if used {
+        let m = b.merge_type(d, n.b)
+        if n.flags & bound.CAST_SECOND != 0 || b.needs_cast(d, n.ty, m) { b.static_cast(n.ty) }
+    }
+    b.il.mark(not_null)
+}
+
+/// Could reading it twice give two values?
+pub fn bound.Body.can_change(b: bound.Body, d: code.Program, id: u32, locals_too: bool) -> bool {
+    let n = b.node(id)
+    match n.op {
+        bound.DEFAULT | bound.BASE | bound.THIS | bound.TYPE => false
+        bound.LITERAL => !b.is_default(b.constant_of(id)) && !(b.is_reference(d, n.ty) || b.is_simple(d, n.ty))
+        bound.PARAM | bound.LOCAL => locals_too || b.vars[n.a.to_u64()].ref_kind != 0
+        bound.FIELD => n.mode != bound.CONSTANT
+        _ => true
+    }
+}
+
+/// Constants of these types cost one instruction.
+priv fn bound.Body.is_simple(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    let p = b.primitive(d, ty)
+    p >= types.BOOL && p <= types.UINT || p == types.FLOAT || p == types.NINT || p == types.NUINT || p == bound.POINTER || ty == types.STRING
+}
+
+priv fn bound.Body.access(mut b: bound.Body, d: code.Program, id: u32, used: bool) {
+    let n = b.node(id)
+    let x = b.accesses[n.c.to_u64()]
+    let rt = b.ty(n.a)
+    if b.emit_is_constant(n.a) && b.constant_of(n.a).ty != types.NULL {
+        let t = b.emit_receiver(d, n.a, READ, true)
+        b.expression(d, n.b, used)
+        return b.e.release(t)
+    }
+    let not_null = b.il.label()
+    let done = b.il.label()
+    let open = !b.is_reference(d, rt) && !b.is_value(d, rt)
+    let on_copy = open && x.force_copy && !b.has_interface_bound(d, rt) || b.can_change(d, n.a, false) || b.is_reference(d, rt) && b.is_type_param(rt)
+        || b.op(n.a) == bound.LOCAL && b.on_stack(b.node(n.a).a) || open && b.needs_receiver_temp(d, n.b, n.c) == 2
+    let temp = NONE
+    let copy = NONE
+    if on_copy {
+        if open {
+            temp = b.emit_receiver(d, n.a, CONSTRAINED, true)
+            if temp == NONE {
+                b.emit_default_of(d, rt)
+                b.op_type(op.BOX, rt)
+                b.il.branch(op.BRTRUE, not_null)
+                b.load_indirect(d, rt)
+                copy = b.new_temp(rt)
+                b.il.store_local(copy)
+                b.temp_address(copy)
+                b.il.load_local(copy)
+            } else {
+                b.il.op(op.DUP)
+                b.load_indirect(d, rt)
+            }
+            b.op_type(op.BOX, rt)
+        } else {
+            temp = b.emit_receiver(d, n.a, READ, true)
+            b.il.op(op.DUP)
+        }
+    } else { temp = b.emit_receiver(d, n.a, READ, true) }
+    if x.has_value != NONE { b.emit_call_target(op.CALL, b.targets[x.has_value.to_u64()], 0) }
+    b.il.branch(op.BRTRUE, not_null)
+    if temp != NONE && !on_copy {
+        b.e.release(temp)
+        temp = NONE
+    }
+    if on_copy { b.il.op(op.POP) }
+    if x.when_null == NONE { if used { b.emit_default_of(d, n.ty) } } else { b.expression(d, x.when_null, used) }
+    b.il.branch(op.BR, done)
+    if on_copy { b.il.adjust(1) }
+    if used { b.il.adjust(-1) }
+    b.il.mark(not_null)
+    if !on_copy { temp = b.emit_receiver(d, n.a, CONSTRAINED, true) }
+    b.expression(d, n.b, used)
+    b.il.mark(done)
+    b.e.release(copy)
+    b.e.release(temp)
+}
+
+priv fn bound.Body.has_interface_bound(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    if !b.is_type_param(ty) { return false }
+    let g = b.type_param(d, ty)
+    for i in 0..g.bound_count {
+        let u = b.f.types.lists[(g.bounds + i).to_u64()]
+        if b.is_interface(d, u) || b.is_type_param(u) && b.has_interface_bound(d, u) { return true }
+    }
+    false
+}
+
+/// Looks for the call on receiver `which`: 0 not found, 1 its arguments are harmless, 2 they are not.
+priv fn bound.Body.needs_receiver_temp(b: bound.Body, d: code.Program, id: u32, which: u32) -> u8 {
+    if id == NONE { return 0 }
+    let n = b.node(id)
+    match n.op {
+        bound.CALL => {
+            if n.a != NONE && b.op(n.a) == bound.RECEIVER && b.node(n.a).a == which { return if b.arguments_are_safe(d, n.c) { 1 } else { 2 } }
+            let r = if is_instance(b, d, b.targets[n.b.to_u64()]) { b.needs_receiver_temp(d, n.a, which) } else { 0 }
+            for i in 0..b.count(n.c) { if r == 0 { r = b.needs_receiver_temp(d, b.item(n.c, i), which) } }
+            r
+        }
+        bound.RECEIVER => if n.a == which { 1 } else { 0 }
+        bound.NEW => {
+            for i in 0..b.count(n.c) { let r = b.needs_receiver_temp(d, b.item(n.c, i), which); if r != 0 { return r } }
+            0
+        }
+        bound.SEQUENCE => {
+            for i in 0..b.count(n.b) { let r = b.needs_receiver_temp(d, b.item(n.b, i), which); if r != 0 { return r } }
+            b.needs_receiver_temp(d, n.c, which)
+        }
+        bound.BINARY | bound.ASSIGN | bound.COALESCE | bound.ACCESS => {
+            let r = b.needs_receiver_temp(d, n.a, which)
+            if r != 0 { r } else { b.needs_receiver_temp(d, n.b, which) }
+        }
+        bound.CONDITIONAL => {
+            let r = b.needs_receiver_temp(d, n.a, which)
+            if r == 0 { r = b.needs_receiver_temp(d, n.b, which) }
+            if r == 0 { r = b.needs_receiver_temp(d, n.c, which) }
+            r
+        }
+        bound.CONVERT | bound.UNARY | bound.FIELD | bound.IS | bound.AS | bound.LENGTH | bound.ADDRESS_OF | bound.DEREF | bound.BY_COPY | bound.REF_ACCESS | bound.NEW_DELEGATE | bound.THROW_VALUE => b.needs_receiver_temp(d, n.a, which)
+        bound.ELEMENT => {
+            let r = b.needs_receiver_temp(d, n.a, which)
+            for i in 0..b.count(n.b) { if r == 0 { r = b.needs_receiver_temp(d, b.item(n.b, i), which) } }
+            r
+        }
+        _ => 0
+    }
+}
+
+// ---- Branches ----
+
+const JUMP: [u16; 24] = [
+    op.BLT, op.BLE, op.BGT, op.BGE, op.BGE, op.BGT, op.BLE, op.BLT,
+    op.BLT_UN, op.BLE_UN, op.BGT_UN, op.BGE_UN, op.BGE_UN, op.BGT_UN, op.BLE_UN, op.BLT_UN,
+    op.BLT, op.BLE, op.BGT, op.BGE, op.BGE_UN, op.BGT_UN, op.BLE_UN, op.BLT_UN,
+]
+
+priv fn bound.Body.branch_to(mut b: bound.Body, d: code.Program, id: u32, label: u32, sense: bool) { let _ = b.branch_if(d, id, label, sense) }
+
+/// Jumps to `label` if the condition is `sense`. A label is made if there is none; it is returned.
+priv fn bound.Body.branch_if(mut b: bound.Body, d: code.Program, id: u32, label: u32, sense: bool) -> u32 {
+    let to = label
+    let yes = sense
+    let at = id
+    while true {
+        let n = b.node(at)
+        match n.op {
+            bound.LITERAL => {
+                if b.is_default(b.constant_of(at)) != yes {
+                    if to == NONE { to = b.il.label() }
+                    b.il.branch(op.BR, to)
+                }
+                return to
+            }
+            bound.BINARY => {
+                if n.mode == bound.AND_ALSO || n.mode == bound.OR_ELSE {
+                    if (n.mode == bound.OR_ELSE) != yes {
+                        // Both must hold: the left one can only jump past the right one.
+                        let past = b.branch_if(d, n.a, NONE, !yes)
+                        to = b.branch_if(d, n.b, to, yes)
+                        if past != NONE { b.il.mark(past) }
+                        return to
+                    }
+                    to = b.branch_if(d, n.a, to, yes)
+                    at = n.b
+                    continue
+                }
+                if is_comparison(n.mode) {
+                    if n.mode <= bound.NE {
+                        let c = if b.emit_is_constant(n.a) { n.a } else { n.b }
+                        let other = if c == n.a { n.b } else { n.a }
+                        if b.emit_is_constant(c) && b.passes_to_branch(d, b.ty(other)) {
+                            let zero = b.is_default(b.constant_of(c))
+                            if zero || b.ty(other) == types.BOOL {
+                                if zero { yes = !yes }
+                                if n.mode == bound.NE { yes = !yes }
+                                at = other
+                                continue
+                            }
+                        }
+                    }
+                    b.expression(d, n.a, true)
+                    b.expression(d, n.b, true)
+                    let o = op.BEQ
+                    let r = op.BNE_UN
+                    if n.mode > bound.NE {
+                        let i = (n.mode - bound.LT).to_u64()
+                        if b.is_unsigned_op(d, n) { i += 8 } else if is_floating(n.c) { i += 16 }
+                        o = JUMP[i]
+                        r = JUMP[i + 4]
+                    } else if n.mode == bound.NE { o = op.BNE_UN; r = op.BEQ }
+                    if to == NONE { to = b.il.label() }
+                    if yes { b.il.branch_or(o, to, r) } else { b.il.branch_or(r, to, o) }
+                    return to
+                }
+            }
+            bound.UNARY => if n.mode == bound.NOT {
+                yes = !yes
+                at = n.a
+                continue
+            }
+            bound.IS => {
+                b.emit_is_type(d, n, true, true)
+                if to == NONE { to = b.il.label() }
+                b.il.branch(if yes { op.BRTRUE } else { op.BRFALSE }, to)
+                return to
+            }
+            bound.SEQUENCE => {
+                b.define_all(d, n.a)
+                b.effects(d, n.b)
+                to = b.branch_if(d, n.c, to, yes)
+                b.undefine_all(n.a)
+                return to
+            }
+            bound.ACCESS => {
+                let x = b.accesses[n.c.to_u64()]
+                let complex = !b.is_reference(d, b.ty(n.a)) || b.can_change(d, n.a, false) || b.op(n.a) == bound.LOCAL && b.on_stack(b.node(n.a).a)
+                    || x.when_null != NONE && !b.is_default_value(x.when_null)
+                if !complex {
+                    if yes {
+                        let past = b.branch_if(d, n.a, NONE, false)
+                        let _ = b.emit_receiver(d, n.a, READ, true)
+                        to = b.branch_if(d, n.b, to, true)
+                        if past != NONE { b.il.mark(past) }
+                        return to
+                    }
+                    to = b.branch_if(d, n.a, to, false)
+                    let _ = b.emit_receiver(d, n.a, READ, true)
+                    at = n.b
+                    continue
+                }
+            }
+            _ => {}
+        }
+        b.expression(d, at, true)
+        let ty = b.ty(at)
+        if b.is_reference(d, ty) && !b.is_object(d, ty) { b.op_type(op.BOX, ty) }
+        if to == NONE { to = b.il.label() }
+        b.il.branch(if yes { op.BRTRUE } else { op.BRFALSE }, to)
+        return to
+    }
+    to
+}
+
+priv fn bound.Body.passes_to_branch(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    let p = b.primitive(d, ty)
+    if p == types.FLOAT || p == types.DOUBLE { return false }
+    p != 0 || b.is_reference(d, ty)
+}
+
+// ---- Statements ----
+
+pub fn bound.Body.statement(mut b: bound.Body, d: code.Program, id: u32) {
+    if id == NONE { return }
+    let n = b.node(id)
+    match n.op {
+        bound.BLOCK => b.block(d, id)
+        bound.SCOPE => {
+            b.il.open(il.VARIABLES, 0)
+            for i in 0..b.count(n.b) { b.statement(d, b.item(n.b, i)) }
+            b.il.close()
+        }
+        bound.EXPRESSION => b.expression(d, n.a, false)
+        bound.RETURN => b.return_(d, n)
+        bound.GOTO => b.il.branch(op.BR, n.a)
+        bound.LABEL => b.il.mark(n.a)
+        bound.BRANCH => b.branch_to(d, n.a, n.b, n.flags & bound.WHEN_TRUE != 0)
+        bound.THROW => b.throw(d, n.a)
+        bound.THROW_SWITCH => {
+            if n.a != NONE { b.expression(d, n.a, true) }
+            let helper = b.helper(d, if n.a != NONE { generated.THROW_SWITCH_1 } else { generated.THROW_SWITCH_0 })
+            b.il.call(op.CALL, helper, if n.a != NONE { -1 } else { 0 })
+        }
+        bound.TRY => b.try_(d, n, false)
+        bound.SWITCH => b.switch(d, n)
+        bound.NOTHING => {}
+        _ => { let _ = b.give_up("statement not lowered", n.syntax) }
+    }
+    b.free_temps()
+}
+
+priv fn bound.Body.block(mut b: bound.Body, d: code.Program, id: u32) {
+    let n = b.node(id)
+    let locals = b.count(n.a)
+    if locals > 0 {
+        b.il.open(il.VARIABLES, 0)
+        for i in 0..locals { b.define(d, b.item(n.a, i)) }
+    }
+    let count = b.count(n.b)
+    for i in 0..count { b.statement(d, b.item(n.b, i)) }
+    if b.e.indirect == 1 {
+        let body = b.node(b.e.body)
+        if id == b.e.body || b.count(body.b) > 0 && b.item(body.b, b.count(body.b) - 1) == id { b.handle_return(d) }
+    }
+    if locals > 0 {
+        for i in 0..locals { b.undefine(b.item(n.a, i)) }
+        b.il.close()
+    }
+}
+
+priv fn bound.Body.throw(mut b: bound.Body, d: code.Program, id: u32) {
+    if id != NONE {
+        b.expression(d, id, true)
+        let ty = b.ty(id)
+        if b.is_type_param(ty) { b.op_type(op.BOX, ty) }
+    }
+    b.il.throw(id == NONE)
+}
+
+priv fn bound.Body.handle_return(mut b: bound.Body, d: code.Program) {
+    b.il.mark(b.e.return_label)
+    if b.e.return_temp != NONE { b.il.load_local(b.e.return_temp) }
+    b.il.ret(b.e.return_temp == NONE)
+    b.e.indirect = 2
+}
+
+priv fn bound.Body.store_result(mut b: bound.Body) {
+    if b.e.return_temp == NONE { b.e.return_temp = b.e.take(b.me.ret, if b.me.ret_ref != 0 { 1 } else { 0 }, true) }
+    b.il.store_local(b.e.return_temp)
+}
+
+priv fn bound.Body.return_(mut b: bound.Body, d: code.Program, n: bound.Node) {
+    if n.a != NONE {
+        if n.mode == 0 { b.expression(d, n.a, true) }
+        else { let _ = b.address(d, n.a, if b.me.ret_ref == world.REF_READONLY { READ_STRICT } else { WRITE }, true) }
+    }
+    let inside = b.il.in_handler()
+    let last = n.flags & bound.GENERATED != 0 && !inside
+    if inside {
+        if n.a != NONE { b.store_result() }
+        b.il.branch(op.BR, b.e.return_label)
+        if b.e.indirect == 0 { b.e.indirect = 1 }
+    } else if b.e.indirect == 1 && last {
+        if n.a != NONE { b.store_result() }
+        b.handle_return(d)
+    } else { b.il.ret(n.a == NONE) }
+}
+
+priv fn bound.Body.try_(mut b: bound.Body, d: code.Program, n: bound.Node, catches_only: bool) {
+    let catches = b.count(n.b)
+    let nested = !catches_only && catches > 0 && n.c != NONE
+    let deferring = false
+    if !nested && !b.e.deferring { for i in 0..catches { if b.catches[b.node(b.item(n.b, i)).c.to_u64()].filter != NONE { deferring = true } } }
+    if deferring {
+        b.e.deferring = true
+        b.e.deferred.clear()
+    }
+    b.il.open(il.GUARDED, 0)
+    b.il.open(il.TRY, 0)
+    b.e.tries += 1
+    b.e.try_count += 1
+    let around = b.e.try_id
+    b.e.try_id = b.e.try_count
+    if nested { b.try_(d, n, true) } else { b.block(d, n.a) }
+    b.e.try_id = around
+    b.e.tries -= 1
+    b.il.close()
+    if deferring { b.e.deferring = false }
+    if !nested { for i in 0..catches { b.catch_(d, b.node(b.item(n.b, i))) } }
+    if deferring {
+        let list = std.mem.replace(mut b.e.deferred, [])
+        for s in list { b.e.release(s) }
+    }
+    if !catches_only && n.c != NONE {
+        b.il.open(if n.mode == bound.FAULT { il.FAULT } else { il.FINALLY }, 0)
+        b.block(d, n.c)
+        b.il.close()
+    }
+    b.il.close()
+}
+
+priv fn bound.Body.catch_(mut b: bound.Body, d: code.Program, n: bound.Node) {
+    let x = b.catches[n.c.to_u64()]
+    b.il.adjust(1)
+    let failed = NONE
+    if x.filter == NONE {
+        let ty = if x.ty != 0 { x.ty } else { types.OBJECT }
+        let s = b.type_symbol(ty)
+        b.il.open(il.CATCH, s)
+    } else {
+        b.il.open(il.FILTER, 0)
+        b.e.filters += 1
+        let passed = b.il.label()
+        failed = b.il.label()
+        if x.ty != 0 {
+            b.op_type(op.ISINST, x.ty)
+            b.il.op(op.DUP)
+            b.il.branch(op.BRTRUE, passed)
+            b.il.op(op.POP)
+            b.il.constant(0)
+            b.il.branch(op.BR, failed)
+        }
+        b.il.mark(passed)
+    }
+    for i in 0..b.count(n.a) { b.define(d, b.item(n.a, i)) }
+    if n.b != NONE {
+        let ty = b.ty(n.b)
+        if !b.is_object(d, ty) { b.op_type(op.UNBOX_ANY, ty) }
+        let to = b.node(n.b)
+        while to.op == bound.SEQUENCE {
+            b.effects(d, to.b)
+            to = b.node(to.c)
+        }
+        if to.op == bound.LOCAL { if !b.on_stack(to.a) { b.il.store_local(b.vars[to.a.to_u64()].slot) } }
+        else {
+            let t = b.new_temp(to.ty)
+            b.il.store_local(t)
+            let _ = b.emit_receiver(d, to.a, WRITE, true)
+            b.il.load_local(t)
+            b.e.release(t)
+            b.op_field(d, op.STFLD, to)
+        }
+    } else { b.il.op(op.POP) }
+    if x.prologue != NONE { for i in 0..b.count(x.prologue) { b.statement(d, b.item(x.prologue, i)) } }
+    if x.filter != NONE {
+        b.emit_condition(d, x.filter, true)
+        b.il.constant(0)
+        b.il.op(op.CGT_UN)
+        b.il.mark(failed)
+        b.il.end_filter()
+        b.e.filters -= 1
+        b.il.op(op.POP)
+    }
+    b.block(d, x.body)
+    b.il.close()
+}
+
+// ---- Array values ----
+
+priv fn bound.Body.array_values(mut b: bound.Body, d: code.Program, ty: u32, init: u32) {
+    let list = b.node(init).a
+    let element = b.under(d, b.f.types.get(ty).of)
+    let style: u8 = 0
+    let size = blit_size(element)
+    if size > 0 {
+        let all: u64 = 0
+        let constant: u64 = 0
+        b.count_values(list, mut all, mut constant)
+        if all > 2 {
+            if all == constant { style = 1 }
+            else if constant >= std.num.max(3u64, all / 3) { style = 2 }
+        }
+    }
+    if style > 0 {
+        let at = b.data.len().to_u32()
+        b.write_values(d, list, element, size)
+        let s = b.data_symbol(at, 1)
+        b.il.op(op.DUP)
+        b.il.token(op.LDTOKEN, s)
+        b.call_known(d, lib.INIT_ARRAY, -2)
+    }
+    if style != 1 {
+        let path: Vec<u32> = []
+        b.store_values(d, ty, list, mut path, style == 0)
+    }
+}
+
+/// Fills what `localloc` gave; its address is on the stack.
+priv fn bound.Body.stack_values(mut b: bound.Body, d: code.Program, of: u32, init: u32) {
+    let list = b.node(init).a
+    let element = b.under(d, of)
+    let size = blit_size(element)
+    let total = b.count(list)
+    let constant: u32 = 0
+    for i in 0..total { if b.emit_is_constant(b.item(list, i)) { constant += 1 } }
+    let style: u8 = 0
+    if size > 0 && total > 2 {
+        if constant == total { style = 1 } else if constant >= std.num.max(3u32, total / 3) { style = 2 }
+    }
+    if style != 0 {
+        let at = b.data.len().to_u32()
+        b.write_values(d, list, element, size)
+        let count = b.data.len().to_u32() - at
+        let same = true
+        for x in b.data[at.to_u64()..b.data.len()] { if x != b.data[at.to_u64()] { same = false } }
+        b.il.op(op.DUP)
+        if same {
+            b.il.constant(b.data[at.to_u64()].to_i32())
+            b.data.truncate(at.to_u64())
+            b.il.constant(count.cast_signed())
+            b.il.op(op.INITBLK)
+        } else if size == 1 {
+            let s = b.data_symbol(at, 1)
+            b.il.token(op.LDSFLDA, s)
+            b.il.constant(count.cast_signed())
+            b.il.op(op.UNALIGNED)
+            b.il.byte(1)
+            b.il.op(op.CPBLK)
+        } else {
+            let m = d.lib[lib.CREATE_SPAN]
+            let item = d.lib[lib.RSPAN_ITEM]
+            if m == NONE || item == NONE { let _ = b.give_up("stackalloc without CreateSpan", b.node(init).syntax); return }
+            let s = b.data_symbol(at, size.to_u32())
+            let span = b.f.types.of_one(d.w.known[import.READONLY_SPAN.to_u64()], of)
+            b.il.token(op.LDTOKEN, s)
+            let args = b.f.types.list_of([of])
+            b.emit_call_target(op.CALL, bound.Target { method: m, owner: b.def(d, b.method(d, m).owner).this, args, ret: span, ret_ref: 0 }, 0)
+            let t = b.new_temp(span)
+            b.il.store_local(t)
+            b.il.local_address(t)
+            b.il.constant(0)
+            b.emit_call_target(op.CALL, bound.Target { method: item, owner: span, args: 0, ret: of, ret_ref: world.REF_READONLY }, -1)
+            b.il.constant(count.cast_signed())
+            if size != 8 { b.il.op(op.UNALIGNED); b.il.byte(size.to_u8()) }
+            b.il.op(op.CPBLK)
+            b.e.release(t)
+        }
+    }
+    if style == 1 { return }
+    for i in 0..total {
+        let x = b.item(list, i)
+        if style == 2 && b.emit_is_constant(x) { continue }
+        b.il.op(op.DUP)
+        if i > 0 {
+            if size == 1 { b.il.constant(i.cast_signed()) }
+            else {
+                if i > 1 { b.il.constant(i.cast_signed()); b.il.op(op.CONV_I) }
+                let each = expr.size_known(element)
+                if each == 0 { b.op_type(op.SIZEOF, of) } else { b.il.constant(each.cast_signed()) }
+                if i > 1 { b.il.op(op.MUL) }
+            }
+            b.il.op(op.ADD)
+        }
+        b.expression(d, x, true)
+        b.store_indirect(d, of)
+    }
+}
+
+/// The size of an element whose array can be copied from data, else 0.
+pub fn blit_size(ty: u32) -> u64 {
+    match ty {
+        types.BOOL | types.SBYTE | types.BYTE => 1
+        types.CHAR | types.SHORT | types.USHORT => 2
+        types.INT | types.UINT | types.FLOAT => 4
+        types.LONG | types.ULONG | types.DOUBLE => 8
+        _ => 0
+    }
+}
+
+priv fn bound.Body.count_values(b: bound.Body, list: u32, mut all: u64, mut constant: u64) {
+    for i in 0..b.count(list) {
+        let x = b.item(list, i)
+        if b.op(x) == bound.ARRAY_INIT { b.count_values(b.node(x).a, mut all, mut constant) }
+        else if !b.is_default_value(x) {
+            all += 1
+            if b.emit_is_constant(x) { constant += 1 }
+        }
+    }
+}
+
+priv fn bound.Body.write_values(mut b: bound.Body, d: code.Program, list: u32, element: u32, size: u64) {
+    for i in 0..b.count(list) {
+        let x = b.item(list, i)
+        if b.op(x) == bound.ARRAY_INIT { b.write_values(d, b.node(x).a, element, size); continue }
+        let bits = if b.emit_is_constant(x) { b.constant_of(x).bits } else { 0 }
+        if element == types.FLOAT { bits = std.f32.to_bits(std.f64.from_bits(bits).to_f32()).to_u64() }
+        for _ in 0..size {
+            b.data.push((bits & 0xFF).to_u8())
+            bits = bits >> 8
+        }
+    }
+}
+
+/// The data written since `at`, joined with equal data seen before.
+priv fn bound.Body.data_symbol(mut b: bound.Body, at: u32, align: u32) -> u32 {
+    let n = b.data.len().to_u32() - at
+    for s in b.data_symbols {
+        let x = b.symbols[s.to_u64()]
+        if x.b == n && x.c == align && std.slice.eq(b.data[x.a.to_u64()..(x.a + n).to_u64()], b.data[at.to_u64()..(at + n).to_u64()]) {
+            b.data.truncate(at.to_u64())
+            return s
+        }
+    }
+    let s = b.symbol(bound.S_DATA, at, n, align)
+    b.data_symbols.push(s)
+    s
+}
+
+priv fn bound.Body.store_values(mut b: bound.Body, d: code.Program, ty: u32, list: u32, mut path: Vec<u32>, constants: bool) {
+    for i in 0..b.count(list) {
+        let x = b.item(list, i)
+        if b.op(x) == bound.ARRAY_INIT {
+            path.push(i)
+            b.store_values(d, ty, b.node(x).a, mut path, constants)
+            path.truncate(path.len() - 1)
+            continue
+        }
+        if b.is_default_value(x) || !constants && b.emit_is_constant(x) { continue }
+        b.il.op(op.DUP)
+        // Roslyn walks its stack of indexes from the top.
+        for k in 0..path.len() { b.il.constant(path[k].cast_signed()) }
+        b.il.constant(i.cast_signed())
+        b.expression(d, x, true)
+        b.store_element(d, ty)
+    }
+}
+
+/// A ReadOnlySpan over constants, made from data. 0: not possible, 1: done, 2: not possible in place.
+priv fn bound.Body.constant_span(mut b: bound.Body, d: code.Program, span: u32, id: u32, used: bool, into: u32, length: u32) -> u8 {
+    if into == NONE && !used { return 1 }
+    let n = b.node(id)
+    if d.lib[lib.RSPAN_OF_POINTER] == NONE || n.op != bound.NEW_ARRAY || n.b == NONE { return 0 }
+    let list = b.node(n.b).a
+    let count = b.count(list)
+    // How much of it the span covers; more than there is fails when it runs.
+    let covers = if length == NONE { count } else { length }
+    if covers > count { return 0 }
+    if count == 0 {
+        if into == NONE { b.emit_default_of(d, span) }
+        else {
+            let _ = b.address(d, into, WRITE, true)
+            b.op_type(op.INITOBJ, span)
+            if used { b.expression(d, into, true) }
+        }
+        return 1
+    }
+    for i in 0..count { if !b.emit_is_constant(b.item(list, i)) { return 0 } }
+    let of = b.f.types.get(n.ty).of
+    let element = b.under(d, of)
+    let size = blit_size(element)
+    if size != 1 && length != NONE { return 0 }
+    if size == 0 {
+        if element != types.STRING && element != types.DECIMAL && element != types.NINT && element != types.NUINT || d.lib[lib.RSPAN_OF_ARRAY] == NONE { return 0 }
+        if n.flags & bound.UNCACHED != 0 { return 0 }
+        if into != NONE { let _ = b.address(d, into, WRITE, true) }
+        let at = b.data.len().to_u32()
+        for i in 0..count {
+            let c = b.constant_of(b.item(list, i))
+            if c.ty == types.NULL { b.data.push(0) }
+            else if c.ty == types.DECIMAL {
+                let x = b.decimals[c.bits]
+                let last = x.scale.to_u32() << 16 | (if x.negative { 1u32 << 31 } else { 0 })
+                for v in [(x.lo & 0xFFFFFFFF).to_u32(), (x.lo >> 32).to_u32(), x.hi, last] { for k in 0..4u32 { b.data.push((v >> (k * 8) & 0xFF).to_u8()) } }
+            }
+            else if c.ty == types.STRING {
+                for x in b.string_of(c).to_vec() { b.data.push((x & 0xFF).to_u8()); b.data.push((x >> 8).to_u8()) }
+            } else { for k in 0..4 { b.data.push((c.bits >> (k * 8) & 0xFF).to_u8()) } }
+        }
+        // The codes of `Cci.PrimitiveTypeCode`.
+        let s = b.symbol(bound.S_CACHE, at, b.data.len().to_u32() - at, match element { types.STRING => 11, types.NINT => 8, types.DECIMAL => 18, _ => 16 })
+        let made = b.il.label()
+        b.il.token(op.LDSFLD, s)
+        b.il.op(op.DUP)
+        b.il.branch(op.BRTRUE, made)
+        b.il.op(op.POP)
+        b.expression(d, id, true)
+        b.il.op(op.DUP)
+        b.il.token(op.STSFLD, s)
+        b.il.mark(made)
+        b.emit_call_target(if into == NONE { op.NEWOBJ } else { op.CALL }, bound.Target { method: d.lib[lib.RSPAN_OF_ARRAY], owner: span, args: 0, ret: types.VOID, ret_ref: 0 }, if into == NONE { 0 } else { -2 })
+        if into != NONE && used { b.expression(d, into, true) }
+        return 1
+    }
+    if size == 1 {
+        if into != NONE { let _ = b.address(d, into, WRITE, true) }
+        let at = b.data.len().to_u32()
+        b.write_values(d, list, element, 1)
+        let s = b.data_symbol(at, 1)
+        b.il.token(op.LDSFLDA, s)
+        b.il.constant(covers.cast_signed())
+        b.emit_call_target(if into == NONE { op.NEWOBJ } else { op.CALL }, bound.Target { method: d.lib[lib.RSPAN_OF_POINTER], owner: span, args: 0, ret: types.VOID, ret_ref: 0 }, if into == NONE { -1 } else { -3 })
+        if into != NONE && used { b.expression(d, into, true) }
+        return 1
+    }
+    if into != NONE { return 2 }
+    let m = d.lib[lib.CREATE_SPAN]
+    if m == NONE { let _ = b.give_up("cached array for a span", n.syntax); return 0 }
+    let at = b.data.len().to_u32()
+    b.write_values(d, list, element, size)
+    let s = b.data_symbol(at, size.to_u32())
+    b.il.token(op.LDTOKEN, s)
+    let args = b.f.types.list_of([of])
+    b.emit_call_target(op.CALL, bound.Target { method: m, owner: b.def(d, b.method(d, m).owner).this, args, ret: span, ret_ref: 0 }, 0)
+    1
+}
+
+// ---- switch ----
+
+/// One `case`: a constant and where to go.
+@derive(Copy)
+struct Case { bits: i64, label: u32 }
+
+@derive(Copy)
+struct Key { is_param: bool, slot: u32, ty: u32 }
+
+priv fn bound.Body.load_key(mut b: bound.Body, k: Key) { if k.is_param { b.il.load_arg(k.slot) } else { b.il.load_local(k.slot) } }
+
+priv fn bound.Body.switch(mut b: bound.Body, d: code.Program, s: bound.Node) {
+    let id = s.a
+    let n = b.node(id)
+    let sequence = NONE
+    if n.op == bound.SEQUENCE {
+        sequence = n.a
+        b.define_all(d, n.a)
+        b.effects(d, n.b)
+        id = n.c
+        n = b.node(id)
+    }
+    let temp = NONE
+    let key = Key { is_param: n.op == bound.PARAM, slot: 0, ty: n.ty }
+    if (n.op == bound.LOCAL || n.op == bound.PARAM) && b.vars[n.a.to_u64()].ref_kind == 0 && !b.on_stack(n.a) { key.slot = b.vars[n.a.to_u64()].slot }
+    else {
+        b.expression(d, id, true)
+        temp = b.new_temp(n.ty)
+        b.il.store_local(temp)
+        key = Key { is_param: false, slot: temp, ty: n.ty }
+    }
+    let cases: Vec<Case> = []
+    let i: u32 = 0
+    while i < b.count(s.b) {
+        let c = b.values[b.item(s.b, i).to_u64()]
+        cases.push(Case { bits: c.bits.cast_signed(), label: b.item(s.b, i + 1) })
+        i += 2
+    }
+    if n.ty == types.STRING || b.is_char_span(d, n.ty) { b.string_switch(d, s, key) }
+    else { b.integer_switch(cases, s.c, key, b.primitive(d, n.ty)) }
+    b.e.release(temp)
+    if sequence != NONE { b.undefine_all(sequence) }
+}
+
+@derive(Copy)
+struct Bucket { from: u64, to: u64, range: bool }
+
+/// Dense runs of cases become jump tables, found by a binary search over the runs.
+priv fn bound.Body.integer_switch(mut b: bound.Body, given: Vec<Case>, other: u32, key: Key, ty: u32) {
+    let cases = given.clone()
+    let un = types.is_unsigned(ty)
+    // Few cases, mostly in order already.
+    for i in 1..cases.len() {
+        let x = cases[i]
+        let k = i
+        while k > 0 && (if un { cases[k - 1].bits.cast_unsigned() > x.bits.cast_unsigned() } else { cases[k - 1].bits > x.bits }) {
+            cases[k] = cases[k - 1]
+            k -= 1
+        }
+        cases[k] = x
+    }
+    if cases.len() == 0 { return b.il.branch(op.BR, other) }
+    let stack: Vec<Bucket> = []
+    for i in 0..cases.len() {
+        let x = Bucket { from: i, to: i, range: true }
+        while stack.len() > 0 {
+            let p = stack[stack.len() - 1]
+            let size = distance(cases[p.from].bits, cases[x.to].bits)
+            if size > 0x7FFFFFFF || size >= (x.to - p.from + 1) * 2 { break }
+            stack.truncate(stack.len() - 1)
+            x = Bucket { from: p.from, to: x.to, range: false }
+        }
+        stack.push(x)
+    }
+    let runs: Vec<Bucket> = []
+    for x in stack {
+        let split = if x.range { 0 } else { split_of(cases, x, ty) }
+        if split == NONE.to_u64() { runs.push(x) }
+        else if split == 0 { runs.push(Bucket { from: x.from, to: x.to, range: true }) }
+        else {
+            runs.push(Bucket { from: x.from, to: split - 1, range: true })
+            runs.push(Bucket { from: split, to: x.to, range: true })
+        }
+    }
+    b.buckets(cases, runs, 0, runs.len() - 1, other, key, ty)
+}
+
+/// The number of values from `a` to `z`; 0 if that is all of them.
+@overflow(wrap)
+priv fn distance(a: i64, z: i64) -> u64 { let n = z.cast_unsigned() - a.cast_unsigned() + 1; if n == 0 { 0xFFFFFFFFFFFFFFFF } else { n } }
+
+/// Where a run divides into two ranges with one label each: 0 if it is one range, NONE if neither. Characters
+/// never count as adjacent.
+priv fn split_of(cases: Vec<Case>, x: Bucket, ty: u32) -> u64 {
+    let split: u64 = 0
+    for i in x.from + 1..x.to + 1 {
+        if cases[i].label != cases[i - 1].label || ty == types.CHAR || distance(cases[i - 1].bits, cases[i].bits) != 2 {
+            if split != 0 { return NONE.to_u64() }
+            split = i
+        }
+    }
+    split
+}
+
+priv fn bound.Body.key_constant(mut b: bound.Body, ty: u32, bits: i64) { b.load_constant(world.Const { ty, bits: bits.cast_unsigned() }) }
+
+priv fn bound.Body.buckets(mut b: bound.Body, cases: Vec<Case>, runs: Vec<Bucket>, low: u64, high: u64, other: u32, key: Key, ty: u32) {
+    if high - low >= 3 {
+        let mid = (low + high + 1) / 2
+        let second = b.il.label()
+        b.load_key(key)
+        b.key_constant(ty, cases[runs[mid - 1].to].bits)
+        if types.is_unsigned(ty) { b.il.branch_or(op.BGT_UN, second, op.BLE_UN) } else { b.il.branch_or(op.BGT, second, op.BLE) }
+        b.buckets(cases, runs, low, mid - 1, other, key, ty)
+        b.il.mark(second)
+        return b.buckets(cases, runs, mid, high, other, key, ty)
+    }
+    for i in low..high + 1 {
+        let next = if i < high { b.il.label() } else { other }
+        b.bucket(cases, runs[i], next, other, key, ty)
+        if i < high { b.il.mark(next) }
+    }
+}
+
+@overflow(wrap)
+priv fn bound.Body.bucket(mut b: bound.Body, cases: Vec<Case>, x: Bucket, next: u32, other: u32, key: Key, ty: u32) {
+    let first = cases[x.from].bits
+    let wide = ty == types.LONG || ty == types.ULONG
+    b.load_key(key)
+    if x.from == x.to {
+        if first == 0 { b.il.branch(op.BRFALSE, cases[x.from].label) }
+        else {
+            b.key_constant(ty, first)
+            b.il.branch(op.BEQ, cases[x.from].label)
+        }
+        return b.il.branch(op.BR, next)
+    }
+    if first != 0 {
+        b.key_constant(ty, first)
+        b.il.op(op.SUB)
+    }
+    let span = (cases[x.to].bits.cast_unsigned() - first.cast_unsigned()).cast_signed()
+    if x.range {
+        if wide { b.il.constant_long(span) } else { b.il.constant((span.cast_unsigned() & 0xFFFFFFFF).to_u32().cast_signed()) }
+        b.il.branch_or(op.BLE_UN, cases[x.from].label, op.BGT_UN)
+        return b.il.branch(op.BR, next)
+    }
+    if wide {
+        let inside = b.il.label()
+        b.il.op(op.DUP)
+        b.il.constant_long(span)
+        b.il.branch_or(op.BLE_UN, inside, op.BGT_UN)
+        b.il.op(op.POP)
+        b.il.branch(op.BR, next)
+        b.il.adjust(1)
+        b.il.mark(inside)
+    }
+    b.numeric(ty, types.UINT, false)
+    let labels: Vec<u32> = Vec.filled(span.cast_unsigned() + 1, other)
+    for i in x.from..x.to + 1 { labels[cases[i].bits.cast_unsigned() - first.cast_unsigned()] = cases[i].label }
+    b.il.switch(labels)
+    b.il.branch(op.BR, next)
+}
+
+/// Puts there what a member of the text is called on.
+priv fn bound.Body.load_text(mut b: bound.Body, k: Key) {
+    if k.ty == types.STRING { b.load_key(k) } else if k.is_param { b.il.arg_address(k.slot) } else { b.il.local_address(k.slot) }
+}
+
+/// Calls the member for strings or, if the key is a span, one of the others.
+priv fn bound.Body.text_call(mut b: bound.Body, d: code.Program, key: Key, on_string: u64, on_span: u64, on_rspan: u64, effect: i32) {
+    if key.ty == types.STRING { return b.call_known(d, on_string, effect) }
+    let which = if b.f.types.def(key.ty) == d.w.known[import.READONLY_SPAN.to_u64()] { on_rspan } else { on_span }
+    let m = d.lib[which]
+    if m == NONE { let _ = b.give_up("missing library method", NONE); return }
+    b.emit_call_target(op.CALL, bound.Target { method: m, owner: key.ty, args: 0, ret: 0, ret_ref: 0 }, effect)
+}
+
+/// Compares a string key with one constant.
+priv fn bound.Body.string_case(mut b: bound.Body, d: code.Program, key: Key, c: world.Const, label: u32) {
+    let is_span = key.ty != types.STRING
+    if is_span && c.bits & 0xFFFFFFFF == 0 {
+        b.load_text(key)
+        b.text_call(d, key, lib.STRING_LENGTH, lib.SPAN_LENGTH, lib.RSPAN_LENGTH, 0)
+        return b.il.branch_or(op.BRFALSE, label, op.BRTRUE)
+    }
+    b.load_key(key)
+    if is_span {
+        b.load_constant(c)
+        b.call_known(d, lib.STRING_AS_SPAN, 0)
+        let read_only = b.f.types.def(key.ty) == d.w.known[import.READONLY_SPAN.to_u64()]
+        let m = d.lib[if read_only { lib.RSPAN_SAME } else { lib.SPAN_SAME }]
+        if m == NONE { let _ = b.give_up("missing library method", NONE); return }
+        let args = b.f.types.list_of([types.CHAR])
+        b.emit_call_target(op.CALL, bound.Target { method: m, owner: b.def(d, b.method(d, m).owner).this, args, ret: types.BOOL, ret_ref: 0 }, -1)
+        return b.il.branch_or(op.BRTRUE, label, op.BRFALSE)
+    }
+    if c.ty == types.NULL { return b.il.branch_or(op.BRFALSE, label, op.BRTRUE) }
+    if c.bits & 0xFFFFFFFF == 0 {
+        let past = b.il.label()
+        b.il.branch_or(op.BRFALSE, past, op.BRTRUE)
+        b.load_key(key)
+        b.call_known(d, lib.STRING_LENGTH, 0)
+        b.il.branch_or(op.BRFALSE, label, op.BRTRUE)
+        return b.il.mark(past)
+    }
+    b.load_constant(c)
+    b.call_known(d, lib.STRING_EQ, -1)
+    b.il.branch_or(op.BRTRUE, label, op.BRFALSE)
+}
+
+@overflow(wrap)
+priv fn hash_string(s: [u16]) -> u32 {
+    let h: u32 = 2166136261
+    for c in s { h = (c.to_u32() ^ h) * 16777619 }
+    h
+}
+
+priv fn bound.Body.helper(mut b: bound.Body, d: code.Program, which: u32) -> u32 {
+    let method = b.detail(d, which)
+    b.symbol(bound.S_METHOD, method, b.def(d, d.w.method(method).owner).this, 0)
+}
+
+priv fn bound.Body.string_switch(mut b: bound.Body, d: code.Program, s: bound.Node, key: Key) {
+    let n = b.count(s.b) / 2
+    if n < 7 {
+        for i in 0..n { b.string_case(d, key, b.values[b.item(s.b, i * 2).to_u64()], b.item(s.b, i * 2 + 1)) }
+        return b.il.branch(op.BR, s.c)
+    }
+    if b.length_switch(d, s, key) { return }
+    b.load_key(key)
+    let helper = b.helper(d, if key.ty == types.STRING { generated.STRING_HASH } else if b.f.types.def(key.ty) == d.w.known[import.READONLY_SPAN.to_u64()] { generated.RSPAN_HASH } else { generated.SPAN_HASH })
+    b.il.call(op.CALL, helper, 0)
+    let hash = b.new_temp(types.UINT)
+    b.il.store_local(hash)
+    b.string_buckets(d, s, key, hash)
+    b.e.release(hash)
+}
+
+priv fn bound.Body.string_buckets(mut b: bound.Body, d: code.Program, s: bound.Node, key: Key, hash: u32) {
+    let hashes: Vec<u32> = []
+    let jumps: Vec<Case> = []
+    let which: Vec<u32> = []
+    for i in 0..b.count(s.b) / 2 {
+        let c = b.values[b.item(s.b, i * 2).to_u64()]
+        let h = if c.ty == types.NULL { 0 } else { hash_string(b.string_of(c)) }
+        let k: u64 = 0
+        while k < hashes.len() && hashes[k] != h { k += 1 }
+        if k == hashes.len() {
+            hashes.push(h)
+            jumps.push(Case { bits: h.to_i64(), label: b.il.label() })
+        }
+        which.push(k.to_u32())
+    }
+    b.integer_switch(jumps, s.c, Key { is_param: false, slot: hash, ty: types.UINT }, types.UINT)
+    for k in 0..hashes.len() {
+        b.il.mark(jumps[k].label)
+        for i in 0..which.len() { if which[i].to_u64() == k { b.string_case(d, key, b.values[b.item(s.b, i.to_u32() * 2).to_u64()], b.item(s.b, i.to_u32() * 2 + 1)) } }
+        b.il.branch(op.BR, s.c)
+    }
+}
+
+/// Goes by length, then by the character that tells the cases of that length apart best. Not if more
+/// than five would still be left to compare.
+priv fn bound.Body.length_switch(mut b: bound.Body, d: code.Program, s: bound.Node, key: Key) -> bool {
+    let null_label = s.c
+    let texts: Vec<world.Const> = []
+    let goals: Vec<u32> = []
+    let lengths: Vec<u64> = []
+    for i in 0..b.count(s.b) / 2 {
+        let c = b.values[b.item(s.b, i * 2).to_u64()]
+        let to = b.item(s.b, i * 2 + 1)
+        if c.ty == types.NULL { null_label = to; continue }
+        texts.push(c)
+        goals.push(to)
+        let n = c.bits & 0xFFFFFFFF
+        if !lengths.contains(n) { lengths.push(n) }
+    }
+    // Groups of cases to compare in the end, and tables on a character, both in order.
+    let groups: Vec<Vec<u32>> = []
+    let tables: Vec<CharTable> = []
+    let by_length: Vec<Case> = []
+    for n in lengths {
+        let these: Vec<u32> = []
+        for i in 0..texts.len() { if texts[i].bits & 0xFFFFFFFF == n { these.push(i.to_u32()) } }
+        if n == 0 { by_length.push(Case { bits: 0, label: goals[these[0].to_u64()] }); continue }
+        // Labels are given out below, once it is certain that this is the way: marked by the top bits.
+        if these.len() == 1 {
+            by_length.push(Case { bits: n.cast_signed(), label: IS_GROUP | groups.len().to_u32() })
+            groups.push(move these)
+            continue
+        }
+        let best: u64 = 0
+        let best_single: i64 = -1
+        let best_largest: u64 = 0xFFFFFFFF
+        for p in 0..n {
+            let single: i64 = 0
+            let largest: u64 = 0
+            for x in these {
+                let same: u64 = 0
+                for y in these { if b.char_at(texts[x.to_u64()], p) == b.char_at(texts[y.to_u64()], p) { same += 1 } }
+                if same == 1 { single += 1 }
+                if same > largest { largest = same }
+            }
+            if single > best_single || single == best_single && largest < best_largest {
+                best_single = single
+                best_largest = largest
+                best = p
+            }
+        }
+        if best_largest > 5 && n != 1 { return false }
+        let t = CharTable { at: best, cases: [] }
+        let seen: Vec<u16> = []
+        for x in these {
+            let c = b.char_at(texts[x.to_u64()], best)
+            if seen.contains(c) { continue }
+            seen.push(c)
+            if n == 1 { t.cases.push(Case { bits: c.to_i64(), label: goals[x.to_u64()] }); continue }
+            let group: Vec<u32> = []
+            for y in these { if b.char_at(texts[y.to_u64()], best) == c { group.push(y) } }
+            t.cases.push(Case { bits: c.to_i64(), label: IS_GROUP | groups.len().to_u32() })
+            groups.push(move group)
+        }
+        by_length.push(Case { bits: n.cast_signed(), label: IS_TABLE | tables.len().to_u32() })
+        tables.push(move t)
+    }
+    let first = b.il.label()
+    for _ in 1..groups.len() + tables.len() { let _ = b.il.label() }
+    let count = groups.len().to_u32()
+    for i in 0..by_length.len() { by_length[i].label = real_label(by_length[i].label, first, count) }
+    if key.ty == types.STRING {
+        b.load_key(key)
+        b.il.branch_or(op.BRFALSE, null_label, op.BRTRUE)
+    }
+    let length = b.new_temp(types.INT)
+    b.load_text(key)
+    b.text_call(d, key, lib.STRING_LENGTH, lib.SPAN_LENGTH, lib.RSPAN_LENGTH, 0)
+    b.il.store_local(length)
+    b.integer_switch(by_length, s.c, Key { is_param: false, slot: length, ty: types.INT }, types.INT)
+    b.e.release(length)
+    let char = b.new_temp(types.CHAR)
+    for i in 0..tables.len() {
+        b.il.mark(first + count + i.to_u32())
+        b.load_text(key)
+        b.il.constant(tables[i].at.to_i32())
+        b.text_call(d, key, lib.STRING_CHARS, lib.SPAN_GET, lib.RSPAN_GET, -1)
+        if key.ty != types.STRING { b.il.op(op.LDIND_U2) }
+        b.il.store_local(char)
+        let cases = tables[i].cases.clone()
+        for k in 0..cases.len() { cases[k].label = real_label(cases[k].label, first, count) }
+        b.integer_switch(cases, s.c, Key { is_param: false, slot: char, ty: types.CHAR }, types.CHAR)
+    }
+    b.e.release(char)
+    for i in 0..groups.len() {
+        b.il.mark(first + i.to_u32())
+        for x in groups[i] { b.string_case(d, key, texts[x.to_u64()], goals[x.to_u64()]) }
+        b.il.branch(op.BR, s.c)
+    }
+    true
+}
+
+struct CharTable { at: u64, cases: Vec<Case> }
+
+const IS_GROUP: u32 = 0x80000000
+const IS_TABLE: u32 = 0x40000000
+
+priv fn real_label(l: u32, first: u32, groups: u32) -> u32 {
+    if l & IS_GROUP != 0 { first + (l & 0x3FFFFFFF) } else if l & IS_TABLE != 0 { first + groups + (l & 0x3FFFFFFF) } else { l }
+}
+
+priv fn bound.Body.char_at(b: bound.Body, c: world.Const, i: u64) -> u16 { b.text[(c.bits >> 32) + i] }

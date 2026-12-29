@@ -1,0 +1,383 @@
+/// Method bodies as text, in one form for assemblies read and for bodies just compiled, so that a
+/// script can compare them.
+namespace dis
+
+/// Where operands get their text from: tokens of an assembly, or symbols of a `Body`.
+priv fn hex(mut out: std.bytes.Bytes, x: u64, digits: u64) {
+    for i in 0..digits {
+        let v = (x >> ((digits - 1 - i) * 4) & 15).to_u8()
+        out.push_byte(if v < 10 { '0' + v } else { 'A' + v - 10 })
+    }
+}
+
+/// The instructions; `operand` places are found again by the caller, who passes texts for tokens.
+priv fn instructions(code: [u8], tokens: Vec<str>, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let token: u64 = 0
+    while i < code.len() {
+        let o = code[i].to_u64()
+        out.push_byte(' ')
+        hex(mut out, i, 4)
+        out.push_byte(' ')
+        i += 1
+        if o == 0xFE { o = 0x100 + code[i].to_u64(); i += 1 }
+        out.push_str(op.NAMES[o])
+        match op.OPERANDS[o] {
+            1 => { out.push_byte(' '); out.push_u64(code[i].to_u64()); i += 1 }
+            2 => { out.push_byte(' '); out.push_u64(metadata.u16_at(code, i)); i += 2 }
+            4 => { out.push_byte(' '); hex(mut out, metadata.u32_at(code, i), 8); i += 4 }
+            5 => { out.push_byte(' '); out.push_str(tokens[token]); token += 1; i += 4 }
+            6 => {
+                let by = code[i].to_u64()
+                i += 1
+                out.push_byte(' ')
+                hex(mut out, if by < 128 { i + by } else { i + by - 256 }, 4)
+            }
+            7 => {
+                let by = metadata.u32_at(code, i)
+                i += 4
+                out.push_byte(' ')
+                hex(mut out, i + by & 0xFFFFFFFF, 4)
+            }
+            8 => { out.push_byte(' '); hex(mut out, std.bytes.load_u64_le(code, i), 16); i += 8 }
+            9 => {
+                let n = metadata.u32_at(code, i)
+                i += 4
+                let base = i + n * 4
+                for k in 0..n {
+                    out.push_byte(' ')
+                    hex(mut out, base + metadata.u32_at(code, i + k * 4) & 0xFFFFFFFF, 4)
+                }
+                i = base
+            }
+            _ => {}
+        }
+        out.push_byte('\n')
+    }
+}
+
+/// Where the tokens of the instructions are, in order.
+pub fn token_places(code: [u8]) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let i: u64 = 0
+    while i < code.len() {
+        let o = code[i].to_u64()
+        i += 1
+        if o == 0xFE { o = 0x100 + code[i].to_u64(); i += 1 }
+        match op.OPERANDS[o] {
+            1 | 6 => i += 1
+            2 => i += 2
+            4 | 7 => i += 4
+            5 => { all.push(i); i += 4 }
+            8 => i += 8
+            9 => i += 4 + metadata.u32_at(code, i) * 4
+            _ => {}
+        }
+    }
+    all
+}
+
+priv fn regions(all: [il.Region], caught: Vec<str>, mut out: std.bytes.Bytes) {
+    for i in 0..all.len() {
+        let r = all[i]
+        out.push_str(match r.kind { il.CATCH => " catch ", il.FILTER => " filter ", il.FINALLY => " finally ", _ => " fault " })
+        hex(mut out, r.try_from.to_u64(), 4)
+        out.push_byte('-')
+        hex(mut out, r.try_to.to_u64(), 4)
+        out.push_byte(' ')
+        hex(mut out, r.from.to_u64(), 4)
+        out.push_byte('-')
+        hex(mut out, r.to.to_u64(), 4)
+        if r.kind == il.CATCH { out.push_byte(' '); out.push_str(caught[i]) }
+        if r.kind == il.FILTER { out.push_byte(' '); hex(mut out, r.filter.to_u64(), 4) }
+        out.push_byte('\n')
+    }
+}
+
+/// `ret owner::name<args>(params)`; `owner` 0 stands for the definition's own type.
+pub fn method_name(w: world.World, ts: types.Types, names: intern.Names, index: u32, owner: u32, args: u32, mut out: std.bytes.Bytes) {
+    let m = w.any_method(ts, index)
+    w.show_type(ts, names, m.ret, mut out)
+    if m.ret_ref != 0 { out.push_byte('&') }
+    out.push_byte(' ')
+    w.show_type(ts, names, if owner == 0 { w.any_def(ts, m.owner).this } else { owner }, mut out)
+    out.push_str("::")
+    out.push_bytes(world.any_name(names, ts, m.name))
+    if args != 0 {
+        out.push_byte('<')
+        for i in 0..ts.get(args).count {
+            if i > 0 { out.push_byte(',') }
+            w.show_type(ts, names, ts.arg(args, i), mut out)
+        }
+        out.push_byte('>')
+    }
+    out.push_byte('(')
+    for i in 0..m.count {
+        if i > 0 { out.push_byte(',') }
+        let p = w.any_param(ts, m, i)
+        w.show_type(ts, names, p.ty, mut out)
+        if p.ref_kind != 0 { out.push_byte('&') }
+    }
+    out.push_byte(')')
+}
+
+priv fn header(w: world.World, ts: types.Types, names: intern.Names, index: u32, mut out: std.bytes.Bytes) {
+    out.push_str("M ")
+    method_name(w, ts, names, index, 0, 0, mut out)
+    let m = w.any_method(ts, index)
+    if m.arity > 0 { out.push_byte('`'); out.push_u64(m.arity.to_u64()) }
+    out.push_byte('\n')
+}
+
+priv fn quoted(units: Vec<u16>, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    for c in units {
+        if c >= 32 && c < 127 && c != 0x5C { out.push_byte(c.to_u8()) } else { out.push_byte('\\'); hex(mut out, c.to_u64(), 4) }
+    }
+    out.push_byte('"')
+}
+
+priv fn text_of(move b: std.bytes.Bytes) -> str { std.bytes.Bytes.into_vec(move b).to_str() ?? "?" }
+
+// ---- Assemblies ----
+
+priv fn type_text(l: import.Loaded, mut w: world.World, names: intern.Names, d: [u8], t: metadata.Target, mut out: std.bytes.Bytes) {
+    let ty: u32 = 0
+    if t.table == metadata.TYPE_SPEC {
+        let p = l.image.blobs + l.image.get(d, metadata.TYPE_SPEC, t.row, 0).to_u64()
+        let _ = metadata.number(d, mut p)
+        ty = l.ty(mut w, d, mut p)
+    } else {
+        let def = l.def_of(t)
+        if def == world.NONE { return out.push_str("<missing>") }
+        ty = w.types.make(types.NAMED, 0, def, 0, 0)
+    }
+    w.show_type(w.types, names, ty, mut out)
+}
+
+/// `args<...>` go between the name and the parameters.
+priv fn member_text(l: import.Loaded, mut w: world.World, names: intern.Names, d: [u8], t: metadata.Target, args: [u8], mut out: std.bytes.Bytes) {
+    let im = l.image
+    if t.table == metadata.METHOD {
+        let i = l.method + t.row - 1
+        let whole = std.bytes.Bytes.new()
+        method_name(w, w.types, names, i, 0, 0, mut whole)
+        let s = whole.view_of()
+        let cut: u64 = 0
+        while !(s[cut] == ':' && s[cut + 1] == ':') { cut += 1 }
+        while s[cut] != '(' { cut += 1 }
+        out.push_bytes(s[0..cut])
+        out.push_bytes(args)
+        out.push_bytes(s[cut..s.len()])
+        return
+    }
+    if t.table == metadata.FIELD {
+        let f = w.field(l.field + t.row - 1)
+        w.show_type(w.types, names, w.def(f.owner).this, mut out)
+        out.push_str("::")
+        out.push_bytes(names.text(f.name))
+        return
+    }
+    let parent = metadata.target(metadata.MEMBER_REF_PARENT, im.get(d, metadata.MEMBER_REF, t.row, 0))
+    let at = im.strings + im.get(d, metadata.MEMBER_REF, t.row, 1).to_u64()
+    let name = d[at..at + metadata.cstr_len(d, at)]
+    let p = im.blobs + im.get(d, metadata.MEMBER_REF, t.row, 2).to_u64()
+    let _ = metadata.number(d, mut p)
+    let how = d[p]
+    p += 1
+    if how == 6 {
+        type_text(l, mut w, names, d, parent, mut out)
+        out.push_str("::")
+        out.push_bytes(name)
+        return
+    }
+    if how & 0x10 != 0 { let _ = metadata.number(d, mut p) }
+    let n = metadata.number(d, mut p)
+    for i in 0..=n {
+        let s = l.sig(mut w, d, mut p)
+        if i > 1 { out.push_byte(',') }
+        w.show_type(w.types, names, s.ty, mut out)
+        if s.byref { out.push_byte('&') }
+        if i == 0 {
+            out.push_byte(' ')
+            type_text(l, mut w, names, d, parent, mut out)
+            out.push_str("::")
+            out.push_bytes(name)
+            out.push_bytes(args)
+            out.push_byte('(')
+        }
+    }
+    out.push_byte(')')
+}
+
+priv fn token_text(l: import.Loaded, mut w: world.World, names: intern.Names, d: [u8], token: u32, mut out: std.bytes.Bytes) {
+    let im = l.image
+    let t = metadata.Target { table: token >> 24, row: token & 0xFFFFFF }
+    match t.table {
+        0x70 => {
+            let p = im.user_strings + t.row.to_u64()
+            let n = metadata.number(d, mut p).to_u64() / 2
+            let units: Vec<u16> = []
+            for i in 0..n { units.push(metadata.u16_at(d, p + i * 2).to_u16()) }
+            quoted(units, mut out)
+        }
+        metadata.METHOD_SPEC => {
+            let p = im.blobs + im.get(d, metadata.METHOD_SPEC, t.row, 1).to_u64()
+            let _ = metadata.number(d, mut p)
+            p += 1
+            let n = metadata.number(d, mut p)
+            let args = std.bytes.Bytes.new()
+            args.push_byte('<')
+            for i in 0..n {
+                if i > 0 { args.push_byte(',') }
+                let ty = l.ty(mut w, d, mut p)
+                w.show_type(w.types, names, ty, mut args)
+            }
+            args.push_byte('>')
+            member_text(l, mut w, names, d, metadata.target(metadata.METHOD_DEF_OR_REF, im.get(d, metadata.METHOD_SPEC, t.row, 0)), args.view_of(), mut out)
+        }
+        metadata.METHOD | metadata.FIELD | metadata.MEMBER_REF => member_text(l, mut w, names, d, t, [], mut out)
+        metadata.STANDALONE_SIG => out.push_str("sig")
+        _ => type_text(l, mut w, names, d, t, mut out)
+    }
+}
+
+/// Every method body of the assembly.
+pub fn assembly(l: import.Loaded, mut w: world.World, names: intern.Names, d: [u8], mut out: std.bytes.Bytes) {
+    let im = l.image
+    for r in 1..=im.count(metadata.METHOD) {
+        let rva = im.get(d, metadata.METHOD, r, 0)
+        if rva == 0 { continue }
+        header(w, w.types, names, l.method + r - 1, mut out)
+        let at = im.offset(d, rva)
+        let head = d[at]
+        let from = at + 1
+        let size = (head >> 2).to_u64()
+        let all: Vec<il.Region> = []
+        let caught: Vec<str> = []
+        out.push_str(" max ")
+        if head & 3 == 3 {
+            from = at + 12
+            size = metadata.u32_at(d, at + 4)
+            out.push_u64(metadata.u16_at(d, at + 2))
+            let sig = (metadata.u32_at(d, at + 8) & 0xFFFFFF).to_u32()
+            out.push_str(" locals")
+            if sig != 0 {
+                let p = im.blobs + im.get(d, metadata.STANDALONE_SIG, sig, 0).to_u64()
+                let _ = metadata.number(d, mut p)
+                p += 1
+                for _ in 0..metadata.number(d, mut p) {
+                    out.push_byte(' ')
+                    if d[p] == 0x45 { out.push_str("pinned:") }
+                    let s = l.sig(mut w, d, mut p)
+                    w.show_type(w.types, names, s.ty, mut out)
+                    if s.byref { out.push_byte('&') }
+                }
+            }
+            if head & 8 != 0 {
+                let p = (from + size + 3) / 4 * 4
+                let fat = d[p] & 0x40 != 0
+                let bytes = if fat { metadata.u32_at(d, p) >> 8 } else { d[p + 1].to_u64() }
+                p += 4
+                for _ in 0..(bytes - 4) / (if fat { 24 } else { 12 }) {
+                    let v: [u32; 6] = [0u32; 6]
+                    if fat { for i in 0..6 { v[i] = metadata.u32_at(d, p + i * 4).to_u32() } }
+                    else {
+                        v[0] = metadata.u16_at(d, p).to_u32()
+                        v[1] = metadata.u16_at(d, p + 2).to_u32()
+                        v[2] = d[p + 4].to_u32()
+                        v[3] = metadata.u16_at(d, p + 5).to_u32()
+                        v[4] = d[p + 7].to_u32()
+                        v[5] = metadata.u32_at(d, p + 8).to_u32()
+                    }
+                    p += if fat { 24 } else { 12 }
+                    all.push(il.Region { kind: match v[0] { 0 => il.CATCH, 1 => il.FILTER, 2 => il.FINALLY, _ => il.FAULT }, try_from: v[1], try_to: v[1] + v[2], from: v[3], to: v[3] + v[4], ty: 0, filter: v[5] })
+                    let t = std.bytes.Bytes.new()
+                    if v[0] == 0 { token_text(l, mut w, names, d, v[5], mut t) }
+                    caught.push(text_of(move t))
+                }
+            }
+        } else { out.push_str("8 locals") }
+        out.push_byte('\n')
+        let code = d[from..from + size]
+        let tokens: Vec<str> = []
+        for p in token_places(code) {
+            let t = std.bytes.Bytes.new()
+            token_text(l, mut w, names, d, std.bytes.load_u32_le(code, p), mut t)
+            tokens.push(text_of(move t))
+        }
+        instructions(code, tokens, mut out)
+        regions(all, caught, mut out)
+    }
+}
+
+// ---- What we compile ----
+
+priv fn symbol_text(b: bound.Body, d: code.Program, s: bound.Symbol, mut out: std.bytes.Bytes) {
+    match s.kind {
+        bound.S_TYPE => d.w.show_type(b.f.types, d.names, s.a, mut out)
+        bound.S_FIELD => {
+            d.w.show_type(b.f.types, d.names, s.b, mut out)
+            out.push_str("::")
+            out.push_bytes(world.any_name(d.names, b.f.types, d.w.any_field(b.f.types, s.a).name))
+        }
+        bound.S_METHOD => method_name(d.w, b.f.types, d.names, s.a, s.b, s.c, mut out)
+        bound.S_STRING => {
+            let units: Vec<u16> = []
+            for i in s.a.to_u64()..(s.a + s.b).to_u64() { units.push(b.text[i]) }
+            quoted(units, mut out)
+        }
+        bound.S_ARRAY_NEW | bound.S_ARRAY_GET | bound.S_ARRAY_SET | bound.S_ARRAY_ADDRESS => {
+            let t = b.f.types.get(s.a)
+            if s.kind == bound.S_ARRAY_NEW || s.kind == bound.S_ARRAY_SET { out.push_str("System.Void") } else { d.w.show_type(b.f.types, d.names, t.of, mut out) }
+            out.push_str(if s.kind == bound.S_ARRAY_ADDRESS { "& " } else { " " })
+            d.w.show_type(b.f.types, d.names, s.a, mut out)
+            out.push_str(match s.kind { bound.S_ARRAY_NEW => "::.ctor(", bound.S_ARRAY_GET => "::Get(", bound.S_ARRAY_SET => "::Set(", _ => "::Address(" })
+            for i in 0..t.rank { out.push_str(if i == 0 { "System.Int32" } else { ",System.Int32" }) }
+            if s.kind == bound.S_ARRAY_SET { out.push_byte(','); d.w.show_type(b.f.types, d.names, t.of, mut out) }
+            out.push_byte(')')
+        }
+        bound.S_DATA => {
+            out.push_str("<PrivateImplementationDetails>::")
+            for x in std.crypto.sha256(b.data[s.a.to_u64()..(s.a + s.b).to_u64()]) { hex(mut out, x.to_u64(), 2) }
+            if s.c > 1 { out.push_u64(s.c.to_u64()) }
+        }
+        bound.S_CACHE => {
+            out.push_str("<PrivateImplementationDetails>::")
+            for x in std.crypto.sha256(b.data[s.a.to_u64()..(s.a + s.b).to_u64()]) { hex(mut out, x.to_u64(), 2) }
+            out.push_str("_B${s.c}")
+        }
+        bound.S_SIGNATURE => out.push_str("sig")
+        _ => out.push_str("symbol${s.kind} ${s.a} ${s.b} ${s.c}")
+    }
+}
+
+/// One of the compiled bodies.
+pub fn body(b: bound.Body, d: code.Program, kept: write.Bodies, i: u64, mut out: std.bytes.Bytes) {
+    let code = kept.code_of(i)
+    header(d.w, b.f.types, d.names, kept.all[i].method, mut out)
+    out.push_str(" max ")
+    out.push_u64(if kept.is_tiny(i) { 8 } else { kept.all[i].max.to_u64() })
+    out.push_str(" locals")
+    for s in kept.slots_of(i) {
+        out.push_byte(' ')
+        if s.how & 2 != 0 { out.push_str("pinned:") }
+        d.w.show_type(b.f.types, d.names, s.ty, mut out)
+        if s.how & 1 != 0 { out.push_byte('&') }
+    }
+    out.push_byte('\n')
+    let tokens: Vec<str> = []
+    for p in token_places(code) {
+        let t = std.bytes.Bytes.new()
+        symbol_text(b, d, b.symbols[metadata.u32_at(code, p)], mut t)
+        tokens.push(text_of(move t))
+    }
+    instructions(code, tokens, mut out)
+    let caught: Vec<str> = []
+    for r in kept.regions_of(i) {
+        let t = std.bytes.Bytes.new()
+        if r.kind == il.CATCH { symbol_text(b, d, b.symbols[r.ty.to_u64()], mut t) }
+        caught.push(text_of(move t))
+    }
+    regions(kept.regions_of(i), caught, mut out)
+}

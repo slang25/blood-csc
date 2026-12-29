@@ -1,0 +1,114 @@
+/// Text forms of the tables, for comparing with other tools.
+namespace dump
+
+priv fn param(w: world.World, ts: types.Types, names: intern.Names, p: world.Param, mut out: std.bytes.Bytes) {
+    out.push_byte(' ')
+    out.push_u64(p.ref_kind.to_u64())
+    w.show_type(ts, names, p.ty, mut out)
+    out.push_byte(':')
+    out.push_bytes(names.text(p.name))
+    out.push_byte(':')
+    out.push_u64(p.marks.to_u64())
+    constant(w, p.value, mut out)
+}
+
+priv fn constant(w: world.World, id: u32, mut out: std.bytes.Bytes) {
+    if id == 0 { return }
+    let c = w.consts[id.to_u64()]
+    out.push_byte('=')
+    if c.ty == types.STRING {
+        let sum: u64 = 0
+        let at = c.bits >> 32
+        let n = c.bits & 0xFFFFFFFF
+        for i in 0..n { sum = (sum * 31 + w.text[at + i].to_u64()) % 1000003 }
+        out.push_str("s$n:$sum")
+    } else if c.ty == types.DECIMAL {
+        let d = w.decimals[c.bits]
+        out.push_str("m${d.lo}:${d.hi}:${d.scale}")
+    } else if c.ty == types.NULL { out.push_str("null") }
+    else { out.push_u64(c.bits) }
+}
+
+/// One line per type, type parameter, field, method, property and event of definitions `from..to`.
+pub fn definitions(w: world.World, ts: types.Types, names: intern.Names, from: u32, to: u32, mut out: std.bytes.Bytes) {
+    for id in from..to {
+        let d = w.def(id)
+        out.push_str("T ")
+        w.show_def(ts, names, id, mut out)
+        out.push_str(" ${d.arity} ${d.outer_arity} ${d.kind} ${d.marks & (world.BYREF_LIKE | world.READONLY | world.EXTENSION)} : ")
+        if d.base != 0 { w.show_type(ts, names, d.base, mut out) }
+        for i in 0..d.interface_count {
+            out.push_byte(' ')
+            w.show_type(ts, names, ts.lists[(d.interfaces + i).to_u64()], mut out)
+        }
+        out.push_byte('\n')
+        type_params(w, ts, names, d.type_params, d.arity, mut out)
+        let list = w.members[d.members.to_u64()..(d.members + d.member_count).to_u64()]
+        for m in list {
+            let i = world.member_index(m).to_u64()
+            match world.member_kind(m) {
+                world.FIELDS => {
+                    let f = w.fields[i]
+                    out.push_str(" f ")
+                    out.push_bytes(names.text(f.name))
+                    out.push_byte(' ')
+                    w.show_type(ts, names, f.ty, mut out)
+                    out.push_str(" ${f.flags} ${f.marks & (world.CONST_DECIMAL ^ 0xFFFFFFFF)}")
+                    constant(w, f.value, mut out)
+                    out.push_byte('\n')
+                }
+                // A partial method that nobody implements leaves no trace.
+                world.METHODS => if w.methods[i].marks & (world.PARTIAL | world.HAS_BODY) != world.PARTIAL { method(w, ts, names, w.methods[i], mut out) }
+                world.PROPERTIES => {
+                    let p = w.properties[i]
+                    out.push_str(" p ")
+                    out.push_bytes(names.text(p.name))
+                    out.push_str(" ${p.ref_kind} ${p.count} ")
+                    w.show_type(ts, names, p.ty, mut out)
+                    out.push_byte('\n')
+                    if p.getter != world.NONE { method(w, ts, names, w.method(p.getter), mut out) }
+                    if p.setter != world.NONE { method(w, ts, names, w.method(p.setter), mut out) }
+                }
+                world.EVENTS => {
+                    let e = w.events[i]
+                    out.push_str(" e ")
+                    out.push_bytes(names.text(e.name))
+                    out.push_byte(' ')
+                    w.show_type(ts, names, e.ty, mut out)
+                    out.push_byte('\n')
+                    if e.adder != world.NONE { method(w, ts, names, w.method(e.adder), mut out) }
+                    if e.remover != world.NONE { method(w, ts, names, w.method(e.remover), mut out) }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn type_params(w: world.World, ts: types.Types, names: intern.Names, from: u32, count: u32, mut out: std.bytes.Bytes) {
+    for i in 0..count {
+        let g = w.type_params[(from + i).to_u64()]
+        out.push_str("  g ")
+        out.push_bytes(names.text(g.name))
+        out.push_str(" ${g.flags}")
+        for b in 0..g.bound_count {
+            out.push_byte(' ')
+            w.show_type(ts, names, ts.lists[(g.bounds + b).to_u64()], mut out)
+        }
+        out.push_byte('\n')
+    }
+}
+
+priv fn method(w: world.World, ts: types.Types, names: intern.Names, m: world.Method, mut out: std.bytes.Bytes) {
+    out.push_str(" m ")
+    out.push_bytes(names.text(m.name))
+    out.push_str(" ${m.flags} ${m.marks & (world.EXTENSION | world.INIT)} ${m.arity} ${m.ret_ref}")
+    w.show_type(ts, names, m.ret, mut out)
+    for i in 0..m.count { param(w, ts, names, w.param(m, i), mut out) }
+    if m.only_if != 0 {
+        out.push_str(" if ")
+        out.push_bytes(names.text(m.only_if))
+    }
+    out.push_byte('\n')
+    type_params(w, ts, names, m.type_params, m.arity, mut out)
+}

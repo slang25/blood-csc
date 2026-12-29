@@ -1,0 +1,684 @@
+/// Operators: which one two operands select, what they are converted to, and constants.
+namespace operate
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+/// The operator that was chosen. `kind` is a type id or one of `bound.ON_*`; `left`, `right` and
+/// `ret` are types. `method` is set for one that a type defines.
+@derive(Copy)
+pub struct Choice { pub found: bool, pub kind: u32, pub left: u32, pub right: u32, pub ret: u32, pub lifted: bool, pub method: u32, pub owner: u32 }
+
+priv const NOTHING: Choice = Choice { found: false, kind: 0, left: 0, right: 0, ret: 0, lifted: false, method: NONE, owner: 0 }
+
+/// The numeric types in the order in which they are tried; the first that takes both operands wins.
+priv const NUMBERS: [u32; 9] = [types.INT, types.UINT, types.NINT, types.NUINT, types.LONG, types.ULONG, types.FLOAT, types.DOUBLE, types.DECIMAL]
+
+pub fn is_comparison(o: u8) -> bool { o >= bound.EQ && o <= bound.GE }
+priv fn is_equality(o: u8) -> bool { o == bound.EQ || o == bound.NE }
+priv fn is_shift(o: u8) -> bool { o >= bound.SHL && o <= bound.SHR_UN }
+priv fn is_bits(o: u8) -> bool { o >= bound.AND && o <= bound.XOR }
+/// Types that have no operators of their own as far as metadata goes, or whose are built in.
+priv fn is_simple(ty: u32) -> bool { ty >= types.BOOL && ty <= types.DOUBLE || ty == types.STRING || ty == types.OBJECT || ty == types.DECIMAL || ty == types.NULL }
+
+priv fn operator_of(k: u16) -> u8 {
+    match k {
+        node.ADD_EXPRESSION | node.ADD_ASSIGNMENT_EXPRESSION => bound.ADD
+        node.SUBTRACT_EXPRESSION | node.SUBTRACT_ASSIGNMENT_EXPRESSION => bound.SUB
+        node.MULTIPLY_EXPRESSION | node.MULTIPLY_ASSIGNMENT_EXPRESSION => bound.MUL
+        node.DIVIDE_EXPRESSION | node.DIVIDE_ASSIGNMENT_EXPRESSION => bound.DIV
+        node.MODULO_EXPRESSION | node.MODULO_ASSIGNMENT_EXPRESSION => bound.REM
+        node.LEFT_SHIFT_EXPRESSION | node.LEFT_SHIFT_ASSIGNMENT_EXPRESSION => bound.SHL
+        node.RIGHT_SHIFT_EXPRESSION | node.RIGHT_SHIFT_ASSIGNMENT_EXPRESSION => bound.SHR
+        node.UNSIGNED_RIGHT_SHIFT_EXPRESSION | node.UNSIGNED_RIGHT_SHIFT_ASSIGNMENT_EXPRESSION => bound.SHR_UN
+        node.LOGICAL_OR_EXPRESSION => bound.OR_ELSE
+        node.LOGICAL_AND_EXPRESSION => bound.AND_ALSO
+        node.BITWISE_OR_EXPRESSION | node.OR_ASSIGNMENT_EXPRESSION => bound.OR
+        node.BITWISE_AND_EXPRESSION | node.AND_ASSIGNMENT_EXPRESSION => bound.AND
+        node.EXCLUSIVE_OR_EXPRESSION | node.EXCLUSIVE_OR_ASSIGNMENT_EXPRESSION => bound.XOR
+        node.EQUALS_EXPRESSION => bound.EQ
+        node.NOT_EQUALS_EXPRESSION => bound.NE
+        node.LESS_THAN_EXPRESSION => bound.LT
+        node.LESS_THAN_OR_EQUAL_EXPRESSION => bound.LE
+        node.GREATER_THAN_EXPRESSION => bound.GT
+        node.GREATER_THAN_OR_EQUAL_EXPRESSION => bound.GE
+        _ => 0
+    }
+}
+
+// ---- Binary operators ----
+
+/// Left operands nest deeply in long sums, so they are walked with a list.
+pub fn bound.Body.binary_tree(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let chain: Vec<u32> = [id]
+    let at = u.kid(id, 0)
+    while operator_of(u.kind(at)) != 0 {
+        chain.push(at)
+        at = u.kid(at, 0)
+    }
+    let left = b.value(d, at)
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let k = chain[i]
+        let right = b.value(d, u.kid(k, 1))
+        if b.stop { return b.bad(id) }
+        left = b.operate(d, operator_of(u.kind(k)), left, right, k)
+    }
+    left
+}
+
+pub fn bound.Body.is_null(b: bound.Body, e: u32) -> bool { b.op(e) == bound.LITERAL && b.ty(e) == types.NULL }
+
+/// `x op y` for operands that are bound.
+pub fn bound.Body.operate(mut b: bound.Body, d: code.Program, o: u8, left: u32, right: u32, id: u32) -> u32 {
+    if b.stop { return b.bad(id) }
+    let x = left
+    let y = right
+    if b.ty(x) == types.DYNAMIC || b.ty(y) == types.DYNAMIC { return b.give_up("dynamic", id) }
+    if o == bound.AND_ALSO || o == bound.OR_ELSE { return b.logical(d, o, x, y, id) }
+    if is_equality(o) {
+        if b.is_null(x) && b.is_null(y) { return b.bool(o == bound.EQ, id) }
+        let p = b.like_tuple(d, x)
+        let q = b.like_tuple(d, y)
+        if (p || b.op(x) == bound.DEFAULT_LITERAL) && (q || b.op(y) == bound.DEFAULT_LITERAL) && (p || q) { return b.tuple_equality(d, o, x, y, id) }
+    }
+    // `default` takes the type of the other side.
+    if b.op(x) == bound.DEFAULT_LITERAL { x = b.default_of(d, b.ty(y), b.node(x).syntax) }
+    if b.op(y) == bound.DEFAULT_LITERAL { y = b.default_of(d, b.ty(x), b.node(y).syntax) }
+    if o == bound.ADD && !b.s.tree && b.parts_of(x) != NONE && b.parts_of(y) != NONE { return b.interpolated_sum(x, y, id) }
+    let c = b.select(d, o, x, y)
+    if b.stop { return b.bad(id) }
+    if !c.found { return b.no_operator(d, o, x, y, id) }
+    if c.kind == bound.ON_NULL { return b.add_as(bound.BINARY, o, 0, types.BOOL, x, y, c.kind, id) }
+    let p = b.to(d, x, c.left, b.node(x).syntax)
+    let q = b.to(d, y, c.right, b.node(y).syntax)
+    if b.stop { return b.bad(id) }
+    if b.op(p) == bound.LITERAL && b.op(q) == bound.LITERAL && c.method == NONE && !c.lifted {
+        let r = b.fold_binary(d, o, c, p, q, id)
+        if r != NONE { return r }
+    }
+    b.operation(d, o, c, p, q, id)
+}
+
+/// The node for an operator whose operands are converted.
+priv fn bound.Body.operation(mut b: bound.Body, d: code.Program, o: u8, c: Choice, x: u32, y: u32, id: u32) -> u32 {
+    let flags = b.checks(o, c.kind)
+    if c.method != NONE {
+        let m = b.method(d, c.method)
+        b.targets.push(bound.Target { method: c.method, owner: c.owner, args: 0, ret: b.f.types.subst(m.ret, b.f.types.subst_of(c.owner)), ret_ref: 0 })
+        let t = b.targets.len().to_u32() - 1
+        if !c.lifted { let on = b.called_on(d, b.targets[t.to_u64()], id); return b.add_as(bound.CALL, 0, bound.GENERATED, c.ret, on, t, b.list([x, y]), id) }
+        let r = b.add_as(bound.LIFTED_BINARY, o, flags, c.ret, x, y, bound.ON_USER, id)
+        b.nodes[r.to_u64()].value = t
+        return r
+    }
+    b.add_as(if c.lifted { bound.LIFTED_BINARY } else { bound.BINARY }, o, flags, c.ret, x, y, c.kind, id)
+}
+
+/// CHECKED where the operator can overflow and the source asks for it.
+pub fn bound.Body.checks(b: bound.Body, o: u8, kind: u32) -> u16 {
+    if !b.s.checked || o < bound.ADD || o > bound.MUL { return 0 }
+    if types.is_integral(kind) || kind >= bound.ON_ENUM && kind <= bound.ON_UNDER_ENUM || kind == bound.ON_POINTER_INT || kind == bound.ON_INT_POINTER { bound.CHECKED } else { 0 }
+}
+
+@cold
+pub fn bound.Body.no_operator(mut b: bound.Body, d: code.Program, o: u8, x: u32, y: u32, id: u32) -> u32 {
+    if b.s.trying > 0 { return b.wrong("no operator", id) }
+    let t = std.bytes.Bytes.new()
+    d.w.show_type(b.f.types, d.names, b.ty(x), mut t)
+    t.push_str(" , ")
+    d.w.show_type(b.f.types, d.names, b.ty(y), mut t)
+    b.wrong("no operator $o: ${std.bytes.Bytes.into_str_lossy(move t)}", id)
+}
+
+priv fn bound.Body.logical(mut b: bound.Body, d: code.Program, o: u8, x: u32, y: u32, id: u32) -> u32 {
+    let ok = b.classify(d, x, types.BOOL).exists() && b.classify(d, y, types.BOOL).exists()
+    if !ok { return b.give_up("&& on other types", id) }
+    let p = b.to(d, x, types.BOOL, b.node(x).syntax)
+    let q = b.to(d, y, types.BOOL, b.node(y).syntax)
+    if b.stop { return b.bad(id) }
+    if b.op(p) == bound.LITERAL && b.op(q) == bound.LITERAL {
+        let v = b.constant_of(p).bits != 0
+        let w = b.constant_of(q).bits != 0
+        return b.bool(if o == bound.AND_ALSO { v && w } else { v || w }, id)
+    }
+    b.add_as(bound.BINARY, o, 0, types.BOOL, p, q, types.BOOL, id)
+}
+
+/// Finds the operator for two operands: one that their types define, else a built-in one.
+pub fn bound.Body.select(mut b: bound.Body, d: code.Program, o: u8, x: u32, y: u32) -> Choice {
+    let p = b.strip_nullable(d, b.ty(x))
+    let q = b.strip_nullable(d, b.ty(y))
+    if !(is_simple(p) && is_simple(q)) {
+        let c = b.user_binary(d, o, p, q, x, y)
+        if c.found { return c }
+    }
+    b.built_in(d, o, p, q, x, y)
+}
+
+priv fn lifted_type(mut b: bound.Body, d: code.Program, ty: u32, lifted: bool) -> u32 { if lifted { b.nullable_of(d, ty) } else { ty } }
+
+/// `p` and `q` are the types of `x` and `y` without `?`.
+priv fn bound.Body.built_in(mut b: bound.Body, d: code.Program, o: u8, p: u32, q: u32, x: u32, y: u32) -> Choice {
+    let null_x = b.is_null(x)
+    let null_y = b.is_null(y)
+    let maybe_x = p != b.ty(x)
+    let maybe_y = q != b.ty(y)
+    let equality = is_equality(o)
+    if equality && (null_x && maybe_y || null_y && maybe_x) { return Choice { found: true, kind: bound.ON_NULL, ret: types.BOOL, ..NOTHING } }
+    let lifted = maybe_x || maybe_y || null_x && b.is_value(d, q) || null_y && b.is_value(d, p)
+    let kp = b.f.types.kind(p)
+    let kq = b.f.types.kind(q)
+    if kp == types.POINTER || kq == types.POINTER || kp == types.FN_POINTER || kq == types.FN_POINTER { return b.on_pointers(d, o, p, q, x, y) }
+    let enum_x = b.is_enum(d, p)
+    let enum_y = b.is_enum(d, q)
+    if (enum_x || enum_y) && !is_shift(o) && !(o >= bound.MUL && o <= bound.REM) {
+        let u = b.under(d, if enum_x { p } else { q })
+        if o != bound.ADD || (if enum_x { b.takes_number(d, y, q, u) } else { b.takes_number(d, x, p, u) }) {
+            let c = b.on_enums(d, o, p, q, enum_x, enum_y, y, lifted)
+            if c.found { return c }
+        }
+    }
+    if o == bound.ADD || o == bound.SUB || equality {
+        let dx = b.is_delegate(d, p)
+        let dy = b.is_delegate(d, q)
+        if dx || dy {
+            let t = if dx && (!dy || b.classify(d, y, p).exists()) { p } else { q }
+            if b.classify(d, x, t).exists() && b.classify(d, y, t).exists() {
+                return Choice { found: true, kind: bound.ON_DELEGATE, left: t, right: t, ret: if equality { types.BOOL } else { t }, ..NOTHING }
+            }
+        }
+    }
+    if equality && !maybe_x && !maybe_y {
+        if (p == types.STRING || q == types.STRING) && b.classify(d, x, types.STRING).exists() && b.classify(d, y, types.STRING).exists() {
+            return Choice { found: true, kind: bound.ON_STRING, left: types.STRING, right: types.STRING, ret: types.BOOL, ..NOTHING }
+        }
+        let rx = null_x || b.is_reference(d, p) || null_y && b.is_type_param(p) && !b.is_value(d, p)
+        let ry = null_y || b.is_reference(d, q) || null_x && b.is_type_param(q) && !b.is_value(d, q)
+        if rx && ry { return Choice { found: true, kind: bound.ON_OBJECT, left: types.OBJECT, right: types.OBJECT, ret: types.BOOL, ..NOTHING } }
+    }
+    if o == bound.ADD && (p == types.STRING || q == types.STRING || b.op(x) == bound.INTERPOLATED || b.op(y) == bound.INTERPOLATED) {
+        let sx = !maybe_x && b.classify(d, x, types.STRING).exists()
+        let sy = !maybe_y && b.classify(d, y, types.STRING).exists()
+        let k = if sx && sy { bound.ON_STRING } else if sx { bound.ON_STRING_OBJECT } else { bound.ON_OBJECT_STRING }
+        return Choice { found: true, kind: k, left: if sx { types.STRING } else { types.OBJECT }, right: if sy { types.STRING } else { types.OBJECT }, ret: types.STRING, ..NOTHING }
+    }
+    if is_shift(o) {
+        if !b.takes_number(d, y, q, types.INT) { return NOTHING }
+        for t in [types.INT, types.UINT, types.LONG, types.ULONG, types.NINT, types.NUINT] {
+            if (t == types.NINT || t == types.NUINT) && p != t { continue }
+            if !b.takes_number(d, x, p, t) { continue }
+            let l = lifted_type(mut b, d, t, lifted)
+            return Choice { found: true, kind: t, left: l, right: lifted_type(mut b, d, types.INT, lifted), ret: l, lifted, ..NOTHING }
+        }
+        return NOTHING
+    }
+    if (is_bits(o) || equality) && b.takes_number(d, x, p, types.BOOL) && b.takes_number(d, y, q, types.BOOL) {
+        let l = lifted_type(mut b, d, types.BOOL, lifted)
+        return Choice { found: true, kind: types.BOOL, left: l, right: l, ret: if equality { types.BOOL } else { l }, lifted, ..NOTHING }
+    }
+    let native = p == types.NINT || p == types.NUINT || q == types.NINT || q == types.NUINT
+    for t in NUMBERS {
+        if (t == types.NINT || t == types.NUINT) && !native { continue }
+        if is_bits(o) && t > types.NUINT && t != types.LONG && t != types.ULONG && !types.is_integral(t) { continue }
+        if !b.takes_number(d, x, p, t) || !b.takes_number(d, y, q, t) { continue }
+        let l = lifted_type(mut b, d, t, lifted)
+        return Choice { found: true, kind: t, left: l, right: l, ret: if is_comparison(o) { types.BOOL } else { l }, lifted, ..NOTHING }
+    }
+    if equality && b.classify(d, x, types.STRING).exists() && b.classify(d, y, types.STRING).exists() {
+        return Choice { found: true, kind: bound.ON_STRING, left: types.STRING, right: types.STRING, ret: types.BOOL, ..NOTHING }
+    }
+    NOTHING
+}
+
+/// Does the operand, whose type without `?` is `ty`, convert to the number type `to`?
+priv fn bound.Body.takes_number(mut b: bound.Body, d: code.Program, e: u32, ty: u32, to: u32) -> bool {
+    if ty == to { return true }
+    if ty == types.NULL { return true }
+    if is_simple(ty) && b.op(e) != bound.LITERAL { return conv.widens(ty, to) }
+    if ty != b.ty(e) { return b.implicit(d, ty, to) != bound.NO_CONVERSION }
+    b.classify(d, e, to).exists()
+}
+
+priv fn bound.Body.on_enums(mut b: bound.Body, d: code.Program, o: u8, p: u32, q: u32, enum_x: bool, enum_y: bool, y: u32, lifted: bool) -> Choice {
+    let e = if enum_x { p } else { q }
+    let u = b.under(d, e)
+    let me = lifted_type(mut b, d, e, lifted)
+    let under = lifted_type(mut b, d, u, lifted)
+    if is_comparison(o) || is_bits(o) {
+        return Choice { found: true, kind: bound.ON_ENUM, left: me, right: me, ret: if is_comparison(o) { types.BOOL } else { me }, lifted, ..NOTHING }
+    }
+    if o == bound.ADD {
+        return if enum_x { Choice { found: true, kind: bound.ON_ENUM_UNDER, left: me, right: under, ret: me, lifted, ..NOTHING } }
+            else { Choice { found: true, kind: bound.ON_UNDER_ENUM, left: under, right: me, ret: me, lifted, ..NOTHING } }
+    }
+    if o != bound.SUB { return NOTHING }
+    if enum_x && enum_y { return Choice { found: true, kind: bound.ON_ENUM, left: me, right: me, ret: under, lifted, ..NOTHING } }
+    if enum_x && q != u && b.classify(d, y, e).exists() { return Choice { found: true, kind: bound.ON_ENUM, left: me, right: me, ret: under, lifted, ..NOTHING } }
+    if enum_x { return Choice { found: true, kind: bound.ON_ENUM_UNDER, left: me, right: under, ret: me, lifted, ..NOTHING } }
+    Choice { found: true, kind: bound.ON_UNDER_ENUM, left: under, right: me, ret: me, lifted, ..NOTHING }
+}
+
+priv fn bound.Body.on_pointers(mut b: bound.Body, d: code.Program, o: u8, p: u32, q: u32, x: u32, y: u32) -> Choice {
+    if is_comparison(o) {
+        let v = b.void_pointer()
+        return Choice { found: true, kind: bound.ON_POINTER, left: v, right: v, ret: types.BOOL, ..NOTHING }
+    }
+    let px = b.f.types.kind(p) == types.POINTER
+    let py = b.f.types.kind(q) == types.POINTER
+    if px && py { return if o == bound.SUB { Choice { found: true, kind: bound.ON_POINTER, left: p, right: p, ret: types.LONG, ..NOTHING } } else { NOTHING } }
+    let i = if px { y } else { x }
+    for t in [types.INT, types.UINT, types.LONG, types.ULONG] {
+        if !b.classify(d, i, t).exists() { continue }
+        return if px { Choice { found: true, kind: bound.ON_POINTER_INT, left: p, right: t, ret: p, ..NOTHING } }
+            else { Choice { found: true, kind: bound.ON_INT_POINTER, left: t, right: q, ret: q, ..NOTHING } }
+    }
+    NOTHING
+}
+
+// ---- Operators that types define ----
+
+priv fn bound.Body.user_binary(mut b: bound.Body, d: code.Program, o: u8, p: u32, q: u32, x: u32, y: u32) -> Choice {
+    let all: Vec<Choice> = []
+    let name = import.name_of(import.OPERATORS + o.to_u32())
+    if !is_simple(p) { b.operators_from(d, o, name, p, x, y, mut all) }
+    if !is_shift(o) && !is_simple(q) && b.f.types.plain(p) != b.f.types.plain(q) {
+        let more: Vec<Choice> = []
+        b.operators_from(d, o, name, q, x, y, mut more)
+        for c in more {
+            let known = false
+            for k in all { if k.method == c.method && k.owner == c.owner && k.lifted == c.lifted { known = true } }
+            if !known { all.push(c) }
+        }
+    }
+    // Only then what interfaces ask of a type parameter.
+    if all.len() == 0 {
+        for t in b.interfaces_of(d, p) { b.operators_of(d, o, name, t, x, y, mut all) }
+        if q != p { for t in b.interfaces_of(d, q) { b.operators_of(d, o, name, t, x, y, mut all) } }
+    }
+    if all.len() == 0 { return NOTHING }
+    if all.len() == 1 { return b.checked_twin(d, all[0]) }
+    for i in 0..all.len() {
+        let best = true
+        for j in 0..all.len() { if i != j && !b.better_operator(d, all[i], all[j], x, y) { best = false; break } }
+        if best { return b.checked_twin(d, all[i]) }
+    }
+    NOTHING
+}
+
+/// Where overflow counts, the operator that a type has for that instead of one that wraps around.
+priv fn bound.Body.checked_twin(b: bound.Body, d: code.Program, c: Choice) -> Choice {
+    if !c.found || c.method == NONE || !b.s.checked { return c }
+    Choice { method: b.twin_of(d, c.owner, c.method), ..c }
+}
+pub fn bound.Body.twin_of(b: bound.Body, d: code.Program, owner: u32, method: u32) -> u32 {
+    let m = d.w.any_method(b.f.types, method)
+    let name = d.names.find(std.bytes.of_str("op_Checked${std.text.from_utf8_lossy(d.names.text(m.name)[3..])}"))
+    if name == 0 || name == NONE { return method }
+    for k in d.w.named(b.f.types.def(owner), name) {
+        if world.member_kind(k) != world.METHODS { continue }
+        let i = world.member_index(k)
+        let x = d.w.method(i)
+        let same = x.count == m.count && b.f.types.plain(x.ret) == b.f.types.plain(m.ret)
+        if same { for p in 0..x.count { if b.f.types.plain(d.w.param(x, p).ty) != b.f.types.plain(d.w.param(m, p).ty) { same = false } } }
+        if same { return i }
+    }
+    method
+}
+
+/// Adds the operators of the nearest type that has one the operands fit.
+priv fn bound.Body.operators_from(mut b: bound.Body, d: code.Program, o: u8, name: u32, ty: u32, x: u32, y: u32, mut out: Vec<Choice>) {
+    let at = if b.is_type_param(ty) { b.class_bound(d, ty) } else { ty }
+    while at != 0 && at != types.OBJECT && at != types.VALUE_TYPE {
+        let def = b.f.types.def(at)
+        if def == types.NO_DEF || at == ty && (b.def(d, def).kind == world.DELEGATE || b.def(d, def).kind == world.ENUM) { return }
+        b.operators_of(d, o, name, at, x, y, mut out)
+        if out.len() > 0 { return }
+        at = b.base_of(d, at)
+    }
+}
+
+/// The interfaces that a type parameter must have; none for other types.
+pub fn bound.Body.interfaces_of(mut b: bound.Body, d: code.Program, ty: u32) -> Vec<u32> {
+    let r: Vec<u32> = []
+    if !b.is_type_param(ty) { return r }
+    let g = b.type_param(d, ty)
+    for i in 0..g.bound_count {
+        let t = b.f.types.lists[(g.bounds + i).to_u64()]
+        if b.is_type_param(t) { for x in b.interfaces_of(d, t) { r.push(x) }; continue }
+        if b.is_interface(d, t) { r.push(t) }
+        let x = b.def(d, b.f.types.def(t))
+        let s = b.f.types.subst_of(t)
+        for k in 0..x.interface_count { let u = b.f.types.subst(b.f.types.lists[(x.interfaces + k).to_u64()], s); r.push(u) }
+    }
+    let once: Vec<u32> = []
+    for x in r { let there = false; for y in once { if x == y { there = true } }; if !there { once.push(x) } }
+    once
+}
+
+/// The type parameter that a static method of an interface is called on, as the node TYPE, or NONE for any other method.
+pub fn bound.Body.called_on(mut b: bound.Body, d: code.Program, t: bound.Target, id: u32) -> u32 {
+    let m = b.method(d, t.method)
+    if m.flags & world.STATIC == 0 || m.flags & (world.ABSTRACT | world.VIRTUAL) == 0 { return NONE }
+    let s = b.f.types.subst_of(t.owner)
+    for i in 0..m.count + 1 {
+        let ty = b.strip_nullable(d, b.f.types.subst(if i < m.count { b.param(d, m, i).ty } else { m.ret }, s))
+        if b.is_type_param(ty) && b.bound_has(d, ty, t.owner) { return b.add(bound.TYPE, types.ERROR, ty, 0, 0, id) }
+    }
+    NONE
+}
+
+priv fn bound.Body.bound_has(mut b: bound.Body, d: code.Program, ty: u32, to: u32) -> bool {
+    for x in b.interfaces_of(d, ty) { if b.f.types.plain(x) == b.f.types.plain(to) { return true } }
+    false
+}
+
+/// Adds the operators of one type that the operands fit.
+priv fn bound.Body.operators_of(mut b: bound.Body, d: code.Program, o: u8, name: u32, at: u32, x: u32, y: u32, mut out: Vec<Choice>) {
+    let s = b.f.types.subst_of(at)
+    for m in d.w.named(b.f.types.def(at), name) {
+        if world.member_kind(m) != world.METHODS { continue }
+        let i = world.member_index(m)
+        let f = b.method(d, i)
+        if f.count != 2 || f.flags & world.STATIC == 0 { continue }
+        let l = b.f.types.subst(b.param(d, f, 0).ty, s)
+        let r = b.f.types.subst(b.param(d, f, 1).ty, s)
+        let ret = b.f.types.subst(f.ret, s)
+        let c = Choice { found: true, kind: bound.ON_USER, left: l, right: r, ret, lifted: false, method: i, owner: at }
+        if b.fits_operator(d, c, x, y) { out.push(c) }
+        // Lifted: both sides non-nullable values.
+        if !b.is_value(d, l) || !b.is_value(d, r) || b.is_nullable(d, l) || b.is_nullable(d, r) || b.is_ref_like(d, l) || b.is_ref_like(d, r) { continue }
+        if is_equality(o) && b.f.types.plain(l) != b.f.types.plain(r) { continue }
+        if is_comparison(o) && ret != types.BOOL { continue }
+        if !is_comparison(o) && (!b.is_value(d, ret) || b.is_nullable(d, ret)) { continue }
+        if !b.is_nullable(d, b.ty(x)) && !b.is_nullable(d, b.ty(y)) && b.ty(x) != types.NULL && b.ty(y) != types.NULL { continue }
+        let up = Choice { found: true, kind: bound.ON_USER, left: b.nullable_of(d, l), right: b.nullable_of(d, r), ret: if is_comparison(o) { ret } else { b.nullable_of(d, ret) }, lifted: true, method: i, owner: at }
+        if b.fits_operator(d, up, x, y) { out.push(up) }
+    }
+}
+
+/// The class that a type parameter must derive from, or 0.
+priv fn bound.Body.class_bound(mut b: bound.Body, d: code.Program, ty: u32) -> u32 {
+    let g = b.type_param(d, ty)
+    for i in 0..g.bound_count {
+        let u = b.f.types.lists[(g.bounds + i).to_u64()]
+        if b.is_type_param(u) {
+            let r = b.class_bound(d, u)
+            if r != 0 { return r }
+        } else if !b.is_interface(d, u) { return u }
+    }
+    0
+}
+
+priv fn bound.Body.fits_operator(mut b: bound.Body, d: code.Program, c: Choice, x: u32, y: u32) -> bool {
+    b.classify(d, x, c.left).exists() && b.classify(d, y, c.right).exists()
+}
+
+priv fn bound.Body.better_operator(mut b: bound.Body, d: code.Program, p: Choice, q: Choice, x: u32, y: u32) -> bool {
+    let l = b.better_conversion(d, x, p.left, q.left)
+    let r = b.better_conversion(d, y, p.right, q.right)
+    if l == 1 && r != 2 || l != 2 && r == 1 { return true }
+    if l == 2 || r == 2 { return false }
+    if q.lifted && !p.lifted { return true }
+    let m = b.method(d, p.method)
+    let n = b.method(d, q.method)
+    b.param(d, m, 0).ref_kind == 0 && b.param(d, n, 0).ref_kind != 0 || b.param(d, m, 1).ref_kind == 0 && b.param(d, n, 1).ref_kind != 0
+}
+
+// ---- Constants ----
+
+priv fn bound.Body.fold_binary(mut b: bound.Body, d: code.Program, o: u8, c: Choice, x: u32, y: u32, id: u32) -> u32 {
+    let v = b.constant_of(x)
+    let w = b.constant_of(y)
+    match c.kind {
+        bound.ON_STRING => {
+            if is_equality(o) {
+                let same = v.ty == w.ty
+                if same && v.ty == types.STRING { same = std.slice.eq(b.string_of(v), b.string_of(w)) }
+                return b.bool(same == (o == bound.EQ), id)
+            }
+            let all: Vec<u16> = []
+            if v.ty == types.STRING { for u in b.string_of(v) { all.push(u) } }
+            if w.ty == types.STRING { for u in b.string_of(w) { all.push(u) } }
+            return b.string(all, id)
+        }
+        bound.ON_ENUM | bound.ON_ENUM_UNDER | bound.ON_UNDER_ENUM => {
+            let u = b.under(d, c.left)
+            let r = fold.binary(o, u, v.bits, w.bits)
+            if !r.known { return NONE }
+            if is_comparison(o) { return b.bool(r.bits != 0, id) }
+            return b.constant(c.ret, u, r.bits, id)
+        }
+        _ => {}
+    }
+    if c.kind == types.DECIMAL { return b.fold_decimal(o, v, w, id) }
+    if c.kind > types.DOUBLE { return NONE }
+    let r = fold.binary(o, c.kind, v.bits, w.bits)
+    if !r.known { return NONE }
+    if is_comparison(o) { return b.bool(r.bits != 0, id) }
+    b.constant(c.ret, c.ret, r.bits, id)
+}
+
+priv fn bound.Body.fold_decimal(mut b: bound.Body, o: u8, v: world.Const, w: world.Const, id: u32) -> u32 {
+    let x = b.decimals[v.bits]
+    let y = b.decimals[w.bits]
+    if is_comparison(o) {
+        let k = decimal.compare(x, y)
+        return b.bool(match o { bound.EQ => k == 0, bound.NE => k != 0, bound.LT => k < 0, bound.LE => k <= 0, bound.GT => k > 0, _ => k >= 0 }, id)
+    }
+    let r: Option<world.Decimal> = match o {
+        bound.ADD => decimal.add(x, y)
+        bound.SUB => decimal.add(x, decimal.negated(y))
+        bound.MUL => decimal.multiply(x, y)
+        bound.DIV => decimal.divide(x, y)
+        bound.REM => decimal.remainder(x, y)
+        _ => .None
+    }
+    let .Some(z) = r else { return b.wrong("decimal constant that is too large", id) }
+    b.decimals.push(z)
+    b.constant(types.DECIMAL, types.DECIMAL, b.decimals.len() - 1, id)
+}
+
+// ---- Unary operators ----
+
+pub fn bound.Body.unary(mut b: bound.Body, d: code.Program, o: u8, kid: u32, id: u32) -> u32 {
+    let e = b.value(d, kid)
+    if b.stop { return b.bad(id) }
+    let ty = b.ty(e)
+    if ty == types.DYNAMIC { return b.give_up("dynamic", id) }
+    let p = b.strip_nullable(d, ty)
+    let lifted = p != ty
+    if !is_simple(p) {
+        let r = b.user_unary(d, o, e, id)
+        if r != NONE || b.stop { return r }
+    }
+    if b.is_enum(d, p) && o == bound.COMPLEMENT {
+        if b.op(e) == bound.LITERAL { return b.constant(ty, b.under(d, p), fold.unary(o, b.under(d, p), b.constant_of(e).bits).bits, id) }
+        return b.add_as(if lifted { bound.LIFTED_UNARY } else { bound.UNARY }, o, 0, ty, e, 0, bound.ON_ENUM, id)
+    }
+    let kind: u32 = 0
+    if o == bound.NOT { if b.takes_number(d, e, p, types.BOOL) { kind = types.BOOL } }
+    else {
+        for t in NUMBERS {
+            if (t == types.NINT || t == types.NUINT) && p != t { continue }
+            if o == bound.NEGATE && (t == types.UINT || t == types.ULONG || t == types.NUINT) { continue }
+            if o == bound.COMPLEMENT && !types.is_integral(t) { continue }
+            if b.takes_number(d, e, p, t) { kind = t; break }
+        }
+    }
+    if kind == 0 { return b.wrong("no unary operator", id) }
+    let to = lifted_type(mut b, d, kind, lifted)
+    let x = b.to(d, e, to, kid)
+    if b.op(x) == bound.LITERAL && !lifted {
+        if kind == types.DECIMAL {
+            if o == bound.PLUS { return x }
+            let v = b.decimals[b.constant_of(x).bits]
+            v.negative = !v.negative
+            b.decimals.push(v)
+            return b.constant(to, to, b.decimals.len() - 1, id)
+        }
+        let r = fold.unary(o, kind, b.constant_of(x).bits)
+        if r.known { return b.constant(to, to, r.bits, id) }
+    }
+    let flags = if o == bound.NEGATE && b.s.checked && types.is_integral(kind) { bound.CHECKED } else { 0 }
+    b.add_as(if lifted { bound.LIFTED_UNARY } else { bound.UNARY }, o, flags, to, x, 0, kind, id)
+}
+
+/// A unary operator that the type of the operand defines, applied; NONE if there is none.
+pub fn bound.Body.user_unary(mut b: bound.Body, d: code.Program, o: u8, e: u32, id: u32) -> u32 {
+    let c = b.user_unary_choice(d, o, e)
+    if !c.found { return NONE }
+    let x = b.to(d, e, c.left, id)
+    b.targets.push(bound.Target { method: c.method, owner: c.owner, args: 0, ret: if c.lifted { b.strip_nullable(d, c.ret) } else { c.ret }, ret_ref: 0 })
+    let t = b.targets.len().to_u32() - 1
+    if !c.lifted { let on = b.called_on(d, b.targets[t.to_u64()], id); return b.add_as(bound.CALL, 0, bound.GENERATED, c.ret, on, t, b.list([x]), id) }
+    let r = b.add_as(bound.LIFTED_UNARY, o, 0, c.ret, x, 0, bound.ON_USER, id)
+    b.nodes[r.to_u64()].value = t
+    r
+}
+
+priv fn bound.Body.user_unary_choice(mut b: bound.Body, d: code.Program, o: u8, e: u32) -> Choice {
+    let ty = b.strip_nullable(d, b.ty(e))
+    if is_simple(ty) { return NOTHING }
+    let name = import.name_of(import.OPERATORS + match o { bound.PRE_INC | bound.POST_INC => bound.PRE_INC, bound.PRE_DEC | bound.POST_DEC => bound.PRE_DEC, _ => o }.to_u32())
+    let at = if b.is_type_param(ty) { b.class_bound(d, ty) } else { ty }
+    while at != 0 && at != types.OBJECT && at != types.VALUE_TYPE {
+        if b.f.types.def(at) == types.NO_DEF { return NOTHING }
+        let c = b.unary_of(d, o, name, at, e)
+        if c.found { return b.checked_twin(d, c) }
+        at = b.base_of(d, at)
+    }
+    for t in b.interfaces_of(d, ty) { let c = b.unary_of(d, o, name, t, e); if c.found { return b.checked_twin(d, c) } }
+    NOTHING
+}
+
+priv fn bound.Body.unary_of(mut b: bound.Body, d: code.Program, o: u8, name: u32, at: u32, e: u32) -> Choice {
+    let s = b.f.types.subst_of(at)
+    for m in d.w.named(b.f.types.def(at), name) {
+        if world.member_kind(m) != world.METHODS { continue }
+        let i = world.member_index(m)
+        let f = b.method(d, i)
+        if f.count != 1 || f.flags & world.STATIC == 0 { continue }
+        let p = b.f.types.subst(b.param(d, f, 0).ty, s)
+        let ret = b.f.types.subst(f.ret, s)
+        if b.classify(d, e, p).exists() { return Choice { found: true, kind: bound.ON_USER, left: p, right: 0, ret, lifted: false, method: i, owner: at } }
+        if o == bound.IS_TRUE || o == bound.IS_FALSE || !b.is_value(d, p) || !b.is_value(d, ret) { continue }
+        let up = b.nullable_of(d, p)
+        if b.classify(d, e, up).exists() { return Choice { found: true, kind: bound.ON_USER, left: up, right: 0, ret: b.nullable_of(d, ret), lifted: true, method: i, owner: at } }
+    }
+    NOTHING
+}
+
+// ---- Assignments ----
+
+pub fn bound.Body.assignment(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let left = u.kid(id, 0)
+    let right = u.kid(id, 1)
+    if u.kind(left) == node.TUPLE_EXPRESSION || u.kind(left) == node.DECLARATION_EXPRESSION { return b.deconstruction(d, left, right, NONE, b.s.plain != id, id) }
+    let x = b.expr(d, left)
+    if b.stop { return b.bad(id) }
+    if b.op(x) == bound.DISCARD {
+        let y = b.value(d, right)
+        if b.stop { return b.bad(id) }
+        if b.ty(y) == types.ERROR { return b.wrong("discard of something without a type", id) }
+        b.nodes[x.to_u64()].ty = b.ty(y)
+        return b.add(bound.ASSIGN, b.ty(y), x, y, 0, id)
+    }
+    if b.ty(x) == types.DYNAMIC { return b.give_up("dynamic", id) }
+    let by_ref = u.kind(right) == node.REF_EXPRESSION
+    let y = b.expr_as(d, right, b.ty(x))
+    b.add_as(bound.ASSIGN, 0, if by_ref { bound.BY_REF } else { 0 }, b.ty(x), x, y, 0, id)
+}
+
+/// A stand-in for a value that lowering puts in later.
+pub fn bound.Body.holder(mut b: bound.Body, ty: u32, id: u32) -> u32 {
+    b.s.holders.push(NONE)
+    b.add(bound.PLACEHOLDER, ty, b.s.holders.len().to_u32(), 0, 0, id)
+}
+
+pub fn bound.Body.compound(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let o = operator_of(u.kind(id))
+    b.s.raw_event = if o == bound.ADD || o == bound.SUB { u.kid(id, 0) } else { NONE }
+    let x = b.expr(d, u.kid(id, 0))
+    b.s.raw_event = NONE
+    if b.stop { return b.bad(id) }
+    if b.op(x) == bound.EVENT {
+        let y = b.expr_as(d, u.kid(id, 1), b.ty(x))
+        if b.stop { return b.bad(id) }
+        let t = b.targets[b.node(x).b.to_u64()]
+        let e = d.w.events[t.method.to_u64()]
+        b.targets.push(bound.Target { method: if o == bound.ADD { e.adder } else { e.remover }, owner: t.owner, args: 0, ret: types.VOID, ret_ref: 0 })
+        let r = b.add(bound.CALL, types.VOID, b.node(x).a, b.targets.len().to_u32() - 1, b.list([y]), id)
+        if b.node(x).a != NONE && b.op(b.node(x).a) == bound.BASE { b.nodes[r.to_u64()].flags |= bound.NOT_VIRTUAL }
+        return r
+    }
+    let y = b.value(d, u.kid(id, 1))
+    if b.stop { return b.bad(id) }
+    let ty = b.ty(x)
+    if ty == types.DYNAMIC || b.ty(y) == types.DYNAMIC { return b.give_up("dynamic", id) }
+    if b.assigns_itself(d, ty) { return b.give_up("operator that changes its operand", id) }
+    if b.op(y) == bound.DEFAULT_LITERAL { y = b.default_of(d, ty, id) }
+    let c = b.select(d, o, x, y)
+    if b.stop { return b.bad(id) }
+    if !c.found { return b.no_operator(d, o, x, y, id) }
+    let r = b.to(d, y, c.right, b.node(y).syntax)
+    if b.stop { return b.bad(id) }
+    let from = b.holder(ty, id)
+    let left = b.to(d, from, c.left, id)
+    let out = b.holder(c.ret, id)
+    let result = b.cast_quietly(d, out, ty, id)
+    if b.stop { return b.bad(id) }
+    let target = NONE
+    if c.method != NONE {
+        b.targets.push(bound.Target { method: c.method, owner: c.owner, args: 0, ret: if c.lifted && !is_comparison(o) { b.strip_nullable(d, c.ret) } else { c.ret }, ret_ref: 0 })
+        target = b.targets.len().to_u32() - 1
+    }
+    b.compounds.push(bound.Compound { kind: c.kind, target, lifted: c.lifted, from: b.node(from).a, left, out: b.node(out).a, out_ty: c.ret, result })
+    b.add_as(bound.COMPOUND, o, b.checks(o, c.kind), ty, x, r, b.compounds.len().to_u32() - 1, id)
+}
+
+/// Has a type operators like `+=` of its own, which are instance methods?
+priv fn bound.Body.assigns_itself(mut b: bound.Body, d: code.Program, ty: u32) -> bool {
+    if is_simple(ty) { return false }
+    let at = if b.is_type_param(ty) { b.class_bound(d, ty) } else { ty }
+    while at != 0 && at != types.OBJECT && at != types.VALUE_TYPE && b.f.types.def(at) < world.MADE {
+        for k in d.w.members_of(b.f.types.def(at)) {
+            if world.member_kind(k) != world.METHODS { continue }
+            let m = d.w.method(world.member_index(k))
+            if m.flags & (world.SPECIAL_NAME | world.STATIC) == world.SPECIAL_NAME && std.bytes.starts_with(d.names.text(m.name), std.bytes.of_str("op_")) { return true }
+        }
+        at = b.base_of(d, at)
+    }
+    false
+}
+
+/// Converts as a cast would, but without the marks of one.
+priv fn bound.Body.cast_quietly(mut b: bound.Body, d: code.Program, e: u32, to: u32, id: u32) -> u32 {
+    let c = b.classify_cast(d, e, to)
+    if !c.exists() { return b.wrong("result of compound assignment", id) }
+    b.convert(d, e, c, to, false, id)
+}
+
+pub fn bound.Body.increment(mut b: bound.Body, d: code.Program, o: u8, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let x = b.value(d, u.kid(id, 0))
+    if b.stop { return b.bad(id) }
+    let ty = b.ty(x)
+    if ty == types.DYNAMIC { return b.give_up("dynamic", id) }
+    if b.assigns_itself(d, ty) { return b.give_up("operator that changes its operand", id) }
+    let p = b.strip_nullable(d, ty)
+    let kind = p
+    let target = NONE
+    if !types.is_numeric(p) && !b.is_enum(d, p) && b.f.types.kind(p) != types.POINTER {
+        let c = b.user_unary_choice(d, o, x)
+        if !c.found || b.f.types.plain(c.left) != b.f.types.plain(ty) || b.f.types.plain(c.ret) != b.f.types.plain(ty) || c.lifted { return b.give_up("odd increment", id) }
+        b.targets.push(bound.Target { method: c.method, owner: c.owner, args: 0, ret: c.ret, ret_ref: 0 })
+        target = b.targets.len().to_u32() - 1
+        kind = bound.ON_USER
+    }
+    b.compounds.push(bound.Compound { kind, target, lifted: p != ty, from: NONE, left: NONE, out: NONE, out_ty: ty, result: NONE })
+    b.add_as(bound.INCREMENT, o, if b.s.checked && kind != bound.ON_USER && kind != types.FLOAT && kind != types.DOUBLE && kind != types.DECIMAL { bound.CHECKED } else { 0 }, ty, x, 0, b.compounds.len().to_u32() - 1, id)
+}

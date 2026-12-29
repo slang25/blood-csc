@@ -1,0 +1,523 @@
+/// The types that describe `extension` blocks in metadata: for each kind of receiver a `<G>$...` with members
+/// that only throw, and in it a `<M>$...` for each way the source writes the receiver. Their names are
+/// hashes of texts that say what the blocks are for.
+namespace extend
+
+/// A block in the source, and the rows its members got in the class around it.
+pub struct Block { pub file: u32, pub scope: u32, pub node: u32, pub def: u32, pub members: Vec<u64> }
+
+/// What is needed to write the types of one block. Its type parameters are those of a method here.
+priv struct Text { c: code.Context, arity: u32, enabled: bool, doubtful: bool, out: std.bytes.Bytes }
+
+/// Declares the types for all blocks.
+pub fn shells(mut d: code.Program, mut f: find.Finder) {
+    let groups: Vec<u32> = []
+    let markers: Vec<u32> = []
+    // The one method of each marker.
+    let shown: Vec<u32> = []
+    let said = notes.Notes.new(d)
+    for i in 0..d.blocks.len() {
+        let k = d.blocks[i].node
+        let c = code.Context { file: d.blocks[i].file, scope: d.blocks[i].scope, def: d.blocks[i].def, method: d.w.methods.len().to_u32() }
+        // The receiver, as the one parameter of a method.
+        let name = import.add_name(mut d.names, "<Extension>$")
+        let first = d.w.type_params.len().to_u32()
+        d.block = k
+        let arity = d.block_params(c.file)
+        let blank = world.Method {
+            name, owner: c.def, flags: 0x896, marks: world.PROBE, ret: types.VOID, ret_ref: 0, params: 0, count: 0, type_params: first, arity, outer_arity: 0, priority: 0, only_if: 0, file: c.file, node: k,
+        }
+        let probe = d.w.methods.len()
+        d.w.methods.push(blank)
+        if arity > 0 { d.clause_bounds(mut f, c, k, first, arity) }
+        d.receives = false
+        d.parameters(mut f, c, k, probe)
+        d.block = NONE
+        let m = d.w.methods[probe]
+        if m.count == 0 { continue }
+        let t = Text { c, arity, enabled: said.enabled(d, c.file, k), doubtful: false, out: std.bytes.Bytes.new() }
+        t.group(mut d, mut f, m)
+        let group = shell_name(mut d, "<G>$", t.out)
+        t.out = std.bytes.Bytes.new()
+        t.marker(mut d, mut f, k, m)
+        let marker = shell_name(mut d, "<M>$", t.out)
+        let g = NONE
+        for x in groups { if d.w.def(x).outer == c.def && d.w.def(x).name == group { g = x } }
+        if g == NONE {
+            g = shell_type(mut d, mut f, group, c.def, m, 0x502)
+            groups.push(g)
+            // Its type parameters have no names of their own.
+            for i in 0..arity { let n = import.add_name(mut d.names, "$$T$i"); d.w.type_params[(d.w.def(g).type_params + i).to_u64()].name = n }
+        }
+        for x in d.blocks[i].members.clone() {
+            let methods = d.w.methods.len().to_u32()
+            let properties = d.w.properties.len().to_u32()
+            shell_member(mut d, mut f, g, m, x)
+            for k in methods..d.w.methods.len().to_u32() { d.marked.push(code.Marked { id: k, is_property: false, name: marker }) }
+            for k in properties..d.w.properties.len().to_u32() { d.marked.push(code.Marked { id: k, is_property: true, name: marker }) }
+        }
+        // The marker is as visible as the most visible member.
+        let seen: u32 = 1
+        for x in d.blocks[i].members {
+            let at = world.member_index(x)
+            if world.member_kind(x) == world.METHODS { seen = std.num.max(seen, d.w.method(at).flags & 7) }
+            else { let p = d.w.properties[at.to_u64()]; for a in [p.getter, p.setter] { if a != NONE { seen = std.num.max(seen, d.w.method(a).flags & 7) } } }
+        }
+        let there = false
+        for k in 0..markers.len() {
+            if d.w.def(markers[k]).outer != g || d.w.def(markers[k]).name != marker { continue }
+            there = true
+            let m = d.w.methods[shown[k].to_u64()]
+            m.flags = m.flags & ~7u32 | std.num.max(m.flags & 7, seen)
+            d.w.methods[shown[k].to_u64()] = m
+        }
+        if there { continue }
+        let made = shell_type(mut d, mut f, marker, g, m, 0x582)
+        if t.doubtful { d.doubtful.push(made) }
+        markers.push(made)
+        d.markers.push(code.Marker { def: made, file: c.file, node: k })
+        let q = d.w.params[m.params.to_u64()]
+        let params = d.w.params.len().to_u32()
+        d.w.params.push(world.Param { ty: inside_block(mut f, q.ty, arity, 0), ..q })
+        shown.push(d.w.methods.len().to_u32())
+        d.w.methods.push(world.Method { owner: made, flags: 0x890 | seen, marks: world.SHELL | world.HAS_BODY, params, arity: 0, type_params: 0, ..m })
+    }
+}
+
+/// A type written with the parameters of a static method, for a member of a type that has the first ones itself.
+priv fn inside_block(mut f: find.Finder, ty: u32, arity: u32, own: u32) -> u32 {
+    let all: Vec<u32> = []
+    for i in 0..arity { all.push(f.types.wrap(types.VAR, i)) }
+    for i in 0..own { all.push(f.types.wrap(types.MVAR, i)) }
+    let list = f.types.list_of(all)
+    let a = f.types.get(list)
+    f.types.subst(ty, types.Subst { class_at: 0, class_count: 0, method_at: a.args, method_count: a.count })
+}
+
+priv fn copied_params(mut d: code.Program, mut f: find.Finder, from: u32, count: u32, arity: u32, own: u32) -> u32 {
+    let at = d.w.type_params.len().to_u32()
+    for i in 0..count {
+        let g = d.w.type_params[(from + i).to_u64()]
+        for k in 0..g.bound_count { let t = inside_block(mut f, f.types.lists[(g.bounds + k).to_u64()], arity, own); f.types.stack.push(t) }
+        g.bounds = f.types.keep(g.bound_count)
+        d.w.type_params.push(g)
+    }
+    at
+}
+
+priv fn shell_type(mut d: code.Program, mut f: find.Finder, name: u32, outer: u32, m: world.Method, flags: u32) -> u32 {
+    let type_params = copied_params(mut d, mut f, m.type_params, m.arity, m.arity, 0)
+    let above = d.w.def(outer).arity
+    let def = d.w.add_def(world.Def {
+        name, space: 0, outer, image: d.image, row: 0, flags, marks: world.EXTENSION, kind: world.CLASS, arity: m.arity, outer_arity: above, base: types.OBJECT,
+        interfaces: 0, interface_count: 0, type_params, members: 0, member_count: 0, under: 0, this: 0, twin: NONE, indexer: 0,
+    }, m.arity - above)
+    d.w.defs[def.to_u64()].this = f.types.open(def, m.arity)
+    d.based.push(2)
+    d.part_from.push(d.part_from[d.part_from.len() - 1])
+    def
+}
+
+/// Declares what a member of a block is as a member of the type for its group.
+priv fn shell_member(mut d: code.Program, mut f: find.Finder, group: u32, block: world.Method, member: u64) {
+    let i = world.member_index(member)
+    if world.member_kind(member) == world.METHODS { let _ = shell_method(mut d, mut f, group, block, i, d.w.method(i).marks & world.EXTENSION == 0, 0); return }
+    let p = d.w.properties[i.to_u64()]
+    let is_static = false
+    for x in d.w.added { if x.kind == world.PROPERTIES && x.member == i { is_static = x.is_static } }
+    let getter = if p.getter == NONE { NONE } else { shell_method(mut d, mut f, group, block, p.getter, is_static, world.ACCESSOR) }
+    let setter = if p.setter == NONE { NONE } else { shell_method(mut d, mut f, group, block, p.setter, is_static, world.ACCESSOR) }
+    let ty = inside_block(mut f, p.ty, block.arity, 0)
+    d.w.properties.push(world.Property { owner: group, flags: if is_static { p.flags } else { p.flags & ~world.STATIC }, marks: 0, ty, getter, setter, ..p })
+}
+
+priv fn shell_method(mut d: code.Program, mut f: find.Finder, group: u32, block: world.Method, index: u32, is_static: bool, marks: u32) -> u32 {
+    let m = d.w.method(index)
+    let own = m.arity - block.arity
+    let skip: u32 = if is_static { 0 } else { 1 }
+    let all: Vec<world.Param> = []
+    for i in skip..m.count {
+        let q = d.w.param(m, i)
+        q.ty = inside_block(mut f, q.ty, block.arity, own)
+        all.push(q)
+    }
+    let ret = inside_block(mut f, m.ret, block.arity, own)
+    let type_params = copied_params(mut d, mut f, m.type_params + block.arity, own, block.arity, own)
+    let params = d.w.params.len().to_u32()
+    for q in all { d.w.params.push(q) }
+    let flags = (if is_static { m.flags } else { m.flags & ~world.STATIC }) | (if marks & world.ACCESSOR != 0 { world.SPECIAL_NAME } else { 0 })
+    d.w.methods.push(world.Method { owner: group, flags, marks: world.SHELL | world.HAS_BODY | marks, ret, params, count: all.len().to_u32(), type_params, arity: own, ..m })
+    d.w.methods.len().to_u32() - 1
+}
+
+priv fn shell_name(mut d: code.Program, prefix: str, text: std.bytes.Bytes) -> u32 {
+    let units: Vec<u16> = []
+    literal.as_is(text, mut units)
+    let raw: Vec<u8> = []
+    for x in units { raw.push((x & 0xFF).to_u8()); raw.push((x >> 8).to_u8()) }
+    let h = hash.of(raw)
+    let out = std.bytes.Bytes.new()
+    out.push_str(prefix)
+    for part in [h.high, h.low] {
+        for i in 0..16 {
+            let digit = (part >> ((15 - i) * 4) & 15).to_u8()
+            out.push_byte(if digit < 10 { '0' + digit } else { 'A' + (digit - 10) })
+        }
+    }
+    import.add_name(mut d.names, out)
+}
+
+// ---- What the runtime sees ----
+
+/// The text that names a group: it says the same for all blocks whose receivers look alike to the runtime.
+priv fn Text.group(mut t: Text, mut d: code.Program, mut f: find.Finder, m: world.Method) {
+    t.out.push_str("extension")
+    if t.arity > 0 {
+        t.out.push_byte('<')
+        for i in 0..t.arity {
+            if i > 0 { t.out.push_str(", ") }
+            let g = d.w.type_params[(m.type_params + i).to_u64()]
+            let is_struct = g.flags & world.MUST_BE_STRUCT != 0
+            let words: Vec<str> = []
+            if g.flags & world.MUST_BE_CLASS != 0 { words.push("class") } else if is_struct { words.push("valuetype") }
+            if g.flags & 0x20 != 0 { words.push("byreflike") }
+            if g.flags & world.MUST_HAVE_NEW != 0 { words.push(".ctor") }
+            let bounds: Vec<str> = []
+            for k in 0..g.bound_count {
+                let one = std.bytes.Bytes.new()
+                show_clr(d, f.types, f.types.lists[(g.bounds + k).to_u64()], mut one)
+                bounds.push(std.text.from_utf8_lossy(one))
+            }
+            if g.flags & world.MUST_BE_UNMANAGED != 0 { bounds.push("System.ValueType modreq(System.Runtime.InteropServices.UnmanagedType)") }
+            else if is_struct { bounds.push("System.ValueType") }
+            sorted(mut bounds)
+            if bounds.len() > 0 { words.push("(${joined(bounds, ", ")})") }
+            t.out.push_str(joined(words, " "))
+        }
+        t.out.push_byte('>')
+    }
+    t.out.push_byte('(')
+    show_clr(d, f.types, d.w.param(m, 0).ty, mut t.out)
+    t.out.push_byte(')')
+}
+
+priv fn sorted(mut v: Vec<str>) {
+    for i in 1..v.len() {
+        let k = i
+        while k > 0 {
+            let x = v[k].clone()
+            let y = v[k - 1].clone()
+            if !(x < y) { break }
+            v[k] = y
+            v[k - 1] = x
+            k -= 1
+        }
+    }
+}
+
+priv fn joined(v: Vec<str>, between: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..v.len() {
+        if i > 0 { out.push_str(between) }
+        out.push_str(v[i])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn show_metadata_name(d: code.Program, def: u32, mut out: std.bytes.Bytes) {
+    let x = d.w.def(def)
+    if x.outer != NONE { show_metadata_name(d, x.outer, mut out); out.push_byte('/') }
+    else if x.space != 0 { d.w.show_space(d.names, x.space, mut out); out.push_byte('.') }
+    out.push_bytes(d.names.text(x.name))
+    if x.arity > x.outer_arity { out.push_byte('`'); out.push_u64((x.arity - x.outer_arity).to_u64()) }
+}
+
+priv fn show_clr(d: code.Program, ts: types.Types, ty: u32, mut out: std.bytes.Bytes) {
+    if ty == types.VOID { out.push_str("void"); return }
+    if ty == types.DYNAMIC { out.push_str("System.Object"); return }
+    let t = ts.get(ty)
+    match t.kind {
+        types.NAMED => {
+            show_metadata_name(d, t.of, mut out)
+            if t.count == 0 { return }
+            out.push_byte('<')
+            for i in 0..t.count {
+                if i > 0 { out.push_str(", ") }
+                show_clr(d, ts, ts.arg(ty, i), mut out)
+            }
+            out.push_byte('>')
+        }
+        types.SZ_ARRAY | types.MD_ARRAY => {
+            show_clr(d, ts, t.of, mut out)
+            out.push_byte('[')
+            if t.kind == types.MD_ARRAY { for _ in 1..t.rank { out.push_byte(',') } }
+            out.push_byte(']')
+        }
+        types.POINTER => { show_clr(d, ts, t.of, mut out); out.push_byte('*') }
+        types.VAR | types.MVAR => { out.push_byte('!'); out.push_u64(t.of.to_u64()) }
+        types.FN_POINTER => {
+            out.push_str("method ")
+            show_clr(d, ts, ts.arg(ty, 0), mut out)
+            out.push_str(" *(")
+            for i in 1..t.count {
+                if i > 1 { out.push_str(", ") }
+                show_clr(d, ts, ts.arg(ty, i), mut out)
+            }
+            out.push_byte(')')
+        }
+        _ => {}
+    }
+}
+
+// ---- What the source says ----
+
+/// The text that names a marker: the receiver as C# has it, with full names.
+priv fn Text.marker(mut t: Text, mut d: code.Program, mut f: find.Finder, id: u32, m: world.Method) {
+    t.out.push_str("extension")
+    let list = d.units[t.c.file.to_u64()].find(id, node.TYPE_PARAMETER_LIST)
+    if t.arity > 0 {
+        t.out.push_byte('<')
+        let kids = d.units[t.c.file.to_u64()].kids(list).to_vec()
+        for i in 0..kids.len() {
+            if i > 0 { t.out.push_str(", ") }
+            t.attributes(mut d, mut f, kids[i])
+            t.identifier(d, d.units[t.c.file.to_u64()].name(kids[i]))
+        }
+        t.out.push_byte('>')
+    }
+    t.out.push_byte('(')
+    let u = d.units[t.c.file.to_u64()]
+    let one = u.kid(u.find(id, node.PARAMETER_LIST), 0)
+    let q = d.w.param(m, 0)
+    if q.marks & world.SCOPED != 0 { t.out.push_str("scoped ") }
+    t.out.push_str(match q.ref_kind { world.REF => "ref ", world.OUT => "out ", world.IN => "in ", world.REF_READONLY => "ref readonly ", _ => "" })
+    t.attributes(mut d, mut f, one)
+    let ty = declare.type_child(d.units[t.c.file.to_u64()], one)
+    t.annotated(mut d, mut f, ty, q.ty)
+    if q.name != 0 { t.out.push_byte(' '); t.identifier(d, q.name) }
+    t.out.push_byte(')')
+    if t.arity == 0 { return }
+    for p in d.units[t.c.file.to_u64()].kids(list).to_vec() {
+        let v = d.units[t.c.file.to_u64()]
+        let name = v.name(p)
+        for k in v.kids(id).to_vec() {
+            let w = d.units[t.c.file.to_u64()]
+            if w.kind(k) != node.TYPE_PARAMETER_CONSTRAINT_CLAUSE || w.name(w.kid(k, 0)) != name { continue }
+            t.out.push_str(" where ")
+            t.identifier(d, name)
+            t.out.push_str(" : ")
+            t.constraints(mut d, mut f, k)
+        }
+    }
+}
+
+/// First what is a keyword, then the types in order, then `new()` and `allows ref struct`.
+priv fn Text.constraints(mut t: Text, mut d: code.Program, mut f: find.Finder, clause: u32) {
+    let words: Vec<str> = []
+    let bounds: Vec<str> = []
+    let last: Vec<str> = []
+    let kids = d.units[t.c.file.to_u64()].kids(clause).to_vec()
+    for k in kids[1..kids.len()] {
+        let u = d.units[t.c.file.to_u64()]
+        match u.kind(k) {
+            node.CLASS_CONSTRAINT => words.push(if u.token(u.node(k).end - 1) == kind.QUESTION { "class?" } else if t.enabled { "class!" } else { "class" })
+            node.STRUCT_CONSTRAINT => words.push("struct")
+            node.CONSTRUCTOR_CONSTRAINT => last.push("new()")
+            node.ALLOWS_CONSTRAINT_CLAUSE => last.push("allows ref struct")
+            node.TYPE_CONSTRAINT => {
+                let x = u.kid(k, 0)
+                if u.kind(x) == node.IDENTIFIER_NAME {
+                    let word = u.token_text(u.node(x).main)
+                    if std.slice.eq(word, "unmanaged") { words.push("unmanaged"); continue }
+                    if std.slice.eq(word, "notnull") { words.push("notnull"); continue }
+                }
+                let was = std.mem.replace(mut t.out, std.bytes.Bytes.new())
+                let ty = d.ty(mut f, t.c, x)
+                t.annotated(mut d, mut f, x, ty)
+                bounds.push(t.back(move was))
+            }
+            _ => {}
+        }
+    }
+    sorted(mut bounds)
+    for b in bounds { words.push(b.clone()) }
+    // `new()` comes before `allows`, as in the source.
+    for b in last { words.push(b.clone()) }
+    t.out.push_str(joined(words, ", "))
+}
+
+/// Ends a part that is written apart: puts `was` back and gives the part.
+priv fn Text.back(mut t: Text, move was: std.bytes.Bytes) -> str {
+    let part = std.mem.replace(mut t.out, move was)
+    std.text.from_utf8_lossy(part)
+}
+
+/// A keyword needs `@` to be a name.
+priv fn Text.identifier(mut t: Text, d: code.Program, name: u32) {
+    let text = d.names.text(name)
+    let word = name < kind.KNOWN
+    for w in ["type", "method", "param", "property", "typevar", "dynamic", "notnull"] { if std.slice.eq(text, w) { word = true } }
+    if word { t.out.push_byte('@') }
+    t.out.push_bytes(text)
+}
+
+/// Attributes by their full names. Arguments are not worked out here.
+priv fn Text.attributes(mut t: Text, mut d: code.Program, mut f: find.Finder, id: u32) {
+    let all: Vec<str> = []
+    for l in d.units[t.c.file.to_u64()].kids(id).to_vec() {
+        if d.units[t.c.file.to_u64()].kind(l) != node.ATTRIBUTE_LIST { continue }
+        for a in d.units[t.c.file.to_u64()].kids(l).to_vec() {
+            let u = d.units[t.c.file.to_u64()]
+            if u.kind(a) != node.ATTRIBUTE { continue }
+            if u.kids(a).len() > 1 && u.kids(u.kid(a, 1)).len() > 0 || u.kind(u.kid(a, 0)) != node.IDENTIFIER_NAME { t.doubtful = true; continue }
+            let long = std.bytes.Bytes.new()
+            long.push_bytes(declare.attribute_name(u, a))
+            long.push_str("Attribute")
+            let g = f.simple(d, t.c, d.names.find(long), [], true)
+            if g.ty == 0 { g = f.simple(d, t.c, u.name(u.kid(a, 0)), [], true) }
+            if g.ty == 0 { t.doubtful = true; continue }
+            let was = std.mem.replace(mut t.out, std.bytes.Bytes.new())
+            t.unwritten(d, f.types, g.ty)
+            t.out.push_str("/*()*/")
+            all.push(t.back(move was))
+        }
+    }
+    sorted(mut all)
+    for x in all { t.out.push_str("[$x] ") }
+}
+
+priv fn Text.is_value(t: Text, d: code.Program, f: find.Finder, ty: u32) -> bool {
+    let k = f.types.kind(ty)
+    ty == types.VOID || k == types.POINTER || k == types.FN_POINTER || ty != types.DYNAMIC && f.is_value_type(d, t.c, ty)
+}
+
+/// The type `ty` that the node `id` writes, and `?` or `!` for whether it may be null.
+priv fn Text.annotated(mut t: Text, mut d: code.Program, mut f: find.Finder, id: u32, ty: u32) {
+    let u = d.units[t.c.file.to_u64()]
+    if id != NONE && u.kind(id) == node.NULLABLE_TYPE {
+        let of = u.kid(id, 0)
+        if f.types.def(ty) == d.w.known[import.NULLABLE.to_u64()] && !same_type(mut d, mut f, t.c, of, ty) {
+            t.out.push_str("System.Nullable<")
+            t.annotated(mut d, mut f, of, f.types.arg(ty, 0))
+            t.out.push_byte('>')
+            return
+        }
+        t.written(mut d, mut f, of, ty)
+        t.out.push_byte('?')
+        return
+    }
+    t.written(mut d, mut f, id, ty)
+    if t.enabled && !t.is_value(d, f, ty) { t.out.push_byte('!') }
+}
+
+priv fn same_type(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, ty: u32) -> bool { d.ty(mut f, c, id) == ty }
+
+priv fn Text.written(mut t: Text, mut d: code.Program, mut f: find.Finder, id: u32, ty: u32) {
+    let u = d.units[t.c.file.to_u64()]
+    let x = f.types.get(ty)
+    match if id == NONE { 0 } else { u.kind(id) } {
+        node.REF_TYPE | node.SCOPED_TYPE => { t.written(mut d, mut f, u.kid(id, 0), ty); return }
+        node.TUPLE_TYPE => {
+            t.out.push_byte('(')
+            let kids = u.kids(id).to_vec()
+            for i in 0..kids.len() {
+                if i > 0 { t.out.push_str(", ") }
+                let v = d.units[t.c.file.to_u64()]
+                let e = v.node(kids[i])
+                let of = v.kid(kids[i], 0)
+                let name = if e.main < e.end { v.tokens.names[e.main.to_u64()] } else { 0 }
+                let inner = d.ty(mut f, t.c, of)
+                t.annotated(mut d, mut f, of, inner)
+                if name != 0 { t.out.push_byte(' '); t.identifier(d, name) }
+            }
+            t.out.push_byte(')')
+            return
+        }
+        node.ARRAY_TYPE => {
+            let kids = u.kids(id).to_vec()
+            let of = d.ty(mut f, t.c, kids[0])
+            t.annotated(mut d, mut f, kids[0], of)
+            let i = kids.len()
+            while i > 1 {
+                i -= 1
+                t.out.push_byte('[')
+                for _ in 1..d.units[t.c.file.to_u64()].kids(kids[i]).len() { t.out.push_byte(',') }
+                t.out.push_byte(']')
+                if i > 1 && t.enabled { t.out.push_byte('!') }
+            }
+            return
+        }
+        node.POINTER_TYPE => {
+            t.annotated(mut d, mut f, u.kid(id, 0), x.of)
+            t.out.push_byte('*')
+            return
+        }
+        node.FUNCTION_POINTER_TYPE => { t.doubtful = true; return }
+        _ => {}
+    }
+    if x.kind != types.NAMED || x.count == 0 || id == NONE { t.unwritten(d, f.types, ty); return }
+    // The arguments as written, those of the innermost type first.
+    let args: Vec<u32> = []
+    let at = id
+    while true {
+        let v = d.units[t.c.file.to_u64()]
+        let last = at
+        if v.kind(at) == node.QUALIFIED_NAME || v.kind(at) == node.ALIAS_QUALIFIED_NAME { last = v.kid(at, 1) }
+        if v.kind(last) == node.GENERIC_NAME {
+            let kids = v.kids(v.kid(last, 0)).to_vec()
+            let i = kids.len()
+            while i > 0 { i -= 1; args.push(kids[i]) }
+        }
+        if v.kind(at) != node.QUALIFIED_NAME { break }
+        at = v.kid(at, 0)
+    }
+    let texts: Vec<str> = []
+    for i in 0..x.count {
+        let back = (x.count - 1 - i).to_u64()
+        let was = std.mem.replace(mut t.out, std.bytes.Bytes.new())
+        t.annotated(mut d, mut f, if back < args.len() { args[back] } else { NONE }, f.types.arg(ty, i))
+        texts.push(t.back(move was))
+    }
+    t.named(d, x.of, texts)
+}
+
+/// A type with no node of its own.
+priv fn Text.unwritten(mut t: Text, d: code.Program, ts: types.Types, ty: u32) {
+    if ty == types.VOID { t.out.push_str("void"); return }
+    if ty == types.DYNAMIC { t.out.push_str("dynamic"); return }
+    let x = ts.get(ty)
+    match x.kind {
+        types.VAR => t.identifier(d, d.w.type_params[(d.w.def(t.c.def).type_params + x.of).to_u64()].name)
+        types.MVAR => t.identifier(d, d.w.type_params[(d.w.method(t.c.method).type_params + x.of).to_u64()].name)
+        types.NAMED => {
+            if x.count > 0 { t.doubtful = true }
+            t.named(d, x.of, [])
+        }
+        _ => t.doubtful = true
+    }
+}
+
+/// `args` are for the types around as well. A tuple is written as one.
+priv fn Text.named(mut t: Text, d: code.Program, def: u32, args: Vec<str>) {
+    let x = d.w.def(def)
+    if args.len() > 1 && args.len() < 8 && def == d.w.tuple_def(args.len().to_u32()) { t.out.push_str("(${joined(args, ", ")})"); return }
+    if x.outer != NONE { t.around(d, x.outer, args); t.out.push_byte('.') }
+    else if x.space != 0 { d.w.show_space(d.names, x.space, mut t.out); t.out.push_byte('.') }
+    t.identifier(d, x.name)
+    t.arguments(x, args)
+}
+
+priv fn Text.around(mut t: Text, d: code.Program, def: u32, args: Vec<str>) {
+    let x = d.w.def(def)
+    if x.outer != NONE { t.around(d, x.outer, args); t.out.push_byte('.') }
+    else if x.space != 0 { d.w.show_space(d.names, x.space, mut t.out); t.out.push_byte('.') }
+    t.out.push_bytes(d.names.text(x.name))
+    t.arguments(x, args)
+}
+
+priv fn Text.arguments(mut t: Text, x: world.Def, args: Vec<str>) {
+    if x.arity == x.outer_arity || x.arity.to_u64() > args.len() { return }
+    let own: Vec<str> = []
+    for i in x.outer_arity..x.arity { own.push(args[i.to_u64()].clone()) }
+    t.out.push_str("<${joined(own, ", ")}>")
+}

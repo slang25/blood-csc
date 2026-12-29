@@ -1,0 +1,269 @@
+/// Arithmetic on `decimal` constants, with the scales that .NET gives its results.
+namespace decimal
+
+/// The largest scale.
+const DEEPEST: i32 = 28
+
+// Whole numbers of any size: 32 bits an item, the lowest first, nothing but digits that count.
+
+priv fn trimmed(mut x: Vec<u32>) {
+    while x.len() > 0 && x[x.len() - 1] == 0 { x.truncate(x.len() - 1) }
+}
+
+priv fn whole(x: world.Decimal) -> Vec<u32> {
+    let r: Vec<u32> = [(x.lo & 0xFFFFFFFF).to_u32(), (x.lo >> 32).to_u32(), x.hi]
+    trimmed(mut r)
+    r
+}
+
+priv fn compared(x: Vec<u32>, y: Vec<u32>) -> i32 {
+    if x.len() != y.len() { return if x.len() < y.len() { -1 } else { 1 } }
+    let i = x.len()
+    while i > 0 {
+        i -= 1
+        if x[i] != y[i] { return if x[i] < y[i] { -1 } else { 1 } }
+    }
+    0
+}
+
+priv fn sum(x: Vec<u32>, y: Vec<u32>) -> Vec<u32> {
+    let r: Vec<u32> = []
+    let carry: u64 = 0
+    for i in 0..std.num.max(x.len(), y.len()) + 1 {
+        if i < x.len() { carry += x[i].to_u64() }
+        if i < y.len() { carry += y[i].to_u64() }
+        r.push((carry & 0xFFFFFFFF).to_u32())
+        carry >>= 32
+    }
+    trimmed(mut r)
+    r
+}
+
+/// `x - y`, where x is not the smaller one.
+priv fn difference(x: Vec<u32>, y: Vec<u32>) -> Vec<u32> {
+    let r: Vec<u32> = []
+    let borrow: u64 = 0
+    for i in 0..x.len() {
+        let take = borrow + (if i < y.len() { y[i].to_u64() } else { 0 })
+        let have = x[i].to_u64()
+        borrow = if have < take { 1 } else { 0 }
+        r.push(((have + (borrow << 32)) - take).to_u32())
+    }
+    trimmed(mut r)
+    r
+}
+
+priv fn product(x: Vec<u32>, y: Vec<u32>) -> Vec<u32> {
+    let r: Vec<u32> = Vec.filled(x.len() + y.len(), 0)
+    for i in 0..x.len() {
+        let carry: u64 = 0
+        for k in 0..y.len() {
+            carry += x[i].to_u64() * y[k].to_u64() + r[i + k].to_u64()
+            r[i + k] = (carry & 0xFFFFFFFF).to_u32()
+            carry >>= 32
+        }
+        r[i + y.len()] = carry.to_u32()
+    }
+    trimmed(mut r)
+    r
+}
+
+struct Parts { q: Vec<u32>, r: Vec<u32> }
+
+/// Bit by bit, as constants are few.
+priv fn divided(x: Vec<u32>, y: Vec<u32>) -> Parts {
+    let q: Vec<u32> = Vec.filled(x.len(), 0)
+    let r: Vec<u32> = []
+    let i = x.len() * 32
+    while i > 0 {
+        i -= 1
+        r = sum(r, r)
+        if x[i / 32] >> (i % 32).to_u32() & 1 != 0 { r = sum(r, [1]) }
+        if compared(r, y) >= 0 {
+            r = difference(r, y)
+            q[i / 32] |= 1u32 << (i % 32).to_u32()
+        }
+    }
+    trimmed(mut q)
+    Parts { q, r }
+}
+
+priv fn power(of: u32, n: i32) -> Vec<u32> {
+    let r: Vec<u32> = [1]
+    for _ in 0..n { r = product(r, [of]) }
+    r
+}
+
+/// `x / y` to the nearest whole number, and to the even one from halfway.
+priv fn rounded(x: Vec<u32>, y: Vec<u32>) -> Vec<u32> {
+    let p = divided(x, y)
+    let c = compared(sum(p.r, p.r), y)
+    let odd = p.q.len() > 0 && p.q[0] & 1 != 0
+    if c > 0 || c == 0 && odd { sum(p.q, [1]) } else { p.q.clone() }
+}
+
+/// `x / 10^scale` as a decimal, with digits given up only as far as they do not fit.
+priv fn fitted(x: Vec<u32>, scale: i32, negative: bool) -> Option<world.Decimal> {
+    let drop: i32 = if scale > DEEPEST { scale - DEEPEST } else { 0 }
+    while true {
+        let r = if drop == 0 { x.clone() } else { rounded(x, power(10, drop)) }
+        if r.len() <= 3 {
+            while r.len() < 3 { r.push(0) }
+            return .Some(world.Decimal { lo: r[1].to_u64() << 32 | r[0].to_u64(), hi: r[2], scale: (scale - drop).to_u8(), negative })
+        }
+        if drop >= scale { return .None }
+        drop += 1
+    }
+    .None
+}
+
+priv fn scale_of(x: world.Decimal) -> i32 { x.scale.to_i32() }
+
+@inline
+priv fn is_zero(x: world.Decimal) -> bool { x.lo == 0 && x.hi == 0 }
+
+priv struct Pair { x: Vec<u32>, y: Vec<u32>, scale: i32 }
+
+/// Both as whole numbers of the same scale.
+priv fn aligned(x: world.Decimal, y: world.Decimal) -> Pair {
+    let scale = std.num.max(scale_of(x), scale_of(y))
+    Pair { x: product(whole(x), power(10, scale - scale_of(x))), y: product(whole(y), power(10, scale - scale_of(y))), scale }
+}
+
+pub fn compare(x: world.Decimal, y: world.Decimal) -> i32 {
+    if is_zero(x) && is_zero(y) { return 0 }
+    let below = x.negative && !is_zero(x)
+    let under = y.negative && !is_zero(y)
+    if below != under { return if below { -1 } else { 1 } }
+    let p = aligned(x, y)
+    let c = compared(p.x, p.y)
+    if below { 0 - c } else { c }
+}
+
+pub fn add(x: world.Decimal, y: world.Decimal) -> Option<world.Decimal> {
+    let p = aligned(x, y)
+    if x.negative == y.negative { return fitted(sum(p.x, p.y), p.scale, x.negative) }
+    if compared(p.x, p.y) >= 0 { fitted(difference(p.x, p.y), p.scale, x.negative) } else { fitted(difference(p.y, p.x), p.scale, !x.negative) }
+}
+
+/// The same number with as many decimals as there is room for.
+pub fn widened(x: world.Decimal) -> world.Decimal {
+    let r = x
+    while r.scale < 28 {
+        let more = trimmed_to(product(whole(r), [10]))
+        if more.len() > 3 { break }
+        r = parted(more, r.scale + 1, r.negative)
+    }
+    r
+}
+
+priv fn trimmed_to(x: Vec<u32>) -> Vec<u32> {
+    let r = x.clone()
+    trimmed(mut r)
+    r
+}
+
+priv fn parted(x: Vec<u32>, scale: u8, negative: bool) -> world.Decimal {
+    let all: [u32; 3] = [0, 0, 0]
+    for i in 0..x.len() { all[i] = x[i] }
+    world.Decimal { lo: all[0].to_u64() | all[1].to_u64() << 32, hi: all[2], scale, negative }
+}
+
+pub fn negated(x: world.Decimal) -> world.Decimal { world.Decimal { negative: !x.negative, ..x } }
+
+pub fn multiply(x: world.Decimal, y: world.Decimal) -> Option<world.Decimal> {
+    fitted(product(whole(x), whole(y)), scale_of(x) + scale_of(y), x.negative != y.negative)
+}
+
+/// The result keeps as few digits as it needs, but not less than the scales ask for. Null for a division by zero.
+pub fn divide(x: world.Decimal, y: world.Decimal) -> Option<world.Decimal> {
+    if is_zero(y) { return .None }
+    let negative = x.negative != y.negative
+    let scale = scale_of(x) - scale_of(y)
+    let n = whole(x)
+    let m = whole(y)
+    if scale < 0 {
+        n = product(n, power(10, 0 - scale))
+        scale = 0
+    }
+    let last = NOTHING
+    let any = false
+    while scale <= DEEPEST {
+        let p = divided(n, m)
+        if p.q.len() > 3 { break }
+        let up = if p.r.len() == 0 { p.q.clone() } else { rounded(n, m) }
+        if up.len() > 3 { break }
+        last = fitted(up, scale, negative) ?? last
+        any = true
+        if p.r.len() == 0 { return .Some(last) }
+        n = product(n, [10])
+        scale += 1
+    }
+    if !any { return .None }
+    .Some(short(last))
+}
+
+const NOTHING: world.Decimal = world.Decimal { lo: 0, hi: 0, scale: 0, negative: false }
+
+/// Without the zeros at its end.
+priv fn short(x: world.Decimal) -> world.Decimal {
+    let r = x
+    while r.scale > 0 {
+        let p = divided(whole(r), [10])
+        if p.r.len() > 0 { break }
+        r = fitted(p.q, scale_of(r) - 1, r.negative) ?? r
+    }
+    r
+}
+
+pub fn remainder(x: world.Decimal, y: world.Decimal) -> Option<world.Decimal> {
+    if is_zero(y) { return .None }
+    let p = aligned(x, y)
+    if compared(p.x, p.y) < 0 { return .Some(x) }
+    fitted(divided(p.x, p.y).r, p.scale, x.negative)
+}
+
+/// Its whole part as 64 bits; null if that takes more.
+pub fn truncated(x: world.Decimal) -> Option<u64> {
+    let q = divided(whole(x), power(10, scale_of(x))).q
+    if q.len() > 2 { return .None }
+    while q.len() < 2 { q.push(0) }
+    .Some(q[1].to_u64() << 32 | q[0].to_u64())
+}
+
+/// The number that a double stands for, rounded to what a decimal can hold. As since .NET 11, all digits count,
+/// and zeros that come from rounding stay.
+pub fn from_real(bits: u64) -> Option<world.Decimal> {
+    let negative = bits >> 63 != 0
+    let exponent = (bits >> 52 & 0x7FF).to_i32()
+    let n = bits & 0xFFFFFFFFFFFFF
+    if exponent == 0x7FF { return .None }
+    if exponent == 0 { exponent = 1 } else { n |= 0x10000000000000 }
+    exponent -= 1075
+    if n == 0 { return .Some(NOTHING) }
+    while n & 1 == 0 { n >>= 1; exponent += 1 }
+    let w: Vec<u32> = [(n & 0xFFFFFFFF).to_u32(), (n >> 32).to_u32()]
+    trimmed(mut w)
+    if exponent > 96 { return .None }
+    if exponent < -200 { return .Some(NOTHING) }
+    let r = fitted(product(w, power(if exponent >= 0 { 2 } else { 5 }, if exponent >= 0 { exponent } else { 0 - exponent })), if exponent >= 0 { 0 } else { 0 - exponent }, negative) ?? return .None
+    // What is too small is a plain zero.
+    if r.lo == 0 && r.hi == 0 { return .Some(NOTHING) }
+    .Some(r)
+}
+
+priv fn plainly(lo: u64, scale: u8) -> world.Decimal { world.Decimal { lo, hi: 0, scale, negative: false } }
+
+test "decimal results keep the scales that .NET gives them" {
+    let sum = add(plainly(100, 2), plainly(1, 0)) ?? NOTHING
+    assert sum.lo == 200 && sum.scale == 2
+    let twice = multiply(plainly(15, 1), plainly(20, 1)) ?? NOTHING
+    assert twice.lo == 300 && twice.scale == 2
+    let eighth = divide(plainly(100, 2), plainly(8, 0)) ?? NOTHING
+    assert eighth.lo == 125 && eighth.scale == 3
+    let third = divide(plainly(2, 0), plainly(3, 0)) ?? NOTHING
+    assert third.scale == 28 && third.hi == 361400724 && third.lo == 2985325346928896683
+    let part = from_real(0x3FC0000000000000) ?? NOTHING
+    assert part.lo == 125 && part.scale == 3
+    assert compare(plainly(10, 1), plainly(1, 0)) == 0
+}

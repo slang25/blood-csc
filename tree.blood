@@ -1,0 +1,711 @@
+/// Lambdas as data: `Expression<D>`. The body of such a lambda is bound but never lowered; here it becomes
+/// the calls of `System.Linq.Expressions.Expression` that build it, as Roslyn's `ExpressionLambdaRewriter` does.
+/// What it uses from outside stays as QUOTED until closures are made, for only then is it known where that is.
+namespace tree
+
+priv const NONE: u32 = 0xFFFFFFFF
+/// The `function` of a variable that holds a parameter of a tree; closures leave it alone.
+pub const QUOTES: u16 = 0xFFFF
+
+// ---- Lambdas ----
+
+/// The CLOSURE `id` as a TREE.
+pub fn bound.Body.quote(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.node(id)
+    let e = b.quoted_lambda(d, n)
+    if b.stop { id } else { b.add(bound.TREE, n.ty, n.a, e, 0, n.syntax) }
+}
+
+priv fn bound.Body.quoted_lambda(mut b: bound.Body, d: code.Program, n: bound.Node) -> u32 {
+    let f = b.functions[n.a.to_u64()]
+    let body = NONE
+    for s in b.items(b.node(f.body).b) {
+        let x = b.node(s)
+        if x.op == bound.RETURN || x.op == bound.EXPRESSION { body = x.a; break }
+    }
+    if body == NONE { return b.give_up("expression tree without an expression", n.syntax) }
+    let ty = b.linq(d, "ParameterExpression")
+    let locals: Vec<u32> = []
+    let stores: Vec<u32> = []
+    let refs: Vec<u32> = []
+    for v in f.first..f.first + f.count {
+        let p = b.vars[v.to_u64()]
+        let name: Vec<u16> = []
+        literal.as_is(d.names.text(p.name), mut name)
+        let t = b.quoted_parameter(d, ty, p.ty, name, n.syntax, mut stores)
+        b.vars[v.to_u64()].value = t + 1
+        locals.push(t)
+        refs.push(b.local(t, n.syntax))
+    }
+    let e = b.quoted(d, body)
+    let list = b.array_or_empty(d, ty, refs, n.syntax)
+    if b.stop { return NONE }
+    let to = b.delegate_of(d, n.ty)
+    let r = b.typed_lambda(d, to, [e, list], n.syntax)
+    if b.stop { NONE } else { b.sequence(locals, stores, r, n.syntax) }
+}
+
+/// A temporary for a parameter, and the store of what stands for it.
+priv fn bound.Body.quoted_parameter(mut b: bound.Body, d: code.Program, ty: u32, of: u32, name: Vec<u16>, syntax: u32, mut stores: Vec<u32>) -> u32 {
+    let t = b.temp(ty, 0, syntax)
+    b.vars[t.to_u64()].function = QUOTES
+    let items: [u32; 2] = [b.type_value(of, syntax), b.string(name, syntax)]
+    let made = b.factory(d, "Parameter", "ts", items, syntax)
+    if b.stop { return t }
+    stores.push(b.assign(b.local(t, syntax), made, false, syntax))
+    t
+}
+
+// ---- What the calls are made of ----
+
+/// A type of the namespace that trees are in.
+priv fn bound.Body.linq(mut b: bound.Body, d: code.Program, name: str) -> u32 { b.def_of_name(d, "System.Linq.Expressions.$name") }
+
+/// The type that a letter stands for in what `factory` is asked for; a capital is mostly an array.
+priv fn bound.Body.letter(mut b: bound.Body, d: code.Program, c: u8) -> u32 {
+    if c == 'o' { return types.OBJECT }
+    if c == 's' { return types.STRING }
+    if c == 'b' { return types.BOOL }
+    if c == 't' { return types.TYPE }
+    if c == 'm' { return b.def_of_name(d, "System.Reflection.MethodInfo") }
+    if c == 'c' { return b.def_of_name(d, "System.Reflection.ConstructorInfo") }
+    if c == 'f' { return b.def_of_name(d, "System.Reflection.FieldInfo") }
+    if c == 'g' { return b.def_of_name(d, "System.Reflection.MemberInfo") }
+    if c == 'e' { return b.linq(d, "Expression") }
+    if c == 'l' { return b.linq(d, "LambdaExpression") }
+    if c == 'n' { return b.linq(d, "NewExpression") }
+    if c == 'i' { return b.f.types.of_one(d.w.known[import.ENUMERABLE_T.to_u64()], b.linq(d, "Expression")) }
+    b.f.types.array_of(if c == 'E' { b.linq(d, "Expression") } else if c == 'P' { b.linq(d, "ParameterExpression") } else if c == 'B' { b.linq(d, "MemberBinding") } else if c == 'I' { b.linq(d, "ElementInit") } else { b.def_of_name(d, "System.Reflection.MemberInfo") })
+}
+
+/// `Expression.name(items)`; `letters` say which of the methods with this name.
+priv fn bound.Body.factory(mut b: bound.Body, d: code.Program, name: str, letters: str, items: [u32], syntax: u32) -> u32 {
+    if b.stop { return NONE }
+    let m = b.factory_method(d, name, letters, 0)
+    if m == NONE { return b.give_up("no Expression.$name", syntax) }
+    b.call_of(d, m, b.linq(d, "Expression"), NONE, items, syntax)
+}
+
+priv fn bound.Body.factory_method(mut b: bound.Body, d: code.Program, name: str, letters: str, arity: u32) -> u32 {
+    let def = b.f.types.def(b.linq(d, "Expression"))
+    let key = d.names.find(std.bytes.of_str(name))
+    if def == types.NO_DEF || key == world.NONE { return NONE }
+    let want: Vec<u32> = []
+    for c in std.bytes.of_str(letters) { want.push(b.letter(d, c)) }
+    for k in d.w.named(def, key) {
+        if world.member_kind(k) != world.METHODS { continue }
+        let m = b.method(d, world.member_index(k))
+        if m.count.to_u64() != want.len() || m.arity != arity { continue }
+        let same = true
+        for i in 0..m.count { if b.f.types.plain(b.param(d, m, i).ty) != b.f.types.plain(want[i.to_u64()]) { same = false; break } }
+        if same { return world.member_index(k) }
+    }
+    NONE
+}
+
+/// `Expression.Lambda<to>(body, parameters)`
+priv fn bound.Body.typed_lambda(mut b: bound.Body, d: code.Program, to: u32, items: [u32], syntax: u32) -> u32 {
+    let m = b.factory_method(d, "Lambda", "eP", 1)
+    if m == NONE { return b.give_up("no Expression.Lambda", syntax) }
+    let ret = b.f.types.of_one(d.w.known[import.EXPRESSION_T.to_u64()], to)
+    b.targets.push(bound.Target { method: m, owner: b.linq(d, "Expression"), args: b.f.types.list_of([to]), ret, ret_ref: 0 })
+    let list = b.list(items)
+    b.add(bound.CALL, ret, NONE, b.targets.len().to_u32() - 1, list, syntax)
+}
+
+/// `typeof(ty)`
+priv fn bound.Body.type_value(mut b: bound.Body, ty: u32, syntax: u32) -> u32 { b.add(bound.TYPE_OF, types.TYPE, ty, 0, 0, syntax) }
+
+/// An array of `of` with these items, the shared one if there are none.
+priv fn bound.Body.array_or_empty(mut b: bound.Body, d: code.Program, of: u32, items: [u32], syntax: u32) -> u32 {
+    let ty = b.f.types.array_of(of)
+    if items.len() == 0 && d.lib[lib.ARRAY_EMPTY] != NONE {
+        b.targets.push(bound.Target { method: d.lib[lib.ARRAY_EMPTY], owner: types.ARRAY, args: b.f.types.list_of([of]), ret: ty, ret_ref: 0 })
+        return b.add(bound.CALL, ty, NONE, b.targets.len().to_u32() - 1, NONE, syntax)
+    }
+    let size = b.int(items.len().to_i32(), syntax)
+    let init = if items.len() == 0 { NONE } else { let l = b.list(items); b.add(bound.ARRAY_INIT, ty, l, 0, 0, syntax) }
+    b.add(bound.NEW_ARRAY, ty, b.list([size]), init, 0, syntax)
+}
+
+/// An array of the trees for each item of a list.
+priv fn bound.Body.quoted_items(mut b: bound.Body, d: code.Program, list: u32, syntax: u32) -> u32 {
+    let all: Vec<u32> = []
+    for i in 0..b.count(list) {
+        if b.arg_ref(list, i) == world.OUT { return b.give_up("out argument in an expression tree", syntax) }
+        all.push(b.quoted(d, b.item(list, i)))
+    }
+    if b.stop { return NONE }
+    b.array_or_empty(d, b.linq(d, "Expression"), all, syntax)
+}
+
+/// `e` as what its base class or interface is; no code comes of that.
+priv fn bound.Body.up_to(mut b: bound.Body, e: u32, ty: u32) -> u32 {
+    if b.stop || b.ty(e) == ty { return e }
+    b.add_as(bound.CONVERT, bound.REFERENCE, 0, ty, e, 0, 0, b.node(e).syntax)
+}
+
+/// The method of a target as a `MethodInfo`.
+priv fn bound.Body.method_info(mut b: bound.Body, d: code.Program, was: bound.Target, syntax: u32) -> u32 {
+    let t = was
+    if !b.is_value(d, t.owner) || !b.struct_uses_call(d, t.method) { t = b.least_overridden(d, t) }
+    b.targets.push(t)
+    b.add(bound.METHOD_INFO, b.letter(d, 'm'), NONE, b.targets.len().to_u32() - 1, 0, syntax)
+}
+
+priv fn bound.Body.field_info(mut b: bound.Body, d: code.Program, n: bound.Node) -> u32 { b.add(bound.FIELD_INFO, b.letter(d, 'f'), NONE, n.b, n.c, n.syntax) }
+
+/// `Expression.Constant((object)e, typeof(T))`
+priv fn bound.Body.quoted_constant(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
+    let n = b.node(e)
+    let x = if n.ty == types.OBJECT { e } else { b.add_as(bound.CONVERT, if b.is_reference(d, n.ty) { bound.REFERENCE } else { bound.BOXING }, 0, types.OBJECT, e, 0, 0, n.syntax) }
+    b.factory(d, "Constant", "ot", [x, b.type_value(n.ty, n.syntax)], n.syntax)
+}
+
+/// Something from outside of the tree, now that closures have been made: a field of a frame, `this` or a local.
+pub fn bound.Body.quoted_outside(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
+    let n = b.node(e)
+    if n.op != bound.FIELD || n.a == NONE || b.field_row(d, n.b).marks & world.IMPLICIT != 0 { return b.quoted_constant(d, e) }
+    let inner = b.quoted_outside(d, n.a)
+    let on = b.up_to(inner, b.linq(d, "Expression"))
+    let info = b.field_info(d, n)
+    b.factory(d, "Field", "ef", [on, info], n.syntax)
+}
+
+// ---- Expressions ----
+
+/// The tree for `e`, as an `Expression`.
+priv fn bound.Body.quoted(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
+    if b.stop { return NONE }
+    let r = b.quoted_as_is(d, e)
+    if b.stop { NONE } else { b.up_to(r, b.linq(d, "Expression")) }
+}
+
+priv fn bound.Body.quoted_as_is(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.node(id)
+    match n.op {
+        bound.LITERAL => {
+            if n.ty == types.NULL { return b.quoted_constant(d, b.null(types.OBJECT, n.syntax)) }
+            b.quoted_constant(d, if b.constant_of(id).ty == types.DECIMAL { b.decimal_made(d, id) } else { id })
+        }
+        bound.DEFAULT | bound.TYPE_OF => b.quoted_constant(d, id)
+        bound.THIS => b.add(bound.QUOTED, b.linq(d, "Expression"), id, 0, 0, n.syntax)
+        bound.LOCAL | bound.PARAM => {
+            let v = b.vars[n.a.to_u64()]
+            if v.kind == bound.PARAMETER && v.value != 0 { return b.local(v.value - 1, n.syntax) }
+            b.add(bound.QUOTED, b.linq(d, "Expression"), id, 0, 0, n.syntax)
+        }
+        bound.PLACEHOLDER => b.local(b.s.holders[n.a.to_u64() - 1], n.syntax)
+        bound.QUERY_VARIABLE => b.quoted_as_is(d, n.a)
+        bound.FIELD => {
+            let on = b.quoted_receiver(d, n.a, b.field_row(d, n.b).flags & world.STATIC != 0, n.syntax)
+            if b.stop { return NONE }
+            let info = b.field_info(d, n)
+            b.factory(d, "Field", "ef", [on, info], n.syntax)
+        }
+        bound.PROPERTY => b.quoted_property(d, n)
+        bound.CALL => b.quoted_call(d, n)
+        bound.NEW => b.quoted_new(d, n)
+        bound.NEW_DELEGATE => b.quoted_delegate(d, n)
+        bound.CLOSURE => {
+            let r = b.quote(d, id)
+            if b.stop || b.delegate_of(d, n.ty) == n.ty { r } else { b.factory(d, "Quote", "e", [b.up_to(r, b.linq(d, "Expression"))], n.syntax) }
+        }
+        bound.CONVERT => b.quoted_conversion(d, n)
+        bound.BINARY | bound.LIFTED_BINARY => b.quoted_binary(d, n)
+        bound.UNARY | bound.LIFTED_UNARY => b.quoted_unary(d, n)
+        bound.INTERPOLATED => b.quoted_text(d, id)
+        bound.CONDITIONAL => {
+            if b.op(n.a) == bound.LITERAL { return b.quoted_as_is(d, if b.constant_of(n.a).bits != 0 { n.b } else { n.c }) }
+            let check = b.quoted(d, n.a)
+            let x = b.quoted_exactly(d, n.b)
+            let y = b.quoted_exactly(d, n.c)
+            b.factory(d, "Condition", "eee", [check, x, y], n.syntax)
+        }
+        bound.COALESCE => {
+            let x = b.quoted(d, n.a)
+            let y = b.quoted(d, n.b)
+            if n.mode != bound.USER || b.stop { return b.factory(d, "Coalesce", "ee", [x, y], n.syntax) }
+            let how = b.quoted_step(d, n.c, n.syntax)
+            b.factory(d, "Coalesce", "eel", [x, y, how], n.syntax)
+        }
+        bound.IS => {
+            let x = b.quoted(d, n.a)
+            b.factory(d, "TypeIs", "et", [x, b.type_value(n.b, n.syntax)], n.syntax)
+        }
+        bound.AS => {
+            let x = b.quoted(d, n.a)
+            b.factory(d, "TypeAs", "et", [x, b.type_value(n.ty, n.syntax)], n.syntax)
+        }
+        bound.ELEMENT => {
+            let x = b.quoted(d, n.a)
+            let all: Vec<u32> = []
+            for e in b.items(n.b).to_vec() {
+                let i = b.quoted(d, e)
+                all.push(if b.stop || b.ty(e) == types.INT { i } else { let c = b.quoted_cast(d, i, types.INT, true, n.syntax); b.up_to(c, b.linq(d, "Expression")) })
+            }
+            if b.stop { return NONE }
+            if all.len() == 1 { return b.factory(d, "ArrayIndex", "ee", [x, all[0]], n.syntax) }
+            let list = b.array_or_empty(d, b.linq(d, "Expression"), all, n.syntax)
+            b.factory(d, "ArrayIndex", "eE", [x, list], n.syntax)
+        }
+        bound.NEW_ARRAY => {
+            let of = b.type_value(b.f.types.get(n.ty).of, n.syntax)
+            if n.b != NONE && b.f.types.kind(n.ty) != types.SZ_ARRAY { return b.give_up("array of ranks in an expression tree", n.syntax) }
+            let list = b.quoted_items(d, if n.b != NONE { b.node(n.b).a } else { n.a }, n.syntax)
+            b.factory(d, if n.b != NONE { "NewArrayInit" } else { "NewArrayBounds" }, "tE", [of, list], n.syntax)
+        }
+        _ => b.give_up("op ${n.op} in an expression tree", n.syntax)
+    }
+}
+
+/// Like `quoted`, but a conversion on the outside stays even if it does nothing.
+priv fn bound.Body.quoted_exactly(mut b: bound.Body, d: code.Program, e: u32) -> u32 {
+    if !b.stop && b.op(e) == bound.CONVERT { b.nodes[e.to_u64()].flags |= bound.EXPLICIT }
+    b.quoted(d, e)
+}
+
+/// The receiver, or a null `Expression` for a static member.
+priv fn bound.Body.quoted_receiver(mut b: bound.Body, d: code.Program, me: u32, is_static: bool, syntax: u32) -> u32 {
+    if is_static { return b.null(b.linq(d, "Expression"), syntax) }
+    if me == NONE { return b.wrong("instance member without a receiver", syntax) }
+    b.quoted(d, me)
+}
+
+/// `p => conversion of p`, where `at` has a PLACEHOLDER for `p`.
+priv fn bound.Body.quoted_step(mut b: bound.Body, d: code.Program, at: u32, syntax: u32) -> u32 {
+    let hole = at
+    while b.op(hole) != bound.PLACEHOLDER { hole = b.node(hole).a }
+    let stores: Vec<u32> = []
+    let ty = b.linq(d, "ParameterExpression")
+    let t = b.quoted_parameter(d, ty, b.ty(hole), [0x70], syntax, mut stores)
+    if b.stop { return NONE }
+    let was = std.mem.replace(mut b.s.holders, Vec.filled(b.node(hole).a.to_u64(), t))
+    let e = b.quoted(d, at)
+    b.s.holders = was
+    if b.stop { return NONE }
+    let list = b.array_or_empty(d, ty, [b.local(t, syntax)], syntax)
+    let r = b.factory(d, "Lambda", "eP", [e, list], syntax)
+    if b.stop { NONE } else { b.sequence([t], stores, r, syntax) }
+}
+
+// ---- Members ----
+
+priv fn bound.Body.quoted_property(mut b: bound.Body, d: code.Program, n: bound.Node) -> u32 {
+    let t = b.targets[n.b.to_u64()]
+    let p = d.w.properties[t.method.to_u64()]
+    if n.a != NONE && b.f.types.kind(b.ty(n.a)) == types.SZ_ARRAY && p.owner == b.f.types.def(types.ARRAY) && std.slice.eq(d.names.text(p.name), "Length") {
+        let x = b.quoted(d, n.a)
+        return b.factory(d, "ArrayLength", "e", [x], n.syntax)
+    }
+    let g = b.accessor(d, t.method, t.owner, true)
+    if g.method == NONE { return b.wrong("no getter", n.syntax) }
+    if n.value != 0 { return b.give_up("indexer arguments out of order", n.syntax) }
+    let on = b.quoted_receiver(d, n.a, d.is_static_property(t.method), n.syntax)
+    if b.stop { return NONE }
+    if n.a != NONE && b.is_type_param(b.ty(n.a)) && !b.is_reference(d, b.ty(n.a)) && b.count(n.c) == 0 {
+        let c = b.quoted_cast(d, on, g.owner, false, n.syntax)
+        on = b.up_to(c, b.linq(d, "Expression"))
+    }
+    let info = b.method_info(d, bound.Target { method: g.method, owner: g.owner, args: t.args, ret: t.ret, ret_ref: t.ret_ref }, n.syntax)
+    if b.count(n.c) == 0 { return b.factory(d, "Property", "em", [on, info], n.syntax) }
+    let list = b.quoted_items(d, n.c, n.syntax)
+    b.factory(d, "Call", "emE", [on, info, list], n.syntax)
+}
+
+priv fn bound.Body.quoted_call(mut b: bound.Body, d: code.Program, n: bound.Node) -> u32 {
+    let t = b.targets[n.b.to_u64()]
+    let m = b.method(d, t.method)
+    if n.value != 0 { return b.give_up("arguments out of order in an expression tree", n.syntax) }
+    if n.flags & bound.GENERATED != 0 {
+        let o = b.operator_named(d, m.name)
+        if o == 0 { return b.give_up("operator in an expression tree", n.syntax) }
+        let x = b.quoted(d, b.item(n.c, 0))
+        if m.count == 1 { return b.apply_unary(d, o, false, x, t, n.syntax) }
+        let y = b.quoted(d, b.item(n.c, 1))
+        return b.apply_binary(d, o, false, x, y, t, false, n.syntax)
+    }
+    if n.mode == bound.AS_DELEGATE {
+        let f = b.quoted(d, n.a)
+        let list = b.quoted_items(d, n.c, n.syntax)
+        return b.factory(d, "Invoke", "eE", [f, list], n.syntax)
+    }
+    let on = b.quoted_receiver(d, n.a, m.flags & world.STATIC != 0, n.syntax)
+    if b.stop { return NONE }
+    let info = b.method_info(d, t, n.syntax)
+    let list = b.quoted_items(d, n.c, n.syntax)
+    b.factory(d, "Call", "emE", [on, info, list], n.syntax)
+}
+
+/// Which operator a method is, or 0.
+priv fn bound.Body.operator_named(b: bound.Body, d: code.Program, name: u32) -> u8 {
+    let s = d.names.text(name)
+    for o in bound.ADD..=bound.IS_FALSE {
+        let k = import.name_of(import.OPERATORS + o.to_u32())
+        if k == name { return o }
+        let t = d.names.text(k)
+        if s.len() == t.len() + 7 && std.slice.eq(s[0..10], "op_Checked") && std.slice.eq(s[10..s.len()], t[3..t.len()]) { return o }
+    }
+    0
+}
+
+/// `new D(receiver.M)`: a call that makes the delegate when the tree runs.
+priv fn bound.Body.quoted_delegate(mut b: bound.Body, d: code.Program, n: bound.Node) -> u32 {
+    let t = b.targets[n.b.to_u64()]
+    let me = n.a
+    if b.method(d, t.method).flags & world.STATIC != 0 && n.flags & bound.EXTENSION == 0 { me = b.null(types.OBJECT, n.syntax) }
+    else if !b.is_reference(d, b.ty(me)) {
+        if b.is_struct(d, b.ty(me)) && n.flags & bound.EXTENSION == 0 && b.f.types.kind(b.ty(me)) == types.NAMED { t = b.last_override(d, t, b.ty(me)) }
+        me = b.add_as(bound.CONVERT, bound.BOXING, 0, types.OBJECT, me, 0, 0, n.syntax)
+    }
+    let create = d.lib[lib.CREATE_DELEGATE]
+    if create == NONE { return b.give_up("no MethodInfo.CreateDelegate", n.syntax) }
+    let info = b.method_info(d, t, n.syntax)
+    let on = b.quoted_constant(d, info)
+    if b.stop { return NONE }
+    on = b.up_to(on, b.linq(d, "Expression"))
+    let how = b.method_info(d, bound.Target { method: create, owner: b.letter(d, 'm'), args: 0, ret: b.method(d, create).ret, ret_ref: 0 }, n.syntax)
+    let of = b.quoted_constant(d, b.type_value(n.ty, n.syntax))
+    if b.stop { return NONE }
+    let first = b.up_to(of, b.linq(d, "Expression"))
+    let second = b.quoted(d, me)
+    if b.stop { return NONE }
+    let list = b.array_or_empty(d, b.linq(d, "Expression"), [first, second], n.syntax)
+    let r = b.factory(d, "Call", "emE", [on, how, list], n.syntax)
+    b.quoted_cast(d, r, n.ty, false, n.syntax)
+}
+
+// ---- Objects ----
+
+priv fn bound.Body.quoted_new(mut b: bound.Body, d: code.Program, n: bound.Node) -> u32 {
+    let made = b.quoted_plain_new(d, n)
+    if n.a == NONE || b.stop { return made }
+    let init = b.node(n.a)
+    let list = b.quoted_initializer(d, init)
+    b.factory(d, if init.mode == 1 { "ListInit" } else { "MemberInit" }, if init.mode == 1 { "nI" } else { "nB" }, [made, list], n.syntax)
+}
+
+priv fn bound.Body.quoted_plain_new(mut b: bound.Body, d: code.Program, n: bound.Node) -> u32 {
+    let t = b.targets[n.b.to_u64()]
+    if n.value != 0 { return b.give_up("arguments out of order in an expression tree", n.syntax) }
+    if t.method == NONE || b.count(n.c) == 0 && !b.is_value(d, n.ty) { return b.factory(d, "New", "t", [b.type_value(n.ty, n.syntax)], n.syntax) }
+    let info = b.add(bound.METHOD_INFO, b.letter(d, 'c'), NONE, n.b, 0, n.syntax)
+    let args = b.quoted_items(d, n.c, n.syntax)
+    if b.stop { return NONE }
+    let all = b.up_to(args, b.letter(d, 'i'))
+    let def = b.f.types.def(n.ty)
+    if !d.is_anonymous(def) || b.count(n.c) == 0 { return b.factory(d, "New", "ci", [info, all], n.syntax) }
+    let members: Vec<u32> = []
+    for i in d.source.property..d.w.properties.len().to_u32() {
+        let p = d.w.properties[i.to_u64()]
+        if p.owner == def { members.push(b.method_info(d, bound.Target { method: p.getter, owner: n.ty, args: 0, ret: p.ty, ret_ref: 0 }, n.syntax)) }
+    }
+    let list = b.array_or_empty(d, b.letter(d, 'g'), members, n.syntax)
+    b.factory(d, "New", "ciG", [info, all, list], n.syntax)
+}
+
+/// An array of the bindings or items of an INITIALIZER.
+priv fn bound.Body.quoted_initializer(mut b: bound.Body, d: code.Program, init: bound.Node) -> u32 {
+    let all: Vec<u32> = []
+    for e in b.items(init.a).to_vec() {
+        if b.stop { return NONE }
+        let n = b.node(e)
+        if init.mode == 1 {
+            if n.op != bound.CALL { return b.give_up("initializer in an expression tree", n.syntax) }
+            let info = b.method_info(d, b.targets[n.b.to_u64()], n.syntax)
+            let list = b.quoted_items(d, n.c, n.syntax)
+            all.push(b.factory(d, "ElementInit", "mE", [info, list], n.syntax))
+            continue
+        }
+        let to = b.node(n.a)
+        let inner = b.node(n.b)
+        let nested = inner.op == bound.INITIALIZER
+        let member = NONE
+        if to.op == bound.FIELD { member = b.up_to(b.field_info(d, to), b.letter(d, 'g')) }
+        else if to.op == bound.PROPERTY && b.count(to.c) == 0 {
+            let t = b.targets[to.b.to_u64()]
+            let a = b.accessor(d, t.method, t.owner, nested)
+            if a.method == NONE { return b.give_up("property without the accessor", n.syntax) }
+            member = b.method_info(d, bound.Target { method: a.method, owner: a.owner, args: t.args, ret: if nested { t.ret } else { types.VOID }, ret_ref: 0 }, n.syntax)
+        } else { return b.give_up("initializer in an expression tree", n.syntax) }
+        let value = if nested { b.quoted_initializer(d, inner) } else { b.quoted(d, n.b) }
+        let is_field = to.op == bound.FIELD
+        let letters = if !nested { if is_field { "ge" } else { "me" } } else if inner.mode == 1 { if is_field { "gI" } else { "mI" } } else if is_field { "gB" } else { "mB" }
+        all.push(b.factory(d, if !nested { "Bind" } else if inner.mode == 1 { "ListBind" } else { "MemberBind" }, letters, [member, value], n.syntax))
+    }
+    if b.stop { return NONE }
+    b.array_or_empty(d, b.linq(d, if init.mode == 1 { "ElementInit" } else { "MemberBinding" }), all, init.syntax)
+}
+
+// ---- Conversions ----
+
+/// `Expression.Convert(e, typeof(to))`
+priv fn bound.Body.quoted_cast(mut b: bound.Body, d: code.Program, e: u32, to: u32, checked: bool, syntax: u32) -> u32 {
+    if b.stop { return NONE }
+    let x = b.up_to(e, b.linq(d, "Expression"))
+    b.factory(d, if checked { "ConvertChecked" } else { "Convert" }, "et", [x, b.type_value(to, syntax)], syntax)
+}
+
+/// The same, unless the types are equal and nobody asked for it.
+priv fn bound.Body.quoted_change(mut b: bound.Body, d: code.Program, e: u32, from: u32, to: u32, checked: bool, always: bool, syntax: u32) -> u32 {
+    if b.stop || !always && b.f.types.plain(from) == b.f.types.plain(to) { return e }
+    b.quoted_cast(d, e, to, checked, syntax)
+}
+
+/// Can the conversion overflow?
+priv fn bound.Body.can_overflow(b: bound.Body, d: code.Program, from: u32, to: u32, explicit: bool) -> bool {
+    let p = b.under(d, b.strip_nullable(d, from))
+    let q = b.under(d, b.strip_nullable(d, to))
+    let number = p >= types.CHAR && p <= types.DOUBLE && p != types.NINT && p != types.NUINT || p == types.DECIMAL
+    (explicit || p != q) && number && q >= types.CHAR && q <= types.ULONG
+}
+
+priv fn bound.Body.quoted_conversion(mut b: bound.Body, d: code.Program, n: bound.Node) -> u32 {
+    let from = b.ty(n.a)
+    let explicit = n.flags & bound.EXPLICIT != 0
+    let user = n.mode == bound.USER || n.mode == bound.USER_EXPLICIT
+    let checked = n.flags & bound.CHECKED != 0 && (user || b.can_overflow(d, from, n.ty, explicit))
+    if n.mode == bound.NULL_LITERAL { return b.quoted_cast(d, b.quoted(d, n.a), n.ty, false, n.syntax) }
+    if n.mode == bound.SPAN { return b.quoted_span(d, n) }
+    let x = b.quoted(d, n.a)
+    if b.stop { return NONE }
+    if user { return b.converted_by(d, x, from, b.targets[n.b.to_u64()], n.mode == bound.USER_EXPLICIT, checked, n.ty, n.syntax) }
+    match n.mode {
+        bound.IDENTITY | bound.REFERENCE | bound.TUPLE_LITERAL => return if explicit { b.quoted_cast(d, x, n.ty, false, n.syntax) } else { x }
+        bound.ANONYMOUS => return b.quoted_cast(d, x, n.ty, false, n.syntax)
+        bound.NUMERIC | bound.NUMERIC_EXPLICIT | bound.CONSTANT | bound.ENUMERATION | bound.ENUMERATION_EXPLICIT | bound.NULLABLE | bound.NULLABLE_EXPLICIT => {
+            let p = b.strip_nullable(d, from)
+            let q = b.strip_nullable(d, n.ty)
+            if p != q && (p == types.DECIMAL || q == types.DECIMAL) { return b.decimal_converted(d, x, n, from, checked) }
+        }
+        bound.BOXING | bound.UNBOXING | bound.REFERENCE_EXPLICIT => {}
+        _ => return b.give_up("conversion ${n.mode} in an expression tree", n.syntax)
+    }
+    if n.mode == bound.NULLABLE && !b.is_nullable(d, from) {
+        let inner = b.strip_nullable(d, n.ty)
+        let y = b.quoted_change(d, x, from, inner, checked, false, n.syntax)
+        return b.quoted_change(d, y, inner, n.ty, checked, false, n.syntax)
+    }
+    b.quoted_change(d, x, from, n.ty, checked, explicit, n.syntax)
+}
+
+/// To or from `decimal`, whose conversions are methods.
+priv fn bound.Body.decimal_converted(mut b: bound.Body, d: code.Program, e: u32, n: bound.Node, was: u32, checked: bool) -> u32 {
+    let x = e
+    let from = was
+    let p = b.strip_nullable(d, from)
+    let q = b.strip_nullable(d, n.ty)
+    let u = b.under(d, p)
+    let v = b.under(d, q)
+    let nullable = b.is_nullable(d, from) || b.is_nullable(d, n.ty)
+    if u != p {
+        from = if b.is_nullable(d, from) { b.nullable_of(d, u) } else { u }
+        x = b.quoted_cast(d, x, from, false, n.syntax)
+    }
+    let m = b.decimal_method(d, import.name_of(import.OP_IMPLICIT), u, 1, v)
+    if m == NONE { m = b.decimal_method(d, import.name_of(import.OP_EXPLICIT), u, 1, v) }
+    if m == NONE { return b.give_up("decimal conversion", n.syntax) }
+    let explicit = !(n.mode == bound.NUMERIC || n.mode == bound.NULLABLE)
+    let to = if nullable || v == q { n.ty } else { v }
+    let r = b.converted_by(d, x, from, bound.Target { method: m, owner: types.DECIMAL, args: 0, ret: v, ret_ref: 0 }, explicit, nullable && checked, to, n.syntax)
+    if to == n.ty { r } else { b.quoted_cast(d, r, n.ty, false, n.syntax) }
+}
+
+/// `x`, of type `from`, converted to `to` by the operator `t`.
+priv fn bound.Body.converted_by(mut b: bound.Body, d: code.Program, e: u32, from: u32, t: bound.Target, explicit: bool, checked: bool, to: u32, syntax: u32) -> u32 {
+    let m = b.method(d, t.method)
+    let s = b.f.types.subst_of(t.owner)
+    let takes = b.f.types.subst(b.param(d, m, 0).ty, s)
+    let gives = b.f.types.subst(m.ret, s)
+    let inner = b.f.types.plain(b.strip_nullable(d, from))
+    let lifted = b.f.types.plain(from) != b.f.types.plain(takes) && inner == b.f.types.plain(takes)
+    let x = e
+    if inner != b.f.types.plain(if explicit { takes } else { b.strip_nullable(d, takes) }) { x = b.quoted_change(d, x, from, takes, checked, false, syntax) }
+    let ty = if lifted && b.is_value(d, gives) && !b.is_nullable(d, gives) && b.is_nullable(d, to) { b.nullable_of(d, gives) } else { gives }
+    if b.stop { return NONE }
+    x = b.up_to(x, b.linq(d, "Expression"))
+    let info = b.method_info(d, bound.Target { method: t.method, owner: t.owner, args: t.args, ret: gives, ret_ref: 0 }, syntax)
+    let r = b.factory(d, if checked && is_checked(d, m.name) { "ConvertChecked" } else { "Convert" }, "etm", [x, b.type_value(ty, syntax), info], syntax)
+    b.quoted_change(d, r, ty, to, checked, false, syntax)
+}
+
+priv fn is_checked(d: code.Program, name: u32) -> bool {
+    let s = d.names.text(name)
+    s.len() > 10 && std.slice.eq(s[0..10], "op_Checked")
+}
+
+/// An array as a span: the call of the operator.
+priv fn bound.Body.quoted_span(mut b: bound.Body, d: code.Program, n: bound.Node) -> u32 {
+    let c = b.make_span(d, n.a, n.ty, 0, n.syntax)
+    if b.stop { return NONE }
+    let x = b.node(c)
+    let t = b.targets[x.b.to_u64()]
+    let arg = if x.op == bound.CALL { b.item(x.c, 0) } else { x.a }
+    let a = b.quoted(d, arg)
+    if b.stop { return NONE }
+    let list = b.array_or_empty(d, b.linq(d, "Expression"), [a], n.syntax)
+    let info = b.method_info(d, t, n.syntax)
+    b.factory(d, "Call", "emE", [b.null(b.linq(d, "Expression"), n.syntax), info, list], n.syntax)
+}
+
+// ---- Operators ----
+
+priv const NO_TARGET: bound.Target = bound.Target { method: 0xFFFFFFFF, owner: 0, args: 0, ret: 0, ret_ref: 0 }
+
+/// `Expression.Add(x, y)` and the like, with the method if the operator is one.
+priv fn bound.Body.apply_binary(mut b: bound.Body, d: code.Program, o: u8, checked_flag: bool, x: u32, y: u32, t: bound.Target, lifts: bool, syntax: u32) -> u32 {
+    let checked = checked_flag || t.method != NONE && is_checked(d, b.method(d, t.method).name)
+    let name = match o {
+        bound.ADD => if checked { "AddChecked" } else { "Add" }
+        bound.SUB => if checked { "SubtractChecked" } else { "Subtract" }
+        bound.MUL => if checked { "MultiplyChecked" } else { "Multiply" }
+        bound.DIV => "Divide"
+        bound.REM => "Modulo"
+        bound.SHL => "LeftShift"
+        bound.SHR => "RightShift"
+        bound.AND => "And"
+        bound.OR => "Or"
+        bound.XOR => "ExclusiveOr"
+        bound.EQ => "Equal"
+        bound.NE => "NotEqual"
+        bound.LT => "LessThan"
+        bound.LE => "LessThanOrEqual"
+        bound.GT => "GreaterThan"
+        bound.GE => "GreaterThanOrEqual"
+        bound.AND_ALSO => "AndAlso"
+        bound.OR_ELSE => "OrElse"
+        _ => return b.give_up("operator $o in an expression tree", syntax)
+    }
+    if b.stop { return NONE }
+    if t.method == NONE { return b.factory(d, name, "ee", [x, y], syntax) }
+    let info = b.method_info(d, t, syntax)
+    if operate.is_comparison(o) { return b.factory(d, name, "eebm", [x, y, b.bool(lifts, syntax), info], syntax) }
+    b.factory(d, name, "eem", [x, y, info], syntax)
+}
+
+priv fn bound.Body.apply_unary(mut b: bound.Body, d: code.Program, o: u8, checked_flag: bool, x: u32, t: bound.Target, syntax: u32) -> u32 {
+    if b.stop { return NONE }
+    let checked = checked_flag || t.method != NONE && is_checked(d, b.method(d, t.method).name)
+    if o == bound.PLUS && t.method == NONE { return x }
+    let name = match o {
+        bound.PLUS => "UnaryPlus"
+        bound.NEGATE => if checked { "NegateChecked" } else { "Negate" }
+        bound.NOT | bound.COMPLEMENT => "Not"
+        _ => return b.give_up("operator $o in an expression tree", syntax)
+    }
+    if t.method == NONE { return b.factory(d, name, "e", [x], syntax) }
+    let info = b.method_info(d, t, syntax)
+    b.factory(d, name, "em", [x, info], syntax)
+}
+
+/// The target for a method of the library.
+priv fn bound.Body.library_target(b: bound.Body, d: code.Program, which: u64) -> bound.Target {
+    let m = d.lib[which]
+    bound.Target { method: m, owner: b.def(d, b.method(d, m).owner).this, args: 0, ret: b.method(d, m).ret, ret_ref: 0 }
+}
+
+/// What operators on an enum with this underlying type work with.
+priv fn promoted(u: u32) -> u32 { if u == types.SBYTE || u == types.BYTE || u == types.SHORT || u == types.USHORT { types.INT } else { u } }
+
+priv fn bound.Body.quoted_binary(mut b: bound.Body, d: code.Program, n: bound.Node) -> u32 {
+    let lifted = n.op == bound.LIFTED_BINARY
+    let checked = n.flags & bound.CHECKED != 0
+    match n.c {
+        bound.ON_ENUM | bound.ON_ENUM_UNDER | bound.ON_UNDER_ENUM => {
+            let e = b.strip_nullable(d, b.ty(if n.c == bound.ON_UNDER_ENUM { n.b } else { n.a }))
+            let to = promoted(b.under(d, e))
+            let wide = if lifted { b.nullable_of(d, to) } else { to }
+            let x = b.quoted_number(d, n.a, wide, checked, n.syntax)
+            let y = b.quoted_number(d, n.b, wide, checked, n.syntax)
+            let r = b.apply_binary(d, n.mode, checked, x, y, NO_TARGET, false, n.syntax)
+            return b.demoted(d, r, n.ty, checked, n.syntax)
+        }
+        bound.ON_NULL => {
+            let x = if b.is_null(n.a) { b.quoted_constant(d, b.default_value(b.ty(n.b), n.syntax)) } else { b.quoted(d, n.a) }
+            if b.stop { return NONE }
+            let y = if b.is_null(n.b) { b.quoted_constant(d, b.default_value(b.ty(n.a), n.syntax)) } else { b.quoted(d, n.b) }
+            if b.stop { return NONE }
+            let e = b.linq(d, "Expression")
+            return b.apply_binary(d, n.mode, false, b.up_to(x, e), b.up_to(y, e), NO_TARGET, false, n.syntax)
+        }
+        _ => {}
+    }
+    let x = b.quoted(d, n.a)
+    let y = b.quoted(d, n.b)
+    if b.stop { return NONE }
+    let t = NO_TARGET
+    let lifts = false
+    match n.c {
+        bound.ON_STRING => if !operate.is_comparison(n.mode) { t = b.library_target(d, lib.CONCAT_2) }
+        bound.ON_STRING_OBJECT | bound.ON_OBJECT_STRING => t = b.library_target(d, lib.CONCAT_O2)
+        bound.ON_DELEGATE => {
+            if !operate.is_comparison(n.mode) {
+                let r = b.apply_binary(d, n.mode, false, x, y, b.library_target(d, if n.mode == bound.ADD { lib.DELEGATE_COMBINE } else { lib.DELEGATE_REMOVE }), false, n.syntax)
+                return b.quoted_cast(d, r, n.ty, false, n.syntax)
+            }
+            if !b.is_null_constant(n.a) && !b.is_null_constant(n.b) { t = b.library_target(d, if n.mode == bound.EQ { lib.DELEGATE_EQ } else { lib.DELEGATE_NE }) }
+        }
+        bound.ON_USER => {
+            t = b.targets[n.value.to_u64()]
+            lifts = lifted && b.f.types.plain(t.ret) != b.f.types.plain(n.ty)
+        }
+        _ => if n.c >= bound.ON_POINTER { return b.give_up("operands ${n.c} in an expression tree", n.syntax) }
+    }
+    b.apply_binary(d, n.mode, checked, x, y, t, lifts, n.syntax)
+}
+
+/// An operand of an enum operator as the number it is.
+priv fn bound.Body.quoted_number(mut b: bound.Body, d: code.Program, e: u32, to: u32, checked: bool, syntax: u32) -> u32 {
+    if b.stop { return NONE }
+    let n = b.node(e)
+    if n.op == bound.LITERAL {
+        let c = b.constant_of(e)
+        let x = b.quoted_constant(d, b.constant(to, c.ty, c.bits, n.syntax))
+        return if b.stop { NONE } else { b.up_to(x, b.linq(d, "Expression")) }
+    }
+    let inner = e
+    if n.op == bound.CONVERT && (n.mode == bound.IDENTITY || n.mode == bound.NULLABLE || n.mode == bound.ENUMERATION) && b.is_enum(d, b.strip_nullable(d, n.ty)) { inner = n.a }
+    let x = b.quoted(d, inner)
+    let r = b.quoted_change(d, x, n.ty, to, checked, false, syntax)
+    if b.stop { NONE } else { b.up_to(r, b.linq(d, "Expression")) }
+}
+
+/// The number that an operator on enums gave as what it should be.
+priv fn bound.Body.demoted(mut b: bound.Body, d: code.Program, e: u32, ty: u32, checked: bool, syntax: u32) -> u32 {
+    let t = b.strip_nullable(d, ty)
+    if b.stop || !b.is_enum(d, t) && promoted(t) == t { return e }
+    b.quoted_cast(d, e, ty, checked, syntax)
+}
+
+priv fn bound.Body.quoted_unary(mut b: bound.Body, d: code.Program, n: bound.Node) -> u32 {
+    let lifted = n.op == bound.LIFTED_UNARY
+    let checked = n.flags & bound.CHECKED != 0
+    let x = b.quoted(d, n.a)
+    if b.stop { return NONE }
+    if n.c == bound.ON_ENUM {
+        let from = b.ty(n.a)
+        let to = promoted(b.under(d, b.strip_nullable(d, from)))
+        if lifted { to = b.nullable_of(d, to) }
+        let y = b.quoted_change(d, x, from, to, false, false, n.syntax)
+        let r = b.apply_unary(d, n.mode, false, b.up_to(y, b.linq(d, "Expression")), NO_TARGET, n.syntax)
+        return b.quoted_cast(d, r, n.ty, false, n.syntax)
+    }
+    let t = NO_TARGET
+    if n.c == bound.ON_USER { t = b.targets[n.value.to_u64()] }
+    else if n.c == types.DECIMAL && !lifted && n.mode == bound.NEGATE {
+        let m = b.decimal_method(d, import.name_of(import.OPERATORS + n.mode.to_u32()), types.DECIMAL, 1, types.DECIMAL)
+        if m == NONE { return b.give_up("decimal operator", n.syntax) }
+        t = bound.Target { method: m, owner: types.DECIMAL, args: 0, ret: types.DECIMAL, ret_ref: 0 }
+    }
+    b.apply_unary(d, n.mode, checked, x, t, n.syntax)
+}
+
+// ---- Strings ----
+
+/// `$"..."` is always a call of `string.Format` here, even where all parts are strings.
+priv fn bound.Body.quoted_text(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    b.s.arrays_only = true
+    let r = b.formatted(d, id, types.STRING, import.name_of(import.STRING_FORMAT))
+    b.s.arrays_only = false
+    b.quoted(d, r)
+}

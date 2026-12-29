@@ -1,0 +1,100 @@
+/// Which parameters of a primary constructor the members of its type use: those are kept in fields. Roslyn's
+/// `CapturedParametersFinder`. It only looks at names, as the types are not known when members are declared.
+namespace captured
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+/// Does a member of a type use the parameter called `name`?
+pub fn uses(u: code.Unit, member: u32, name: u32) -> bool {
+    match u.kind(member) {
+        node.METHOD_DECLARATION | node.CONSTRUCTOR_DECLARATION | node.OPERATOR_DECLARATION | node.CONVERSION_OPERATOR_DECLARATION | node.DESTRUCTOR_DECLARATION => {
+            if hides(u, member, name) { return false }
+            for k in u.kids(member) { if is_code(u.kind(k)) && within(u, k, name) { return true } }
+            false
+        }
+        node.PROPERTY_DECLARATION | node.INDEXER_DECLARATION | node.EVENT_DECLARATION => {
+            if hides(u, member, name) { return false }
+            for k in u.kids(member) {
+                if u.kind(k) == node.ARROW_EXPRESSION_CLAUSE && within(u, k, name) { return true }
+                if u.kind(k) == node.ACCESSOR_LIST { for a in u.kids(k) { for c in u.kids(a) { if is_code(u.kind(c)) && within(u, c, name) { return true } } } }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn is_code(k: u16) -> bool { k == node.BLOCK || k == node.ARROW_EXPRESSION_CLAUSE || k == node.THIS_CONSTRUCTOR_INITIALIZER || k == node.BASE_CONSTRUCTOR_INITIALIZER }
+
+/// Has something a parameter with this name?
+priv fn hides(u: code.Unit, id: u32, name: u32) -> bool {
+    for k in u.kids(id) {
+        if u.kind(k) == node.PARAMETER && u.name(k) == name { return true }
+        if u.kind(k) == node.PARAMETER_LIST || u.kind(k) == node.BRACKETED_PARAMETER_LIST { for q in u.kids(k) { if u.name(q) == name { return true } } }
+    }
+    false
+}
+
+/// Names are declared for the nearest of these around them.
+priv fn is_scope(k: u16) -> bool {
+    match k {
+        node.BLOCK | node.ARROW_EXPRESSION_CLAUSE | node.SIMPLE_LAMBDA_EXPRESSION | node.PARENTHESIZED_LAMBDA_EXPRESSION | node.ANONYMOUS_METHOD_EXPRESSION => true
+        node.LOCAL_FUNCTION_STATEMENT | node.FOR_STATEMENT | node.FOR_EACH_STATEMENT | node.FOR_EACH_VARIABLE_STATEMENT | node.USING_STATEMENT | node.FIXED_STATEMENT => true
+        node.SWITCH_STATEMENT | node.SWITCH_EXPRESSION_ARM | node.CATCH_CLAUSE | node.QUERY_EXPRESSION | node.WHILE_STATEMENT => true
+        _ => false
+    }
+}
+
+/// Is the name declared in a scope, but not in one inside it?
+priv fn declared(u: code.Unit, id: u32, name: u32) -> bool {
+    for k in u.kids(id) {
+        let what = u.kind(k)
+        match what {
+            node.VARIABLE_DECLARATOR | node.SINGLE_VARIABLE_DESIGNATION | node.CATCH_DECLARATION | node.LOCAL_FUNCTION_STATEMENT | node.FROM_CLAUSE | node.LET_CLAUSE | node.JOIN_CLAUSE | node.JOIN_INTO_CLAUSE | node.QUERY_CONTINUATION => {
+                if u.name(k) == name { return true }
+            }
+            _ => ()
+        }
+        if !is_scope(what) && declared(u, k, name) { return true }
+    }
+    false
+}
+
+priv fn within(u: code.Unit, id: u32, name: u32) -> bool {
+    let what = u.kind(id)
+    if what == node.IDENTIFIER_NAME { return u.name(id) == name }
+    if is_scope(what) {
+        if hides(u, id, name) || declared(u, id, name) { return false }
+        if what == node.FOR_EACH_STATEMENT && u.name(id) == name { return false }
+    }
+    let kids = u.kids(id)
+    match what {
+        node.SIMPLE_MEMBER_ACCESS_EXPRESSION | node.POINTER_MEMBER_ACCESS_EXPRESSION => return within(u, kids[0], name)
+        node.MEMBER_BINDING_EXPRESSION | node.NAME_COLON | node.NAME_EQUALS | node.GOTO_STATEMENT => return false
+        node.INVOCATION_EXPRESSION => { if u.kind(kids[0]) == node.IDENTIFIER_NAME && std.slice.eq(u.token_text(u.node(kids[0]).main), std.bytes.of_str("nameof")) { return false } }
+        node.OBJECT_INITIALIZER_EXPRESSION | node.WITH_INITIALIZER_EXPRESSION => {
+            // What stands on the left there is a member.
+            for k in kids {
+                if u.kind(k) != node.SIMPLE_ASSIGNMENT_EXPRESSION { if within(u, k, name) { return true }; continue }
+                let left = u.kid(k, 0)
+                if u.kind(left) != node.IDENTIFIER_NAME && within(u, left, name) || within(u, u.kid(k, 1), name) { return true }
+            }
+            return false
+        }
+        _ => ()
+    }
+    for k in kids { if within(u, k, name) { return true } }
+    false
+}
+
+/// The names that a member declares, compared with one.
+pub fn is_called(u: code.Unit, member: u32, name: u32) -> bool {
+    match u.kind(member) {
+        node.FIELD_DECLARATION | node.EVENT_FIELD_DECLARATION => {
+            for k in u.kids(member) { if u.kind(k) == node.VARIABLE_DECLARATION { for v in u.kids(k) { if u.kind(v) == node.VARIABLE_DECLARATOR && u.name(v) == name { return true } } } }
+            false
+        }
+        node.METHOD_DECLARATION | node.PROPERTY_DECLARATION | node.EVENT_DECLARATION => u.name(member) == name
+        _ => false
+    }
+}

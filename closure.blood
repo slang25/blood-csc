@@ -1,0 +1,1561 @@
+/// Makes methods of lambdas and local functions, and objects of the variables they share: Roslyn's
+/// `ClosureConversion`. It works on lowered trees and changes them in place.
+///
+/// First a scan of the whole tree finds the scopes, which of their variables other functions use, and
+/// the functions. From that follow the frames, one object for each scope with such variables, and
+/// where each function goes. Then the tree is rewritten.
+namespace closure
+
+priv const NONE: u32 = 0xFFFFFFFF
+/// `this`, where a variable or a frame can stand.
+const THIS: u32 = 0xFFFFFFFE
+/// Added to an index of `Body.functions` where a variable can stand.
+const FUNCTION: u32 = 0x80000000
+
+// Where a function goes.
+const GENERAL: u8 = 0
+const THIS_ONLY: u8 = 1
+const SINGLETON: u8 = 2
+const STATIC: u8 = 3
+
+struct Scope {
+    parent: u32
+    /// The scopes inside are those from here to `end`.
+    end: u32
+    /// The function it is in, an index of `Work.nested`.
+    fun: u32
+    syntax: u32
+    merges: bool
+    env: u32
+    /// Its variables that other functions use.
+    shared: Vec<u32>
+    functions: Vec<u32>
+    labels: Vec<u32>
+}
+
+/// The frame of a scope.
+struct Env {
+    vars: Vec<u32>
+    fields: Vec<u32>
+    /// Passed by reference to those that need it, so it can be a struct.
+    is_struct: bool
+    has_parent: bool
+    scope: u32
+    def: u32
+    /// How many type parameters of methods it takes over.
+    total: u32
+    /// The local that holds it, and the frame inside whose field leads to it, or NONE.
+    var: u32
+    through: u32
+    parent_field: u32
+    ctor: u32
+}
+
+struct Nested {
+    function: u32
+    outer: u32
+    /// The scope it is in.
+    scope: u32
+    uses: Vec<u32>
+    envs: Vec<u32>
+    container: u32
+    uses_this: bool
+    is_delegate: bool
+    /// Not a method in the end but an expression tree.
+    is_tree: bool
+    kind: u8
+    number: u32
+    /// The type arguments that stand for the type parameters it sees, as a LIST, or 0.
+    map: u32
+    /// How many of those are parameters of its type now.
+    dropped: u32
+    method: u32
+    /// The struct frames it takes, and the parameters for them.
+    extra: Vec<u32>
+    extra_vars: Vec<u32>
+}
+
+struct Work {
+    /// Delegates to keep in fields, as `function << 32 | node`, in the order Roslyn meets them.
+    cached: Vec<u64>
+    scopes: Vec<Scope>
+    envs: Vec<Env>
+    nested: Vec<Nested>
+    /// For each node that opens a scope with a frame, `node << 32 | env`.
+    framed: Vec<u64>
+    nodes: Vec<u32>
+    /// For each function and variable: where it is.
+    of_function: Vec<u32>
+    of_var: Vec<u32>
+    /// `env << 32 | field` for a variable that is a field now, else all ones.
+    proxies: Vec<u64>
+    /// (label, scope opened after it)
+    after: Vec<u64>
+    scope: u32
+    fun: u32
+    ordinal: u32
+    names: u32
+    // While rewriting:
+    map: u32
+    inner: u32
+    /// The frame that has `this` as its parent, if we are inside of one.
+    this_env: u32
+    me: u32
+    /// The store of `this` that has to wait for the call of the other constructor; has that been met?
+    late: u32
+    called: bool
+    singleton: u32
+    /// The local with the original `this`, or NONE.
+    this_var: u32
+    /// What references that an `await` cut off are replaced with, by variable; may be empty.
+    exprs: Vec<u32>
+}
+
+/// A method made from a function, or one that a frame needs; that has NONE as its `function`.
+@derive(Copy)
+pub struct Output { pub method: u32, pub body: u32, pub is_static: bool, pub function: u32 }
+
+/// A delegate kept for a static method.
+@derive(Copy)
+struct Cached { container: u32, ty: u32, method: u32, owner: u32, args: u32, field: u32 }
+
+/// What the types of the program have been given so far.
+pub struct PerType {
+    singletons: Vec<u32>
+    caches: Vec<u32>
+    cached: Vec<Cached>
+    /// For each source method its number in its type, once `numbered`.
+    ordinals: Vec<u32>
+    numbered: Vec<bool>
+    wrappers: Vec<Wrapper>
+}
+
+/// The method of `def` that calls `method` of its base, for functions that are not in `def` any more.
+@derive(Copy)
+struct Wrapper { def: u32, method: u32, made: u32 }
+
+pub fn PerType.new() -> PerType { PerType { singletons: [], caches: [], cached: [], ordinals: [], numbered: [], wrappers: [] } }
+
+// ---- Numbers of members ----
+
+/// The number of a method among the members of its type, in the order of the source.
+pub fn bound.Body.ordinal(mut b: bound.Body, d: code.Program, method: u32) -> u32 {
+    if b.per_type.numbered.len() == 0 {
+        b.per_type.numbered = Vec.filled(d.w.defs.len() - d.first.to_u64(), false)
+        b.per_type.singletons = Vec.filled(d.w.defs.len() - d.first.to_u64(), NONE)
+        b.per_type.caches = Vec.filled(d.w.defs.len() - d.first.to_u64(), NONE)
+        b.per_type.ordinals = Vec.filled(d.w.methods.len() - d.source.method.to_u64(), 0u32)
+    }
+    let owner = d.w.method(method).owner
+    let k = (owner - d.first).to_u64()
+    if !b.per_type.numbered[k] {
+        b.per_type.numbered[k] = true
+        let x = d.w.def(owner)
+        let all: Vec<u64> = []
+        let has_ctor = false
+        for i in 0..x.member_count.to_u64() {
+            let m = d.w.members[x.members.to_u64() + i]
+            let at = world.member_index(m)
+            // Of members at one place a field comes first, then methods, properties and events.
+            match world.member_kind(m) {
+                world.METHODS => {
+                    all.push(method_place(d, at))
+                    if d.w.method(at).name == import.name_of(import.CTOR) && d.w.method(at).count == 0 { has_ctor = true }
+                }
+                world.FIELDS => if d.w.field(at).marks & world.IMPLICIT == 0 { all.push(place(position(d, d.w.field(at).file, d.w.field(at).node), 0, NONE)) }
+                world.PROPERTIES => {
+                    let p = d.w.properties[at.to_u64()]
+                    all.push(place(position(d, p.file, p.node), 2, NONE))
+                    if p.getter != NONE { all.push(method_place(d, p.getter)) }
+                    if p.setter != NONE { all.push(method_place(d, p.setter)) }
+                }
+                world.EVENTS => {
+                    let e = d.w.events[at.to_u64()]
+                    all.push(place(position(d, e.file, e.node), 3, NONE))
+                    if e.adder != NONE { all.push(method_place(d, e.adder)) }
+                    if e.remover != NONE { all.push(method_place(d, e.remover)) }
+                }
+                _ => if d.parts_of(at).len() > 0 { all.push(place(position(d, d.parts_of(at)[0].file, d.parts_of(at)[0].node), 4, NONE)) }
+            }
+        }
+        if x.kind == world.STRUCT && !has_ctor { all.push(place(LAST - 1, 1, NONE)) }
+        extension_members(d, owner, mut all)
+        std.slice.sort_u64(mut all)
+        for n in 0..all.len() {
+            let i = all[n] & 0x1FFFFF
+            if i != 0 { b.per_type.ordinals[i - 1] = n.to_u32() }
+        }
+    }
+    b.per_type.ordinals[(method - d.source.method).to_u64()]
+}
+
+/// The methods of the source in the order that Roslyn compiles those of a type; the generated file comes
+/// last, once it is known what of it is used.
+pub fn bound.Body.in_order(mut b: bound.Body, d: code.Program) -> Vec<u32> {
+    let keys: Vec<u64> = []
+    let made: Vec<u32> = []
+    for i in d.source.method..d.w.methods.len().to_u32() {
+        let m = d.w.method(i)
+        if m.file == d.made.file { made.push(i); continue }
+        keys.push((m.owner - d.first).to_u64() << 42 | b.ordinal(d, i).to_u64() << 24 | (i - d.source.method).to_u64())
+    }
+    std.slice.sort_u64(mut keys)
+    let all: Vec<u32> = []
+    for k in keys { all.push(d.source.method + (k & 0xFFFFFF).to_u32()) }
+    for i in made { all.push(i) }
+    all
+}
+
+/// The `extension` blocks of a type count among its members too.
+priv fn extension_members(d: code.Program, def: u32, mut out: Vec<u64>) {
+    for p in d.parts_of(def) {
+        let u = d.units[p.file.to_u64()]
+        for k in u.kids(p.node) {
+            if u.kind(k) != node.EXTENSION_BLOCK_DECLARATION { continue }
+            out.push(place(position(d, p.file, k), 4, NONE))
+        }
+    }
+}
+
+/// Behind all places in the source.
+const LAST: u64 = 0xFFFFFFFFF
+
+/// A key that sorts by place, then kind of member; `method` counts from the first of the source.
+priv fn place(at: u64, what: u64, method: u32) -> u64 { at << 24 | what << 21 | (if method == NONE { 0 } else { method.to_u64() + 1 }) }
+
+pub fn method_place(d: code.Program, method: u32) -> u64 {
+    let m = d.w.method(method)
+    if m.marks & world.PARTIAL != 0 {
+        for h in d.halves { if h.method == method { return place(position(d, h.file, h.node), 1, method - d.source.method) } }
+    }
+    // What a record gets comes after the rest, the last first.
+    if m.marks & world.SYNTHESIZED != 0 && m.marks & world.ACCESSOR == 0 { return place(LAST - 2 - (method - d.source.method).to_u64(), 1, method - d.source.method) }
+    place(if m.marks & world.IMPLICIT == 0 { position(d, m.file, m.node) } else if m.name == import.name_of(import.CCTOR) { LAST } else { LAST - 1 }, 1, method - d.source.method)
+}
+
+pub fn position(d: code.Program, file: u32, id: u32) -> u64 {
+    let u = d.units[file.to_u64()]
+    // What a record gets for its whole declaration stands with its constructor.
+    let list = if record.is_record(u.kind(id)) { u.find(id, node.PARAMETER_LIST) } else { NONE }
+    file.to_u64() << 24 | u.node(if list != NONE { list } else { id }).main.to_u64()
+}
+
+// ---- Finding scopes and what they share ----
+
+priv fn add_new(mut v: Vec<u32>, x: u32) { if !has(v, x) { v.push(x) } }
+
+priv fn has(v: Vec<u32>, x: u32) -> bool {
+    for y in v { if y == x { return true } }
+    false
+}
+
+priv fn Work.open(mut w: Work, node: u32, syntax: u32) {
+    let s = w.scopes.len().to_u32()
+    if w.scope != NONE { for l in w.scopes[w.scope.to_u64()].labels { w.after.push(l.to_u64() << 32 | s.to_u64()) } }
+    w.scopes.push(Scope { parent: w.scope, end: 0, fun: w.fun, syntax, merges: true, env: NONE, shared: [], functions: [], labels: [] })
+    w.nodes.push(node)
+    w.scope = s
+}
+
+priv fn Work.close(mut w: Work) {
+    let s = w.scope.to_u64()
+    let kept: Vec<u64> = []
+    for x in w.after { if !has(w.scopes[s].labels, (x >> 32).to_u32()) { kept.push(x) } }
+    w.after = kept
+    w.scopes[s].end = w.scopes.len().to_u32()
+    w.scope = w.scopes[s].parent
+}
+
+priv fn Work.declare(mut w: Work, b: bound.Body, list: u32) { for i in 0..b.count(list) { w.of_var[b.item(list, i).to_u64()] = w.scope } }
+
+/// A jump to a label that came before: the scopes since then are entered anew each time.
+priv fn Work.jumps(mut w: Work, label: u32) {
+    for x in w.after { if (x >> 32).to_u32() == label { w.scopes[x & 0xFFFFFFFF].merges = false } }
+}
+
+/// A use of a variable, `this` or a local function.
+priv fn Work.refer(mut w: Work, b: bound.Body, what: u32) {
+    if w.fun == 0 { return }
+    let home: u32 = 0
+    let scope: u32 = 0
+    if what != THIS && what & FUNCTION != 0 {
+        let f = what - FUNCTION
+        if w.nested[w.fun.to_u64()].function == f { return }
+        home = w.of_function[b.functions[f.to_u64()].parent.to_u64()]
+    } else if what != THIS {
+        if b.vars[what.to_u64()].kind == bound.CONST_LOCAL { return }
+        scope = w.of_var[what.to_u64()]
+        if scope == NONE { return }
+        home = w.scopes[scope.to_u64()].fun
+    }
+    if home == w.fun { return }
+    let f = w.fun
+    while f != home && f != NONE {
+        add_new(mut w.nested[f.to_u64()].uses, what)
+        f = w.nested[f.to_u64()].outer
+    }
+    if what == THIS || what & FUNCTION == 0 { add_new(mut w.scopes[scope.to_u64()].shared, what) }
+}
+
+priv fn Work.enter(mut w: Work, mut b: bound.Body, d: code.Program, f: u32, is_delegate: bool) {
+    let x = b.functions[f.to_u64()]
+    let k = w.nested.len().to_u32()
+    // A static local function may have been used as a delegate before it was met.
+    let early = w.of_function[f.to_u64()] == THIS
+    w.nested.push(nested(f, w.fun, w.scope))
+    w.nested[k.to_u64()].is_delegate = is_delegate || early
+    w.of_function[f.to_u64()] = k
+    w.scopes[w.scope.to_u64()].functions.push(k)
+    let fun = w.fun
+    w.fun = k
+    w.open(x.body, b.node(x.body).syntax)
+    for v in x.first..x.first + x.count { w.of_var[v.to_u64()] = w.scope }
+    let n = b.node(x.body)
+    w.declare(b, n.a)
+    w.scan_list(mut b, d, n.b)
+    w.close()
+    w.fun = fun
+}
+
+/// The same for an expression tree, whose parameters nothing else shares.
+priv fn Work.enter_tree(mut w: Work, mut b: bound.Body, d: code.Program, n: bound.Node) {
+    let k = w.nested.len().to_u32()
+    w.nested.push(nested(n.a, w.fun, w.scope))
+    w.nested[k.to_u64()].is_delegate = true
+    w.nested[k.to_u64()].is_tree = true
+    w.of_function[n.a.to_u64()] = k
+    w.scopes[w.scope.to_u64()].functions.push(k)
+    let fun = w.fun
+    w.fun = k
+    w.open(b.functions[n.a.to_u64()].body, n.syntax)
+    w.scan(mut b, d, n.b)
+    w.close()
+    w.fun = fun
+}
+
+priv fn nested(function: u32, outer: u32, scope: u32) -> Nested {
+    Nested { function, outer, scope, uses: [], envs: [], container: NONE, uses_this: false, is_delegate: false, is_tree: false, kind: STATIC, number: 0, map: 0, dropped: 0, method: NONE, extra: [], extra_vars: [] }
+}
+
+priv fn Work.scan_list(mut w: Work, mut b: bound.Body, d: code.Program, list: u32) {
+    if list == NONE { return }
+    for i in 0..b.count(list) {
+        let from = w.cached.len()
+        w.scan(mut b, d, b.item(list, i))
+        // Roslyn lowers what a `using` holds after its body.
+        if w.cached.len() > from && b.op(b.item(list, i)) == bound.EXPRESSION && b.node(b.item(list, i)).flags & bound.LATE != 0 {
+            let mine = w.cached[from..].to_vec()
+            w.cached.truncate(from)
+            for k in i + 1..b.count(list) { w.scan(mut b, d, b.item(list, k)) }
+            for x in mine { w.cached.push(x) }
+            return
+        }
+    }
+}
+
+/// The local function that a method is, or NONE.
+priv fn local_function(b: bound.Body, method: u32) -> u32 {
+    if method == NONE || method < world.MADE { return NONE }
+    for i in 1..b.functions.len() { if !b.functions[i].is_lambda && b.functions[i].method == method { return i.to_u32() } }
+    NONE
+}
+
+/// Visits a node and all inside it, in the order of Roslyn's walker.
+priv fn Work.scan(mut w: Work, mut b: bound.Body, d: code.Program, id: u32) {
+    if id == NONE || b.stop { return }
+    let n = b.node(id)
+    match n.op {
+        bound.LOCAL | bound.PARAM => w.refer(b, n.a)
+        bound.THIS | bound.BASE => w.refer(b, THIS)
+        bound.LITERAL | bound.TYPE | bound.DEFAULT | bound.TYPE_OF | bound.SIZE_OF | bound.RECEIVER | bound.NOTHING | bound.METHOD_INFO | bound.FIELD_INFO => {}
+        bound.TREE => w.enter_tree(mut b, d, n)
+        bound.CONVERT | bound.BY_COPY | bound.UNARY | bound.ADDRESS_OF | bound.REF_ACCESS | bound.LENGTH | bound.DEREF | bound.THROW_VALUE | bound.SPAN_OF_ARRAY | bound.IS | bound.AS | bound.FIELD | bound.AWAIT | bound.QUOTED => w.scan(mut b, d, n.a)
+        bound.CALL | bound.NEW | bound.CALL_POINTER => {
+            if n.op != bound.NEW { w.scan(mut b, d, n.a) }
+            let f = if n.op == bound.CALL { local_function(b, b.targets[n.b.to_u64()].method) } else { NONE }
+            if f != NONE { w.refer(b, FUNCTION | f) }
+            w.scan_list(mut b, d, n.c)
+        }
+        bound.FUNCTION => {
+            let f = local_function(b, b.targets[n.b.to_u64()].method)
+            if f != NONE { w.refer(b, FUNCTION | f) }
+        }
+        bound.NEW_DELEGATE => {
+            w.scan(mut b, d, n.a)
+            if n.flags & bound.CACHED != 0 { w.cached.push(w.fun.to_u64() << 32 | id.to_u64()) }
+            let f = local_function(b, b.targets[n.b.to_u64()].method)
+            if f == NONE { return }
+            w.refer(b, FUNCTION | f)
+            let k = w.of_function[f.to_u64()]
+            if k == NONE { w.of_function[f.to_u64()] = THIS } else if k != THIS { w.nested[k.to_u64()].is_delegate = true }
+        }
+        bound.CLOSURE => w.enter(mut b, d, n.a, true)
+        bound.FUNCTION_HERE => w.enter(mut b, d, n.a, false)
+        bound.ELEMENT => { w.scan(mut b, d, n.a); w.scan_list(mut b, d, n.b) }
+        bound.NEW_ARRAY => { w.scan_list(mut b, d, n.a); w.scan(mut b, d, n.b) }
+        bound.ARRAY_INIT => w.scan_list(mut b, d, n.a)
+        bound.BINARY | bound.ASSIGN | bound.COALESCE | bound.COMPLEX_RECEIVER | bound.STACK_ALLOC => { w.scan(mut b, d, n.a); w.scan(mut b, d, n.b) }
+        bound.CONDITIONAL => { w.scan(mut b, d, n.a); w.scan(mut b, d, n.b); w.scan(mut b, d, n.c) }
+        bound.ACCESS => {
+            w.scan(mut b, d, n.a)
+            w.scan(mut b, d, n.b)
+            w.scan(mut b, d, b.accesses[n.c.to_u64()].when_null)
+        }
+        bound.SEQUENCE => {
+            let own = n.a != NONE && b.count(n.a) > 0 && b.vars[b.item(n.a, 0).to_u64()].function != tree.QUOTES
+            if own { w.open(id, n.syntax); w.declare(b, n.a) }
+            w.scan_list(mut b, d, n.b)
+            w.scan(mut b, d, n.c)
+            if own { w.close() }
+        }
+        // The variables of a SCOPE belong to the block around it as well.
+        bound.SCOPE => w.scan_list(mut b, d, n.b)
+        bound.BLOCK => {
+            let own = n.a != NONE && b.count(n.a) > 0
+            if own { w.open(id, n.syntax); w.declare(b, n.a) }
+            w.scan_list(mut b, d, n.b)
+            if own { w.close() }
+        }
+        bound.EXPRESSION | bound.RETURN | bound.THROW | bound.THROW_SWITCH | bound.SWITCH | bound.YIELD => w.scan(mut b, d, n.a)
+        bound.GOTO => w.jumps(n.a)
+        bound.LABEL => w.scopes[w.scope.to_u64()].labels.push(n.a)
+        bound.BRANCH => { w.jumps(n.b); w.scan(mut b, d, n.a) }
+        bound.TRY => { w.scan(mut b, d, n.a); w.scan_list(mut b, d, n.b); w.scan(mut b, d, n.c) }
+        bound.CATCH => {
+            let own = n.a != NONE && b.count(n.a) > 0
+            if own { w.open(id, n.syntax); w.declare(b, n.a) }
+            let x = b.catches[n.c.to_u64()]
+            w.scan(mut b, d, n.b)
+            w.scan_list(mut b, d, x.prologue)
+            w.scan(mut b, d, x.filter)
+            w.scan(mut b, d, x.body)
+            if own { w.close() }
+        }
+        _ => { let _ = b.give_up("op ${n.op} with closures", n.syntax) }
+    }
+}
+
+// ---- Delegates for static methods ----
+
+/// How many type parameters of methods a function sees.
+priv fn Work.total(w: Work, b: bound.Body, d: code.Program, fun: u32) -> u32 {
+    let f = fun
+    while f != 0 {
+        let x = b.functions[w.nested[f.to_u64()].function.to_u64()]
+        if !x.is_lambda { return b.method(d, x.method).arity }
+        f = w.nested[f.to_u64()].outer
+    }
+    d.w.method(b.home).arity
+}
+
+/// Does a type mention a method's type parameter from `from` on?
+priv fn mentions(b: bound.Body, ty: u32, from: u32) -> bool {
+    if ty == 0 { return false }
+    let x = b.f.types.get(ty)
+    if x.has & types.HAS_MVAR == 0 { return false }
+    match x.kind {
+        types.MVAR => x.of >= from
+        types.NAMED | types.FN_POINTER | types.LIST => {
+            for i in 0..x.count { if mentions(b, b.f.types.arg(ty, i), from) { return true } }
+            false
+        }
+        _ => mentions(b, x.of, from)
+    }
+}
+
+/// `C.F` as a delegate is made only once: `cache ?? (cache = new D(C.F))`.
+priv fn Work.cache(mut w: Work, mut b: bound.Body, d: code.Program, id: u32) {
+    let n = b.node(id)
+    let t = b.targets[n.b.to_u64()]
+    let def = b.at.def
+    let is_local = local_function(b, t.method) != NONE
+    // The function whose type parameters it depends on, if any.
+    let owner = NONE
+    let f = w.fun
+    while true {
+        let is_lambda = f != 0 && b.functions[w.nested[f.to_u64()].function.to_u64()].is_lambda
+        if !is_lambda {
+            let m = b.method(d, if f == 0 { b.home } else { b.functions[w.nested[f.to_u64()].function.to_u64()].method })
+            if m.arity > m.outer_arity && (is_local || mentions(b, n.ty, m.outer_arity) || mentions(b, t.owner, m.outer_arity) || mentions(b, t.args, m.outer_arity)) { owner = f; break }
+        }
+        if f == 0 { break }
+        f = w.nested[f.to_u64()].outer
+    }
+    let container = NONE
+    let total: u32 = 0
+    if owner == NONE {
+        let k = (def - d.first).to_u64()
+        container = b.per_type.caches[k]
+        if container == NONE {
+            container = b.nested_def(d, def, b.f.types.made.name(std.bytes.of_str("<>O")), 0, NONE, world.CLASS, 0x183)
+            b.per_type.caches[k] = container
+        }
+    } else {
+        total = w.total(b, d, owner)
+        let key = w.nested[owner.to_u64()].function
+        let m = b.method(d, if owner == 0 { b.home } else { b.functions[w.nested[owner.to_u64()].function.to_u64()].method })
+        let found = NONE
+        for c in b.generic_caches { if (c >> 32).to_u32() == key { found = (c & 0xFFFFFFFF).to_u32() } }
+        if found == NONE {
+            let text = std.bytes.Bytes.new()
+            text.push_byte('<')
+            text.push_bytes(world.any_name(d.names, b.f.types, m.name))
+            text.push_str(">O__${w.ordinal}_${b.generic_caches.len()}")
+            found = b.nested_def(d, def, b.f.types.made.name(text), total, m.type_params, world.CLASS, 0x183)
+            b.generic_caches.push(key.to_u64() << 32 | found.to_u64())
+        }
+        container = found
+    }
+    let ty = b.f.types.plain(n.ty)
+    let in_type = b.f.types.plain(t.owner)
+    let args = if t.args == 0 { 0 } else { b.f.types.plain(t.args) }
+    let field = NONE
+    let count: u32 = 0
+    for c in b.per_type.cached {
+        if c.container != container { continue }
+        count += 1
+        if c.ty == ty && c.method == t.method && c.owner == in_type && c.args == args { field = c.field }
+    }
+    let said = b.said_of_delegate(d, id, NONE)
+    if field == NONE {
+        let text = std.bytes.Bytes.new()
+        text.push_str("<$count>__")
+        text.push_bytes(world.any_name(d.names, b.f.types, b.method(d, t.method).name))
+        field = b.new_field(d, container, b.f.types.made.name(text), b.moved(d, n.ty, total, b.def(d, def).arity), 0x16)
+        b.says(field, said)
+        b.per_type.cached.push(Cached { container, ty, method: t.method, owner: in_type, args, field })
+    }
+    let at = b.frame_type(d, container, total, 0)
+    let new = b.push(bound.Node { flags: n.flags & ~bound.CACHED, ..n })
+    let x = b.add(bound.FIELD, n.ty, NONE, field, at, n.syntax)
+    let y = b.add(bound.FIELD, n.ty, NONE, field, at, n.syntax)
+    let set = b.assign(y, new, false, n.syntax)
+    b.nodes[id.to_u64()] = bound.Node { op: bound.COALESCE, mode: bound.IDENTITY, flags: if b.past.changed { bound.CAST_SECOND | bound.CACHED } else { 0 }, ty: n.ty, a: x, b: set, c: 0, value: 0, syntax: n.syntax }
+}
+
+// ---- New definitions ----
+
+/// A type inside `outer` with `total` more type parameters than it has, which are like those from `params` on.
+pub fn bound.Body.nested_def(mut b: bound.Body, d: code.Program, outer: u32, name: u32, total: u32, params: u32, what: u8, flags: u32) -> u32 {
+    let x = b.def(d, outer)
+    let first = b.copy_params(d, x.type_params, x.arity, 0, 0)
+    if total > 0 { let _ = b.copy_params(d, params, total, total, x.arity) }
+    let id = world.MADE + b.f.types.made.defs.len().to_u32()
+    b.f.types.made.defs.push(world.Def {
+        name, outer, kind: what, flags, marks: 0, arity: x.arity + total, outer_arity: x.arity, base: if what == world.STRUCT { types.VALUE_TYPE } else { types.OBJECT },
+        interfaces: 0, interface_count: 0, type_params: first, members: 0, member_count: 0, under: 0, twin: NONE, indexer: 0, ..x
+    })
+    let this = b.f.types.open(id, x.arity + total)
+    b.f.types.made.defs[(id - world.MADE).to_u64()].this = this
+    id
+}
+
+/// Copies type parameters, whose bounds then speak of the first `total` ones of methods as those of a type from `arity` on.
+priv fn bound.Body.copy_params(mut b: bound.Body, d: code.Program, from: u32, count: u32, total: u32, arity: u32) -> u32 {
+    let first = world.MADE + b.f.types.made.type_params.len().to_u32()
+    for i in 0..count {
+        let g = b.type_param_row(d, from + i)
+        if total > 0 && g.bound_count > 0 {
+            for k in 0..g.bound_count {
+                let t = b.moved(d, b.f.types.lists[(g.bounds + k).to_u64()], total, arity)
+                b.f.types.stack.push(t)
+            }
+            g.bounds = b.f.types.keep(g.bound_count)
+        }
+        b.f.types.made.type_params.push(g)
+        b.f.types.made.origins.push(from + i)
+    }
+    first
+}
+
+/// The LIST that puts parameters of a type, from `arity` on, for the first `dropped` of `total` ones of methods.
+pub fn bound.Body.new_map(mut b: bound.Body, total: u32, dropped: u32, arity: u32) -> u32 {
+    if total == 0 { return 0 }
+    for i in 0..total {
+        let t = if i < dropped { b.f.types.wrap(types.VAR, arity + i) } else { b.f.types.wrap(types.MVAR, i - dropped) }
+        b.f.types.stack.push(t)
+    }
+    b.f.types.make(types.LIST, 0, 0, total, 0)
+}
+
+/// A type as seen where `map` holds.
+pub fn bound.Body.mapped(mut b: bound.Body, ty: u32, map: u32) -> u32 {
+    if map == 0 || b.f.types.get(ty).has & types.HAS_MVAR == 0 { return ty }
+    let a = b.f.types.get(map)
+    b.f.types.subst(ty, types.Subst { class_at: 0, class_count: 0, method_at: a.args, method_count: a.count })
+}
+
+pub fn bound.Body.moved(mut b: bound.Body, d: code.Program, ty: u32, total: u32, arity: u32) -> u32 {
+    if total == 0 { return ty }
+    let map = b.new_map(total, total, arity)
+    b.mapped(ty, map)
+}
+
+/// A made type with the type parameters that are there where `map` holds.
+pub fn bound.Body.frame_type(mut b: bound.Body, d: code.Program, def: u32, total: u32, map: u32) -> u32 {
+    let x = b.def(d, def)
+    if total == 0 { return x.this }
+    for i in 0..x.arity - total { let t = b.f.types.wrap(types.VAR, i); b.f.types.stack.push(t) }
+    for i in 0..total {
+        let t = b.f.types.wrap(types.MVAR, i)
+        t = b.mapped(t, map)
+        b.f.types.stack.push(t)
+    }
+    b.f.types.make(types.NAMED, 0, def, x.arity, 0)
+}
+
+pub fn bound.Body.new_field(mut b: bound.Body, d: code.Program, owner: u32, name: u32, ty: u32, flags: u32) -> u32 {
+    let id = world.MADE + b.f.types.made.fields.len().to_u32()
+    b.f.types.made.fields.push(world.Field { name, owner, flags, marks: 0, ty, value: 0, file: b.at.file, node: NONE })
+    id
+}
+
+/// Tells that a field that was made holds the variable `v`, if that is a parameter.
+pub fn bound.Body.holds(mut b: bound.Body, field: u32, v: u32) {
+    let x = b.vars[v.to_u64()]
+    if x.kind != bound.PARAMETER { return }
+    let f = b.functions[x.function.to_u64()]
+    let method = if x.function == 0 { b.home } else { f.method }
+    if method != NONE { b.f.types.made.holders.push(world.Impl { method: field, ty: method, target: v - f.first + 1 }) }
+}
+
+/// Keeps what a field that was made says about null.
+pub fn bound.Body.says(mut b: bound.Body, field: u32, said: u32) { b.f.types.made.fields[(field - world.MADE).to_u64()].value = said }
+
+/// The field of a frame for the original `this`.
+pub fn bound.Body.this_field(mut b: bound.Body, d: code.Program, frame: u32) -> u32 {
+    let f = b.new_field(d, frame, b.f.types.made.name(std.bytes.of_str("<>4__this")), b.def(d, b.at.def).this, 6)
+    b.f.types.made.fields[(f - world.MADE).to_u64()].marks = world.IMPLICIT
+    f
+}
+
+pub fn bound.Body.new_method(mut b: bound.Body, owner: u32, name: u32, flags: u32) -> u32 {
+    let id = world.MADE + b.f.types.made.methods.len().to_u32()
+    b.f.types.made.methods.push(world.Method {
+        name, owner, flags, marks: world.HAS_BODY, ret: types.VOID, ret_ref: 0, params: 0, count: 0, type_params: 0, arity: 0, outer_arity: 0, priority: 0, only_if: 0, file: b.at.file, node: NONE,
+    })
+    b.f.types.made.place(id)
+    id
+}
+
+/// The constructor of a frame: it calls that of `object`.
+/// The call that every constructor of a class directly below `object` begins with.
+pub fn bound.Body.object_ctor(mut b: bound.Body, d: code.Program, def: u32, syntax: u32) -> u32 {
+    let from = b.constructors(d, types.OBJECT)
+    let ctor = b.found[from.to_u64()].method
+    b.targets.push(bound.Target { method: ctor, owner: types.OBJECT, args: 0, ret: types.VOID, ret_ref: 0 })
+    let me = b.add(bound.THIS, b.def(d, def).this, 0, 0, 0, syntax)
+    b.effect(b.add(bound.CALL, types.VOID, me, b.targets.len().to_u32() - 1, b.list([]), syntax), syntax)
+}
+
+priv fn bound.Body.frame_constructor(mut b: bound.Body, d: code.Program, def: u32, syntax: u32) -> u32 {
+    let m = b.new_method(def, import.name_of(import.CTOR), 0x1886)
+    let call = b.object_ctor(d, def, syntax)
+    let r = b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, syntax)
+    b.outputs.push(Output { method: m, body: b.block_of(NONE, [call, r], syntax), is_static: false, function: NONE })
+    m
+}
+
+priv fn bound.Body.new_frame(mut b: bound.Body, ty: u32, ctor: u32, syntax: u32) -> u32 {
+    b.targets.push(bound.Target { method: ctor, owner: ty, args: 0, ret: types.VOID, ret_ref: 0 })
+    b.add(bound.NEW, ty, NONE, b.targets.len().to_u32() - 1, b.list([]), syntax)
+}
+
+/// The type `<>c` for lambdas that share nothing; its one object is in the field that follows its definition.
+priv fn bound.Body.singleton(mut b: bound.Body, d: code.Program, mut w: Work, syntax: u32) -> u32 {
+    if w.singleton != NONE { return w.singleton }
+    let k = (b.at.def - d.first).to_u64()
+    let m = d.w.method(b.home)
+    if m.arity == 0 && b.per_type.singletons[k] != NONE { w.singleton = b.per_type.singletons[k]; return w.singleton }
+    let name = if m.arity == 0 { "<>c" } else { "<>c__${w.ordinal}" }
+    let def = b.nested_def(d, b.at.def, b.f.types.made.name(std.bytes.of_str(name)), m.arity, m.type_params, world.CLASS, 0x2103)
+    if m.arity == 0 { b.per_type.singletons[k] = def }
+    w.singleton = def
+    let this = b.def(d, def).this
+    let one = b.new_field(d, def, b.f.types.made.name(std.bytes.of_str("<>9")), this, 0x36)
+    b.f.types.made.defs[(def - world.MADE).to_u64()].under = one
+    let c = b.new_method(def, import.name_of(import.CCTOR), 0x1891)
+    let ctor = b.frame_constructor(d, def, syntax)
+    let to = b.add(bound.FIELD, this, NONE, one, this, syntax)
+    let set = b.effect(b.assign(to, b.new_frame(this, ctor, syntax), false, syntax), syntax)
+    let r = b.add(bound.RETURN, 0, NONE, 0, 0, syntax)
+    b.outputs.push(Output { method: c, body: b.block_of(NONE, [set, r], syntax), is_static: true, function: NONE })
+    def
+}
+
+// ---- Frames and where functions go ----
+
+priv fn overlaps(x: Vec<u32>, y: Vec<u32>) -> bool {
+    for v in x { if has(y, v) { return true } }
+    false
+}
+
+/// Frames of functions that are iterators are kept in fields, so they cannot be passed by reference.
+priv fn Work.make_envs(mut w: Work, iterates: Vec<bool>) {
+    for s in 0..w.scopes.len() {
+        if w.scopes[s].shared.len() == 0 { continue }
+        let inside: Vec<u32> = []
+        let ids: Vec<u32> = []
+        let is_struct = true
+        while true {
+            let more = false
+            for q in s..w.scopes[s].end.to_u64() {
+                for k in w.scopes[q].functions.clone() {
+                    if has(inside, k) { continue }
+                    let x = w.nested[k.to_u64()]
+                    if !overlaps(x.uses, w.scopes[s].shared) && !overlaps(x.uses, ids) { continue }
+                    inside.push(k)
+                    ids.push(FUNCTION | x.function)
+                    more = true
+                    if x.is_delegate || iterates[x.function.to_u64()] { is_struct = false }
+                }
+            }
+            if !more { break }
+        }
+        let e = w.envs.len().to_u32()
+        w.envs.push(Env { vars: w.scopes[s].shared.clone(), fields: [], is_struct, has_parent: false, scope: s.to_u32(), def: NONE, total: 0, var: NONE, through: NONE, parent_field: NONE, ctor: NONE })
+        w.scopes[s].env = e
+        let this = has(w.scopes[s].shared, THIS)
+        for k in inside {
+            w.nested[k.to_u64()].envs.push(e)
+            if this { w.nested[k.to_u64()].uses_this = true }
+        }
+    }
+}
+
+/// Finds the innermost frame that each function needs, which it becomes a method of; that one leads to the others.
+priv fn Work.contain(mut w: Work) {
+    for s in 0..w.scopes.len() {
+        for k in w.scopes[s].functions.clone() {
+            let left = w.nested[k.to_u64()].envs.clone()
+            if left.len() == 0 { continue }
+            let at = s.to_u32()
+            let old = NONE
+            while at != NONE {
+                let e = w.scopes[at.to_u64()].env
+                at = w.scopes[at.to_u64()].parent
+                if e == NONE || !has(left, e) { continue }
+                drop(mut left, e)
+                if !w.envs[e.to_u64()].is_struct { old = e; break }
+            }
+            w.nested[k.to_u64()].container = old
+            while at != NONE && left.len() > 0 {
+                let e = w.scopes[at.to_u64()].env
+                at = w.scopes[at.to_u64()].parent
+                if e == NONE { continue }
+                if !w.envs[e.to_u64()].is_struct {
+                    w.envs[old.to_u64()].has_parent = true
+                    old = e
+                }
+                drop(mut left, e)
+            }
+        }
+    }
+}
+
+priv fn drop(mut v: Vec<u32>, x: u32) {
+    let kept: Vec<u32> = []
+    for y in v { if y != x { kept.push(y) } }
+    v = move kept
+}
+
+/// One frame does for two scopes if the same functions use both and each is entered as often as the other.
+priv fn Work.merge(mut w: Work) {
+    let users: Vec<Vec<u32>> = []
+    for _ in w.scopes { users.push([]) }
+    for s in 0..w.scopes.len() {
+        for k in w.scopes[s].functions { for e in w.nested[k.to_u64()].envs { add_new(mut users[w.envs[e.to_u64()].scope.to_u64()], k) } }
+    }
+    for s in 0..w.scopes.len() {
+        if w.scopes[s].env == NONE { continue }
+        let at = s
+        while true {
+            let e = w.scopes[at].env
+            if e != NONE && !w.envs[e.to_u64()].has_parent { break }
+            if w.scopes[at].parent == NONE { break }
+            at = w.scopes[at].parent.to_u64()
+            e = w.scopes[at].env
+            if e == NONE || w.envs[e.to_u64()].is_struct { continue }
+            for k in users[s].clone() { add_new(mut users[at], k) }
+        }
+    }
+    for s in 0..w.scopes.len() {
+        let e = w.scopes[s].env
+        if e == NONE || users[s].len() == 0 || w.envs[e.to_u64()].is_struct { continue }
+        let best = s
+        let at = s
+        while w.scopes[at].parent != NONE && w.scopes[at].merges {
+            let up = w.scopes[at].parent.to_u64()
+            let o = w.scopes[up].env
+            if o != NONE && !w.envs[o.to_u64()].is_struct {
+                if !same(users[up], users[s]) { break }
+                best = up
+            }
+            at = up
+        }
+        if best == s { continue }
+        let to = w.scopes[best].env
+        for v in w.envs[e.to_u64()].vars.clone() { add_new(mut w.envs[to.to_u64()].vars, v) }
+        w.scopes[s].env = NONE
+        for k in users[s] {
+            let q = k.to_u64()
+            drop(mut w.nested[q].envs, e)
+            add_new(mut w.nested[q].envs, to)
+            if w.nested[q].container == e { w.nested[q].container = to }
+        }
+    }
+}
+
+priv fn same(x: Vec<u32>, y: Vec<u32>) -> bool {
+    if x.len() != y.len() { return false }
+    for v in x { if !has(y, v) { return false } }
+    true
+}
+
+/// A frame for nothing but `this` is not needed: the functions can be methods of the type itself.
+priv fn Work.without_this(mut w: Work) {
+    let e = w.scopes[0].env
+    if e == NONE || w.envs[e.to_u64()].vars.len() != 1 || w.envs[e.to_u64()].vars[0] != THIS { return }
+    if w.envs[e.to_u64()].is_struct {
+        for x in w.nested { if x.container != NONE && has(x.envs, e) { return } }
+    }
+    w.scopes[0].env = NONE
+    for k in 0..w.nested.len() {
+        drop(mut w.nested[k].envs, e)
+        if w.nested[k].container == e { w.nested[k].container = NONE }
+    }
+}
+
+priv fn bound.Body.make_frames(mut b: bound.Body, d: code.Program, mut w: Work) {
+    let def = b.at.def
+    let arity = b.def(d, def).arity
+    for s in 0..w.scopes.len() {
+        let i = w.scopes[s].env
+        if i == NONE { continue }
+        let e = i.to_u64()
+        let fun = w.scopes[s].fun
+        let total = w.total(b, d, fun)
+        let name = "<>c__DisplayClass${w.ordinal}_${b.frames}"
+        b.frames += 1
+        let made = b.nested_def(d, def, b.f.types.made.name(std.bytes.of_str(name)), total, w.params_of(b, d, fun), if w.envs[e].is_struct { world.STRUCT } else { world.CLASS }, 0x103)
+        w.envs[e].def = made
+        w.envs[e].total = total
+        for v in w.envs[e].vars.clone() {
+            let f = NONE
+            if v == THIS { f = b.this_field(d, made) }
+            else {
+                let x = b.vars[v.to_u64()]
+                let called = x.name
+                if x.kind != bound.PARAMETER && b.in_section(d, x) {
+                    let text = std.bytes.Bytes.new()
+                    text.push_byte('<')
+                    text.push_bytes(world.any_name(d.names, b.f.types, x.name))
+                    text.push_str(">5__${w.names + 1}")
+                    w.names += 1
+                    called = b.f.types.made.name(text)
+                }
+                f = b.new_field(d, made, called, b.moved(d, x.ty, total, arity), 6)
+                let said = b.said_of_var(d, v)
+                b.says(f, said)
+                b.holds(f, v)
+                w.proxies[v.to_u64()] = i.to_u64() << 32 | f.to_u64()
+            }
+            w.envs[e].fields.push(f)
+        }
+        if !w.envs[e].is_struct { w.envs[e].ctor = b.frame_constructor(d, made, w.scopes[s].syntax) }
+        w.framed.push(w.nodes[s].to_u64() << 32 | i.to_u64())
+    }
+}
+
+/// Is it a pattern variable of a `case` or an arm? Those of one switch can have the same name.
+priv fn bound.Body.in_section(b: bound.Body, d: code.Program, v: bound.Var) -> bool {
+    let u = d.units[b.at.file.to_u64()]
+    let all = u.path(v.syntax)
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        match u.kind(all[i]) {
+            node.CASE_PATTERN_SWITCH_LABEL | node.SWITCH_EXPRESSION_ARM => return true
+            node.EXPRESSION_STATEMENT | node.LOCAL_DECLARATION_STATEMENT | node.IF_STATEMENT | node.BLOCK | node.RETURN_STATEMENT | node.SIMPLE_LAMBDA_EXPRESSION | node.PARENTHESIZED_LAMBDA_EXPRESSION | node.FOR_EACH_STATEMENT => return false
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The nodes around `id`, outermost first.
+pub fn code.Unit.path(u: code.Unit, id: u32) -> Vec<u32> {
+    let all: Vec<u32> = []
+    let t = u.node(id)
+    let at = u.tree.nodes.len().to_u32() - 1
+    while at != id {
+        all.push(at)
+        let next = NONE
+        for k in u.kids(at) { if k >= id && u.node(k).first <= t.first && u.node(k).end >= t.end { next = k; break } }
+        if next == NONE { break }
+        at = next
+    }
+    all
+}
+
+/// Where the rows of the type parameters start that a function sees.
+priv fn Work.params_of(w: Work, b: bound.Body, d: code.Program, fun: u32) -> u32 {
+    let f = fun
+    while f != 0 {
+        let x = b.functions[w.nested[f.to_u64()].function.to_u64()]
+        if !x.is_lambda { return b.method(d, x.method).type_params }
+        f = w.nested[f.to_u64()].outer
+    }
+    d.w.method(b.home).type_params
+}
+
+priv fn bound.Body.make_methods(mut b: bound.Body, d: code.Program, mut w: Work) {
+    let def = b.at.def
+    let arity = b.def(d, def).arity
+    for s in 0..w.scopes.len() {
+        for i in w.scopes[s].functions.clone() {
+            let k = i.to_u64()
+            let x = b.functions[w.nested[k].function.to_u64()]
+            let total = w.total(b, d, i)
+            let where = def
+            let kind = STATIC
+            let dropped: u32 = 0
+            if w.nested[k].container != NONE {
+                let e = w.nested[k].container.to_u64()
+                kind = GENERAL
+                where = w.envs[e].def
+                dropped = w.envs[e].total
+            } else if w.nested[k].uses_this { kind = THIS_ONLY }
+            else if w.nested[k].envs.len() == 0 && x.is_lambda {
+                kind = SINGLETON
+                where = b.singleton(d, mut w, x.syntax)
+                dropped = d.w.method(b.home).arity
+            }
+            let number = b.numbered
+            b.numbered += 1
+            // An expression tree is no method, but has a number and a class to be in all the same.
+            if w.nested[k].is_tree { continue }
+            let text = std.bytes.Bytes.new()
+            text.push_byte('<')
+            text.push_bytes(d.names.text(d.w.method(b.home).name))
+            text.push_str(if x.is_lambda { ">b__" } else { ">g__" })
+            if !x.is_lambda {
+                text.push_bytes(d.names.text(b.method(d, x.method).name))
+                text.push_byte('|')
+            }
+            text.push_str(if kind == GENERAL { "$number" } else { "${w.ordinal}_$number" })
+            let m = b.new_method(where, b.f.types.made.name(text), if kind == STATIC { 0x91 } else if kind == THIS_ONLY { 0x81 } else { 0x83 })
+            b.f.types.made.methods[(m - world.MADE).to_u64()].node = x.syntax
+            b.f.types.made.methods[(m - world.MADE).to_u64()].file = x.file
+            let map = b.new_map(total, dropped, arity)
+            let rows = w.params_of(b, d, i)
+            if dropped > 0 { rows = b.copy_params(d, rows + dropped, total - dropped, total, arity) }
+            let base = if kind == STATIC { 0 } else { 1 }
+            let params: Vec<world.Param> = []
+            for v in x.first..x.first + x.count {
+                let y = b.vars[v.to_u64()]
+                let ty = b.mapped(y.ty, map)
+                b.vars[v.to_u64()].ty = ty
+                b.vars[v.to_u64()].slot = base + params.len().to_u32()
+                let q = world.Param { name: 0, ty, ref_kind: 0, marks: 0, value: 0, takes: 0 }
+                if x.method != NONE { q = b.param(d, b.method(d, x.method), v - x.first) }
+                params.push(world.Param { name: y.name, ty, ref_kind: y.ref_kind, marks: q.marks & (world.CANCELS | world.PARAMS | world.OPTIONAL), value: q.takes, takes: if x.is_lambda { b.said_of_lambda(d, w.nested[k].function, v - x.first + 1) } else { 0 } })
+            }
+            for e in w.nested[k].envs.clone() {
+                if !w.envs[e.to_u64()].is_struct { continue }
+                let ty = b.frame_type(d, w.envs[e.to_u64()].def, w.envs[e.to_u64()].total, map)
+                b.vars.push(bound.Var {
+                    name: 0, ty, ref_kind: world.REF, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false,
+                    slot: base + params.len().to_u32(), uses: NONE, value: 0, syntax: x.syntax,
+                })
+                w.nested[k].extra.push(e)
+                w.nested[k].extra_vars.push(b.vars.len().to_u32() - 1)
+                params.push(world.Param { name: 0, ty, ref_kind: world.REF, marks: 0, value: 0, takes: 0 })
+            }
+            let q = (m - world.MADE).to_u64()
+            let ret = b.mapped(x.ret, map)
+            if x.method != NONE && b.method(d, x.method).marks & world.HAS_BODY == 0 { b.f.types.made.methods[q].marks &= ~world.HAS_BODY }
+            b.f.types.made.methods[q].ret = ret
+            b.f.types.made.methods[q].ret_ref = x.ret_ref
+            let said = if x.is_lambda { b.said_of_lambda(d, w.nested[k].function, 0) } else { 0 }
+            b.f.types.made.methods[q].priority = said.cast_signed()
+            b.f.types.made.methods[q].type_params = rows
+            b.f.types.made.methods[q].arity = total - dropped
+            b.f.types.made.methods[q].params = world.MADE + b.f.types.made.params.len().to_u32()
+            b.f.types.made.methods[q].count = params.len().to_u32()
+            for p in params { b.f.types.made.params.push(p) }
+            w.nested[k].kind = kind
+            w.nested[k].number = number
+            w.nested[k].map = if dropped == 0 { 0 } else { map }
+            w.nested[k].dropped = dropped
+            w.nested[k].method = m
+        }
+    }
+}
+
+// ---- Rewriting ----
+
+/// The way to a frame, or to the original `this`, from the function being rewritten.
+priv fn bound.Body.frame(mut b: bound.Body, d: code.Program, w: Work, what: u32, syntax: u32) -> u32 {
+    if w.me == what {
+        let ty = if what == THIS { b.def(d, b.at.def).this } else { b.frame_type(d, w.envs[what.to_u64()].def, w.envs[what.to_u64()].total, w.map) }
+        return b.add(bound.THIS, ty, 0, 0, 0, syntax)
+    }
+    if what == THIS && w.this_var != NONE { return b.local(w.this_var, syntax) }
+    let x = w.nested[w.fun.to_u64()]
+    for i in 0..x.extra.len() { if x.extra[i] == what { return b.variable(x.extra_vars[i], syntax) } }
+    let through = NONE
+    let field = NONE
+    if what == THIS && w.this_env != NONE {
+        through = w.this_env
+        field = w.envs[through.to_u64()].parent_field
+    } else if what == THIS {
+        for i in 0..w.envs.len() { for k in 0..w.envs[i].vars.len() { if w.envs[i].vars[k] == THIS && w.envs[i].def != NONE { through = i.to_u32(); field = w.envs[i].fields[k] } } }
+        if through == NONE { return b.wrong("no way to this", syntax) }
+    } else {
+        through = w.envs[what.to_u64()].through
+        if through == NONE {
+            if w.envs[what.to_u64()].var == NONE { return b.wrong("frame that is not there", syntax) }
+            return b.local(w.envs[what.to_u64()].var, syntax)
+        }
+        field = w.envs[through.to_u64()].parent_field
+    }
+    b.frame_field(d, w, through, field, syntax)
+}
+
+/// A field of a frame.
+priv fn bound.Body.frame_field(mut b: bound.Body, d: code.Program, w: Work, env: u32, field: u32, syntax: u32) -> u32 {
+    let f = b.frame(d, w, env, syntax)
+    if b.stop { return f }
+    b.field_in(d, f, field, w.map, syntax)
+}
+
+pub fn bound.Body.field_in(mut b: bound.Body, d: code.Program, f: u32, field: u32, map: u32, syntax: u32) -> u32 {
+    let owner = b.ty(f)
+    let ty = b.f.types.subst(b.field_row(d, field).ty, b.f.types.subst_of(owner))
+    b.add(bound.FIELD, ty, f, field, owner, syntax)
+}
+
+pub fn bound.Body.relocal(mut b: bound.Body, w: Work, list: u32, mut out: Vec<u32>) {
+    if list == NONE { return }
+    for v in b.items(list).to_vec() {
+        if v.to_u64() < w.proxies.len() && w.proxies[v.to_u64()] != ~0u64 { continue }
+        if v.to_u64() < w.exprs.len() && w.exprs[v.to_u64()] != NONE { continue }
+        if w.map != 0 {
+            let ty = b.mapped(b.vars[v.to_u64()].ty, w.map)
+            b.vars[v.to_u64()].ty = ty
+        }
+        out.push(v)
+    }
+}
+
+/// What a scope with a frame does before and after its contents.
+struct Entry { env: u32, inner: u32, through: u32, prologue: Vec<u32>, locals: Vec<u32> }
+
+/// Enters the scope that a node opens: with a frame, makes it and puts parameters into it.
+priv fn bound.Body.enter_scope(mut b: bound.Body, d: code.Program, mut w: Work, id: u32, syntax: u32) -> Entry {
+    let r = Entry { env: NONE, inner: w.inner, through: NONE, prologue: [], locals: [] }
+    for x in w.framed { if (x >> 32).to_u32() == id { r.env = (x & 0xFFFFFFFF).to_u32() } }
+    if r.env == NONE { return r }
+    let i = r.env
+    let e = i.to_u64()
+    let ty = b.frame_type(d, w.envs[e].def, w.envs[e].total, w.map)
+    let v = b.temp(ty, 0, syntax)
+    b.vars[v.to_u64()].kind = bound.FRAME
+    w.envs[e].var = v
+    r.locals.push(v)
+    if !w.envs[e].is_struct { r.prologue.push(b.assign(b.local(v, syntax), b.new_frame(ty, w.envs[e].ctor, syntax), false, syntax)) }
+    if w.inner != NONE {
+        r.through = if w.inner != THIS { w.envs[w.inner.to_u64()].through } else { w.this_env }
+        if w.envs[e].has_parent && w.inner == THIS {
+            let field = b.this_field(d, w.envs[e].def)
+            let left = b.field_in(d, b.local(v, syntax), field, w.map, syntax)
+            r.prologue.push(b.assign(left, b.frame(d, w, THIS, syntax), false, syntax))
+            w.envs[e].parent_field = field
+            w.this_env = i
+        } else if w.envs[e].has_parent {
+            let p = w.inner.to_u64()
+            let arity = b.def(d, b.at.def).arity
+            let of = b.frame_type(d, w.envs[p].def, w.envs[p].total, b.new_map(w.envs[e].total, w.envs[e].total, arity))
+            let field = b.new_field(d, w.envs[e].def, b.f.types.made.name(std.bytes.of_str("CS$<>8__locals${w.names}")), of, 6)
+            w.names += 1
+            let left = b.field_in(d, b.local(v, syntax), field, w.map, syntax)
+            r.prologue.push(b.assign(left, b.frame(d, w, w.inner, syntax), false, syntax))
+            w.envs[e].parent_field = field
+            w.envs[p].through = i
+        }
+    }
+    for k in 0..w.envs[e].vars.len() {
+        let x = w.envs[e].vars[k]
+        if x != THIS && b.vars[x.to_u64()].kind != bound.PARAMETER { continue }
+        let left = b.field_in(d, b.local(v, syntax), w.envs[e].fields[k], w.map, syntax)
+        let right = if x == THIS { b.this(syntax) } else { b.variable(x, syntax) }
+        if x == THIS { b.nodes[right.to_u64()].mode = bound.FOR_FRAME }
+        let set = b.assign(left, right, false, syntax)
+        if x == THIS && b.me.is_ctor && w.fun == 0 && !w.called { w.late = set } else { r.prologue.push(set) }
+    }
+    if !w.envs[e].is_struct { w.inner = i }
+    r
+}
+
+priv fn Work.leave_scope(mut w: Work, r: Entry) {
+    if r.env == NONE { return }
+    w.inner = r.inner
+    if r.inner == THIS { w.this_env = r.through } else if r.inner != NONE { w.envs[r.inner.to_u64()].through = r.through }
+}
+
+/// Rewrites the entries of a list in place.
+pub fn bound.Body.close_list(mut b: bound.Body, d: code.Program, mut w: Work, list: u32) {
+    if list == NONE { return }
+    for i in 0..b.count(list) {
+        let x = b.close_over(d, mut w, b.item(list, i))
+        b.lists[(list + 1 + i).to_u64()] = x
+    }
+}
+
+/// The locals of a scope, those of its frame first, as a list or NONE.
+priv fn bound.Body.close_locals(mut b: bound.Body, w: Work, r: Entry, list: u32) -> u32 {
+    let all = r.locals.clone()
+    b.relocal(w, list, mut all)
+    if all.len() == 0 { NONE } else { b.list(all) }
+}
+
+/// Moves a target to the types of this function; gives its new index.
+pub fn bound.Body.close_target(mut b: bound.Body, w: Work, t: u32) -> u32 {
+    if w.map == 0 { return t }
+    let x = b.targets[t.to_u64()]
+    let r = bound.Target { method: x.method, owner: b.mapped(x.owner, w.map), args: if x.args == 0 { 0 } else { b.mapped(x.args, w.map) }, ret: b.mapped(x.ret, w.map), ret_ref: x.ret_ref }
+    b.targets.push(r)
+    b.targets.len().to_u32() - 1
+}
+
+/// Rewrites a node and all inside it; gives the one to use in its place.
+pub fn bound.Body.close_over(mut b: bound.Body, d: code.Program, mut w: Work, id: u32) -> u32 {
+    if id == NONE || b.stop { return id }
+    let i = id.to_u64()
+    if w.map != 0 && (b.nodes[i].op < bound.CLOSURE || b.nodes[i].op == bound.METHOD_INFO || b.nodes[i].op == bound.FIELD_INFO) { let ty = b.mapped(b.nodes[i].ty, w.map); b.nodes[i].ty = ty }
+    let n = b.node(id)
+    match n.op {
+        bound.LOCAL | bound.PARAM => {
+            if n.a.to_u64() < w.proxies.len() && w.proxies[n.a.to_u64()] != ~0u64 {
+                let p = w.proxies[n.a.to_u64()]
+                return b.frame_field(d, w, (p >> 32).to_u32(), (p & 0xFFFFFFFF).to_u32(), n.syntax)
+            }
+            if n.a.to_u64() < w.exprs.len() && w.exprs[n.a.to_u64()] != NONE { return b.again(w.exprs[n.a.to_u64()]) }
+        }
+        bound.THIS => if w.fun != 0 {
+            if n.mode != bound.FOR_FRAME { return b.frame(d, w, THIS, n.syntax) }
+            // An iterator reads it from its field for this, even with a local for it.
+            let was = w.this_var
+            w.this_var = NONE
+            let r = b.frame(d, w, THIS, n.syntax)
+            w.this_var = was
+            return r
+        }
+        bound.BASE => if w.me != THIS && w.fun != 0 { return b.frame(d, w, THIS, n.syntax) }
+        bound.LITERAL | bound.DEFAULT | bound.RECEIVER | bound.NOTHING | bound.LABEL | bound.GOTO => {}
+        bound.TYPE_OF | bound.SIZE_OF | bound.TYPE => { let t = b.mapped(n.a, w.map); b.nodes[i].a = t }
+        bound.IS | bound.AS => {
+            let x = b.close_over(d, mut w, n.a)
+            b.nodes[i].a = x
+            let t = b.mapped(n.b, w.map)
+            b.nodes[i].b = t
+        }
+        bound.FIELD => {
+            let x = b.close_over(d, mut w, n.a)
+            b.nodes[i].a = x
+            let t = b.mapped(n.c, w.map)
+            b.nodes[i].c = t
+        }
+        bound.CONVERT | bound.BY_COPY | bound.UNARY | bound.ADDRESS_OF | bound.REF_ACCESS | bound.LENGTH | bound.DEREF | bound.THROW_VALUE => { let x = b.close_over(d, mut w, n.a); b.nodes[i].a = x }
+        bound.SPAN_OF_ARRAY => {
+            let x = b.close_over(d, mut w, n.a)
+            b.nodes[i].a = x
+            let t = b.close_target(w, n.b)
+            b.nodes[i].b = t
+        }
+        bound.CALL => return b.close_call(d, mut w, id)
+        bound.AWAIT => {
+            let x = b.close_over(d, mut w, n.a)
+            b.nodes[i].a = x
+            let y = b.awaits[n.b.to_u64()]
+            let one = b.close_target(w, y.completed)
+            let two = b.close_target(w, y.result)
+            b.awaits[n.b.to_u64()] = wait.Await { completed: one, result: two }
+            let ty = b.mapped(n.ty, w.map)
+            b.nodes[i].ty = ty
+        }
+        bound.CALL_POINTER => {
+            let x = b.close_over(d, mut w, n.a)
+            b.nodes[i].a = x
+            b.close_list(d, mut w, n.c)
+        }
+        bound.FUNCTION => {
+            let x = b.targets[n.b.to_u64()]
+            let f = local_function(b, x.method)
+            let t = if f == NONE { b.close_target(w, n.b) } else { b.reference(d, w, w.of_function[f.to_u64()], x.args, x.ret, n.syntax).target }
+            b.nodes[i].b = t
+        }
+        bound.NEW => {
+            b.close_list(d, mut w, n.c)
+            let t = b.close_target(w, n.b)
+            b.nodes[i].b = t
+        }
+        bound.NEW_DELEGATE => {
+            let f = local_function(b, b.targets[n.b.to_u64()].method)
+            if f != NONE {
+                let t = b.reference(d, w, w.of_function[f.to_u64()], b.targets[n.b.to_u64()].args, b.targets[n.b.to_u64()].ret, n.syntax)
+                b.nodes[i].a = t.receiver
+                b.nodes[i].b = t.target
+                return id
+            }
+            let was_base = n.a != NONE && b.op(n.a) == bound.BASE
+            let x = b.close_over(d, mut w, n.a)
+            b.nodes[i].a = x
+            if was_base && b.op(x) != bound.BASE { n.b = b.wrapped_target(d, n.b, n.syntax) }
+            let t = b.close_target(w, n.b)
+            b.nodes[i].b = t
+        }
+        bound.CLOSURE => return b.close_lambda(d, mut w, n)
+        bound.TREE => return b.close_over(d, mut w, n.b)
+        bound.QUOTED => {
+            let x = b.close_over(d, mut w, n.a)
+            if b.stop { return id }
+            let r = b.quoted_outside(d, x)
+            return if b.stop { id } else { b.add_as(bound.CONVERT, bound.REFERENCE, 0, n.ty, r, 0, 0, n.syntax) }
+        }
+        bound.METHOD_INFO => { let t = b.close_target(w, n.b); b.nodes[i].b = t }
+        bound.FIELD_INFO => { let t = b.mapped(n.c, w.map); b.nodes[i].c = t }
+        bound.FUNCTION_HERE => {
+            b.close_function(d, mut w, w.of_function[n.a.to_u64()])
+            return b.idle(1, n.syntax)
+        }
+        bound.ELEMENT => { let x = b.close_over(d, mut w, n.a); b.nodes[i].a = x; b.close_list(d, mut w, n.b) }
+        bound.NEW_ARRAY => { b.close_list(d, mut w, n.a); let x = b.close_over(d, mut w, n.b); b.nodes[i].b = x }
+        bound.ARRAY_INIT => b.close_list(d, mut w, n.a)
+        bound.BINARY | bound.ASSIGN | bound.COALESCE | bound.COMPLEX_RECEIVER | bound.STACK_ALLOC => {
+            let x = b.close_over(d, mut w, n.a)
+            b.nodes[i].a = x
+            let y = b.close_over(d, mut w, n.b)
+            b.nodes[i].b = y
+        }
+        bound.CONDITIONAL => {
+            let x = b.close_over(d, mut w, n.a)
+            b.nodes[i].a = x
+            let y = b.close_over(d, mut w, n.b)
+            b.nodes[i].b = y
+            let z = b.close_over(d, mut w, n.c)
+            b.nodes[i].c = z
+        }
+        bound.ACCESS => {
+            let x = b.close_over(d, mut w, n.a)
+            b.nodes[i].a = x
+            let y = b.close_over(d, mut w, n.b)
+            b.nodes[i].b = y
+            let z = b.close_over(d, mut w, b.accesses[n.c.to_u64()].when_null)
+            b.accesses[n.c.to_u64()].when_null = z
+            let has = b.accesses[n.c.to_u64()].has_value
+            if has != NONE { let t = b.close_target(w, has); b.accesses[n.c.to_u64()].has_value = t }
+        }
+        bound.SEQUENCE => {
+            let r = b.enter_scope(d, mut w, id, n.syntax)
+            let locals = b.close_locals(w, r, n.a)
+            let all = r.prologue.clone()
+            for k in 0..b.count(n.b) { all.push(b.close_over(d, mut w, b.item(n.b, k))) }
+            let v = b.close_over(d, mut w, n.c)
+            let list = b.list(all)
+            b.nodes[i].a = locals
+            b.nodes[i].b = list
+            b.nodes[i].c = v
+            w.leave_scope(r)
+        }
+        bound.BLOCK | bound.SCOPE => {
+            let r = b.enter_scope(d, mut w, id, n.syntax)
+            let locals = b.close_locals(w, r, n.a)
+            let all: Vec<u32> = []
+            if r.prologue.len() > 0 { all.push(b.idle(2, n.syntax)) }
+            for p in r.prologue { all.push(b.effect(p, n.syntax)) }
+            for k in 0..b.count(n.b) { all.push(b.close_over(d, mut w, b.item(n.b, k))) }
+            let list = b.list(all)
+            b.nodes[i].a = locals
+            b.nodes[i].b = list
+            w.leave_scope(r)
+        }
+        bound.EXPRESSION | bound.RETURN | bound.THROW | bound.THROW_SWITCH | bound.SWITCH | bound.BRANCH | bound.YIELD => { let x = b.close_over(d, mut w, n.a); b.nodes[i].a = x }
+        bound.TRY => {
+            let x = b.close_over(d, mut w, n.a)
+            b.nodes[i].a = x
+            b.close_list(d, mut w, n.b)
+            let y = b.close_over(d, mut w, n.c)
+            b.nodes[i].c = y
+        }
+        bound.CATCH => {
+            let r = b.enter_scope(d, mut w, id, n.syntax)
+            let locals = b.close_locals(w, r, n.a)
+            let k = n.c.to_u64()
+            let ty = if b.catches[k].ty == 0 { 0 } else { b.mapped(b.catches[k].ty, w.map) }
+            b.catches[k].ty = ty
+            b.close_list(d, mut w, b.catches[k].prologue)
+            let filter = b.close_over(d, mut w, b.catches[k].filter)
+            b.catches[k].filter = filter
+            let to = b.close_over(d, mut w, n.b)
+            if r.prologue.len() > 0 {
+                if to != NONE { to = b.add(bound.SEQUENCE, b.ty(to), NONE, b.list(r.prologue), to, n.syntax) }
+                else {
+                    let all: Vec<u32> = []
+                    for p in r.prologue { all.push(b.effect(p, n.syntax)) }
+                    if b.catches[k].prologue != NONE { for p in b.items(b.catches[k].prologue) { all.push(p) } }
+                    let list = b.list(all)
+                    b.catches[k].prologue = list
+                }
+            }
+            let body = b.close_over(d, mut w, b.catches[k].body)
+            b.catches[k].body = body
+            b.nodes[i].a = locals
+            b.nodes[i].b = to
+            w.leave_scope(r)
+        }
+        _ => return b.give_up("op ${n.op} with closures", n.syntax)
+    }
+    id
+}
+
+/// A function as something to call: its receiver or NONE, and its target.
+@derive(Copy)
+struct Reference { receiver: u32, target: u32 }
+
+/// `given` are the type arguments, those of the functions around it first; 0 for those that are there.
+priv fn bound.Body.reference(mut b: bound.Body, d: code.Program, w: Work, k: u32, given: u32, ret: u32, syntax: u32) -> Reference {
+    let x = w.nested[k.to_u64()]
+    let m = b.method(d, x.method)
+    let total = x.dropped + m.arity
+    let args = given
+    if args == 0 && total > 0 { args = b.new_map(total, 0, 0) }
+    if args != 0 { args = b.mapped(args, w.map) }
+    let owner = b.def(d, m.owner).this
+    if x.dropped > 0 {
+        let arity = b.def(d, m.owner).arity
+        for i in 0..arity - x.dropped { let t = b.f.types.wrap(types.VAR, i); b.f.types.stack.push(t) }
+        for i in 0..x.dropped { b.f.types.stack.push(b.f.types.arg(args, i)) }
+        owner = b.f.types.make(types.NAMED, 0, m.owner, arity, 0)
+    }
+    let own: u32 = 0
+    if m.arity > 0 {
+        for i in 0..m.arity { b.f.types.stack.push(b.f.types.arg(args, x.dropped + i)) }
+        own = b.f.types.make(types.LIST, 0, 0, m.arity, 0)
+    }
+    b.targets.push(bound.Target { method: x.method, owner, args: own, ret: b.mapped(ret, w.map), ret_ref: m.ret_ref })
+    let target = b.targets.len().to_u32() - 1
+    let receiver = NONE
+    match x.kind {
+        GENERAL => receiver = b.frame(d, w, x.container, syntax)
+        THIS_ONLY => receiver = b.frame(d, w, THIS, syntax)
+        SINGLETON => receiver = b.add(bound.FIELD, owner, NONE, b.def(d, m.owner).under, owner, syntax)
+        _ => {}
+    }
+    Reference { receiver, target }
+}
+
+/// The target of `base.M` where `this` is not the object any more: a method `<>n__0` of the type makes
+/// the call. Methods that are not virtual can be called as they are.
+priv fn bound.Body.wrapped_target(mut b: bound.Body, d: code.Program, t: u32, syntax: u32) -> u32 {
+    let x = b.targets[t.to_u64()]
+    let m = b.method(d, x.method)
+    if m.flags & world.VIRTUAL == 0 { return t }
+    let def = d.w.method(b.home).owner
+    let this = b.def(d, def).this
+    let count: u32 = 0
+    let made = NONE
+    for w in b.per_type.wrappers {
+        if w.def != def { continue }
+        count += 1
+        // Roslyn does not find the ones it made for generic methods again.
+        if w.method == x.method && m.arity == 0 { made = w.made }
+    }
+    if made == NONE {
+        let q = b.new_method(def, b.f.types.made.name(std.bytes.of_str("<>n__$count")), 0x81)
+        made = q
+        b.per_type.wrappers.push(Wrapper { def, method: x.method, made: q })
+        b.f.types.made.wrappers.push(world.Impl { method: q, ty: x.owner, target: x.method })
+        let me = b.add(bound.BASE, b.base_of(d, this), 0, 0, 0, syntax)
+        b.passes_on(d, q, x.owner, m, me, bound.NOT_VIRTUAL, bound.Method { method: x.method, owner: x.owner }, syntax)
+    }
+    b.targets.push(bound.Target { method: made, owner: this, ..x })
+    b.targets.len().to_u32() - 1
+}
+
+/// Makes the new method `q` look like `m` of the type `ty`; all it does is to call `to` on `me`, NONE if that is static.
+pub fn bound.Body.passes_on(mut b: bound.Body, d: code.Program, q: u32, ty: u32, m: world.Method, me: u32, flags: u16, to: bound.Method, syntax: u32) {
+    let s = b.f.types.subst_of(ty)
+    let params: Vec<world.Param> = []
+    let items: Vec<u32> = []
+    let refs: Vec<u8> = []
+    let from: u32 = if me == NONE { 0 } else { 1 }
+    for i in 0..m.count {
+        let p = b.param(d, m, i)
+        let of = b.f.types.subst(p.ty, s)
+        b.vars.push(bound.Var {
+            name: p.name, ty: of, ref_kind: p.ref_kind, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false,
+            slot: i + from, uses: NONE, value: 0, syntax,
+        })
+        items.push(b.variable(b.vars.len().to_u32() - 1, syntax))
+        refs.push(if p.ref_kind == world.REF_READONLY { emit.STRICT_IN } else { p.ref_kind })
+        params.push(world.Param { name: p.name, ty: of, ref_kind: p.ref_kind, marks: p.marks & world.SCOPED | (if p.value != 0 { world.OPTIONAL } else { 0 }), value: p.value, takes: 0 })
+    }
+    let ret = b.f.types.subst(m.ret, s)
+    let row = (q - world.MADE).to_u64()
+    b.f.types.made.methods[row].ret = ret
+    b.f.types.made.methods[row].ret_ref = m.ret_ref
+    b.f.types.made.methods[row].count = m.count
+    b.f.types.made.methods[row].arity = m.arity
+    b.f.types.made.methods[row].type_params = m.type_params
+    b.f.types.made.methods[row].params = world.MADE + b.f.types.made.params.len().to_u32()
+    for p in params { b.f.types.made.params.push(p) }
+    b.targets.push(bound.Target { method: to.method, owner: to.owner, args: b.new_map(m.arity, 0, 0), ret, ret_ref: m.ret_ref })
+    let call = b.add_as(bound.CALL, 0, flags, ret, me, b.targets.len().to_u32() - 1, b.arg_list(items, refs), syntax)
+    let all: Vec<u32> = if ret == types.VOID { [b.effect(call, syntax), b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, syntax)].to_vec() }
+        else { [b.add_as(bound.RETURN, m.ret_ref, 0, 0, call, 0, 0, syntax)].to_vec() }
+    b.outputs.push(Output { method: q, body: b.block_of(NONE, all, syntax), is_static: me == NONE, function: NONE })
+}
+
+priv fn bound.Body.close_call(mut b: bound.Body, d: code.Program, mut w: Work, id: u32) -> u32 {
+    let i = id.to_u64()
+    let n = b.node(id)
+    let t = b.targets[n.b.to_u64()]
+    let f = local_function(b, t.method)
+    if f == NONE {
+        let was_base = n.a != NONE && b.op(n.a) == bound.BASE
+        let x = b.close_over(d, mut w, n.a)
+        b.nodes[i].a = x
+        if was_base && b.op(x) != bound.BASE {
+            b.nodes[i].flags &= ~bound.NOT_VIRTUAL
+            n.b = b.wrapped_target(d, n.b, n.syntax)
+        }
+        b.close_list(d, mut w, n.c)
+        let y = b.close_target(w, n.b)
+        b.nodes[i].b = y
+        if w.fun == 0 && !w.called && b.me.is_ctor && n.a != NONE && (b.op(n.a) == bound.THIS || b.op(n.a) == bound.BASE) && b.method(d, t.method).name == import.name_of(import.CTOR) {
+            w.called = true
+            if w.late != NONE { return b.add(bound.SEQUENCE, n.ty, NONE, b.list([id]), w.late, n.syntax) }
+        }
+        return id
+    }
+    b.close_list(d, mut w, n.c)
+    let k = w.of_function[f.to_u64()]
+    let extra = w.nested[k.to_u64()].extra.clone()
+    if extra.len() > 0 {
+        let items: Vec<u32> = []
+        let refs: Vec<u8> = []
+        for q in 0..b.count(n.c) { items.push(b.item(n.c, q)); refs.push(b.arg_ref(n.c, q)) }
+        for e in extra { items.push(b.frame(d, w, e, n.syntax)); refs.push(world.REF) }
+        let list = b.arg_list(items, refs)
+        b.nodes[i].c = list
+    }
+    let r = b.reference(d, w, k, t.args, t.ret, n.syntax)
+    b.nodes[i].a = r.receiver
+    b.nodes[i].b = r.target
+    id
+}
+
+/// Rewrites the body of a function and puts it out as a method.
+priv fn bound.Body.close_function(mut b: bound.Body, d: code.Program, mut w: Work, k: u32) {
+    let x = w.nested[k.to_u64()]
+    let fun = w.fun
+    let map = w.map
+    let inner = w.inner
+    let me = w.me
+    w.fun = k
+    w.map = x.map
+    w.me = match x.kind { GENERAL => x.container, THIS_ONLY => THIS, _ => NONE }
+    w.inner = w.me
+    let kind = x.kind
+    let method = x.method
+    b.f.types.made.place(method)
+    let body = b.functions[x.function.to_u64()].body
+    let r = b.close_over(d, mut w, body)
+    b.outputs.push(Output { method, body: if b.method(d, method).marks & world.HAS_BODY == 0 { NONE } else { r }, is_static: kind == STATIC, function: x.function })
+    w.fun = fun
+    w.map = map
+    w.inner = inner
+    w.me = me
+}
+
+/// The delegate for a lambda, kept if it would be made again and again.
+priv fn bound.Body.close_lambda(mut b: bound.Body, d: code.Program, mut w: Work, n: bound.Node) -> u32 {
+    let k = w.of_function[n.a.to_u64()]
+    b.close_function(d, mut w, k)
+    if b.stop { return NONE }
+    let shape = n.ty
+    let ty = b.mapped(shape, w.map)
+    let x = w.nested[k.to_u64()]
+    let r = b.reference(d, w, k, 0, types.VOID, n.syntax)
+    let new = b.add(bound.NEW_DELEGATE, ty, r.receiver, r.target, 0, n.syntax)
+    let of = b.targets[r.target.to_u64()]
+    // Not in a static constructor itself, which runs once.
+    let keep = x.kind == SINGLETON && (w.fun != 0 || d.w.method(b.home).name != import.name_of(import.CCTOR)) && of.args == 0
+    if x.kind == GENERAL && w.envs[x.container.to_u64()].scope != x.scope { keep = b.repeats(d, n.syntax, w.scopes[w.envs[x.container.to_u64()].scope.to_u64()].syntax) }
+    if !keep { return new }
+    let def = b.method(d, x.method).owner
+    let arity = b.def(d, def).arity - x.dropped
+    let kept = b.moved(d, shape, x.dropped, arity)
+    if b.f.types.get(kept).has & types.HAS_MVAR != 0 { return new }
+    let name = if x.kind == GENERAL { "<>9__${x.number}" } else { "<>9__${w.ordinal}_${x.number}" }
+    let field = b.new_field(d, def, b.f.types.made.name(std.bytes.of_str(name)), kept, if x.kind == SINGLETON { 0x16 } else { 6 })
+    let said = b.said_of_delegate(d, NONE, x.function)
+    b.says(field, said)
+    let one = b.add(bound.FIELD, ty, if x.kind == SINGLETON { NONE } else { b.frame(d, w, x.container, n.syntax) }, field, of.owner, n.syntax)
+    let two = b.add(bound.FIELD, ty, if x.kind == SINGLETON { NONE } else { b.frame(d, w, x.container, n.syntax) }, field, of.owner, n.syntax)
+    b.add_as(bound.COALESCE, bound.IDENTITY, if b.past.changed { bound.CAST_SECOND | bound.CACHED } else { 0 }, ty, one, b.assign(two, new, false, n.syntax), 0, n.syntax)
+}
+
+
+/// Is there a loop or another lambda between a lambda and the scope around it?
+priv fn bound.Body.repeats(b: bound.Body, d: code.Program, id: u32, scope: u32) -> bool {
+    let u = d.units[b.at.file.to_u64()]
+    let all = u.path(id)
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if all[i] == scope { return false }
+        match u.kind(all[i]) {
+            node.FOR_STATEMENT | node.FOR_EACH_STATEMENT | node.FOR_EACH_VARIABLE_STATEMENT | node.WHILE_STATEMENT | node.DO_STATEMENT | node.SIMPLE_LAMBDA_EXPRESSION | node.PARENTHESIZED_LAMBDA_EXPRESSION => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+// ---- All of it ----
+
+/// Converts the tree `body` of the current method in place; the methods made go to `Body.outputs`.
+pub fn bound.Body.close_all(mut b: bound.Body, d: code.Program, body: u32) {
+    let ordinal = b.ordinal(d, b.home)
+    let w = Work {
+        cached: [], scopes: [], envs: [], nested: [nested(0, NONE, NONE)], framed: [], nodes: [], of_function: Vec.filled(b.functions.len(), NONE), of_var: Vec.filled(b.vars.len(), NONE), proxies: Vec.filled(b.vars.len(), ~0u64), after: [],
+        scope: NONE, fun: 0, ordinal, names: 1, singleton: NONE, map: 0, inner: NONE, this_env: NONE, me: NONE, late: NONE, called: false, this_var: NONE, exprs: [],
+    }
+    w.of_function[0] = 0
+    w.open(body, b.node(body).syntax)
+    for v in b.functions[0].first..b.functions[0].first + b.functions[0].count { w.of_var[v.to_u64()] = 0 }
+    let n = b.node(body)
+    w.declare(b, n.a)
+    w.scan_list(mut b, d, n.b)
+    w.close()
+    for x in w.cached.clone() {
+        if b.stop { return }
+        w.fun = (x >> 32).to_u32()
+        w.cache(mut b, d, (x & 0xFFFFFFFF).to_u32())
+    }
+    w.fun = 0
+    if b.stop || w.nested.len() == 1 { return }
+    let iterates: Vec<bool> = []
+    for f in b.functions { iterates.push(f.iterates || f.waits) }
+    w.make_envs(iterates)
+    w.contain()
+    w.merge()
+    w.without_this()
+    b.make_frames(d, mut w)
+    b.make_methods(d, mut w)
+    if !b.me.is_static { w.me = THIS; w.inner = THIS }
+    let _ = b.close_over(d, mut w, body)
+}

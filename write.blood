@@ -1,0 +1,409 @@
+/// Writes the assembly. This part decides what goes into it and in which rows: the order is Roslyn's,
+/// types from the outside in, members as the source has them, what the compiler made after that.
+namespace write
+
+const NONE: u32 = 0xFFFFFFFF
+
+// ---- The bodies, kept until everything has its row ----
+
+@derive(Copy)
+/// `from` is the method in the source that it was compiled with.
+pub struct Kept { pub method: u32, pub from: u32, pub code: u32, pub code_to: u32, pub slots: u32, pub slots_to: u32, pub regions: u32, pub regions_to: u32, pub max: u32, pub grows: bool }
+
+/// `bare` are methods made without a body.
+pub struct Bodies { pub all: Vec<Kept>, pub bare: Vec<u32>, pub code: Vec<u8>, pub slots: Vec<emit.Slot>, pub regions: Vec<il.Region> }
+
+pub fn Bodies.new() -> Bodies { Bodies { all: [], bare: [], code: [], slots: [], regions: [] } }
+
+/// Keeps the body just emitted for `method`.
+pub fn Bodies.keep(mut k: Bodies, mut b: bound.Body, method: u32, from: u32) {
+    let code = k.code.len().to_u32()
+    let slots = k.slots.len().to_u32()
+    let regions = k.regions.len().to_u32()
+    b.il.realize(mut k.code, mut k.regions)
+    for s in b.e.slots { k.slots.push(s) }
+    k.all.push(Kept {
+        method, from, code, code_to: k.code.len().to_u32(), slots, slots_to: k.slots.len().to_u32(), regions, regions_to: k.regions.len().to_u32(), max: b.il.max.to_u32(), grows: b.il.grows,
+    })
+}
+
+pub fn Bodies.code_of(k: Bodies, i: u64) -> [u8] from { k } { k.code[k.all[i].code.to_u64()..k.all[i].code_to.to_u64()] }
+pub fn Bodies.slots_of(k: Bodies, i: u64) -> [emit.Slot] from { k } { k.slots[k.all[i].slots.to_u64()..k.all[i].slots_to.to_u64()] }
+pub fn Bodies.regions_of(k: Bodies, i: u64) -> [il.Region] from { k } { k.regions[k.all[i].regions.to_u64()..k.all[i].regions_to.to_u64()] }
+
+/// Is there room in the short form of a body?
+pub fn Bodies.is_tiny(k: Bodies, i: u64) -> bool {
+    let x = k.all[i]
+    x.code_to - x.code < 64 && x.max <= 8 && x.slots == x.slots_to && x.regions == x.regions_to && !x.grows
+}
+
+// ---- Rows ----
+
+/// The row of each definition of one kind, from the source and made; 0 if it has none.
+pub struct Rows { first: u32, sources: u32, all: Vec<u32> }
+
+fn Rows.new(first: u32, end: u64, made: u64) -> Rows {
+    let sources = end.to_u32() - first
+    Rows { first, sources, all: Vec.filled(sources.to_u64() + made, 0u32) }
+}
+
+@inline
+fn Rows.slot(r: Rows, id: u32) -> u64 { (if id < world.MADE { id - r.first } else { r.sources + (id - world.MADE) }).to_u64() }
+@inline
+pub fn Rows.at(r: Rows, id: u32) -> u32 { r.all[r.slot(id)] }
+fn Rows.set(mut r: Rows, id: u32, row: u32) { let i = r.slot(id); r.all[i] = row }
+
+/// Lists by the row of what they belong to: those of row `r` are `items[from[r - 1]..from[r]]`.
+pub struct Lists { pub items: Vec<u32>, pub from: Vec<u32> }
+
+priv fn Lists.new() -> Lists { Lists { items: [], from: [0] } }
+priv fn Lists.end(mut l: Lists) { l.from.push(l.items.len().to_u32()) }
+pub fn Lists.of(l: Lists, row: u32) -> [u32] from { l } { l.items[l.from[row.to_u64() - 1].to_u64()..l.from[row.to_u64()].to_u64()] }
+
+/// Everything the assembly defines. An item's row is its place in its list plus 1.
+pub struct Module {
+    pub types: Vec<u32>
+    pub type_rows: Rows
+    pub fields: Lists
+    pub field_rows: Rows
+    pub methods: Lists
+    pub method_rows: Rows
+    pub properties: Lists
+    pub events: Lists
+    /// Types inside others, by the row of those.
+    inner: Vec<Vec<u32>>
+    /// For each method row the number of its body in `Bodies` plus 1, or 0.
+    pub body: Vec<u32>
+    /// The field for each S_DATA or S_CACHE symbol, by symbol.
+    pub data: Vec<u32>
+    /// `<PrivateImplementationDetails>`, or NONE if nothing is in it.
+    pub details: u32
+}
+
+/// The types directly in the one of a row.
+pub fn Module.types_in(m: Module, row: u32) -> [u32] from { m } { m.inner[row.to_u64() - 1] }
+
+/// The place of a type in the source.
+priv fn type_place(d: code.Program, def: u32) -> u64 {
+    let best: u64 = 0xFFFFFFFFFFFFFFFF
+    for p in d.parts_of(def) {
+        let at = p.file.to_u64() << 32 | d.units[p.file.to_u64()].node(p.node).main.to_u64()
+        if at < best { best = at }
+    }
+    best
+}
+
+/// Where each namespace is first mentioned, and what is in it.
+priv struct Spaces { place: Vec<u64>, kids: Vec<Vec<u32>>, types: Vec<Vec<u32>> }
+
+priv fn spaces(d: code.Program) -> Spaces {
+    let n = d.w.spaces.len()
+    let r = Spaces { place: Vec.filled(n, 0xFFFFFFFFFFFFFFFFu64), kids: [], types: [] }
+    for _ in 0..n { r.kids.push([]); r.types.push([]) }
+    for s in d.scopes {
+        let space = s.space
+        let up = if s.parent == NONE { 0u32 } else { d.scopes[s.parent.to_u64()].space }
+        if space == up || s.file == d.made.file { continue }
+        let u = d.units[s.file.to_u64()]
+        // The last part of `A.B` comes after the first, but both stand where the declaration does.
+        let at = s.file.to_u64() << 32 | u.node(u.kid(s.node, 0)).first.to_u64()
+        while space != up {
+            if at < r.place[space.to_u64()] { r.place[space.to_u64()] = at }
+            space = d.w.spaces[space.to_u64()].parent
+        }
+    }
+    for s in 1..n { if r.place[s] != 0xFFFFFFFFFFFFFFFF { r.kids[d.w.spaces[s].parent.to_u64()].push(s.to_u32()) } }
+    r
+}
+
+/// Sorts by key, keeping the order of equal ones.
+priv fn sorted(items: Vec<u32>, keys: Vec<u64>) -> Vec<u32> {
+    let order: Vec<u32> = []
+    for i in 0..items.len() { order.push(i.to_u32()) }
+    // Lists are short or nearly in order.
+    for i in 1..order.len() {
+        let x = order[i]
+        let k = i
+        while k > 0 && keys[order[k - 1].to_u64()] > keys[x.to_u64()] { order[k] = order[k - 1]; k -= 1 }
+        order[k] = x
+    }
+    let out: Vec<u32> = []
+    for i in order { out.push(items[i.to_u64()]) }
+    out
+}
+
+/// Made things in lists by the type they are in.
+priv struct Inside { defs: Vec<Vec<u32>>, fields: Vec<Vec<u32>>, methods: Vec<Vec<u32>>, properties: Vec<Vec<u32>> }
+
+priv fn less(a: [u8], b: [u8]) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+/// Sorts by name, in the order of the bytes.
+priv fn by_name(ids: Vec<u32>, d: code.Program, ts: types.Types, fields: bool) -> Vec<u32> {
+    let out: Vec<u32> = ids.clone()
+    let names: Vec<u32> = []
+    for x in ids { names.push(if fields { d.w.any_field(ts, x).name } else { d.w.any_def(ts, x).name }) }
+    for i in 1..out.len() {
+        let k = i
+        while k > 0 && less(world.any_name(d.names, ts, names[k]), world.any_name(d.names, ts, names[k - 1])) {
+            let x = out[k]
+            out[k] = out[k - 1]
+            out[k - 1] = x
+            let n = names[k]
+            names[k] = names[k - 1]
+            names[k - 1] = n
+            k -= 1
+        }
+    }
+    out
+}
+
+priv fn hex_name(data: [u8], mut out: std.bytes.Bytes) {
+    for x in std.crypto.sha256(data) {
+        for v in [x >> 4, x & 15] { out.push_byte(if v < 10 { '0' + v } else { 'A' + v - 10 }) }
+    }
+}
+
+priv fn blank_def(name: u32, flags: u32, base: u32, kind: u8) -> world.Def {
+    world.Def {
+        name, space: 0, outer: NONE, image: 0, row: 0, flags, marks: 0, kind, arity: 0, outer_arity: 0, base, interfaces: 0, interface_count: 0, type_params: 0,
+        members: 0, member_count: 0, under: 0, this: 0, twin: NONE, indexer: 0,
+    }
+}
+
+/// A type of `size` bytes for data, or 0 where a number will do. Its size and alignment are in `row` and `image`.
+priv fn data_type(mut b: bound.Body, details: u32, size: u32, align: u32, mut made: Vec<u32>) -> u32 {
+    if align == 1 {
+        match size {
+            1 => return types.BYTE
+            2 => return types.SHORT
+            4 => return types.INT
+            8 => return types.LONG
+            _ => ()
+        }
+    }
+    for x in made {
+        let t = b.f.types.made.defs[(x - world.MADE).to_u64()]
+        if t.row == size && t.image == align { return t.this }
+    }
+    let id = world.MADE + b.f.types.made.defs.len().to_u32()
+    let name = b.f.types.made.name(std.bytes.of_str(if align == 1 { "__StaticArrayInitTypeSize=$size" } else { "__StaticArrayInitTypeSize=${size}_Align=$align" }))
+    let this = b.f.types.make(types.NAMED, 0, id, 0, 0)
+    b.f.types.made.defs.push(world.Def { outer: details, row: size, image: align, this, ..blank_def(name, 0x115, types.VALUE_TYPE, world.STRUCT) })
+    made.push(id)
+    this
+}
+
+/// Makes the fields for data that bodies refer to; the field for each symbol.
+priv fn data_fields(mut b: bound.Body, details: u32) -> Vec<u32> {
+    let of: Vec<u32> = []
+    let made: Vec<u32> = []
+    for i in 0..b.symbols.len() {
+        let s = b.symbols[i]
+        of.push(NONE)
+        if s.kind != bound.S_DATA && s.kind != bound.S_CACHE { continue }
+        let t = std.bytes.Bytes.new()
+        hex_name(b.data[s.a.to_u64()..(s.a + s.b).to_u64()], mut t)
+        let ty: u32 = 0
+        if s.kind == bound.S_DATA {
+            if s.c > 1 { t.push_u64(s.c.to_u64()) }
+            ty = data_type(mut b, details, s.b, std.num.max(s.c, 1), mut made)
+        } else {
+            t.push_str("_B${s.c}")
+            ty = b.f.types.array_of(match s.c { 11 => types.STRING, 8 => types.NINT, 18 => types.DECIMAL, _ => types.NUINT })
+        }
+        let name = b.f.types.made.name(t)
+        let id = world.MADE + b.f.types.made.fields.len().to_u32()
+        b.f.types.made.fields.push(world.Field { name, owner: details, flags: if s.kind == bound.S_DATA { 0x133 } else { 0x13 }, marks: 0, ty, value: 0, file: 0, node: i.to_u32() })
+        of[i] = id
+    }
+    of
+}
+
+/// Is a method in the assembly? `body` tells which have instructions.
+priv fn is_written(d: code.Program, m: world.Method, has_body: bool) -> bool {
+    if has_body { return true }
+    // The rest are those that never have any: abstract, extern, or of a delegate.
+    if m.marks & world.PROBE != 0 { return false }
+    m.flags & (world.ABSTRACT | world.ELSEWHERE) != 0 || d.w.def(m.owner).kind == world.DELEGATE
+}
+
+/// Puts everything in order.
+pub fn arrange(mut b: bound.Body, d: code.Program, kept: Bodies) -> Module {
+    let end = d.w.defs.len()
+    let details = d.made.types[generated.DETAILS]
+    let data = data_fields(mut b, details)
+    let inner = b.f.types.made.name(std.bytes.of_str("<Module>"))
+    let module = world.MADE + b.f.types.made.defs.len().to_u32()
+    b.f.types.made.defs.push(blank_def(inner, 0, 0, world.CLASS))
+    let ts = b.f.types
+    let r = Module {
+        types: [], type_rows: Rows.new(d.first, end, ts.made.defs.len()), fields: Lists.new(), field_rows: Rows.new(d.source.field, d.w.fields.len(), ts.made.fields.len()),
+        inner: [], methods: Lists.new(), method_rows: Rows.new(d.source.method, d.w.methods.len(), ts.made.methods.len()), properties: Lists.new(), events: Lists.new(), body: [], data: move data, details: NONE,
+    }
+    // Which methods have a body, and what was made inside which type.
+    let bodies = Rows.new(d.source.method, d.w.methods.len(), ts.made.methods.len())
+    for i in 0..kept.all.len() { bodies.set(kept.all[i].method, i.to_u32() + 1) }
+    let bare: Vec<bool> = Vec.filled(ts.made.methods.len(), false)
+    for i in kept.bare { bare[(i - world.MADE).to_u64()] = true }
+    let kids = Rows.new(d.first, end, ts.made.defs.len())
+    let count = kids.all.len()
+    let inside = Inside { defs: [], fields: [], methods: [], properties: [] }
+    for _ in 0..count { inside.defs.push([]); inside.fields.push([]); inside.methods.push([]); inside.properties.push([]) }
+    for i in 0..ts.made.fields.len() { let k = kids.slot(ts.made.fields[i].owner); inside.fields[k].push(world.MADE + i.to_u32()) }
+    for i in 0..ts.made.methods.len() {
+        let k = kids.slot(ts.made.methods[i].owner)
+        if bodies.at(world.MADE + i.to_u32()) != 0 || bare[i] { inside.methods[k].push(world.MADE + i.to_u32()) }
+    }
+    for i in 0..inside.methods.len() {
+        if inside.methods[i].len() < 2 { continue }
+        let keys: Vec<u64> = []
+        for x in inside.methods[i] { keys.push(ts.made.placed[(x - world.MADE).to_u64()].to_u64()) }
+        let now = sorted(inside.methods[i], keys)
+        inside.methods[i] = now
+    }
+    for i in 0..ts.made.properties.len() { let k = kids.slot(ts.made.properties[i].owner); inside.properties[k].push(world.MADE + i.to_u32()) }
+    for i in 0..ts.made.defs.len() { if ts.made.defs[i].outer != NONE { let k = kids.slot(ts.made.defs[i].outer); inside.defs[k].push(world.MADE + i.to_u32()) } }
+
+    // The types that are in no other.
+    r.types.push(module)
+    for i in 0..d.made.extra.len() { if b.embedded >> i.to_u32() & 1 != 0 { r.types.push(d.made.extra[i]) } }
+    for s in d.shapes { r.types.push(s.def) }
+    for i in [generated.ARRAY, generated.LIST, generated.ONE] { if b.used >> i.to_u32() & 1 != 0 { r.types.push(d.made.types[i]) } }
+    let all = spaces(d)
+    for i in d.first..end.to_u32() {
+        let x = d.w.def(i)
+        if x.outer == NONE && !d.is_anonymous(i) && d.parts_of(i).len() > 0 && d.parts_of(i)[0].file != d.made.file { all.types[x.space.to_u64()].push(i) }
+    }
+    let stack: Vec<u32> = [0]
+    while stack.len() > 0 {
+        let s = stack[stack.len() - 1].to_u64()
+        stack.truncate(stack.len() - 1)
+        let keys: Vec<u64> = []
+        for t in all.types[s] { keys.push(type_place(d, t)) }
+        for t in sorted(all.types[s], keys) { r.types.push(t) }
+        let places: Vec<u64> = []
+        for k in all.kids[s] { places.push(all.place[k.to_u64()]) }
+        for k in sorted(all.kids[s], places) { stack.push(k) }
+    }
+    if b.used >> 4 != 0 || inside.fields[kids.slot(details)].len() > 0 { r.types.push(details); r.details = details }
+
+    // The others, by how deep they are.
+    let at: u64 = 0
+    while at < r.types.len() {
+        let t = r.types[at]
+        let from = r.types.len()
+        at += 1
+        if t < world.MADE {
+            let nested: Vec<u32> = []
+            let keys: Vec<u64> = []
+            let shells: Vec<u32> = []
+            for m in d.w.members_of(t) {
+                if world.member_kind(m) != world.TYPES { continue }
+                let i = world.member_index(m)
+                if d.parts_of(i).len() == 0 { shells.push(i) } else { nested.push(i); keys.push(type_place(d, i)) }
+            }
+            for i in sorted(nested, keys) { r.types.push(i) }
+            for i in shells { r.types.push(i) }
+        }
+        let made = inside.defs[kids.slot(t)].clone()
+        if t == details {
+            let keys: Vec<u64> = []
+            for i in made { let x = d.w.any_def(ts, i); keys.push(x.row.to_u64() << 8 | x.image.to_u64()) }
+            made = sorted(made, keys)
+        } else { made = by_name(made, d, ts, false) }
+        for i in made { r.types.push(i) }
+        r.inner.push(r.types[from..r.types.len()].to_vec())
+    }
+    for i in 0..r.types.len() { let t = r.types[i]; r.type_rows.set(t, i.to_u32() + 1) }
+
+    for t in r.types.clone() {
+        if t < world.MADE { members(mut r, d, bodies, t) }
+        let k = kids.slot(t)
+        let made = if t == details { by_name(inside.fields[k], d, ts, true) } else { inside.fields[k].clone() }
+        for f in made { r.fields.items.push(f) }
+        // The source has them in another order.
+        if t == details {
+            let from = r.methods.from[r.methods.from.len() - 1].to_u64()
+            let names: Vec<Vec<u8>> = []
+            for m in r.methods.items[from..r.methods.items.len()] { names.push(d.names.text(d.w.method(m).name).to_vec()) }
+            for i in 1..names.len() {
+                let j = i
+                while j > 0 && less(names[j], names[j - 1]) {
+                    names.swap(j, j - 1)
+                    r.methods.items.swap(from + j, from + j - 1)
+                    j -= 1
+                }
+            }
+        }
+        for m in inside.methods[k] { r.methods.items.push(m) }
+        for p in inside.properties[k] { r.properties.items.push(p) }
+        r.fields.end()
+        r.methods.end()
+        r.properties.end()
+        r.events.end()
+    }
+    for i in 0..r.fields.items.len() { let f = r.fields.items[i]; r.field_rows.set(f, i.to_u32() + 1) }
+    for i in 0..r.methods.items.len() {
+        let m = r.methods.items[i]
+        r.method_rows.set(m, i.to_u32() + 1)
+        r.body.push(bodies.at(m))
+    }
+    r
+}
+
+/// Adds the members that a type has from the source.
+priv fn members(mut r: Module, d: code.Program, bodies: Rows, def: u32) {
+    let list = d.w.members_of(def)
+    let methods: Vec<u32> = []
+    let fields: Vec<u32> = []
+    let properties: Vec<u32> = []
+    let events: Vec<u32> = []
+    let field_keys: Vec<u64> = []
+    let property_keys: Vec<u64> = []
+    let event_keys: Vec<u64> = []
+    for m in list {
+        let i = world.member_index(m)
+        match world.member_kind(m) {
+            world.METHODS => methods.push(i)
+            world.FIELDS => {
+                fields.push(i)
+                field_keys.push(closure.position(d, d.w.field(i).file, d.w.field(i).node) << 24 | i.to_u64())
+            }
+            world.PROPERTIES => {
+                let p = d.w.properties[i.to_u64()]
+                properties.push(i)
+                property_keys.push(closure.position(d, p.file, p.node) << 24 | i.to_u64())
+                if p.getter != NONE { methods.push(p.getter) }
+                if p.setter != NONE { methods.push(p.setter) }
+            }
+            world.EVENTS => {
+                let e = d.w.events[i.to_u64()]
+                events.push(i)
+                event_keys.push(closure.position(d, e.file, e.node) << 24 | i.to_u64())
+                if e.adder != NONE { methods.push(e.adder) }
+                if e.remover != NONE { methods.push(e.remover) }
+            }
+            _ => ()
+        }
+    }
+    let method_keys: Vec<u64> = []
+    let written: Vec<u32> = []
+    for m in methods {
+        if !is_written(d, d.w.method(m), bodies.at(m) != 0) { continue }
+        written.push(m)
+        method_keys.push(closure.method_place(d, m))
+    }
+    if d.w.def(def).kind == world.DELEGATE || d.is_anonymous(def) {
+        for i in 0..written.len() { method_keys[i] = written[i].to_u64() }
+        for i in 0..properties.len() { property_keys[i] = properties[i].to_u64() }
+        for i in 0..fields.len() { field_keys[i] = fields[i].to_u64() }
+    }
+    for f in sorted(fields, field_keys) { r.fields.items.push(f) }
+    for m in sorted(written, method_keys) { r.methods.items.push(m) }
+    for p in sorted(properties, property_keys) { r.properties.items.push(p) }
+    for e in sorted(events, event_keys) { r.events.items.push(e) }
+}

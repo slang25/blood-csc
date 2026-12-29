@@ -1,0 +1,484 @@
+/// Compiles method bodies: works out the constants first, then each body on its own.
+namespace compile
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+// ---- After the declarations ----
+
+/// Fills in what bodies need to know about libraries, and evaluates every constant.
+pub fn prepare(mut d: code.Program, mut b: bound.Body, defines: Vec<str>) {
+    d.lib = lib.find_all(d, b.f.types)
+    for t in ["System.RuntimeTypeHandle", "System.RuntimeFieldHandle", "System.RuntimeMethodHandle", "System.RuntimeArgumentHandle"] { d.handles.push(lib.find_type(d, std.bytes.of_str(t))) }
+    for i in 0..d.w.builders.len() { let x = d.w.builders[i]; if x.name != 0 { d.w.builders[i].by = lib.find_type(d, d.names.text(x.name)) } }
+    for i in 0..17u32 { d.inline_arrays.push(lib.find_type(d, std.bytes.of_str("System.Runtime.CompilerServices.InlineArray$i`1"))) }
+    for i in 0..d.w.added.len() { d.w.added_order.push(d.w.added[i].name.to_u64() << 32 | i) }
+    std.slice.sort_u64(mut d.w.added_order)
+    std.slice.sort_u64(mut d.w.extensions)
+    let kept: u64 = 0
+    for i in 0..d.w.extensions.len() {
+        let x = d.w.extensions[i]
+        if i == 0 || x != d.w.extensions[kept - 1] { d.w.extensions[kept] = x; kept += 1 }
+    }
+    d.w.extensions.truncate(kept)
+    for s in defines { d.defines.push(import.add_name(mut d.names, std.bytes.of_str(s))) }
+    for i in d.source.method..d.w.methods.len().to_u32() {
+        let m = d.w.method(i)
+        if m.marks & world.OVERRIDE == 0 || m.ret <= types.STRING && m.ret != types.OBJECT { continue }
+        let changed = b.f.types.get(m.ret).has & types.HAS_MVAR != 0
+        if !changed {
+            let up = d.w.overridden(mut b.f.types, i)
+            if up.method == NONE { continue }
+            let ret = b.f.types.subst(d.w.method(up.method).ret, b.f.types.subst_of(up.ty))
+            changed = b.f.types.plain(ret) != b.f.types.plain(m.ret)
+        }
+        if changed {
+            d.w.methods[i.to_u64()].marks |= world.COVARIANT
+            let p = if m.marks & world.ACCESSOR != 0 { d.w.property_of(i) } else { NONE }
+            if p != NONE { d.w.properties[p.to_u64()].marks |= world.COVARIANT }
+        }
+    }
+    for i in d.source.field..d.w.fields.len().to_u32() { if d.w.field(i).flags & world.LITERAL != 0 || d.w.field(i).marks & world.CONST_DECIMAL != 0 { evaluate(mut d, mut b, i) } }
+    for i in d.source.method..d.w.methods.len().to_u32() { method_constants(mut d, mut b, i) }
+}
+
+/// The other half of a partial method; its `node` is NONE if there is none.
+pub fn code.Program.half_of(d: code.Program, method: u32) -> code.Half {
+    if method < world.MADE && d.w.method(method).marks & world.PARTIAL != 0 { for h in d.halves { if h.method == method { return h } } }
+    code.Half { method, file: 0, node: NONE }
+}
+
+/// The name of parameter `i` in the other half, or `name`.
+pub fn code.Program.half_name(d: code.Program, method: u32, i: u32, name: u32) -> u32 {
+    let h = d.half_of(method)
+    if h.node == NONE { return name }
+    let u = d.units[h.file.to_u64()]
+    let list = u.find(h.node, node.PARAMETER_LIST)
+    if list == NONE || i.to_u64() >= u.kids(list).len() { return name }
+    u.tokens.names[u.node(u.kid(list, i.to_u64())).main.to_u64()]
+}
+
+/// The scope that a member of `def` is declared in.
+pub fn code.Program.scope_at(d: code.Program, def: u32, file: u32, id: u32) -> u32 {
+    let at = d.units[file.to_u64()].node(id).first
+    let found = NONE
+    for p in d.parts_of(def) {
+        if p.file != file { continue }
+        let n = d.units[file.to_u64()].node(p.node)
+        if found == NONE || at >= n.first && at < n.end { found = p.scope }
+    }
+    found
+}
+
+/// A literal as a constant of the program.
+priv fn keep(mut d: code.Program, b: bound.Body, c: world.Const) -> u32 {
+    match c.ty {
+        types.STRING => {
+            let at = d.w.text.len()
+            for x in b.string_of(c) { d.w.text.push(x) }
+            d.w.add_const(types.STRING, at << 32 | d.w.text.len() - at)
+        }
+        types.DECIMAL => {
+            d.w.decimals.push(b.decimals[c.bits])
+            d.w.add_const(types.DECIMAL, d.w.decimals.len() - 1)
+        }
+        _ => d.w.add_const(b.under(d, c.ty), c.bits)
+    }
+}
+
+/// Binds a constant expression, working out the constants it needs first.
+priv fn constant(mut d: code.Program, mut b: bound.Body, c: code.Context, id: u32, ty: u32) -> u32 {
+    while true {
+        b.reset()
+        b.at = c
+        b.me = bound.Function { ty: d.w.def(c.def).this, ..bound.NO_FUNCTION }
+        let e = b.expr(d, id)
+        if !b.stop && ty != types.ERROR { e = b.to(d, e, ty, id) }
+        if b.need == NONE { return if b.stop || b.op(e) != bound.LITERAL { NONE } else { e } }
+        let first = b.need
+        evaluate(mut d, mut b, first)
+        if d.w.field(first).value == 0 { return NONE }
+    }
+    NONE
+}
+
+@overflow(wrap)
+priv fn next(x: u64) -> u64 { x + 1 }
+
+priv fn evaluate(mut d: code.Program, mut b: bound.Body, index: u32) {
+    let f = d.w.field(index)
+    if f.value != 0 { return }
+    let u = d.units[f.file.to_u64()]
+    let init = u.find(f.node, node.EQUALS_VALUE_CLAUSE)
+    let under = b.under(d, f.ty)
+    let is_enum = d.w.def(f.owner).kind == world.ENUM
+    if init == NONE {
+        // One more than the member before it.
+        let before = d.w.field(index - 1)
+        if before.flags & world.LITERAL == 0 || before.owner != f.owner { d.w.fields[index.to_u64()].value = d.w.add_const(under, 0); return }
+        evaluate(mut d, mut b, index - 1)
+        let last = d.w.consts[d.w.field(index - 1).value.to_u64()]
+        d.w.fields[index.to_u64()].value = d.w.add_const(under, fold.convert(types.LONG, next(last.bits), under))
+        return
+    }
+    let c = code.Context { file: f.file, scope: d.scope_at(f.owner, f.file, f.node), def: f.owner, method: NONE }
+    let e = constant(mut d, mut b, c, u.kid(init, 0), if is_enum { types.ERROR } else { f.ty })
+    if e == NONE { return }
+    let v = b.constant_of(e)
+    if is_enum { v = world.Const { ty: under, bits: fold.convert(v.ty, v.bits, under) } }
+    d.w.fields[index.to_u64()].value = keep(mut d, b, v)
+}
+
+/// Default values of parameters, and the symbols of Conditional attributes that name a constant.
+priv fn method_constants(mut d: code.Program, mut b: bound.Body, index: u32) {
+    let m = d.w.method(index)
+    let c = code.Context { file: m.file, scope: NONE, def: m.owner, method: index }
+    if m.marks & world.CONDITIONAL_LATER != 0 {
+        c.scope = d.scope_at(m.owner, m.file, m.node)
+        let u = d.units[m.file.to_u64()]
+        for l in u.kids(m.node).to_vec() {
+            if d.units[m.file.to_u64()].kind(l) != node.ATTRIBUTE_LIST { continue }
+            for a in d.units[m.file.to_u64()].kids(l).to_vec() {
+                let v = d.units[m.file.to_u64()]
+                if v.kind(a) != node.ATTRIBUTE || !std.slice.eq(declare.attribute_name(v, a), "Conditional") { continue }
+                let e = constant(mut d, mut b, c, v.kid(v.kid(v.kid(a, 1), 0), 0), types.STRING)
+                if e == NONE { continue }
+                let text: Vec<u8> = []
+                for x in b.string_of(b.constant_of(e)) { text.push((x & 0x7F).to_u8()) }
+                d.w.methods[index.to_u64()].only_if = import.add_name(mut d.names, text)
+            }
+        }
+    }
+    for i in 0..m.count {
+        let q = d.w.param(m, i)
+        if q.marks & (world.OPTIONAL | world.VALUE_LATER) == 0 || q.value != 0 { continue }
+        let u = d.units[m.file.to_u64()]
+        let list = if u.kind(m.node) == node.PARAMETER_LIST { m.node } else { u.find(m.node, node.PARAMETER_LIST) }
+        if list == NONE { list = u.find(m.node, node.BRACKETED_PARAMETER_LIST) }
+        if list == NONE { continue }
+        // The receiver of an `extension` block is not in the list.
+        let before: u32 = if m.marks & (world.EXTENSION | world.PROBE) != 0 && m.count.to_u64() > u.kids(list).len() { 1 } else { 0 }
+        if i < before { continue }
+        let k = u.kid(list, (i - before).to_u64())
+        let init = u.find(k, node.EQUALS_VALUE_CLAUSE)
+        if init == NONE {
+            if q.marks & world.VALUE_LATER == 0 { continue }
+            for l in u.kids(k) { if u.kind(l) == node.ATTRIBUTE_LIST { for a in u.kids(l) { if u.kind(a) == node.ATTRIBUTE && std.slice.eq(declare.attribute_name(u, a), "DefaultParameterValue") { init = u.kid(u.kid(a, 1), 0) } } } }
+            if init == NONE { continue }
+        }
+        if c.scope == NONE { c.scope = d.scope_at(m.owner, m.file, m.node) }
+        let e = constant(mut d, mut b, c, u.kid(init, 0), q.ty)
+        if e == NONE {
+            // `null` or a value for `T?`.
+            let inner = b.strip_nullable(d, q.ty)
+            if inner != q.ty { e = constant(mut d, mut b, c, u.kid(init, 0), inner) }
+        }
+        let v = if e == NONE { world.Const { ty: types.NULL, bits: 0 } } else { b.constant_of(e) }
+        d.w.params[(m.params + i).to_u64()].value = if v.ty == types.NULL { d.w.add_const(types.NULL, 0) } else { keep(mut d, b, v) }
+    }
+}
+
+// ---- Bodies ----
+
+/// The fields of each source type, as a range.
+pub struct Fields { pub from: Vec<u32>, pub to: Vec<u32> }
+
+pub fn fields_of(d: code.Program) -> Fields {
+    let count = d.w.defs.len() - d.first.to_u64()
+    let r = Fields { from: Vec.filled(count, 0u32), to: Vec.filled(count, 0u32) }
+    for i in d.source.field..d.w.fields.len().to_u32() {
+        let k = (d.w.field(i).owner - d.first).to_u64()
+        if r.to[k] == 0 { r.from[k] = i }
+        r.to[k] = i + 1
+    }
+    r
+}
+
+/// Does a method have instructions of its own?
+pub fn has_body(m: world.Method) -> bool { m.marks & (world.HAS_BODY | world.AUTO) != 0 && m.flags & world.ABSTRACT == 0 }
+
+/// Binds and lowers the body of a method; the tree for the emitter, or NONE with `bail` set.
+pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 {
+    b.reset()
+    b.home = index
+    let m = d.w.method(index)
+    let x = d.w.def(m.owner)
+    let is_static = m.flags & world.STATIC != 0
+    let is_ctor = m.name == import.name_of(import.CTOR)
+    let is_cctor = m.name == import.name_of(import.CCTOR)
+    if d.is_anonymous(m.owner) {
+        b.at = code.Context { file: 0, scope: 0, def: m.owner, method: index }
+        b.me = bound.Function { ty: x.this, is_static, is_ctor, is_cctor, is_readonly: false, is_init: false, ret: m.ret, ret_ref: 0 }
+        parameters(mut b, d, m, 0)
+        b.functions[0].count = m.count
+        let r = b.anonymous_member(d, m)
+        return if b.stop { NONE } else { r }
+    }
+    b.at = code.Context { file: m.file, scope: d.scope_at(m.owner, m.file, m.node), def: m.owner, method: index }
+    b.me = bound.Function {
+        ty: x.this, is_static, is_ctor, is_cctor, is_readonly: x.kind == world.STRUCT && (x.marks | m.marks) & world.READONLY != 0 && m.marks & world.INIT == 0 && !is_ctor,
+        is_init: m.marks & world.INIT != 0, ret: m.ret, ret_ref: m.ret_ref,
+    }
+    let u = d.units[m.file.to_u64()]
+    let id = m.node
+    let what = u.kind(id)
+    if m.marks & world.SHELL != 0 {
+        for t in d.doubtful { if t == m.owner { return b.give_up("arguments of an attribute on the receiver of a block", id) } }
+        if is_static && std.slice.eq(d.names.text(m.name), "<Extension>$") { return b.block_of(NONE, [b.add(bound.RETURN, 0, NONE, 0, 0, id)], id) }
+        let owner = d.w.def(d.w.method(d.lib[lib.NOT_SUPPORTED]).owner).this
+        b.targets.push(bound.Target { method: d.lib[lib.NOT_SUPPORTED], owner, args: 0, ret: types.VOID, ret_ref: 0 })
+        let error = b.add(bound.NEW, owner, NONE, b.targets.len().to_u32() - 1, b.list([]), id)
+        return b.block_of(NONE, [b.add(bound.THROW, 0, error, 0, 0, id)], id)
+    }
+    if m.marks & world.SYNTHESIZED != 0 {
+        parameters(mut b, d, m, id)
+        b.functions[0].count = m.count
+        let r = b.record_member(d, m)
+        return if b.stop { NONE } else { r }
+    }
+    if m.marks & world.ASYNC != 0 || u.modifiers(id) & code.ASYNC != 0 {
+        b.functions[0].waits = true
+        b.me.ret = b.result_type(d, m.ret, true)
+        if b.me.ret == types.ERROR { return b.give_up("async method of this type", id) }
+    }
+    if m.marks & world.ACCESSOR != 0 {
+        let p = d.w.property_of(index)
+        if p != NONE {
+            b.s.backing = d.w.properties[p.to_u64()].field
+            if m.marks & world.AUTO != 0 { return automatic(mut b, d, m, id) }
+        } else if m.marks & world.AUTO != 0 { return b.event_accessor(d, m, index, id) }
+    }
+    let before: Vec<u32> = []
+    let init = NONE
+    let base = NONE
+    let primary = false
+    let told = false
+    if is_ctor || is_cctor {
+        if what == node.PARAMETER_LIST {
+            primary = true
+            for p in d.parts_of(m.owner) {
+                if p.file != m.file || u.find(p.node, node.PARAMETER_LIST) != id { continue }
+                let list = u.find(p.node, node.BASE_LIST)
+                if list != NONE { base = u.find(list, node.PRIMARY_CONSTRUCTOR_BASE_TYPE) }
+            }
+            // Its parameters are there for the initializers too.
+            parameters(mut b, d, m, id)
+        } else if m.marks & world.IMPLICIT == 0 {
+            init = u.find(id, node.THIS_CONSTRUCTOR_INITIALIZER)
+            base = u.find(id, node.BASE_CONSTRUCTOR_INITIALIZER)
+        }
+        // A constructor that copies a record copies what the fields have.
+        let copies = is_ctor && !primary && m.count == 1 && d.w.param(m, 0).ty == x.this && d.is_record_def(m.owner)
+        if init == NONE && !copies {
+            told = fields(mut b, d, all, m, is_cctor, mut before)
+            if b.stop { return NONE }
+        }
+    }
+    let inits = before.len()
+    if !primary { parameters(mut b, d, m, id) }
+    if is_ctor {
+        let call = chained(mut b, d, m, init, base)
+        if b.stop { return NONE }
+        if call != NONE { before.push(call) }
+    }
+    let body = NONE
+    if m.marks & world.IMPLICIT == 0 && !primary {
+        if what == node.BLOCK || what == node.ARROW_EXPRESSION_CLAUSE { body = id }
+        else {
+            body = u.find(id, node.BLOCK)
+            if body == NONE { body = u.find(id, node.ARROW_EXPRESSION_CLAUSE) }
+        }
+        if body == NONE { return b.give_up("no body, kind $what", id) }
+    }
+    if is_cctor && m.marks & world.IMPLICIT != 0 && before.len() == 0 && !told { b.nothing = true; return NONE }
+    let r = b.whole(d, body, before)
+    b.me.ret = m.ret
+    if what == node.DESTRUCTOR_DECLARATION && !b.stop { r = b.finalize(d, r, id) }
+    if is_ctor && init == NONE && x.kind == world.STRUCT && !b.stop {
+        let own: Vec<u32> = []
+        let k = (m.owner - d.first).to_u64()
+        for i in all.from[k]..all.to[k] { if d.w.field(i).owner == m.owner && d.w.field(i).flags & world.STATIC == 0 { own.push(i) } }
+        b.settle_fields(d, r, own)
+    }
+    b.functions[0].count = m.count
+    b.remember()
+    if !b.stop { b.settle_doubts(d) }
+    if !b.stop && (b.functions.len() > 1 || b.caching) { closures(mut b, d, r, inits) }
+    if !b.stop { r = b.iterate_all(d, r) }
+    if b.stop { NONE } else { r }
+}
+
+/// Lambdas and local functions become methods. The initializers of fields, the first `inits` statements,
+/// stand on their own; frames for the rest are made after them.
+priv fn closures(mut b: bound.Body, d: code.Program, body: u32, inits: u64) {
+    if inits == 0 { return b.close_all(d, body) }
+    let n = b.node(body)
+    let all: Vec<u32> = b.items(n.b).to_vec()
+    let one = b.block_of(NONE, all[0..inits], n.syntax)
+    let two = b.block_of(n.a, all[inits..all.len()], n.syntax)
+    b.close_all(d, one)
+    if b.stop { return }
+    b.close_all(d, two)
+    let list = b.list([one, two])
+    b.nodes[body.to_u64()].a = NONE
+    b.nodes[body.to_u64()].b = list
+}
+
+/// Gets ready to emit a method that a lambda or local function became.
+pub fn output(mut b: bound.Body, d: code.Program, o: closure.Output) {
+    let m = b.method(d, o.method)
+    b.at.def = m.owner
+    b.at.method = o.method
+    b.me = bound.Function { ty: b.def(d, m.owner).this, is_static: o.is_static, ret: m.ret, ret_ref: m.ret_ref, ..bound.NO_FUNCTION }
+}
+
+priv fn parameters(mut b: bound.Body, d: code.Program, m: world.Method, id: u32) {
+    b.functions[0].first = b.vars.len().to_u32()
+    for i in 0..m.count {
+        let q = d.w.param(m, i)
+        b.vars.push(bound.Var {
+            name: q.name, ty: q.ty, ref_kind: q.ref_kind, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false,
+            slot: if b.me.is_static { i } else { i + 1 }, uses: NONE, value: 0, syntax: id,
+        })
+        b.s.names.push(bind.Name { name: q.name, kind: bind.VARIABLE, index: b.vars.len().to_u32() - 1 })
+    }
+}
+
+/// `add` and `remove` of an event without accessors: tries to exchange the field until nobody else has.
+priv fn bound.Body.event_accessor(mut b: bound.Body, d: code.Program, m: world.Method, index: u32, id: u32) -> u32 {
+    let e = d.w.events[0]
+    let found = false
+    for x in d.w.events { if x.adder == index || x.remover == index { e = x; found = true; break } }
+    if !found { return b.give_up("accessor without an event", id) }
+    parameters(mut b, d, m, id)
+    let zero = b.temp(e.ty, 0, id)
+    let one = b.temp(e.ty, 0, id)
+    let two = b.temp(e.ty, 0, id)
+    let again = b.label()
+    let sum = b.library(d, if e.adder == index { lib.DELEGATE_COMBINE } else { lib.DELEGATE_REMOVE }, NONE, [b.local(one, id), b.variable(0, id)], id)
+    let first = b.set(zero, b.field(d, e.field, b.me.ty, id), id)
+    let place = b.field(d, e.field, b.me.ty, id)
+    let exchange = b.generic_of(d, d.lib[lib.EXCHANGE_T], [e.ty], [place, b.local(two, id), b.local(one, id)], [world.REF, 0, 0], id)
+    let same = b.add_as(bound.BINARY, bound.EQ, 0, types.BOOL, b.local(zero, id), b.local(one, id), bound.ON_OBJECT, id)
+    b.block_of(b.list([zero, one, two]), [
+        first, b.mark(again, id), b.set(one, b.local(zero, id), id), b.set(two, b.add_as(bound.CONVERT, bound.REFERENCE_EXPLICIT, 0, e.ty, sum, 0, 0, id), id),
+        b.set(zero, exchange, id), b.branch(same, false, again, id), b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id),
+    ], id)
+}
+
+/// The body of a destructor always goes on to that of the base.
+priv fn bound.Body.finalize(mut b: bound.Body, d: code.Program, body: u32, id: u32) -> u32 {
+    let ty = b.base_of(d, b.me.ty)
+    let from = ty
+    while from != 0 {
+        for k in d.w.named(b.f.types.def(from), d.w.method(b.home).name) {
+            let i = world.member_index(k)
+            if world.member_kind(k) != world.METHODS || d.w.method(i).count != 0 || d.w.method(i).flags & world.VIRTUAL == 0 { continue }
+            let call = b.call_of(d, i, from, b.add(bound.BASE, ty, 0, 0, 0, id), [], id)
+            b.nodes[call.to_u64()].flags |= bound.NOT_VIRTUAL
+            let last = b.block_of(NONE, [b.effect(call, id)], id)
+            return b.block_of(NONE, [b.add(bound.TRY, 0, body, NONE, last, id), b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id)], id)
+        }
+        from = b.base_of(d, from)
+    }
+    body
+}
+
+/// `get;` and `set;`
+priv fn automatic(mut b: bound.Body, d: code.Program, m: world.Method, id: u32) -> u32 {
+    let f = b.field(d, b.s.backing, b.me.ty, id)
+    if m.ret != types.VOID {
+        let r = b.add(bound.RETURN, 0, f, 0, 0, id)
+        return b.add(bound.BLOCK, 0, NONE, b.list([r]), 0, id)
+    }
+    let q = d.w.param(m, m.count - 1)
+    b.vars.push(bound.Var {
+        name: q.name, ty: q.ty, ref_kind: 0, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, fixed: false,
+        slot: if b.me.is_static { m.count - 1 } else { m.count }, uses: NONE, value: 0, syntax: id,
+    })
+    let set = b.effect(b.assign(f, b.variable(0, id), false, id), id)
+    let r = b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id)
+    b.add(bound.BLOCK, 0, NONE, b.list([set, r]), 0, id)
+}
+
+/// The initializers of fields and automatic properties. Tells whether a static constructor must be there even
+/// if all of them are left out.
+priv fn fields(mut b: bound.Body, d: code.Program, all: Fields, m: world.Method, statics: bool, mut out: Vec<u32>) -> bool {
+    let k = (m.owner - d.first).to_u64()
+    let at = b.at
+    let real = false
+    let told = false
+    for i in all.from[k]..all.to[k] {
+        let f = d.w.field(i)
+        if (f.flags & world.STATIC != 0) != statics { continue }
+        let u = d.units[f.file.to_u64()]
+        if u.kind(f.node) == node.PARAMETER {
+            // The property of a record's parameter.
+            for q in 0..m.count {
+                if d.w.param(m, q).name != u.tokens.names[u.node(f.node).main.to_u64()] { continue }
+                out.push(b.effect(b.assign(b.field(d, i, b.me.ty, f.node), b.variable(q, f.node), false, f.node), f.node))
+            }
+            continue
+        }
+        let init = u.find(f.node, node.EQUALS_VALUE_CLAUSE)
+        if init == NONE { continue }
+        if f.flags & world.LITERAL != 0 { continue }
+        b.at = code.Context { file: f.file, scope: d.scope_at(m.owner, f.file, f.node), def: m.owner, method: at.method }
+        let e = u.kid(init, 0)
+        // A bare `default` for a struct is a conversion, which Roslyn does not see through at first.
+        if u.kind(e) == node.DEFAULT_LITERAL_EXPRESSION && !b.is_reference(d, f.ty) && b.primitive(d, f.ty) != types.NINT && b.primitive(d, f.ty) != types.NUINT && b.op(b.default_of(d, f.ty, e)) == bound.DEFAULT { told = true }
+        let s = b.open()
+        let x = if u.kind(e) == node.ARRAY_INITIALIZER_EXPRESSION { b.new_array(d, f.ty, [], e, e) } else { b.expr_as(d, e, f.ty) }
+        if b.stop { return told }
+        if !b.is_default_value(x) { told = true }
+        let y = b.lower(d, x, true)
+        if b.stop { return told }
+        for v in b.s.extra { b.s.locals.push(v) }
+        b.s.extra.clear()
+        let locals = b.close(s)
+        // Static ones may only go if all of them do.
+        if b.is_default_value(y) { if !statics && d.w.def(m.owner).kind != world.STRUCT { continue } } else { real = true }
+        let one = b.effect(b.assign(b.field(d, i, b.me.ty, e), y, false, e), e)
+        out.push(if locals == NONE { one } else { b.block_of(locals, [one], e) })
+    }
+    if statics && !(real && told) { out.clear() }
+    b.at = at
+    told
+}
+
+/// The scope whose `using` directives a method sees, or NONE if it was not written: then for a constructor
+/// that of the first initializer.
+pub fn imports_of(d: code.Program, all: Fields, index: u32) -> u32 {
+    let m = d.w.method(index)
+    if d.is_anonymous(m.owner) || m.node == NONE || m.file == d.made.file || m.marks & (world.SYNTHESIZED | world.SHELL | world.AUTO) != 0 { return NONE }
+    if m.marks & world.IMPLICIT == 0 { return d.scope_at(m.owner, m.file, m.node) }
+    let k = (m.owner - d.first).to_u64()
+    for i in all.from[k]..all.to[k] {
+        let f = d.w.field(i)
+        if f.flags & world.STATIC != m.flags & world.STATIC || f.flags & world.LITERAL != 0 || d.units[f.file.to_u64()].find(f.node, node.EQUALS_VALUE_CLAUSE) == NONE { continue }
+        return d.scope_at(m.owner, f.file, f.node)
+    }
+    NONE
+}
+
+/// The call of another constructor that comes first, or NONE for a struct.
+priv fn chained(mut b: bound.Body, d: code.Program, m: world.Method, this_init: u32, base_init: u32) -> u32 {
+    let u = d.units[m.file.to_u64()]
+    let id = if this_init != NONE { this_init } else { base_init }
+    if id == NONE && d.w.def(m.owner).kind == world.STRUCT { return NONE }
+    let ty = if this_init != NONE { b.me.ty } else { b.base_of(d, b.me.ty) }
+    let syntax = if id == NONE { m.node } else { id }
+    // What the arguments declare belongs to the whole constructor.
+    let base = if id == NONE { b.s.args.len() } else { b.arguments(d, u.find(id, node.ARGUMENT_LIST)) }
+    if b.stop { return NONE }
+    let from = b.constructors(d, ty)
+    let p = b.choose(d, from, b.found.len().to_u32(), 0, base)
+    if b.stop { return NONE }
+    let me = b.this(syntax)
+    // That of a struct which has none only makes it empty; one that needs all its arguments made up is not as good.
+    let empty = b.s.args.len() == base && d.w.def(m.owner).kind == world.STRUCT && this_init != NONE
+    if empty && (p.method == NONE || b.method(d, p.method).count > 0) { return b.effect(b.assign(me, b.add(bound.DEFAULT, b.me.ty, 0, 0, 0, syntax), false, syntax), syntax) }
+    if p.method == NONE { return b.wrong("no constructor to call", syntax) }
+    let c = b.finish_call(d, p, bound.CALL, me, base, syntax)
+    if b.stop { return NONE }
+    b.effect(b.lower(d, c, false), syntax)
+}

@@ -1,0 +1,268 @@
+/// Query expressions: each clause becomes a call of a method by its name, with lambdas made from the
+/// expressions in the clause. Variables that no longer have a parameter of their own live on in
+/// anonymous types; a transparent identifier is the parameter that holds one.
+namespace lambda
+
+/// A variable of the query. If `path` is empty it is a parameter itself, else a member of the first
+/// parameter: the names lead to it from the last to the first.
+priv struct Range { name: u32, path: Vec<u32> }
+
+priv struct Query {
+    /// What the clauses so far have made.
+    e: u32
+    /// The parameter for the next lambda.
+    x: u32
+    ranges: Vec<Range>
+    /// How many transparent identifiers there were.
+    hidden: u64
+}
+
+/// The body of a lambda of a query. ORDINARY is the expression itself.
+pub const ORDINARY: u8 = 0
+/// `new { x1, x2 }` of its two parameters.
+pub const PAIR: u8 = 1
+/// `new { x, y = e }`
+pub const LET: u8 = 2
+/// `e.Cast<T>()`
+pub const CAST: u8 = 3
+
+/// What a name means in a lambda: a parameter, or a member at the end of a path from it.
+@derive(Copy)
+pub struct Hidden { name: u32, param: u32, from: u32, to: u32 }
+
+priv fn plain(name: u32) -> Range { Range { name, path: [] } }
+
+/// `x` moves into a new transparent identifier, together with `y`.
+priv fn Query.hide(mut q: Query, d: code.Program, y: u32) {
+    for i in 0..q.ranges.len() { q.ranges[i].path.push(q.x) }
+    q.ranges.push(Range { name: y, path: [y] })
+    q.x = d.transparent[q.hidden]
+    q.hidden += 1
+}
+
+pub fn bound.Body.query(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let from = u.kid(id, 0)
+    let q = Query { e: b.value(d, u.kid(from, u.kids(from).len() - 1)), x: u.name(from), ranges: [plain(u.name(from))], hidden: 0 }
+    if b.stop { return b.bad(id) }
+    if u.kids(from).len() == 2 { q.e = b.cast_items(d, q.e, u.kid(from, 0), from) }
+    let body = u.kid(id, 1)
+    while true {
+        let next = b.query_body(d, mut q, body)
+        if b.stop { return b.bad(id) }
+        if next == NONE { break }
+        q.x = u.name(next)
+        q.ranges = [plain(q.x)]
+        body = u.kid(next, 0)
+    }
+    q.e
+}
+
+/// Returns the continuation, if there is one.
+priv fn bound.Body.query_body(mut b: bound.Body, d: code.Program, mut q: Query, body: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let kids = u.kids(body)
+    for i in 0..kids.len() {
+        let k = kids[i]
+        if b.stop { return NONE }
+        let last = i + 1 < kids.len() && u.kind(kids[i + 1]) == node.SELECT_CLAUSE
+        match u.kind(k) {
+            node.WHERE_CLAUSE => {
+                let f = b.query_lambda(d, q, u.kid(k, 0))
+                q.e = b.query_call(d, q.e, import.WHERE, [f], k)
+            }
+            node.ORDER_BY_CLAUSE => {
+                let first = true
+                for o in u.kids(k) {
+                    if b.stop { return NONE }
+                    let down = u.kind(o) == node.DESCENDING_ORDERING
+                    let f = b.query_lambda(d, q, u.kid(o, 0))
+                    q.e = b.query_call(d, q.e, if first { if down { import.ORDER_BY_DESCENDING } else { import.ORDER_BY } } else if down { import.THEN_BY_DESCENDING } else { import.THEN_BY }, [f], o)
+                    first = false
+                }
+            }
+            node.LET_CLAUSE => {
+                let f = b.made_lambda(d, q.ranges, [q.x], u.kid(k, 0), LET, u.name(k))
+                q.e = b.query_call(d, q.e, import.SELECT, [f], k)
+                q.hide(d, u.name(k))
+            }
+            node.FROM_CLAUSE => {
+                let count = u.kids(k).len()
+                let f = b.made_lambda(d, q.ranges, [q.x], u.kid(k, count - 1), if count == 2 { CAST } else { ORDINARY }, if count == 2 { u.kid(k, 0) } else { 0 })
+                let g = b.combine(d, mut q, u.name(k), if last { u.kid(kids[i + 1], 0) } else { NONE }, k)
+                q.e = b.query_call(d, q.e, import.SELECT_MANY, [f, g], k)
+                if last { return b.continuation(d, kids) }
+            }
+            node.JOIN_CLAUSE => {
+                let at: u64 = 0
+                let ty = NONE
+                let into = u.find(k, node.JOIN_INTO_CLAUSE)
+                let count = u.kids(k).len() - (if into == NONE { 0 } else { 1 })
+                if count == 4 { ty = u.kid(k, 0); at = 1 }
+                let e = b.value(d, u.kid(k, at))
+                if b.stop { return NONE }
+                if ty != NONE { e = b.cast_items(d, e, ty, k) }
+                let one = b.query_lambda(d, q, u.kid(k, at + 1))
+                let two = b.made_lambda(d, [plain(u.name(k))], [u.name(k)], u.kid(k, at + 2), ORDINARY, 0)
+                let g = b.combine(d, mut q, u.name(if into == NONE { k } else { into }), if last { u.kid(kids[i + 1], 0) } else { NONE }, k)
+                q.e = b.query_call(d, q.e, if into == NONE { import.JOIN } else { import.GROUP_JOIN }, [e, one, two, g], k)
+                if last { return b.continuation(d, kids) }
+            }
+            node.SELECT_CLAUSE => {
+                let v = u.kid(k, 0)
+                // `select x` changes nothing, unless it is all there is.
+                if i > 0 && u.kind(v) == node.IDENTIFIER_NAME && u.name(v) == q.x { return b.continuation(d, kids) }
+                q.e = b.query_call(d, q.e, import.SELECT, [b.query_lambda(d, q, v)], k)
+            }
+            node.GROUP_CLAUSE => {
+                let v = u.kid(k, 0)
+                let key = b.query_lambda(d, q, u.kid(k, 1))
+                if u.kind(v) == node.IDENTIFIER_NAME && u.name(v) == q.x { q.e = b.query_call(d, q.e, import.GROUP_BY, [key], k) }
+                else { q.e = b.query_call(d, q.e, import.GROUP_BY, [key, b.query_lambda(d, q, v)], k) }
+            }
+            _ => return k
+        }
+    }
+    NONE
+}
+
+priv fn bound.Body.continuation(b: bound.Body, d: code.Program, kids: [u32]) -> u32 {
+    let k = kids[kids.len() - 1]
+    if d.units[b.at.file.to_u64()].kind(k) == node.QUERY_CONTINUATION { k } else { NONE }
+}
+
+/// The lambda that takes the variable so far and the new one `y`: it returns the selected
+/// expression, or both of them for the next clause.
+priv fn bound.Body.combine(mut b: bound.Body, d: code.Program, mut q: Query, y: u32, selected: u32, id: u32) -> u32 {
+    let params: [u32; 2] = [q.x, y]
+    if selected == NONE {
+        let f = b.made_lambda(d, [], params, id, PAIR, 0)
+        q.hide(d, y)
+        return f
+    }
+    q.ranges.push(plain(y))
+    b.made_lambda(d, q.ranges, params, selected, ORDINARY, 0)
+}
+
+priv fn bound.Body.query_lambda(mut b: bound.Body, d: code.Program, q: Query, e: u32) -> u32 { b.made_lambda(d, q.ranges, [q.x], e, ORDINARY, 0) }
+
+priv fn bound.Body.made_lambda(mut b: bound.Body, d: code.Program, ranges: [Range], params: [u32], body: u32, made: u8, extra: u32) -> u32 {
+    let first = b.lambda_params.len().to_u32()
+    for p in params { b.lambda_params.push(Param { name: p, ty: 0, ref_kind: 0 }) }
+    let names = b.seen.len().to_u32()
+    for n in b.s.names { b.seen.push(n) }
+    let hidden = b.hidden.len().to_u32()
+    for r in ranges {
+        let from = b.lambda_params.len().to_u32()
+        // Kept with the parameters, though they are none.
+        for i in 0..r.path.len() { b.lambda_params.push(Param { name: r.path[r.path.len() - 1 - i], ty: 0, ref_kind: 0 }) }
+        let param: u32 = 0
+        if r.path.len() == 0 { while params[param.to_u64()] != r.name { param += 1 } }
+        b.hidden.push(Hidden { name: r.name, param, from, to: b.lambda_params.len().to_u32() })
+    }
+    b.lambdas.push(Lambda {
+        syntax: body, body, names, names_end: b.seen.len().to_u32(), form: NAMES, params: first, count: params.len().to_u32(), ret: 0, ret_ref: 0,
+        is_async: false, tree: b.s.tree, checked: b.s.checked, backing: b.s.backing, parent: b.s.function.to_u32(), tries: NONE, made, extra, hidden, hidden_end: b.hidden.len().to_u32(),
+    })
+    b.add(bound.LAMBDA, types.ERROR, b.lambdas.len().to_u32() - 1, 0, 0, body)
+}
+
+/// Makes the variables of the query known in a lambda whose first parameter is `first`.
+pub fn bound.Body.reveal(mut b: bound.Body, x: Lambda, first: u32) {
+    for i in x.hidden..x.hidden_end {
+        let h = b.hidden[i.to_u64()]
+        b.hidden.push(Hidden { param: first + h.param, ..h })
+        b.s.names.push(bind.Name { name: h.name, kind: bind.HIDDEN, index: b.hidden.len().to_u32() - 1 })
+    }
+}
+
+/// A variable of a query. It is a value: calling a method on a struct copies it.
+pub fn bound.Body.hidden_variable(mut b: bound.Body, d: code.Program, index: u32, id: u32) -> u32 {
+    let h = b.hidden[index.to_u64()]
+    let e = b.variable(h.param, id)
+    for i in h.from..h.to {
+        if b.stop { return e }
+        e = b.member_of(d, e, id, b.lambda_params[i.to_u64()].name, 0, 0, false, id)
+    }
+    b.add(bound.QUERY_VARIABLE, b.ty(e), e, 0, 0, id)
+}
+
+/// The body of a lambda that is more than an expression in the source.
+pub fn bound.Body.made_body(mut b: bound.Body, d: code.Program, x: Lambda, first: u32) -> u32 {
+    let s = b.open()
+    let e = NONE
+    if x.made == CAST {
+        e = b.value(d, x.body)
+        if !b.stop { e = b.cast_items(d, e, x.extra, x.body) }
+    } else {
+        let one = b.variable(first, x.body)
+        let two = if x.made == PAIR { b.variable(first + 1, x.body) } else { b.value(d, x.body) }
+        let name = b.lambda_params[x.params.to_u64()].name
+        if !b.stop { e = b.anonymous_new(d, [name, if x.made == PAIR { b.lambda_params[(x.params + 1).to_u64()].name } else { x.extra }], [one, two], x.body) }
+    }
+    if b.stop { return b.bad(x.body) }
+    let r = b.returned_value(d, e, x.body)
+    for v in b.s.extra { b.s.locals.push(v) }
+    let locals = b.close(s)
+    let all = b.block_of(locals, [r], x.body)
+    if b.s.spilling && !b.stop { b.unspill(d, all) }
+    all
+}
+
+/// `e.Cast<T>()`
+priv fn bound.Body.cast_items(mut b: bound.Body, d: code.Program, e: u32, ty: u32, id: u32) -> u32 {
+    let t = b.type_at(d, ty)
+    if b.stop { return b.bad(id) }
+    let f = b.member_of(d, e, id, import.name_of(import.CAST), b.f.types.list_of([t]), 1, true, id)
+    b.call_made(d, f, [], id)
+}
+
+priv fn bound.Body.query_call(mut b: bound.Body, d: code.Program, e: u32, name: u32, args: [u32], id: u32) -> u32 {
+    if b.stop { return b.bad(id) }
+    let f = b.member_of(d, e, id, import.name_of(name), 0, 0, true, id)
+    b.call_made(d, f, args, id)
+}
+
+/// Calls what a member access found, with arguments that are bound already.
+pub fn bound.Body.call_made(mut b: bound.Body, d: code.Program, f: u32, args: [u32], id: u32) -> u32 {
+    if b.stop { return b.bad(id) }
+    if b.op(f) != bound.GROUP { return b.give_up("query with a delegate", id) }
+    let base = b.s.args.len()
+    for a in args { b.s.args.push(call.Arg { node: a, ref_kind: 0, name: 0, syntax: b.node(a).syntax }) }
+    let r = b.call_with(d, f, base, id)
+    b.s.args.truncate(base)
+    r
+}
+
+// ---- Anonymous types ----
+
+/// `new { a, b.C, d = e }`
+pub fn bound.Body.anonymous_object(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    let names: Vec<u32> = []
+    let parts: Vec<u32> = []
+    for k in u.kids(id) {
+        names.push(anonymous.member_name(u, k))
+        parts.push(b.value(d, u.kid(k, u.kids(k).len() - 1)))
+    }
+    b.anonymous_new(d, names, parts, id)
+}
+
+priv fn bound.Body.anonymous_new(mut b: bound.Body, d: code.Program, names: [u32], parts: [u32], id: u32) -> u32 {
+    if b.stop { return b.bad(id) }
+    let def = d.anonymous_type(names)
+    if def == NONE { return b.give_up("unknown anonymous type", id) }
+    let tys: Vec<u32> = []
+    for e in parts {
+        let t = b.ty(e)
+        if t == types.ERROR || t == types.NULL || t == types.VOID { return b.wrong("anonymous type member without a type", id) }
+        tys.push(t)
+    }
+    let ty = b.f.apply(d, def, 0, tys)
+    let base = b.s.args.len()
+    for e in parts { b.s.args.push(call.Arg { node: e, ref_kind: 0, name: 0, syntax: b.node(e).syntax }) }
+    let from = b.constructors(d, ty)
+    let r = b.finish_call(d, call.Pick { method: b.found[from.to_u64()].method, owner: ty, args: 0, expanded: false }, bound.NEW, NONE, base, id)
+    b.s.args.truncate(base)
+    r
+}

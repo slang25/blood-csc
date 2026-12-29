@@ -1,0 +1,1165 @@
+/// What expressions say about null, for the few things of which the compiler makes a member: captured and kept
+/// variables, lambdas and delegates that are made once. Roslyn has it in the types of all expressions; here it is
+/// worked out when asked for, from the tree as it was bound. Lowering changes nodes in place, so they are copied
+/// before it does. As in Roslyn, an expression says nothing of itself, only of what is inside its type.
+namespace past
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+// Where the value of a variable comes from.
+priv const UNKNOWN: u8 = 0
+/// The expression `a`.
+priv const FROM: u8 = 1
+/// Argument `b` of the call `a`.
+priv const OUT_OF: u8 = 2
+/// Part `b` of the expression `a`: of a tuple, or if `c` is a target what that `Deconstruct` gives.
+priv const PART: u8 = 3
+
+@derive(Copy)
+priv struct Source { how: u8, a: u32, b: u32, c: u32 }
+
+priv const NOWHERE: Source = Source { how: 0, a: 0, b: 0, c: 0 }
+
+pub struct Past {
+    nodes: Vec<bound.Node>
+    lists: Vec<u32>
+    /// `lowered << 32 | bound` where lowering an expression gave another node.
+    became: Vec<u64>
+    /// `placeholder << 32 | expression` for what stands for something else.
+    stands: Vec<u64>
+    /// The value of a `switch` statement and a pattern for it.
+    matches: Vec<u64>
+    /// `first node << 32 | file`: initializers of fields are bound along with a constructor, but may stand elsewhere.
+    files: Vec<u64>
+    /// `lowered << 32 | bound`: choices between interfaces or delegates with type arguments.
+    doubts: Vec<u64>
+    // From here on only once something is asked.
+    ready: bool
+    parents: Vec<u32>
+    /// By node: the expression it stands for.
+    stand_ins: Vec<u32>
+    sources: Vec<Source>
+    /// By variable: 0 not known, 1 being worked out, else an index into `known` plus 2.
+    vars: Vec<u32>
+    known: Vec<Vec<u8>>
+    notes: notes.Notes
+    has_notes: bool
+    /// Is the delegate last asked about of another type than the field that keeps it?
+    pub changed: bool
+}
+
+pub fn Past.new() -> Past {
+    Past { nodes: [], lists: [], became: [], stands: [], matches: [], doubts: [], files: [], ready: false, parents: [], stand_ins: [], sources: [], vars: [], known: [], notes: notes.Notes.none(), has_notes: false, changed: false }
+}
+
+pub fn Past.clear(mut p: Past) {
+    p.nodes.clear()
+    p.lists.clear()
+    p.became.clear()
+    p.stands.clear()
+    p.matches.clear()
+    p.doubts.clear()
+    p.files.clear()
+    p.ready = false
+}
+
+/// Copies the nodes that are new.
+pub fn bound.Body.remember(mut b: bound.Body) {
+    let count = b.past.files.len()
+    if count == 0 || b.past.files[count - 1] & 0xFFFFFFFF != b.at.file.to_u64() { b.past.files.push(b.past.nodes.len() << 32 | b.at.file.to_u64()) }
+    for i in b.past.nodes.len()..b.nodes.len() { b.past.nodes.push(b.nodes[i]) }
+    for i in b.past.lists.len()..b.lists.len() { b.past.lists.push(b.lists[i]) }
+}
+
+/// Tells of an initializer that a node got after it was copied: lambdas in it are lowered on the way.
+pub fn bound.Body.remember_initializer(mut b: bound.Body, id: u32, init: u32) { if id.to_u64() < b.past.nodes.len() { b.past.nodes[id.to_u64()].a = init } }
+
+/// Tells of a choice whose parts were converted after it was copied. For a `switch`, `list` has them.
+pub fn bound.Body.remember_choice(mut b: bound.Body, id: u32, list: u32) {
+    if id.to_u64() >= b.past.nodes.len() { return }
+    b.past.nodes[id.to_u64()] = b.nodes[id.to_u64()]
+    if list == NONE || list.to_u64() >= b.past.lists.len() { return }
+    for i in 0..b.count(list) { b.past.lists[(list + 1 + i).to_u64()] = b.item(list, i) }
+}
+
+// ---- The tree as it was ----
+
+priv fn bound.Body.old(b: bound.Body, id: u32) -> bound.Node { b.past.nodes[id.to_u64()] }
+priv fn bound.Body.old_count(b: bound.Body, list: u32) -> u32 { if list == NONE { 0 } else { b.past.lists[list.to_u64()] & 0x7FFFFFFF } }
+priv fn bound.Body.old_item(b: bound.Body, list: u32, i: u32) -> u32 { b.past.lists[(list + 1 + i).to_u64()] }
+priv fn bound.Body.old_ref(b: bound.Body, list: u32, i: u32) -> u8 {
+    let n = b.past.lists[list.to_u64()]
+    if n & bound.ARGS_REFS == 0 { return 0 }
+    (b.past.lists[(list + 1 + (n & 0x7FFFFFFF) + i).to_u64()] & 0xFF).to_u8()
+}
+
+// Which operands of a node are nodes themselves, or lists of them.
+priv const A: u32 = 1
+priv const B: u32 = 2
+priv const C: u32 = 4
+priv const A_LIST: u32 = 8
+priv const B_LIST: u32 = 16
+priv const C_LIST: u32 = 32
+
+priv fn operands(op: u8) -> u32 {
+    match op {
+        bound.CALL | bound.NEW | bound.PROPERTY | bound.CALL_POINTER => A | C_LIST
+        bound.CONVERT | bound.FIELD | bound.RETURN | bound.YIELD | bound.QUERY_VARIABLE | bound.AWAIT | bound.NEW_DELEGATE | bound.IS_PATTERN | bound.SWITCH_VALUE | bound.AS => A
+        bound.ELEMENT => A | B_LIST
+        bound.NEW_ARRAY => B
+        bound.ARRAY_INIT | bound.TUPLE | bound.INITIALIZER | bound.MADE_COLLECTION => A_LIST
+        bound.ASSIGN | bound.COALESCE | bound.COALESCE_ASSIGN | bound.COMPOUND | bound.WITH | bound.CONDITIONAL_ACCESS | bound.DECONSTRUCT | bound.TUPLE_EQUAL => A | B
+        bound.CONDITIONAL => A | B | C
+        _ => 0
+    }
+}
+
+/// The operand `id` of the node `parent`, as it was bound: what was made after lowering has the lowered one.
+priv fn bound.Body.child(mut b: bound.Body, origins: Vec<u32>, parent: u32, id: u32) -> u32 {
+    if id.to_u64() >= origins.len() { return id }
+    let from = origins[id.to_u64()]
+    let r = if from < parent { from } else { id }
+    // Lowering may have put it into a temporary, but it was bound for the first.
+    let was = b.past.parents[r.to_u64()]
+    if was == NONE || b.is_temporary(was) { b.past.parents[r.to_u64()] = parent }
+    r
+}
+/// An assignment to a variable that lowering made.
+priv fn bound.Body.is_temporary(b: bound.Body, id: u32) -> bool {
+    let x = b.old(id)
+    if x.op != bound.ASSIGN || b.old(x.a).op != bound.LOCAL { return false }
+    let kind = b.vars[b.old(x.a).a.to_u64()].kind
+    kind != bound.USER_LOCAL && kind != bound.CONST_LOCAL && kind != bound.PARAMETER
+}
+priv fn bound.Body.children(mut b: bound.Body, origins: Vec<u32>, parent: u32, list: u32) {
+    for i in 0..b.old_count(list) { let x = b.child(origins, parent, b.old_item(list, i)); b.past.lists[(list + 1 + i).to_u64()] = x }
+}
+priv fn bound.Body.comes(mut b: bound.Body, v: u32, s: Source) { if v.to_u64() < b.past.sources.len() && b.past.sources[v.to_u64()].how == UNKNOWN { b.past.sources[v.to_u64()] = s } }
+
+/// Finds out once what is around each node, and where variables come from.
+priv fn bound.Body.look_back(mut b: bound.Body, d: code.Program) {
+    if b.past.ready { return }
+    b.remember()
+    b.past.ready = true
+    if !b.past.has_notes { b.past.notes = notes.Notes.new(d); b.past.has_notes = true }
+    let count = b.past.nodes.len()
+    let origins: Vec<u32> = []
+    for i in 0..count { origins.push(i.to_u32()) }
+    for x in b.past.became { if x >> 32 < count { origins[x >> 32] = (x & 0xFFFFFFFF).to_u32() } }
+    b.past.parents = Vec.filled(count, NONE)
+    b.past.sources = Vec.filled(b.vars.len(), NOWHERE)
+    b.past.vars = Vec.filled(b.vars.len(), 0u32)
+    b.past.stand_ins = Vec.filled(count, NONE)
+    b.past.known.clear()
+    for x in b.past.stands { b.past.stand_ins[x >> 32] = (x & 0xFFFFFFFF).to_u32() }
+    let receivers: Vec<u32> = []
+    for i in 0..count.to_u32() {
+        let n = b.past.nodes[i.to_u64()]
+        let has = operands(n.op)
+        if has & A != 0 { n.a = b.child(origins, i, n.a) }
+        if has & B != 0 { n.b = b.child(origins, i, n.b) }
+        if has & C != 0 { n.c = b.child(origins, i, n.c) }
+        if has & A_LIST != 0 { b.children(origins, i, n.a) }
+        if has & B_LIST != 0 { b.children(origins, i, n.b) }
+        if has & C_LIST != 0 { b.children(origins, i, n.c) }
+        b.past.nodes[i.to_u64()] = n
+        match n.op {
+            bound.CALL | bound.NEW => {
+                for k in 0..b.old_count(n.c) {
+                    let x = b.old(b.old_item(n.c, k))
+                    if x.op == bound.LOCAL && b.old_ref(n.c, k) == world.OUT { b.comes(x.a, Source { how: OUT_OF, a: i, b: k, c: 0 }) }
+                }
+            }
+            bound.ASSIGN => { if b.old(n.a).op == bound.LOCAL { b.comes(b.old(n.a).a, Source { how: FROM, a: n.b, b: 0, c: 0 }) } }
+            bound.RECEIVER => receivers.push(i)
+            bound.CONDITIONAL_ACCESS => {
+                // The numbers start again in each function; the access is made after its receiver.
+                let left: Vec<u32> = []
+                for r in receivers { if b.old(r).a == n.c { b.past.stand_ins[r.to_u64()] = n.a } else { left.push(r) } }
+                receivers = move left
+            }
+            bound.SWITCH_VALUE => {
+                for k in 0..b.old_count(n.b) / 4 {
+                    let at = n.b + 1 + k * 4 + 2
+                    let x = b.child(origins, i, b.past.lists[at.to_u64()])
+                    b.past.lists[at.to_u64()] = x
+                    b.of_pattern(b.old_item(n.b, k * 4), Source { how: FROM, a: n.a, b: 0, c: 0 })
+                }
+            }
+            bound.IS_PATTERN => b.of_pattern(n.b, Source { how: FROM, a: n.a, b: 0, c: 0 })
+            bound.DECONSTRUCT => b.of_targets(n.a, n.b, n.c)
+            _ => ()
+        }
+    }
+    for x in b.past.matches.clone() { b.of_pattern((x & 0xFFFFFFFF).to_u32(), Source { how: FROM, a: (x >> 32).to_u32(), b: 0, c: 0 }) }
+}
+
+/// Where the variables of a pattern come from, for a value from `s`.
+priv fn bound.Body.of_pattern(mut b: bound.Body, id: u32, s: Source) {
+    if id == NONE { return }
+    let p = b.pat_at(id)
+    if p.var != NONE { b.comes(p.var, s) }
+    match p.kind {
+        pattern.NOT => b.of_pattern(p.a, s)
+        pattern.AND | pattern.OR => { b.of_pattern(p.a, s); b.of_pattern(p.b, s) }
+        pattern.RECURSIVE => {
+            for i in 0..b.old_count(p.a) { if s.how == FROM { b.of_pattern(b.old_item(p.a, i), Source { how: PART, a: s.a, b: i, c: p.c }) } }
+            for i in 0..b.old_count(p.b) / 2 {
+                let m = b.old_item(p.b, i * 2)
+                // The member is one of a PLACEHOLDER, or of a member of that.
+                let at = b.old(m).a
+                while at != NONE && b.old(at).op == bound.PLACEHOLDER && b.old(at).a != NONE { at = b.old(b.old(at).a).a }
+                if at != NONE && s.how == FROM && p.ty == 0 { b.past.stand_ins[at.to_u64()] = s.a }
+                b.of_pattern(b.old_item(p.b, i * 2 + 1), Source { how: FROM, a: m, b: 0, c: 0 })
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn bound.Body.of_targets(mut b: bound.Body, targets: u32, value: u32, step: u32) {
+    let list = b.old(targets).a
+    let s = b.steps[step.to_u64()]
+    let from = value
+    while b.old(from).op == bound.CONVERT && b.old(b.old(from).a).op == bound.TUPLE { from = b.old(from).a }
+    for i in 0..b.old_count(list) {
+        let v = b.old(b.old_item(list, i))
+        if v.op == bound.LOCAL {
+            if b.old(from).op == bound.TUPLE { b.comes(v.a, Source { how: FROM, a: b.old_item(b.old(from).a, i), b: 0, c: 0 }) } else { b.comes(v.a, Source { how: PART, a: from, b: i, c: s.target }) }
+        } else if v.op == bound.TUPLE && b.old(from).op == bound.TUPLE { b.of_targets(b.old_item(list, i), b.old_item(b.old(from).a, i), b.old_item(s.parts, i * 2 + 1)) }
+    }
+}
+
+// ---- Pieces of notes ----
+
+/// A type with its notes.
+priv struct Known { ty: u32, notes: Vec<u8> }
+
+priv fn bound.Body.where_(b: bound.Body, method: u32) -> notes.At { notes.At { file: b.at.file, def: b.at.def, method } }
+
+/// Nothing is said of the thing itself.
+priv fn quiet(d: code.Program, ts: types.Types, ty: u32, move all: Vec<u8>) -> Vec<u8> {
+    let r = all
+    if r.len() > 0 && !notes.is_bare(d, ts, ty) { r[0] = notes.SILENT }
+    let at: u64 = 0
+    notes.settle(d, ts, notes.At { file: 0, def: NONE, method: NONE }, ty, mut r, mut at)
+    r
+}
+
+priv fn bound.Body.nothing_said(b: bound.Body, d: code.Program, ty: u32) -> Vec<u8> {
+    let r: Vec<u8> = []
+    notes.plain(d, b.f.types, b.where_(NONE), ty, notes.SILENT, notes.SILENT, mut r)
+    r
+}
+
+/// The notes for a type as the node `id` writes it.
+priv fn bound.Body.as_written(mut b: bound.Body, mut n: notes.Notes, d: code.Program, id: u32, ty: u32, method: u32) -> Vec<u8> {
+    let r: Vec<u8> = []
+    n.of(d, b.f.types, b.where_(method), id, ty, mut r)
+    if r.len() != notes.count(d, b.f.types, ty) { return b.nothing_said(d, ty) }
+    r
+}
+
+/// The method whose type parameters a function sees.
+priv fn bound.Body.method_of(b: bound.Body, function: u32) -> u32 {
+    let f = function
+    while f != 0 && f != NONE && b.functions[f.to_u64()].is_lambda { f = b.functions[f.to_u64()].parent }
+    if f == 0 || f == NONE { b.home } else { b.functions[f.to_u64()].method }
+}
+
+/// A form with its type parameters replaced by what is known of the arguments.
+priv fn bound.Body.placed(mut b: bound.Body, mut n: notes.Notes, d: code.Program, form: Known, given: notes.Given) -> Vec<u8> {
+    let r: Vec<u8> = []
+    let at: u64 = 0
+    n.put(d, b.f.types, form.ty, form.notes, mut at, given, mut r)
+    r
+}
+
+/// What the result (0) or a parameter of a method says, before anything is replaced in it.
+priv fn bound.Body.form_of(mut b: bound.Body, mut n: notes.Notes, d: code.Program, method: u32, i: u32) -> Known {
+    let m = b.method(d, method)
+    let ty = if i == 0 { m.ret } else { b.param(d, m, i - 1).ty }
+    let r: Vec<u8> = []
+    if method < d.source.method {
+        notes.library(d, b.f.types, if i == 0 { world.ON_RESULT } else { world.ON_PARAM }, if i == 0 { method } else { m.params + i - 1 }, m.owner, method, ty, mut r)
+        return Known { ty, notes: move r }
+    }
+    let at = notes.At { file: m.file, def: m.owner, method }
+    if m.owner < world.MADE && d.is_anonymous(m.owner) || m.node == NONE || m.marks & world.SYNTHESIZED != 0 {
+        notes.plain(d, b.f.types, at, ty, notes.SILENT, notes.SILENT, mut r)
+        return Known { ty, notes: move r }
+    }
+    if m.marks & world.ACCESSOR != 0 && i == 0 && ty != types.VOID { let p = d.w.property_of(method); if p != NONE { return b.form_of_property(mut n, d, p) } }
+    if m.marks & world.ACCESSOR != 0 && i == 1 {
+        for e in d.source.event..d.w.events.len().to_u32() {
+            let x = d.w.events[e.to_u64()]
+            if x.adder != method && x.remover != method { continue }
+            n.of(d, b.f.types, notes.At { file: x.file, def: x.owner, method: NONE }, write.type_node(d, x.file, x.node), x.ty, mut r)
+            return Known { ty, notes: move r }
+        }
+    }
+    let u = d.units[m.file.to_u64()]
+    let from = NONE
+    if i == 0 { if u.kind(m.node) != node.CONSTRUCTOR_DECLARATION { from = declare.type_child(u, m.node) } }
+    else {
+        let name = b.param(d, m, i - 1).name
+        let list = if u.kind(m.node) == node.PARAMETER_LIST { m.node } else { u.find(m.node, node.PARAMETER_LIST) }
+        if list == NONE { list = u.find(m.node, node.BRACKETED_PARAMETER_LIST) }
+        if list != NONE { for q in u.kids(list) { if u.tokens.names[u.node(q).main.to_u64()] == name { from = declare.type_child(u, q) } } }
+    }
+    n.of(d, b.f.types, at, from, ty, mut r)
+    if r.len() != notes.count(d, b.f.types, ty) { r = b.nothing_said(d, ty) }
+    Known { ty, notes: move r }
+}
+
+priv fn bound.Body.form_of_property(mut b: bound.Body, mut n: notes.Notes, d: code.Program, property: u32) -> Known {
+    let p = d.w.any_property(b.f.types, property)
+    let r: Vec<u8> = []
+    let at = notes.At { file: p.file, def: p.owner, method: NONE }
+    if property < d.source.property { notes.library(d, b.f.types, world.ON_PROPERTY, property, p.owner, NONE, p.ty, mut r) }
+    else if d.is_anonymous(p.owner) || p.node == NONE || record.is_record(d.units[p.file.to_u64()].kind(p.node)) { notes.plain(d, b.f.types, at, p.ty, notes.SILENT, notes.SILENT, mut r) }
+    else { n.of(d, b.f.types, at, write.type_node(d, p.file, p.node), p.ty, mut r) }
+    Known { ty: p.ty, notes: move r }
+}
+
+priv fn bound.Body.form_of_field(mut b: bound.Body, mut n: notes.Notes, d: code.Program, field: u32) -> Known {
+    let x = b.field_row(d, field)
+    let r: Vec<u8> = []
+    let at = notes.At { file: x.file, def: x.owner, method: NONE }
+    if field < d.source.field { notes.library(d, b.f.types, world.ON_FIELD, field, x.owner, NONE, x.ty, mut r) }
+    else if field >= world.MADE || x.node == NONE || d.is_anonymous(x.owner) { notes.plain(d, b.f.types, at, x.ty, notes.SILENT, notes.SILENT, mut r) }
+    else { n.of(d, b.f.types, at, write.type_node(d, x.file, x.node), x.ty, mut r) }
+    Known { ty: x.ty, notes: move r }
+}
+
+/// A type seen as the one of its bases that `def` defines, if it has one.
+priv fn bound.Body.seen_as(mut b: bound.Body, mut n: notes.Notes, d: code.Program, from: Known, def: u32) -> Known {
+    let at = Known { ty: from.ty, notes: from.notes.clone() }
+    let k = b.f.types.kind(at.ty)
+    if k == types.SZ_ARRAY {
+        let r: Vec<u8> = [0]
+        for i in 1..at.notes.len() { r.push(at.notes[i]) }
+        b.f.types.stack.push(b.f.types.get(at.ty).of)
+        return Known { ty: b.f.types.make(types.NAMED, 0, def, 1, 0), notes: move r }
+    }
+    if k == types.VAR || k == types.MVAR {
+        for x in b.known_bounds(mut n, d, at.ty) {
+            let r = b.seen_as(mut n, d, Known { ty: x.ty, notes: x.notes.clone() }, def)
+            if r.ty != types.ERROR { return r }
+        }
+        return Known { ty: types.ERROR, notes: [] }
+    }
+    let want = d.w.any_def(b.f.types, def).kind == world.INTERFACE
+    for _ in 0..64 {
+        let own = b.f.types.def(at.ty)
+        if own == types.NO_DEF { break }
+        if own == def { return at }
+        if own >= world.MADE { break }
+        if want {
+            let all: Vec<write.Base> = []
+            write.inherit(mut n, mut b, d, at.ty, at.notes, mut all)
+            for x in all { if b.f.types.def(x.ty) == def { return Known { ty: x.ty, notes: x.notes.clone() } } }
+        }
+        let form = d.w.def(own).base
+        if form == 0 { break }
+        let r: Vec<u8> = []
+        n.of_base(d, b.f.types, own, form, mut r)
+        let given = notes.given(d, b.f.types, own, NONE, notes.args_of(d, b.f.types, at.ty, at.notes), [])
+        let next = b.placed(mut n, d, Known { ty: form, notes: move r }, given)
+        at = Known { ty: b.f.types.subst(form, b.f.types.subst_of(at.ty)), notes: move next }
+    }
+    Known { ty: types.ERROR, notes: [] }
+}
+
+/// The types that a type parameter must be, with what the source says there.
+priv fn bound.Body.known_bounds(mut b: bound.Body, mut n: notes.Notes, d: code.Program, ty: u32) -> Vec<Known> {
+    let r: Vec<Known> = []
+    if b.home == NONE || b.home >= world.MADE { return r }
+    let t = b.f.types.get(ty)
+    let m = d.w.method(b.home)
+    let owners: Vec<u64> = []
+    let def = m.owner
+    let row = m.type_params + t.of
+    if t.kind == types.VAR {
+        if def >= world.MADE || t.of >= d.w.def(def).arity { return r }
+        while t.of < d.w.def(def).outer_arity { def = d.w.def(def).outer }
+        row = d.w.def(def).type_params + t.of
+        for p in d.parts_of(def) { owners.push(p.file.to_u64() << 32 | p.node.to_u64()) }
+    } else if t.of < m.arity && m.node != NONE { owners.push(m.file.to_u64() << 32 | m.node.to_u64()) }
+    let g = d.w.type_params[row.to_u64()]
+    let k: u32 = 0
+    for o in owners {
+        let file = (o >> 32).to_u32()
+        for c in d.units[file.to_u64()].kids((o & 0xFFFFFFFF).to_u32()).to_vec() {
+            let v = d.units[file.to_u64()]
+            if v.kind(c) != node.TYPE_PARAMETER_CONSTRAINT_CLAUSE || v.name(v.kid(c, 0)) != g.name { continue }
+            for e in v.kids(c).to_vec() {
+                let v = d.units[file.to_u64()]
+                if v.kind(e) != node.TYPE_CONSTRAINT || k >= g.bound_count { continue }
+                let id = v.kid(e, 0)
+                if v.kind(id) == node.IDENTIFIER_NAME {
+                    let word = v.token_text(v.node(id).main)
+                    if std.slice.eq(word, "unmanaged") || std.slice.eq(word, "notnull") { continue }
+                }
+                let of = b.f.types.lists[(g.bounds + k).to_u64()]
+                k += 1
+                let own: Vec<u8> = []
+                n.of(d, b.f.types, notes.At { file, def, method: if t.kind == types.VAR { NONE } else { b.home } }, id, of, mut own)
+                r.push(Known { ty: of, notes: move own })
+            }
+        }
+    }
+    r
+}
+
+/// What is known of the arguments of the type `owner` that a member of the node `x` is looked at in.
+priv fn bound.Body.owner_args(mut b: bound.Body, mut n: notes.Notes, d: code.Program, id: u32, x: bound.Node, owner: u32) -> Vec<Vec<u8>> {
+    if b.f.types.get(owner).count == 0 { return [] }
+    let all = b.nothing_said(d, owner)
+    let def = b.f.types.def(owner)
+    if x.op == bound.NEW { all = b.created(mut n, d, id, x, owner) }
+    else if x.a != NONE && b.old(x.a).op != bound.TYPE {
+        let e = x.a
+        while b.old(e).op == bound.CONVERT && b.old(e).flags & bound.EXPLICIT == 0 && b.old(e).mode != bound.USER { e = b.old(e).a }
+        let ty = b.old(e).ty
+        if (b.old(e).op == bound.THIS || b.old(e).op == bound.BASE) && b.home != NONE {
+            // The type parameters of the class are what they are.
+            let me = d.w.def(d.w.method(b.home).owner)
+            let own: Vec<u8> = [0]
+            for _ in 0..b.f.types.get(me.this).count { own.push(notes.STAYS) }
+            let k = b.seen_as(mut n, d, Known { ty: me.this, notes: move own }, def)
+            if k.ty != types.ERROR && k.notes.len() >= 1 { return notes.args_of(d, b.f.types, k.ty, k.notes) }
+        }
+        let r = b.notes_of(mut n, d, e)
+        let k = b.seen_as(mut n, d, Known { ty, notes: move r }, def)
+        if k.ty != types.ERROR && k.notes.len() == all.len() { all = k.notes.clone() }
+    } else {
+        // `C<A>.M`: as written.
+        let u = d.units[b.at.file.to_u64()]
+        let what = x.syntax
+        if u.kind(what) == node.INVOCATION_EXPRESSION { what = u.kid(what, 0) }
+        if u.kind(what) == node.SIMPLE_MEMBER_ACCESS_EXPRESSION {
+            let left = u.kid(what, 0)
+            all = b.as_written(mut n, d, left, owner, b.home)
+        } else {
+            // Of the class around or one of its bases.
+            let me = if b.home != NONE && b.home < world.MADE { d.w.method(b.home).owner } else { b.at.def }
+            while me != NONE && me < world.MADE {
+                let own: Vec<u8> = if notes.is_bare(d, b.f.types, d.w.def(me).this) { [] } else { [0] }
+                for _ in 0..b.f.types.get(d.w.def(me).this).count { own.push(notes.STAYS) }
+                let k = b.seen_as(mut n, d, Known { ty: d.w.def(me).this, notes: move own }, def)
+                if k.ty != types.ERROR && k.notes.len() == all.len() { return notes.args_of(d, b.f.types, k.ty, k.notes) }
+                me = d.w.def(me).outer
+            }
+        }
+    }
+    notes.args_of(d, b.f.types, owner, all)
+}
+
+/// What a call or property names: the target has what is declared first, the name finds the closest override.
+priv fn bound.Body.closest(mut b: bound.Body, d: code.Program, x: bound.Node) -> bound.Target {
+    let t = b.targets[x.b.to_u64()]
+    // What only calls a method of the base is as good as that.
+    if t.method >= world.MADE { for w in b.f.types.made.wrappers { if w.method == t.method { return bound.Target { method: w.target, owner: w.ty, ..t } } } }
+    if x.op == bound.NEW || x.a == NONE || b.old(x.a).op == bound.TYPE { return t }
+    let is_property = x.op == bound.PROPERTY
+    let m = t.method
+    if is_property { let p = d.w.any_property(b.f.types, t.method); m = if p.getter != NONE { p.getter } else { p.setter } }
+    if m >= world.MADE || d.w.method(m).flags & world.VIRTUAL == 0 { return t }
+    let ty = b.old(b.bare(x.a)).ty
+    if b.f.types.kind(ty) != types.NAMED { return t }
+    let r = b.last_override(d, bound.Target { method: m, ..t }, ty)
+    if is_property { let p = d.w.property_of(r.method); if p == NONE { return t }; r.method = p }
+    r
+}
+
+/// The type that `new` makes.
+priv fn bound.Body.created(mut b: bound.Body, mut n: notes.Notes, d: code.Program, id: u32, x: bound.Node, ty: u32) -> Vec<u8> {
+    let u = d.units[b.at.file.to_u64()]
+    if u.kind(x.syntax) == node.OBJECT_CREATION_EXPRESSION { return b.as_written(mut n, d, u.kid(x.syntax, 0), ty, b.home) }
+    if u.kind(x.syntax) == node.IMPLICIT_OBJECT_CREATION_EXPRESSION && id != NONE {
+        let r = b.wanted_by(mut n, d, id)
+        if r.len() == notes.count(d, b.f.types, ty) { return r }
+    }
+    b.nothing_said(d, ty)
+}
+
+// ---- Expressions ----
+
+/// The notes for the type of an expression, which say nothing of the expression itself.
+priv fn bound.Body.notes_of(mut b: bound.Body, mut n: notes.Notes, d: code.Program, id: u32) -> Vec<u8> {
+    let x = b.old(id)
+    if x.ty == types.ERROR || x.ty == types.NULL || x.ty == types.VOID { return [] }
+    let size = notes.count(d, b.f.types, x.ty)
+    if size == 0 { return [] }
+    if size == 1 && !notes.is_bare(d, b.f.types, x.ty) { return [0] }
+    let r = b.inner_notes(mut n, d, id, x)
+    if r.len() != size { return b.nothing_said(d, x.ty) }
+    quiet(d, b.f.types, x.ty, move r)
+}
+
+priv fn bound.Body.inner_notes(mut b: bound.Body, mut n: notes.Notes, d: code.Program, id: u32, x: bound.Node) -> Vec<u8> {
+    let u = d.units[b.at.file.to_u64()]
+    match x.op {
+        bound.LOCAL | bound.PARAM => b.notes_of_var(mut n, d, x.a)
+        bound.FIELD => {
+            let form = b.form_of_field(mut n, d, x.b)
+            let row = b.field_row(d, x.b)
+            let class = b.owner_args(mut n, d, id, x, x.c)
+            b.placed(mut n, d, form, notes.given(d, b.f.types, row.owner, NONE, class, []))
+        }
+        bound.PROPERTY => {
+            let t = b.closest(d, x)
+            let form = b.form_of_property(mut n, d, t.method)
+            let class = b.owner_args(mut n, d, id, x, t.owner)
+            b.placed(mut n, d, form, notes.given(d, b.f.types, d.w.any_property(b.f.types, t.method).owner, NONE, class, []))
+        }
+        bound.CALL => {
+            let t = b.closest(d, x)
+            let form = b.form_of(mut n, d, t.method, 0)
+            let class = b.owner_args(mut n, d, id, x, t.owner)
+            let own = b.type_args(mut n, d, x)
+            b.placed(mut n, d, form, notes.given(d, b.f.types, b.method(d, t.method).owner, t.method, class, own))
+        }
+        bound.NEW => b.created(mut n, d, id, x, x.ty)
+        bound.NEW_ARRAY => {
+            if u.kind(x.syntax) == node.ARRAY_CREATION_EXPRESSION { return b.as_written(mut n, d, u.kid(x.syntax, 0), x.ty, b.home) }
+            let r: Vec<u8> = [0]
+            if x.b == NONE || b.old_count(b.old(x.b).a) == 0 { return [] }
+            for k in b.best_of(mut n, d, b.list_of(b.old(x.b).a), b.f.types.get(x.ty).of) { r.push(k) }
+            r
+        }
+        bound.CONVERT => {
+            if x.flags & bound.EXPLICIT != 0 && u.kind(x.syntax) == node.CAST_EXPRESSION { return b.as_written(mut n, d, u.kid(x.syntax, 0), x.ty, b.home) }
+            let from = b.old(x.a).ty
+            if from == types.ERROR || from == types.NULL || from == types.VOID { return [] }
+            if b.f.types.plain(from) == b.f.types.plain(x.ty) || b.strip_nullable(d, x.ty) == from { return b.notes_of(mut n, d, x.a) }
+            let def = b.f.types.def(x.ty)
+            if def == types.NO_DEF { return [] }
+            let r = b.notes_of(mut n, d, x.a)
+            let k = b.seen_as(mut n, d, Known { ty: from, notes: move r }, def)
+            k.notes.clone()
+        }
+        bound.AS => if u.kind(x.syntax) == node.AS_EXPRESSION { b.as_written(mut n, d, u.kid(x.syntax, 1), x.ty, b.home) } else { [] }
+        bound.DEFAULT => if u.kind(x.syntax) == node.DEFAULT_EXPRESSION { b.as_written(mut n, d, u.kid(x.syntax, 0), x.ty, b.home) } else { [] }
+        bound.ELEMENT => { let r = b.notes_of(mut n, d, x.a); if r.len() > 0 { r[1..].to_vec() } else { [] } }
+        bound.CONDITIONAL => b.best_of(mut n, d, [x.b, x.c], x.ty)
+        bound.COALESCE => b.best_of(mut n, d, [if b.f.types.plain(b.strip_nullable(d, b.old(b.bare(x.a)).ty)) == b.f.types.plain(x.ty) { x.a } else { x.b }], x.ty)
+        bound.SWITCH_VALUE => {
+            let all: Vec<u32> = []
+            for k in 0..b.old_count(x.b) / 4 { all.push(b.old_item(x.b, k * 4 + 2)) }
+            b.best_of(mut n, d, all, x.ty)
+        }
+        bound.ASSIGN | bound.COALESCE_ASSIGN | bound.QUERY_VARIABLE | bound.WITH => b.notes_of(mut n, d, x.a)
+        bound.CONDITIONAL_ACCESS => b.notes_of(mut n, d, x.b)
+        bound.RECEIVER | bound.PLACEHOLDER => {
+            let of = b.past.stand_ins[id.to_u64()]
+            if of != NONE { return b.notes_of(mut n, d, of) }
+            if x.op == bound.RECEIVER { return [] }
+            // In a pattern, a member of the member before.
+            if x.a != 0 && x.a < id && (b.past.nodes[x.a.to_u64()].op == bound.FIELD || b.past.nodes[x.a.to_u64()].op == bound.PROPERTY) { return b.notes_of(mut n, d, x.a) }
+            b.filled_in(mut n, d, id)
+        }
+        bound.TUPLE => {
+            let r: Vec<u8> = [0]
+            if b.old_count(x.a) > 7 { return [] }
+            for e in b.list_of(x.a) { for k in b.notes_of(mut n, d, e) { r.push(k) } }
+            r
+        }
+        bound.AWAIT => {
+            let t = b.targets[b.awaits[x.b.to_u64()].result.to_u64()]
+            let from = b.notes_of(mut n, d, x.a)
+            let k = b.seen_as(mut n, d, Known { ty: b.old(x.a).ty, notes: move from }, b.f.types.def(t.owner))
+            if k.ty == types.ERROR { return [] }
+            let form = b.form_of(mut n, d, t.method, 0)
+            b.placed(mut n, d, form, notes.given(d, b.f.types, b.method(d, t.method).owner, t.method, notes.args_of(d, b.f.types, k.ty, k.notes), []))
+        }
+        bound.CLOSURE | bound.NEW_DELEGATE => b.wanted_by(mut n, d, id)
+        _ => []
+    }
+}
+
+/// What an initializer is about that a placeholder is in.
+priv fn bound.Body.filled_in(mut b: bound.Body, mut n: notes.Notes, d: code.Program, id: u32) -> Vec<u8> {
+    let at = id
+    while at != NONE && b.old(at).op != bound.INITIALIZER && b.old(at).op != bound.MADE_COLLECTION { at = b.past.parents[at.to_u64()] }
+    if at == NONE { return [] }
+    if b.old(at).op == bound.MADE_COLLECTION { return b.wanted_by(mut n, d, at) }
+    let p = b.past.parents[at.to_u64()]
+    if p == NONE { return [] }
+    match b.old(p).op {
+        bound.NEW => b.notes_of(mut n, d, p)
+        bound.WITH | bound.ASSIGN => b.notes_of(mut n, d, b.old(p).a)
+        _ => []
+    }
+}
+
+priv fn bound.Body.list_of(b: bound.Body, list: u32) -> Vec<u32> {
+    let r: Vec<u32> = []
+    for i in 0..b.old_count(list) { r.push(b.old_item(list, i)) }
+    r
+}
+
+/// What several values say together that become a `ty`: those of that type.
+priv fn bound.Body.best_of(mut b: bound.Body, mut n: notes.Notes, d: code.Program, all: [u32], ty: u32) -> Vec<u8> {
+    let r: Vec<u8> = []
+    let any = false
+    for e in all {
+        let k = b.bare(e)
+        let own = b.old(k).ty
+        if own == types.ERROR || own == types.NULL || own == types.VOID || b.is_nothing(k) || b.f.types.plain(own) != b.f.types.plain(ty) && b.f.types.plain(b.strip_nullable(d, own)) != b.f.types.plain(ty) { continue }
+        // What is made for the type of the others says nothing.
+        if all.len() > 1 && b.fits_in(d, k) { continue }
+        let x = b.notes_of(mut n, d, k)
+        if any && r.len() == x.len() { let at: u64 = 0; merge(d, b.f.types, ty, mut r, x, mut at, infer.LOWER) } else if !any { r = move x; any = true }
+    }
+    if !any && all.len() > 1 { return b.best_of(mut n, d, all[0..1], ty) }
+    r
+}
+
+/// A lambda or method that takes its type from around it.
+priv fn bound.Body.fits_in(b: bound.Body, d: code.Program, id: u32) -> bool {
+    let x = b.old(id)
+    if x.op == bound.CLOSURE { return true }
+    if x.op != bound.NEW_DELEGATE { return false }
+    let k = d.units[b.at.file.to_u64()].kind(x.syntax)
+    k != node.OBJECT_CREATION_EXPRESSION && k != node.IMPLICIT_OBJECT_CREATION_EXPRESSION
+}
+
+/// The expression below conversions that the source does not have.
+priv fn bound.Body.bare(b: bound.Body, id: u32) -> u32 {
+    let e = id
+    while b.old(e).op == bound.CONVERT && b.old(e).flags & bound.EXPLICIT == 0 { e = b.old(e).a }
+    e
+}
+
+/// `null` or `default`, which took its type from what is around it.
+priv fn bound.Body.is_nothing(b: bound.Body, id: u32) -> bool {
+    let x = b.old(id)
+    x.op == bound.LITERAL && b.values[x.value.to_u64()].ty == types.NULL
+}
+
+priv fn is_tuple(d: code.Program, ts: types.Types, ty: u32) -> bool { let t = ts.get(ty); t.kind == types.NAMED && t.count >= 2 && t.count <= 8 && d.w.tuple_def(t.count) == t.of }
+
+/// What two sources of the same type say together: of what is inside, as the type parameters vary.
+priv fn merge(d: code.Program, ts: types.Types, ty: u32, mut r: Vec<u8>, x: Vec<u8>, mut at: u64, how: u8) {
+    if !notes.is_bare(d, ts, ty) {
+        let a = r[at]
+        let c = x[at]
+        if a != c {
+            r[at] = match how {
+                infer.EXACT => if a == notes.SILENT { c } else if c == notes.SILENT { a } else { notes.NEVER }
+                infer.LOWER => if a == notes.MAYBE || c == notes.MAYBE { notes.MAYBE } else { notes.SILENT }
+                _ => if a == notes.NEVER || c == notes.NEVER { notes.NEVER } else { notes.SILENT }
+            }
+        }
+        at += 1
+    }
+    let t = ts.get(ty)
+    match t.kind {
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER => merge(d, ts, t.of, mut r, x, mut at, how)
+        types.NAMED => {
+            let def = d.w.any_def(ts, t.of)
+            for i in 0..t.count {
+                let varies = if is_tuple(d, ts, ty) { 1u32 } else { d.w.any_type_param(ts, def.type_params + i).flags & 3 }
+                let next = if how == infer.EXACT || varies == 0 { infer.EXACT } else if varies == 1 { how } else if how == infer.LOWER { infer.UPPER } else { infer.LOWER }
+                merge(d, ts, ts.arg(ty, i), mut r, x, mut at, next)
+            }
+        }
+        types.FN_POINTER => { for i in 0..t.count { merge(d, ts, ts.arg(ty, i), mut r, x, mut at, infer.EXACT) } }
+        _ => ()
+    }
+}
+
+// ---- Variables ----
+
+/// The type that declares a variable at `id`, or NONE for `var` and the like.
+priv fn declared_type(d: code.Program, file: u32, id: u32) -> u32 {
+    let u = d.units[file.to_u64()]
+    let r = NONE
+    match u.kind(id) {
+        node.VARIABLE_DECLARATOR => r = write.type_node(d, file, id)
+        node.FOR_EACH_STATEMENT | node.DECLARATION_EXPRESSION | node.CATCH_DECLARATION => r = u.kid(id, 0)
+        node.SINGLE_VARIABLE_DESIGNATION => {
+            let i = id + 1
+            while i.to_u64() < u.tree.nodes.len() {
+                if u.node(i).first <= u.node(id).first && u.node(i).end >= u.node(id).end {
+                    let k = u.kind(i)
+                    if k == node.DECLARATION_PATTERN || k == node.DECLARATION_EXPRESSION { r = u.kid(i, 0); break }
+                    if k == node.RECURSIVE_PATTERN { r = u.kid(i, 0); if u.kind(r) == node.POSITIONAL_PATTERN_CLAUSE || u.kind(r) == node.PROPERTY_PATTERN_CLAUSE { r = NONE }; break }
+                    if k != node.PARENTHESIZED_VARIABLE_DESIGNATION { break }
+                }
+                i += 1
+            }
+        }
+        _ => ()
+    }
+    while r != NONE && (u.kind(r) == node.REF_TYPE || u.kind(r) == node.SCOPED_TYPE) { r = u.kid(r, 0) }
+    if r != NONE && u.kind(r) == node.IDENTIFIER_NAME && u.token(u.node(r).main) == kind.C_VAR { NONE } else { r }
+}
+
+priv fn bound.Body.notes_of_var(mut b: bound.Body, mut n: notes.Notes, d: code.Program, v: u32) -> Vec<u8> {
+    let i = v.to_u64()
+    if i >= b.past.vars.len() { return [] }
+    let at = b.past.vars[i]
+    if at == 1 { return [] }
+    if at > 1 { return b.past.known[at.to_u64() - 2].clone() }
+    b.past.vars[i] = 1
+    let x = b.vars[i]
+    let r = if x.kind == bound.PARAMETER { b.notes_of_param(mut n, d, v, x) } else { b.notes_of_local(mut n, d, v, x) }
+    if r.len() != notes.count(d, b.f.types, x.ty) { r = b.nothing_said(d, x.ty) }
+    b.past.known.push(r.clone())
+    b.past.vars[i] = b.past.known.len().to_u32() + 1
+    r
+}
+
+priv fn bound.Body.notes_of_local(mut b: bound.Body, mut n: notes.Notes, d: code.Program, v: u32, x: bound.Var) -> Vec<u8> {
+    if x.kind == bound.USER_LOCAL || x.kind == bound.CONST_LOCAL {
+        let id = declared_type(d, b.at.file, x.syntax)
+        if id != NONE { return b.as_written(mut n, d, id, x.ty, b.method_of(x.function.to_u32())) }
+    }
+    let s = b.past.sources[v.to_u64()]
+    match s.how {
+        FROM => {
+            let e = s.a
+            let from = b.old(e).ty
+            if from == types.ERROR || from == types.NULL { return [] }
+            if b.f.types.plain(from) != b.f.types.plain(x.ty) && b.f.types.plain(b.strip_nullable(d, from)) != b.f.types.plain(x.ty) { return [] }
+            b.notes_of(mut n, d, e)
+        }
+        OUT_OF => b.notes_of_argument(mut n, d, s.a, s.b)
+        PART => {
+            let ty = b.old(s.a).ty
+            let from = b.notes_of(mut n, d, s.a)
+            if s.c == NONE {
+                let all = notes.args_of(d, b.f.types, b.strip_nullable(d, ty), from)
+                return if s.b.to_u64() < all.len() { all[s.b.to_u64()].clone() } else { [] }
+            }
+            let t = b.targets[s.c.to_u64()]
+            let form = b.form_of(mut n, d, t.method, s.b + 1)
+            let k = b.seen_as(mut n, d, Known { ty: b.strip_nullable(d, ty), notes: move from }, b.f.types.def(t.owner))
+            if k.ty == types.ERROR { return [] }
+            b.placed(mut n, d, form, notes.given(d, b.f.types, b.method(d, t.method).owner, t.method, notes.args_of(d, b.f.types, k.ty, k.notes), []))
+        }
+        _ => []
+    }
+}
+
+priv fn bound.Body.notes_of_param(mut b: bound.Body, mut n: notes.Notes, d: code.Program, v: u32, x: bound.Var) -> Vec<u8> {
+    let f = b.functions[x.function.to_u64()]
+    if x.function == 0 { return if b.home == NONE || v >= d.w.method(b.home).count { [] } else { let k = b.form_of(mut n, d, b.home, v + 1); k.notes.clone() } }
+    if !f.is_lambda { let k = b.form_of(mut n, d, f.method, v - f.first + 1); return k.notes.clone() }
+    let u = d.units[b.at.file.to_u64()]
+    if u.kind(f.syntax) == node.PARENTHESIZED_LAMBDA_EXPRESSION || u.kind(f.syntax) == node.ANONYMOUS_METHOD_EXPRESSION {
+        let list = u.find(f.syntax, node.PARAMETER_LIST)
+        if list != NONE && u.kids(list).len() > (v - f.first).to_u64() {
+            let k = u.kid(list, (v - f.first).to_u64())
+            let id = declare.type_child(u, k)
+            if id != NONE && u.kind(id) != node.EQUALS_VALUE_CLAUSE { return b.as_written(mut n, d, id, x.ty, b.method_of(x.function.to_u32())) }
+        }
+    }
+    b.invoked(mut n, d, x.function.to_u32(), v - f.first + 1)
+}
+
+/// What the delegate for a lambda says of its result (0) or a parameter.
+priv fn bound.Body.invoked(mut b: bound.Body, mut n: notes.Notes, d: code.Program, function: u32, i: u32) -> Vec<u8> {
+    let id = b.closure_of(function)
+    if id == NONE { return [] }
+    let u = d.units[b.functions[function.to_u64()].file.to_u64()]
+    let syntax = b.functions[function.to_u64()].syntax
+    if i == 0 && u.kind(syntax) == node.PARENTHESIZED_LAMBDA_EXPRESSION {
+        // `T (a) => ..`
+        let kids = u.kids(syntax)
+        for k in 0..kids.len() - 1 {
+            if u.kind(kids[k]) != node.PARAMETER_LIST && u.kind(kids[k]) != node.ATTRIBUTE_LIST { return b.as_written(mut n, d, lambda.unwrapped(u, kids[k]), b.functions[function.to_u64()].ret, b.method_of(function)) }
+        }
+    }
+    let ty = b.past.nodes[id.to_u64()].ty
+    let all = b.wanted_by(mut n, d, id)
+    b.through(mut n, d, ty, all, i)
+}
+
+/// The notes of the delegate type that a lambda has by itself.
+priv fn bound.Body.by_itself(mut b: bound.Body, mut n: notes.Notes, d: code.Program, closure: u32) -> Vec<u8> {
+    let f = b.functions[b.old(closure).a.to_u64()]
+    let r: Vec<u8> = [0]
+    for i in 0..f.count { for k in b.notes_of_var(mut n, d, f.first + i) { r.push(k) } }
+    if f.ret == types.VOID { return r }
+    let u = d.units[f.file.to_u64()]
+    let last: Vec<u8> = b.nothing_said(d, f.ret)
+    let kids = u.kids(f.syntax)
+    for k in 0..kids.len() - 1 {
+        if u.kind(kids[k]) != node.PARAMETER_LIST && u.kind(kids[k]) != node.ATTRIBUTE_LIST { last = b.as_written(mut n, d, lambda.unwrapped(u, kids[k]), f.ret, b.method_of(b.old(closure).a)) }
+    }
+    for k in last { r.push(k) }
+    r
+}
+
+/// Or a method group.
+priv fn bound.Body.of_group(mut b: bound.Body, mut n: notes.Notes, d: code.Program, id: u32) -> Vec<u8> {
+    let x = b.old(id)
+    let t = b.targets[x.b.to_u64()]
+    let m = b.method(d, t.method)
+    let class = b.owner_args(mut n, d, id, x, t.owner)
+    let own = b.type_args(mut n, d, x)
+    let given = notes.given(d, b.f.types, m.owner, t.method, class, own)
+    let r: Vec<u8> = [0]
+    for i in 0..m.count { let form = b.form_of(mut n, d, t.method, i + 1); for k in b.placed(mut n, d, form, given) { r.push(k) } }
+    if m.ret != types.VOID { let form = b.form_of(mut n, d, t.method, 0); for k in b.placed(mut n, d, form, given) { r.push(k) } }
+    r
+}
+
+priv fn bound.Body.through(mut b: bound.Body, mut n: notes.Notes, d: code.Program, delegate: u32, all: Vec<u8>, i: u32) -> Vec<u8> {
+    let def = b.f.types.def(delegate)
+    let m = d.invoke_of(def)
+    if m == NONE { return [] }
+    let form = b.form_of(mut n, d, m, i)
+    b.placed(mut n, d, form, notes.given(d, b.f.types, def, m, notes.args_of(d, b.f.types, delegate, all), []))
+}
+
+/// The CLOSURE of a lambda that is part of something.
+priv fn bound.Body.closure_of(b: bound.Body, function: u32) -> u32 {
+    let r = NONE
+    for i in 0..b.past.nodes.len() {
+        let x = b.past.nodes[i]
+        if x.op == bound.CLOSURE && x.a == function && (r == NONE || b.past.parents[i] != NONE) { r = i.to_u32() }
+    }
+    r
+}
+
+// ---- What is asked of an expression ----
+
+/// The notes of the type that what is around an expression wants it to have.
+priv fn bound.Body.wanted_by(mut b: bound.Body, mut n: notes.Notes, d: code.Program, id: u32) -> Vec<u8> {
+    let at = id
+    let me = b.past.nodes[at.to_u64()]
+    if me.op == bound.CLOSURE || me.op == bound.NEW_DELEGATE {
+        // `new D(..)`: as written.
+        let u = d.units[b.at.file.to_u64()]
+        let from = if me.op == bound.CLOSURE { me.c } else { me.syntax }
+        if u.kind(from) == node.OBJECT_CREATION_EXPRESSION { return b.as_written(mut n, d, u.kid(from, 0), me.ty, b.home) }
+    }
+    let p = b.past.parents[at.to_u64()]
+    if p == NONE { return [] }
+    let x = b.past.nodes[p.to_u64()]
+    let ty = b.past.nodes[at.to_u64()].ty
+    let u = d.units[b.at.file.to_u64()]
+    match x.op {
+        bound.CALL | bound.NEW => {
+            for k in 0..b.old_count(x.c) { if b.old_item(x.c, k) == at { return b.notes_of_argument(mut n, d, p, k) } }
+            []
+        }
+        bound.CONVERT => {
+            if x.flags & bound.EXPLICIT != 0 { return b.notes_of(mut n, d, p) }
+            b.wanted_by(mut n, d, p)
+        }
+        bound.COALESCE => {
+            // What is on the right becomes what is on the left.
+            let left = b.bare(x.a)
+            if x.b == at && b.f.types.plain(b.old(left).ty) == b.f.types.plain(ty) { return b.notes_of(mut n, d, left) }
+            b.wanted_by(mut n, d, p)
+        }
+        bound.CONDITIONAL | bound.SWITCH_VALUE => {
+            // The other choices may say what the type is, if one of them has it by itself.
+            let all: Vec<u32> = if x.op == bound.CONDITIONAL { [x.b, x.c].to_vec() } else { [] }
+            if x.op == bound.SWITCH_VALUE { for k in 0..b.old_count(x.b) / 4 { all.push(b.old_item(x.b, k * 4 + 2)) } }
+            for e in all {
+                let k = b.bare(e)
+                let own = b.old(k)
+                if b.fits_in(d, k) || b.is_nothing(k) || own.op == bound.THROW_VALUE || b.f.types.plain(own.ty) != b.f.types.plain(x.ty) { continue }
+                return b.best_of(mut n, d, all, x.ty)
+            }
+            b.wanted_by(mut n, d, p)
+        }
+        bound.ASSIGN | bound.COMPOUND | bound.COALESCE_ASSIGN => {
+            let left = b.old(x.a)
+            if left.op == bound.EVENT {
+                let t = b.targets[left.b.to_u64()]
+                let e = d.w.events[t.method.to_u64()]
+                if t.method < d.source.event { return [] }
+                let r: Vec<u8> = []
+                n.of(d, b.f.types, notes.At { file: e.file, def: e.owner, method: NONE }, write.type_node(d, e.file, e.node), e.ty, mut r)
+                return r
+            }
+            if left.op == bound.LOCAL {
+                let v = b.vars[left.a.to_u64()]
+                if v.kind == bound.PARAMETER { return b.notes_of_var(mut n, d, left.a) }
+                let written = declared_type(d, b.at.file, v.syntax)
+                let first = b.past.sources[left.a.to_u64()]
+                if written == NONE && first.how != UNKNOWN && !(first.how == FROM && b.bare(first.a) == at) { return b.notes_of_var(mut n, d, left.a) }
+                if written == NONE { return if b.old(at).op == bound.CLOSURE && b.functions[b.old(at).a.to_u64()].is_lambda { b.by_itself(mut n, d, at) } else if b.old(at).op == bound.NEW_DELEGATE { b.of_group(mut n, d, at) } else { [] } }
+                return b.as_written(mut n, d, written, v.ty, b.method_of(v.function.to_u32()))
+            }
+            b.notes_of(mut n, d, x.a)
+        }
+        bound.RETURN | bound.YIELD => {
+            let f = b.function_with(p)
+            let all: Vec<u8> = []
+            let ret: u32 = 0
+            if f != 0 && b.functions[f.to_u64()].is_lambda { ret = b.functions[f.to_u64()].ret; all = b.invoked(mut n, d, f, 0) }
+            else {
+                let m = if f == 0 { b.home } else { b.functions[f.to_u64()].method }
+                let k = b.form_of(mut n, d, m, 0)
+                ret = k.ty
+                all = k.notes.clone()
+            }
+            if x.op == bound.YIELD || b.functions[f.to_u64()].waits { let parts = notes.args_of(d, b.f.types, ret, all); if parts.len() == 1 { return parts[0].clone() }; return [] }
+            all
+        }
+        bound.ARRAY_INIT => {
+            // The array, or the parameter whose arguments were gathered.
+            let up = b.past.parents[p.to_u64()]
+            if up == NONE { return [] }
+            let all = if b.past.nodes[up.to_u64()].flags & bound.EXPANDED != 0 { b.wanted_by(mut n, d, up) } else if u.kind(b.past.nodes[up.to_u64()].syntax) == node.ARRAY_CREATION_EXPRESSION { b.notes_of(mut n, d, up) } else { b.wanted_by(mut n, d, up) }
+            if all.len() > 0 { all[1..].to_vec() } else { [] }
+        }
+        bound.MADE_COLLECTION => {
+            let all = b.wanted_by(mut n, d, p)
+            if all.len() == 0 { return [] }
+            if b.f.types.kind(x.ty) == types.SZ_ARRAY { return all[1..].to_vec() }
+            let parts = notes.args_of(d, b.f.types, x.ty, all)
+            if parts.len() == 1 { parts[0].clone() } else { [] }
+        }
+        bound.TUPLE => {
+            let all = b.wanted_by(mut n, d, p)
+            let up = b.past.nodes[p.to_u64()].ty
+            if up == types.ERROR { return [] }
+            let parts = notes.args_of(d, b.f.types, up, all)
+            for k in 0..b.old_count(x.a) { if b.old_item(x.a, k) == at && k.to_u64() < parts.len() { return parts[k.to_u64()].clone() } }
+            []
+        }
+        _ => { let _ = ty; [] }
+    }
+}
+
+/// The function whose body has a statement: the last one made before it that has it inside.
+priv fn bound.Body.function_with(b: bound.Body, statement: u32) -> u32 {
+    for f in 1..b.functions.len() {
+        let x = b.functions[f]
+        if x.body != NONE && b.has_statement(x.body, statement) { return f.to_u32() }
+    }
+    0
+}
+
+priv fn bound.Body.has_statement(b: bound.Body, id: u32, want: u32) -> bool {
+    if id == NONE { return false }
+    if id == want { return true }
+    let x = b.past.nodes[id.to_u64()]
+    match x.op {
+        bound.BLOCK | bound.SCOPE => { for i in 0..b.old_count(x.b) { if b.has_statement(b.old_item(x.b, i), want) { return true } }; false }
+        bound.TRY => {
+            if b.has_statement(x.a, want) || b.has_statement(x.c, want) { return true }
+            for i in 0..b.old_count(x.b) { if b.has_statement(b.catches[b.past.nodes[b.old_item(x.b, i).to_u64()].c.to_u64()].body, want) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+// ---- Calls ----
+
+/// Which parameter argument `k` of a call is for.
+priv fn bound.Body.param_of(b: bound.Body, x: bound.Node, k: u32) -> u32 { if x.value == 0 { k } else { b.old_item(x.value - 1, k) } }
+
+/// The notes of the parameter that argument `k` of the call `id` is for.
+priv fn bound.Body.notes_of_argument(mut b: bound.Body, mut n: notes.Notes, d: code.Program, id: u32, k: u32) -> Vec<u8> {
+    let x = b.old(id)
+    if x.op == bound.PROPERTY { return [] }
+    let t = b.closest(d, x)
+    let form = b.form_of(mut n, d, t.method, b.param_of(x, k) + 1)
+    let class = b.owner_args(mut n, d, id, x, t.owner)
+    let own = b.type_args(mut n, d, x)
+    b.placed(mut n, d, form, notes.given(d, b.f.types, b.method(d, t.method).owner, t.method, class, own))
+}
+
+/// The notes for the type arguments of a call: as written. Those that follow from its arguments say nothing.
+priv fn bound.Body.type_args(mut b: bound.Body, mut n: notes.Notes, d: code.Program, x: bound.Node) -> Vec<Vec<u8>> {
+    let t = b.targets[x.b.to_u64()]
+    if t.args == 0 { return [] }
+    let count = b.f.types.get(t.args).count
+    let out: Vec<Vec<u8>> = []
+    let u = d.units[b.at.file.to_u64()]
+    let kids: Vec<u32> = []
+    if u.kind(x.syntax) == node.INVOCATION_EXPRESSION {
+        let e = u.kid(x.syntax, 0)
+        let k = u.kind(e)
+        if k == node.SIMPLE_MEMBER_ACCESS_EXPRESSION { e = u.kid(e, 1) } else if k == node.MEMBER_BINDING_EXPRESSION { e = u.kid(e, 0) }
+        if u.kind(e) == node.GENERIC_NAME { kids = u.kids(u.kid(e, 0)).to_vec() }
+    }
+    for i in 0..count {
+        let ty = b.f.types.arg(t.args, i)
+        let back = (count - i).to_u64()
+        out.push(if back > kids.len() { b.nothing_said(d, ty) } else { b.as_written(mut n, d, kids[kids.len() - back], ty, b.home) })
+    }
+    out
+}
+
+// ---- Asked from outside ----
+
+/// Does a parameter's type say nothing about null inside?
+pub fn bound.Body.param_is_silent(mut b: bound.Body, d: code.Program, method: u32, k: u32) -> bool {
+    if !b.past.has_notes { b.past.notes = notes.Notes.new(d); b.past.has_notes = true }
+    let n = std.mem.replace(mut b.past.notes, notes.Notes.none())
+    let all = b.form_of(mut n, d, method, k + 1).notes
+    b.past.notes = move n
+    all.len() == 0 || all[all.len() - 1] == notes.SILENT
+}
+
+/// Do types without `?` at a node say that they are never null?
+pub fn bound.Body.speaks_of_null(mut b: bound.Body, d: code.Program, id: u32) -> bool {
+    if !b.past.has_notes { b.past.notes = notes.Notes.new(d); b.past.has_notes = true }
+    b.past.notes.enabled(d, b.at.file, id)
+}
+
+/// Notes a choice for `settle_doubts`, if the values could differ in what their type arguments say.
+pub fn bound.Body.in_doubt(mut b: bound.Body, d: code.Program, id: u32, lowered: u32) {
+    let x = b.node(lowered)
+    if x.op != bound.COALESCE && x.op != bound.CONDITIONAL || b.f.types.kind(x.ty) != types.NAMED || b.f.types.get(x.ty).count == 0 { return }
+    let k = d.w.any_def(b.f.types, b.f.types.def(x.ty)).kind
+    if k == world.INTERFACE || k == world.DELEGATE { b.past.doubts.push(lowered.to_u64() << 32 | id.to_u64()) }
+}
+
+/// Where branches meet, Roslyn makes the type exact for the verifier if it is not the same, and types that say
+/// something else about null are not the same.
+pub fn bound.Body.settle_doubts(mut b: bound.Body, d: code.Program) {
+    if b.past.doubts.len() == 0 { return }
+    for w in b.past.doubts.clone() {
+        let id = (w & 0xFFFFFFFF).to_u32()
+        let ty = b.old(id).ty
+        if notes.count(d, b.f.types, ty) <= 1 { continue }
+        b.look_back(d)
+        let n = std.mem.replace(mut b.past.notes, notes.Notes.none())
+        let was = b.at.file
+        b.at.file = b.file_of(id)
+        let x = b.old(id)
+        let all = b.notes_of(mut n, d, id)
+        let first = if x.op == bound.COALESCE { x.a } else { x.b }
+        let second = if x.op == bound.COALESCE { x.b } else { x.c }
+        let flags: u16 = 0
+        if b.differs(mut n, d, first, ty, all) { flags |= bound.CAST_FIRST }
+        if b.differs(mut n, d, second, ty, all) { flags |= bound.CAST_SECOND }
+        b.at.file = was
+        b.past.notes = move n
+        b.nodes[w >> 32].flags |= flags
+    }
+}
+
+/// Is a value of the same type, but for what it says?
+priv fn bound.Body.differs(mut b: bound.Body, mut n: notes.Notes, d: code.Program, id: u32, ty: u32, all: Vec<u8>) -> bool {
+    let e = id
+    loop {
+        let x = b.old(e)
+        if x.op == bound.CONVERT && x.flags & bound.EXPLICIT == 0 { e = x.a } else if x.op == bound.ASSIGN { e = x.b } else { break }
+    }
+    let own = b.old(e).ty
+    if b.old(e).op == bound.THROW_VALUE || own == types.ERROR || own == types.NULL || own == types.VOID || b.is_nothing(e) || b.f.types.plain(own) != b.f.types.plain(ty) { return false }
+    // What gets its type from around it has that of the result.
+    let k = d.units[b.at.file.to_u64()].kind(b.old(e).syntax)
+    if k == node.COLLECTION_EXPRESSION || k == node.IMPLICIT_OBJECT_CREATION_EXPRESSION || b.old(e).op == bound.CLOSURE || b.old(e).op == bound.NEW_DELEGATE { return false }
+    let r = b.notes_of(mut n, d, e)
+    r.len() == all.len() && r[1..].to_vec() != all[1..].to_vec()
+}
+
+/// The file that a node is from.
+priv fn bound.Body.file_of(b: bound.Body, id: u32) -> u32 {
+    let r = b.at.file
+    for x in b.past.files { if x >> 32 <= id.to_u64() { r = (x & 0xFFFFFFFF).to_u32() } }
+    r
+}
+
+/// Keeps notes with what is made; gives 0 if they say nothing.
+priv fn bound.Body.kept_notes(mut b: bound.Body, all: Vec<u8>) -> u32 {
+    for x in all {
+        if x == notes.SILENT { continue }
+        b.f.types.made.notes.push(all.clone())
+        return b.f.types.made.notes.len().to_u32()
+    }
+    0
+}
+
+/// The notes of a variable that becomes a field, as `Field.value` has them.
+pub fn bound.Body.said_of_var(mut b: bound.Body, d: code.Program, v: u32) -> u32 {
+    let ty = b.vars[v.to_u64()].ty
+    if notes.count(d, b.f.types, ty) <= (if notes.is_bare(d, b.f.types, ty) { 0u64 } else { 1u64 }) { return 0 }
+    b.look_back(d)
+    let n = std.mem.replace(mut b.past.notes, notes.Notes.none())
+    let was = b.at.file
+    let f = b.vars[v.to_u64()].function.to_u64()
+    let s = b.past.sources[v.to_u64()]
+    if f != 0 { b.at.file = b.functions[f].file } else if s.how != UNKNOWN { b.at.file = b.file_of(s.a) }
+    let r = quiet(d, b.f.types, ty, b.notes_of_var(mut n, d, v))
+    b.at.file = was
+    b.past.notes = move n
+    b.kept_notes(r)
+}
+
+/// The notes of the type of a delegate that is kept: a CLOSURE by its function, else a node.
+pub fn bound.Body.said_of_delegate(mut b: bound.Body, d: code.Program, node: u32, function: u32) -> u32 {
+    b.past.changed = false
+    b.look_back(d)
+    let id = if function != NONE { b.closure_of(function) } else { node }
+    if id == NONE { return 0 }
+    let ty = b.past.nodes[id.to_u64()].ty
+    if notes.count(d, b.f.types, ty) <= 1 { return 0 }
+    let n = std.mem.replace(mut b.past.notes, notes.Notes.none())
+    let was = b.at.file
+    b.at.file = b.file_of(id)
+    let all = b.wanted_by(mut n, d, id)
+    let at: u64 = 0
+    if all.len() == notes.count(d, b.f.types, ty) { b.past.changed = n.loses(d, b.f.types, b.where_(b.home), ty, all, mut at) }
+    b.at.file = was
+    b.past.notes = move n
+    if all.len() != notes.count(d, b.f.types, ty) { return 0 }
+    b.kept_notes(quiet(d, b.f.types, ty, move all))
+}
+
+/// The notes of the result (0) or a parameter of a lambda.
+pub fn bound.Body.said_of_lambda(mut b: bound.Body, d: code.Program, function: u32, i: u32) -> u32 {
+    let f = b.functions[function.to_u64()]
+    let ty = if i == 0 { f.ret } else { b.vars[(f.first + i - 1).to_u64()].ty }
+    if notes.count(d, b.f.types, ty) == 0 { return 0 }
+    b.look_back(d)
+    let n = std.mem.replace(mut b.past.notes, notes.Notes.none())
+    let was = b.at.file
+    b.at.file = f.file
+    let all = if i == 0 { b.invoked(mut n, d, function, 0) } else { b.notes_of_var(mut n, d, f.first + i - 1) }
+    b.at.file = was
+    b.past.notes = move n
+    if all.len() != notes.count(d, b.f.types, ty) { return 0 }
+    let at: u64 = 0
+    notes.settle(d, b.f.types, b.where_(b.method_of(function)), ty, mut all, mut at)
+    b.kept_notes(all)
+}
+
+/// The notes of the builder `maker` for a function that waits: what its result says is inside.
+pub fn bound.Body.said_of_builder(mut b: bound.Body, d: code.Program, function: u32, maker: u32) -> u32 {
+    if notes.count(d, b.f.types, maker) <= 2 { return 0 }
+    b.look_back(d)
+    let n = std.mem.replace(mut b.past.notes, notes.Notes.none())
+    let was = b.at.file
+    b.at.file = b.functions[function.to_u64()].file
+    let lambda = function != 0 && b.functions[function.to_u64()].is_lambda
+    let all: Vec<u8> = if lambda { b.invoked(mut n, d, function, 0) } else { let k = b.form_of(mut n, d, if function == 0 { b.home } else { b.functions[function.to_u64()].method }, 0); k.notes.clone() }
+    b.at.file = was
+    b.past.notes = move n
+    if all.len() != notes.count(d, b.f.types, maker) { return 0 }
+    // Neither the builder nor the result says anything itself.
+    if !notes.is_bare(d, b.f.types, b.f.types.arg(maker, 0)) { all[1] = notes.SILENT }
+    b.kept_notes(quiet(d, b.f.types, maker, move all))
+}
+
+/// The notes of the type of what an AWAIT gets from `GetAwaiter`.
+pub fn bound.Body.said_of_awaiter(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    if id.to_u64() >= b.past.nodes.len() || b.past.nodes[id.to_u64()].op != bound.AWAIT { return 0 }
+    b.look_back(d)
+    let e = b.old(id).a
+    let ty = b.old(e).ty
+    if notes.count(d, b.f.types, ty) <= 1 { return 0 }
+    let n = std.mem.replace(mut b.past.notes, notes.Notes.none())
+    let was = b.at.file
+    b.at.file = b.file_of(id)
+    let all = b.notes_of(mut n, d, e)
+    b.at.file = was
+    b.past.notes = move n
+    b.kept_notes(all)
+}

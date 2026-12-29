@@ -1,0 +1,1709 @@
+/// Decisions: the patterns of an `is` or a `switch` as a graph of tests and evaluations in which
+/// nothing is tested twice. This is Roslyn's `DecisionDagBuilder`; the order in which it picks tests
+/// is what the instructions show, so it is followed step by step.
+///
+/// What must be compared often has a canonical id: equal things have equal ids, made by numbering
+/// pairs of ids.
+namespace dag
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+// ---- Numbered pairs ----
+
+struct Pairs { keys: Vec<u64>, ids: Vec<u32>, used: Vec<u32>, next: u32 }
+
+/// Ids below this mean themselves and only ever come first in a pair.
+priv const FIRST: u32 = 64
+
+priv fn Pairs.clear(mut p: Pairs) {
+    for i in p.used { p.ids[i.to_u64()] = 0 }
+    p.used.clear()
+    p.next = FIRST
+}
+
+@overflow(wrap)
+fn Pairs.id(mut p: Pairs, x: u32, y: u32) -> u32 {
+    let key = x.to_u64() << 32 | y.to_u64()
+    let mask = p.keys.len() - 1
+    let i = (key * 0x9E3779B97F4A7C15 >> 29) & mask
+    while p.ids[i] != 0 {
+        if p.keys[i] == key { return p.ids[i] }
+        i = (i + 1) & mask
+    }
+    let id = p.next
+    p.next += 1
+    p.keys[i] = key
+    p.ids[i] = id
+    p.used.push(i.to_u32())
+    if p.used.len() * 2 > p.keys.len() { p.grow() }
+    id
+}
+
+/// Numbers something by a hash of all of it. That two things share 64 bits is not worth a check.
+priv fn Pairs.of_hash(mut p: Pairs, kind: u32, h: u64) -> u32 { p.id(p.id(kind, (h >> 32).to_u32()), (h & 0xFFFFFFFF).to_u32()) }
+
+@inline @overflow(wrap)
+priv fn mixed(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * 0x9E3779B97F4A7C15
+    y ^ y >> 29
+}
+
+@cold @overflow(wrap)
+priv fn Pairs.grow(mut p: Pairs) {
+    let size = p.keys.len() * 2
+    let mask = size - 1
+    let keys: Vec<u64> = Vec.filled(size, 0u64)
+    let ids: Vec<u32> = Vec.filled(size, 0u32)
+    for n in 0..p.used.len() {
+        let old = p.used[n].to_u64()
+        let key = p.keys[old]
+        let i = (key * 0x9E3779B97F4A7C15 >> 29) & mask
+        while ids[i] != 0 { i = (i + 1) & mask }
+        keys[i] = key
+        ids[i] = p.ids[old]
+        p.used[n] = i.to_u32()
+    }
+    p.keys = move keys
+    p.ids = move ids
+}
+
+// What a pair starts with.
+priv const C_TEMP: u32 = 1
+priv const C_ROOT: u32 = 2
+priv const C_CAST: u32 = 3
+priv const C_FIELD: u32 = 4
+priv const C_PROPERTY: u32 = 5
+priv const C_DECONSTRUCT: u32 = 6
+priv const C_ITEM: u32 = 7
+priv const C_STORE: u32 = 8
+priv const C_TEXT: u32 = 9
+priv const C_NUMBER: u32 = 10
+priv const C_ONE: u32 = 11
+priv const C_NOT: u32 = 12
+priv const C_AND: u32 = 13
+priv const C_OR: u32 = 14
+priv const C_SET: u32 = 15
+priv const C_RANGES: u32 = 16
+priv const C_TEXTS: u32 = 17
+priv const C_STATE: u32 = 18
+priv const C_LEAF: u32 = 19
+priv const C_WHEN: u32 = 20
+priv const C_NODE: u32 = 21
+/// Tests start with this plus their kind; relations have their operator after that.
+priv const C_TEST: u32 = 32
+
+// ---- The pieces ----
+
+/// A value that is looked at: what is matched, or output `index` of the evaluation `source`. `base` is
+/// the same value before any casts; `entity` numbers it regardless of casts.
+@derive(Copy)
+pub struct Temp { pub ty: u32, pub source: u32, pub index: u32, pub canon: u32, pub entity: u32, pub base: u32, pub is_length: bool, pub syntax: u32 }
+
+// Kinds of evaluation.
+pub const CAST: u8 = 1
+pub const FIELD: u8 = 2
+pub const PROPERTY: u8 = 3
+pub const DECONSTRUCT: u8 = 4
+/// Item `x` from the start, or from the end if negative.
+pub const ITEM: u8 = 5
+/// Copies `input` to the temp `target`.
+pub const STORE: u8 = 6
+
+/// `member` is the FIELD or PROPERTY node to go by, or the target of a DECONSTRUCT. The outputs are
+/// `count` temps from `out` on.
+@derive(Copy)
+pub struct Eval { pub kind: u8, pub ty: u32, pub member: u32, pub input: u32, pub x: i32, pub length: u32, pub target: u32, pub out: u32, pub count: u32, pub canon: u32, pub symbol: u32, pub syntax: u32 }
+
+// Kinds of test.
+pub const EVALUATE: u8 = 0
+pub const NOT_NULL: u8 = 1
+pub const IS_NULL: u8 = 2
+pub const IS_TYPE: u8 = 3
+pub const IS_VALUE: u8 = 4
+pub const RELATION: u8 = 5
+
+/// `value` is an index into `Body.values`, or the evaluation. `explicit` if the source asks for null.
+@derive(Copy)
+pub struct Test { pub kind: u8, pub mode: u8, pub explicit: bool, pub input: u32, pub ty: u32, pub value: u32, pub canon: u32, pub syntax: u32 }
+
+// Kinds of tree.
+priv const YES: u8 = 0
+priv const NO: u8 = 1
+priv const ONE: u8 = 2
+priv const NOT: u8 = 3
+priv const AND: u8 = 4
+priv const OR: u8 = 5
+/// The input `x` has a value in the set `y`.
+priv const AMONG: u8 = 6
+
+/// What is left to find out for a case. `x` is a test or child, or `x..y` a range of `kids`.
+@derive(Copy)
+priv struct Tree { kind: u8, x: u32, y: u32, canon: u32, syntax: u32 }
+
+priv const TRUE: u32 = 0
+priv const FALSE: u32 = 1
+
+/// Values that are possible. Numbers are ranges `first, last` in order, moved so that they compare as
+/// unsigned, between `lo` and `hi`. Texts are `id << 32 | value index`, the ones in the set or, unless
+/// `within`, those not in it.
+@derive(Copy)
+priv struct Set { text: bool, within: bool, from: u32, to: u32, lo: u64, hi: u64, canon: u32 }
+
+@derive(Copy)
+struct Binding { var: u32, temp: u32 }
+
+@derive(Copy)
+struct Case { tree: u32, from: u32, to: u32, when: u32, label: u32, syntax: u32 }
+
+/// A case that is still possible and what is left of it.
+@derive(Copy)
+priv struct Rest { case: u32, tree: u32 }
+
+@derive(Copy)
+priv struct Known { temp: u32, set: u32 }
+
+@derive(Copy)
+priv struct State { from: u32, to: u32, known: u32, known_to: u32, probe: u32, yes: u32, no: u32, waiting: bool }
+
+// Kinds of node.
+pub const LEAF: u8 = 0
+/// The case matches; sets its variables, then checks its `when`.
+pub const WHEN: u8 = 1
+pub const ACT: u8 = 2
+pub const TEST: u8 = 3
+
+/// `probe` is a test, or an evaluation for ACT, whose next node is `yes`. A LEAF has the `label`.
+@derive(Copy)
+pub struct Node { pub kind: u8, pub probe: u32, pub yes: u32, pub no: u32, pub label: u32, pub when: u32, pub from: u32, pub to: u32, pub syntax: u32 }
+
+@derive(Copy)
+priv struct Two { yes: u32, no: u32 }
+
+/// Everything about one `is` or `switch`; used again for the next one.
+pub struct Dag {
+    pairs: Pairs
+    pub temps: Vec<Temp>
+    pub evals: Vec<Eval>
+    pub tests: Vec<Test>
+    trees: Vec<Tree>
+    kids: Vec<u32>
+    stack: Vec<u32>
+    sets: Vec<Set>
+    bounds: Vec<u64>
+    pub bindings: Vec<Binding>
+    pub cases: Vec<Case>
+    rests: Vec<Rest>
+    known: Vec<Known>
+    states: Vec<State>
+    work: Vec<u32>
+    /// The state or node with a canonical id.
+    place: Vec<u32>
+    /// Temps that stand for others while an evaluation is taken out.
+    moved: Vec<Two>
+    asks_null: bool
+    yes_set: u32
+    no_set: u32
+    pub nodes: Vec<Node>
+    pub order: Vec<u32>
+    /// Decimals met so far, in order, each with a number that leaves room for others.
+    marks: Vec<Mark>
+}
+
+@derive(Copy)
+priv struct Mark { of: world.Decimal, place: u64 }
+
+priv const LOWEST: u64 = 0x100000
+priv const HIGHEST: u64 = 0xFFFFFFFFFFF00000
+
+pub fn Dag.new() -> Dag {
+    Dag {
+        pairs: Pairs { keys: Vec.filled(256, 0u64), ids: Vec.filled(256, 0u32), used: [], next: FIRST }, temps: [], evals: [], tests: [], trees: [], kids: [], stack: [], sets: [], bounds: [], bindings: [],
+        cases: [], rests: [], known: [], states: [], work: [], place: [], moved: [], asks_null: false, yes_set: NONE, no_set: NONE, nodes: [], order: [], marks: [],
+    }
+}
+
+/// Ready for matching a value of type `ty`, which is temp 0.
+pub fn Dag.start(mut g: Dag, b: bound.Body, ty: u32, syntax: u32) {
+    g.pairs.clear()
+    g.temps.clear()
+    g.evals.clear()
+    g.tests.clear()
+    g.trees.clear()
+    g.kids.clear()
+    g.stack.clear()
+    g.sets.clear()
+    g.bounds.clear()
+    g.marks.clear()
+    g.bindings.clear()
+    g.cases.clear()
+    g.rests.clear()
+    g.known.clear()
+    g.states.clear()
+    g.work.clear()
+    g.place.clear()
+    g.moved.clear()
+    g.nodes.clear()
+    g.order.clear()
+    g.trees.push(Tree { kind: YES, x: 0, y: 0, canon: YES.to_u32(), syntax: NONE })
+    g.trees.push(Tree { kind: NO, x: 0, y: 0, canon: NO.to_u32(), syntax: NONE })
+    let canon = g.pairs.id(C_ROOT, 0)
+    g.temps.push(Temp { ty, source: NONE, index: 0, canon: g.pairs.id(g.pairs.id(C_TEMP, b.f.types.plain(ty)), canon), entity: canon, base: 0, is_length: false, syntax })
+}
+
+priv fn Dag.temp(g: Dag, id: u32) -> Temp { g.temps[id.to_u64()] }
+priv fn Dag.tree(g: Dag, id: u32) -> Tree { g.trees[id.to_u64()] }
+priv fn Dag.probe(g: Dag, id: u32) -> Test { g.tests[id.to_u64()] }
+priv fn Dag.eval(g: Dag, id: u32) -> Eval { g.evals[id.to_u64()] }
+priv fn Dag.set(g: Dag, id: u32) -> Set { g.sets[id.to_u64()] }
+
+// ---- Evaluations ----
+
+/// Adds an evaluation with outputs of the types `tys`. `symbol` numbers what it does.
+priv fn Dag.add_eval(mut g: Dag, b: bound.Body, e: Eval, tys: [u32]) -> u32 {
+    let id = g.evals.len().to_u32()
+    let input = g.temp(e.input)
+    let canon = g.pairs.id(e.symbol, input.canon)
+    if e.kind == CAST { canon = g.pairs.id(e.symbol, g.temp(input.base).canon) }
+    if e.kind == STORE { canon = g.pairs.id(canon, g.temp(e.target).canon) }
+    let out = g.temps.len().to_u32()
+    g.evals.push(Eval { out, count: tys.len().to_u32(), canon, ..e })
+    for i in 0..tys.len().to_u32() {
+        let ty = tys[i.to_u64()]
+        let t = Temp { ty, source: id, index: i, canon: 0, entity: 0, base: out + i, is_length: false, syntax: e.syntax }
+        if e.kind == CAST {
+            let under = g.temp(input.base)
+            t.base = input.base
+            t.entity = under.entity
+            // A cast to the type that the value has anyway is the value itself.
+            t.canon = if under.source != NONE && under.ty == ty && g.eval(under.source).kind != DECONSTRUCT { under.canon } else { g.pairs.id(g.pairs.id(C_TEMP, b.f.types.plain(ty)), canon) }
+        } else {
+            t.canon = g.pairs.id(g.pairs.id(g.pairs.id(C_TEMP, b.f.types.plain(ty)), canon), i)
+            t.entity = g.pairs.id(g.pairs.id(e.symbol, input.entity), i)
+        }
+        g.temps.push(t)
+    }
+    id
+}
+
+/// The value as another type.
+priv fn Dag.cast(mut g: Dag, b: bound.Body, input: u32, ty: u32, syntax: u32) -> u32 {
+    let symbol = g.pairs.id(C_CAST, b.f.types.plain(ty))
+    g.add_eval(b, Eval { kind: CAST, ty, member: NONE, input, x: 0, length: NONE, target: NONE, out: 0, count: 0, canon: 0, symbol, syntax }, [ty])
+}
+
+/// Reads the field or property that the node `member` is about.
+pub fn Dag.read(mut g: Dag, mut b: bound.Body, d: code.Program, from: u32, member: u32) -> u32 {
+    let n = b.node(member)
+    let is_field = n.op == bound.FIELD
+    let index = n.b
+    let owner = n.c
+    if !is_field {
+        let t = b.targets[n.b.to_u64()]
+        index = t.method
+        owner = t.owner
+        // The most derived override counts, not what it overrides.
+        let name = d.w.properties[index.to_u64()].name
+        let at = b.ty(n.a)
+        while at != 0 && b.f.types.plain(at) != b.f.types.plain(owner) && b.f.types.def(at) != types.NO_DEF {
+            let found = false
+            for m in d.w.named(b.f.types.def(at), name) {
+                if world.member_kind(m) != world.PROPERTIES || !d.overrides(d.w.properties[world.member_index(m).to_u64()]) { continue }
+                index = world.member_index(m)
+                owner = at
+                found = true
+            }
+            if found { break }
+            at = b.base_of(d, at)
+        }
+    }
+    // From before the casts, if the member is there already.
+    let input = from
+    while true {
+        let s = g.temp(input).source
+        if s == NONE || g.eval(s).kind != CAST { break }
+        let before = g.eval(s).input
+        let k = b.implicit(d, g.temp(before).ty, owner)
+        if k != bound.IDENTITY && k != bound.REFERENCE { break }
+        input = before
+    }
+    let symbol = g.pairs.id(g.pairs.id(if is_field { C_FIELD } else { C_PROPERTY }, index), b.f.types.plain(owner))
+    let e = g.add_eval(b, Eval { kind: if is_field { FIELD } else { PROPERTY }, ty: 0, member, input, x: 0, length: NONE, target: NONE, out: 0, count: 0, canon: 0, symbol, syntax: n.syntax }, [n.ty])
+    if !is_field && n.ty == types.INT {
+        let name = d.w.properties[index.to_u64()].name
+        if (name == import.name_of(import.LENGTH) || name == import.name_of(import.COUNT)) && b.length_of(d, g.temp(input).ty).method == index {
+            let out = g.eval(e).out
+            g.temps[out.to_u64()].is_length = true
+        }
+    }
+    e
+}
+
+// ---- Tests ----
+
+priv fn Dag.add_test(mut g: Dag, b: bound.Body, t: Test) -> u32 {
+    let canon = if t.kind == EVALUATE { g.pairs.id(C_TEST, g.eval(t.value).canon) }
+        else {
+            let c = g.pairs.id(g.pairs.id(C_TEST + t.kind.to_u32() + t.mode.to_u32(), if t.explicit { 1 } else { 0 }), g.temp(t.input).canon)
+            if t.kind == IS_TYPE { g.pairs.id(c, b.f.types.plain(t.ty)) } else if t.kind >= IS_VALUE { g.pairs.id(c, g.value_id(b, t.value)) } else { c }
+        }
+    g.tests.push(Test { canon, ..t })
+    g.tests.len().to_u32() - 1
+}
+
+/// Numbers a constant by what it is.
+@overflow(wrap)
+priv fn Dag.value_id(mut g: Dag, b: bound.Body, value: u32) -> u32 {
+    let c = b.values[value.to_u64()]
+    if c.ty == types.DECIMAL { c.bits = g.place_at(b, value) }
+    if c.ty != types.STRING { return g.pairs.id(g.pairs.id(C_NUMBER, (c.bits >> 32).to_u32()), (c.bits & 0xFFFFFFFF).to_u32()) }
+    let h: u64 = 0xCBF29CE484222325
+    for x in b.string_of(c) { h = (h ^ x.to_u64()) * 0x100000001B3 }
+    g.pairs.id(g.pairs.id(C_TEXT, (h >> 32).to_u32()), (h & 0xFFFFFFFF).to_u32())
+}
+
+// ---- Trees ----
+
+priv fn Dag.one(mut g: Dag, probe: u32) -> u32 {
+    let t = g.probe(probe)
+    let canon = g.pairs.id(C_ONE, t.canon)
+    g.add_tree(Tree { kind: ONE, x: probe, y: 0, canon, syntax: t.syntax })
+}
+
+priv fn Dag.add_tree(mut g: Dag, t: Tree) -> u32 {
+    g.trees.push(t)
+    g.trees.len().to_u32() - 1
+}
+
+priv fn Dag.act(mut g: Dag, b: bound.Body, eval: u32) -> u32 {
+    let e = g.eval(eval)
+    let t = g.add_test(b, Test { kind: EVALUATE, mode: 0, explicit: false, input: e.input, ty: 0, value: eval, canon: 0, syntax: e.syntax })
+    g.one(t)
+}
+
+priv fn Dag.among(mut g: Dag, input: u32, set: u32, syntax: u32) -> u32 {
+    let canon = g.pairs.id(g.pairs.id(C_SET, g.temp(input).canon), g.set(set).canon)
+    g.add_tree(Tree { kind: AMONG, x: input, y: set, canon, syntax })
+}
+
+priv fn Dag.negate(mut g: Dag, tree: u32) -> u32 {
+    let t = g.tree(tree)
+    match t.kind {
+        YES => FALSE
+        NO => TRUE
+        NOT => t.x
+        OR => {
+            let base = g.stack.len()
+            for i in t.x..t.y {
+                let k = g.negate(g.kids[i.to_u64()])
+                g.stack.push(k)
+            }
+            g.all_of(base)
+        }
+        _ => {
+            let canon = g.pairs.id(C_NOT, t.canon)
+            g.add_tree(Tree { kind: NOT, x: tree, y: 0, canon, syntax: t.syntax })
+        }
+    }
+}
+
+/// All the trees on the stack from `base` on.
+priv fn Dag.all_of(mut g: Dag, base: u64) -> u32 { g.join(base, AND, TRUE, FALSE, C_AND) }
+
+priv fn Dag.join(mut g: Dag, base: u64, kind: u8, nothing: u32, decides: u32, tag: u32) -> u32 {
+    let from = g.kids.len()
+    let r = decides
+    let decided = false
+    for i in base..g.stack.len() {
+        let k = g.stack[i]
+        if k == nothing { continue }
+        if k == decides { decided = true; break }
+        let t = g.tree(k)
+        if t.kind == kind { for n in t.x..t.y { g.kids.push(g.kids[n.to_u64()]) } } else { g.kids.push(k) }
+    }
+    g.stack.truncate(base)
+    let count = g.kids.len() - from
+    if decided || count < 2 {
+        if !decided { r = if count == 0 { nothing } else { g.kids[from] } }
+        g.kids.truncate(from)
+        return r
+    }
+    let canon = tag
+    for i in from..g.kids.len() { canon = g.pairs.id(canon, g.tree(g.kids[i]).canon) }
+    g.add_tree(Tree { kind, x: from.to_u32(), y: g.kids.len().to_u32(), canon, syntax: g.tree(g.kids[from]).syntax })
+}
+
+/// Any of the trees on the stack from `base` on; tests of one value for constants become a set.
+priv fn Dag.any_of(mut g: Dag, mut b: bound.Body, d: code.Program, base: u64) -> u32 {
+    let r = g.join(base, OR, FALSE, TRUE, C_OR)
+    let t = g.tree(r)
+    if t.kind != OR { return r }
+    let input = NONE
+    let first = g.tree(g.kids[t.x.to_u64()])
+    if first.kind == AMONG { input = first.x }
+    else if first.kind == ONE && g.probe(first.x).kind == IS_VALUE { input = g.probe(first.x).input }
+    if input == NONE { return r }
+    let whole = g.everything(b, d, input)
+    if whole == NONE { return r }
+    for i in t.x..t.y {
+        let k = g.tree(g.kids[i.to_u64()])
+        let same = k.kind == AMONG && k.x == input || k.kind == ONE && g.probe(k.x).kind == IS_VALUE && g.probe(k.x).input == input
+        if !same { return r }
+    }
+    let set = NONE
+    for i in t.x..t.y {
+        let k = g.tree(g.kids[i.to_u64()])
+        let more = if k.kind == AMONG { k.y } else { g.related(b, whole, bound.EQ, g.probe(k.x).value) }
+        set = if set == NONE { more } else { g.union(set, more) }
+    }
+    g.among(input, set, first.syntax)
+}
+
+// ---- Sets of values ----
+
+/// Every value that the temp may have, or NONE if sets are not kept for its type.
+priv fn Dag.everything(mut g: Dag, b: bound.Body, d: code.Program, input: u32) -> u32 {
+    let t = g.temp(input)
+    if t.is_length { return g.range(0x8000000000000000, 0x800000007FFFFFFF, 0x8000000000000000, 0x800000007FFFFFFF) }
+    let u = b.under(d, t.ty)
+    let half: u64 = 0x8000000000000000
+    match u {
+        types.BOOL => g.range(0, 1, 0, 1)
+        types.CHAR | types.USHORT => g.range(0, 0xFFFF, 0, 0xFFFF)
+        types.BYTE => g.range(0, 0xFF, 0, 0xFF)
+        types.UINT => g.range(0, 0xFFFFFFFF, 0, 0xFFFFFFFF)
+        types.ULONG => g.range(0, 0xFFFFFFFFFFFFFFFF, 0, 0xFFFFFFFFFFFFFFFF)
+        types.SBYTE => g.range(half - 0x80, half + 0x7F, half - 0x80, half + 0x7F)
+        types.SHORT => g.range(half - 0x8000, half + 0x7FFF, half - 0x8000, half + 0x7FFF)
+        types.INT => g.range(half - 0x80000000, half + 0x7FFFFFFF, half - 0x80000000, half + 0x7FFFFFFF)
+        types.LONG | types.NINT | types.NUINT => g.range(0, 0xFFFFFFFFFFFFFFFF, 0, 0xFFFFFFFFFFFFFFFF)
+        types.DECIMAL => g.range(LOWEST, HIGHEST, LOWEST, HIGHEST)
+        types.FLOAT => g.range(half - INFINITE_FLOAT, half + INFINITE_FLOAT + 1, half - INFINITE_FLOAT, half + INFINITE_FLOAT + 1)
+        types.DOUBLE => g.range(half - INFINITE, half + INFINITE + 1, half - INFINITE, half + INFINITE + 1)
+        _ => if u == types.STRING || b.is_char_span(d, t.ty) { g.texts([], false) } else { NONE }
+    }
+}
+
+/// The number so that all of its type compare as unsigned; for decimals just those of this `switch`.
+pub fn Dag.place_at(mut g: Dag, b: bound.Body, value: u32) -> u64 {
+    let c = b.values[value.to_u64()]
+    if c.ty != types.DECIMAL { return place_of(c) }
+    if g.marks.len() == 0 {
+        let top = world.Decimal { lo: 0xFFFFFFFFFFFFFFFF, hi: 0xFFFFFFFF, scale: 0, negative: false }
+        g.marks.push(Mark { of: decimal.negated(top), place: LOWEST })
+        g.marks.push(Mark { of: world.Decimal { lo: 0, hi: 0, scale: 0, negative: false }, place: 0x8000000000000000 })
+        g.marks.push(Mark { of: top, place: HIGHEST })
+    }
+    let x = b.decimals[c.bits]
+    let i: u64 = 0
+    while decimal.compare(g.marks[i].of, x) < 0 { i += 1 }
+    if decimal.compare(g.marks[i].of, x) == 0 { return g.marks[i].place }
+    // Between two that are there; far from the ends, as constants mostly come in order.
+    let low = g.marks[i - 1].place
+    let high = g.marks[i].place
+    let step = std.num.min((high - low) / 2, 0x10000000000)
+    let place = if low == LOWEST { high - step } else { low + step }
+    g.marks.push(Mark { of: x, place })
+    let k = g.marks.len() - 1
+    while k > i { g.marks[k] = g.marks[k - 1]; k -= 1 }
+    g.marks[i] = Mark { of: x, place }
+    place
+}
+
+/// The number so that all of its type compare as unsigned.
+pub fn place_of(c: world.Const) -> u64 {
+    match c.ty {
+        types.SBYTE | types.SHORT | types.INT | types.LONG | types.NINT => c.bits ^ 0x8000000000000000
+        types.FLOAT => {
+            let v = std.f64.from_bits(c.bits)
+            if v != v { return 0x8000000000000001 + INFINITE_FLOAT }
+            let bits = std.f32.to_bits(v.to_f32()).to_u64()
+            if bits & 0x80000000 != 0 { 0x8000000000000000 - (bits & 0x7FFFFFFF) } else { 0x8000000000000000 + bits }
+        }
+        types.DOUBLE => {
+            let v = std.f64.from_bits(c.bits)
+            if v != v { return 0x8000000000000001 + INFINITE }
+            if c.bits >> 63 != 0 { 0x8000000000000000 - (c.bits & 0x7FFFFFFFFFFFFFFF) } else { 0x8000000000000000 + c.bits }
+        }
+        _ => c.bits
+    }
+}
+
+// What real numbers have after infinity is NaN.
+const INFINITE: u64 = 0x7FF0000000000000
+const INFINITE_FLOAT: u64 = 0x7F800000
+
+/// The constant at that place.
+priv fn value_at(ty: u32, place: u64) -> u64 {
+    let half: u64 = 0x8000000000000000
+    if ty != types.FLOAT && ty != types.DOUBLE { return place_of(world.Const { ty, bits: place }) }
+    let below = place < half
+    let size = if below { half - place } else { place - half }
+    if ty == types.DOUBLE { return if below { size | half } else if size > INFINITE { size | 0x8000000000000 } else { size } }
+    let v = std.f32.from_bits((if size > INFINITE_FLOAT { size | 0x400000 } else { size }).to_u32()).to_f64()
+    std.f64.to_bits(if below { 0.0 - v } else { v })
+}
+
+@inline
+priv fn is_real(ty: u32) -> bool { ty == types.FLOAT || ty == types.DOUBLE }
+
+priv fn Dag.range(mut g: Dag, first: u64, last: u64, lo: u64, hi: u64) -> u32 {
+    let from = g.bounds.len().to_u32()
+    g.bounds.push(first)
+    g.bounds.push(last)
+    g.finish_set(Set { text: false, within: true, from, to: 0, lo, hi, canon: 0 })
+}
+
+/// The set whose bounds are the last ones from `s.from` on.
+priv fn Dag.finish_set(mut g: Dag, s: Set) -> u32 {
+    let h: u64 = if s.within { 1 } else { 2 }
+    if s.text { for i in s.from.to_u64()..g.bounds.len() { h = mixed(h, g.bounds[i] >> 32) } }
+    else { for i in s.from.to_u64()..g.bounds.len() { h = mixed(h, g.bounds[i]) } }
+    let canon = g.pairs.of_hash(if s.text { C_TEXTS } else { C_RANGES }, h)
+    g.sets.push(Set { to: g.bounds.len().to_u32(), canon, ..s })
+    g.sets.len().to_u32() - 1
+}
+
+priv fn Dag.texts(mut g: Dag, all: [u64], within: bool) -> u32 {
+    let from = g.bounds.len().to_u32()
+    for x in all { g.bounds.push(x) }
+    std.slice.sort_u64(mut g.bounds.slice_mut(from.to_u64(), g.bounds.len()))
+    g.finish_set(Set { text: true, within, from, to: 0, lo: 0, hi: 0, canon: 0 })
+}
+
+priv fn Dag.is_empty(g: Dag, set: u32) -> bool {
+    let s = g.set(set)
+    s.from == s.to && s.within
+}
+
+/// The values of `whole` that stand in that relation to a constant.
+priv fn Dag.related(mut g: Dag, b: bound.Body, whole: u32, mode: u8, value: u32) -> u32 {
+    let s = g.set(whole)
+    if s.text {
+        if mode != bound.EQ { return whole }
+        let id = g.value_id(b, value)
+        return g.texts([id.to_u64() << 32 | value.to_u64()], true)
+    }
+    let v = g.place_at(b, value)
+    let from = g.bounds.len().to_u32()
+    let first = s.lo
+    let last = s.hi
+    let none = false
+    if mode != bound.EQ && is_real(b.values[value.to_u64()].ty) {
+        // Nothing but itself has to do with NaN.
+        if v == s.hi { if mode == bound.LE || mode == bound.GE { return g.related(b, whole, bound.EQ, value) }; none = true }
+        else { last -= 1 }
+    }
+    match mode {
+        bound.EQ => {
+            none = v < s.lo || v > s.hi
+            first = v
+            last = v
+        }
+        bound.LT => if v <= s.lo { none = true } else if v - 1 < last { last = v - 1 }
+        bound.LE => if v < s.lo { none = true } else if v < last { last = v }
+        bound.GT => if v >= s.hi { none = true } else if v + 1 > first { first = v + 1 }
+        _ => if v > s.hi { none = true } else if v > first { first = v }
+    }
+    if !none {
+        g.bounds.push(first)
+        g.bounds.push(last)
+    }
+    g.finish_set(Set { text: false, within: true, from, to: 0, lo: s.lo, hi: s.hi, canon: 0 })
+}
+
+priv fn Dag.complement(mut g: Dag, set: u32) -> u32 {
+    let s = g.set(set)
+    if s.text {
+        let all: Vec<u64> = g.bounds[s.from.to_u64()..s.to.to_u64()].to_vec()
+        return g.texts(all, !s.within)
+    }
+    let from = g.bounds.len().to_u32()
+    let next = s.lo
+    let open = true
+    let i = s.from.to_u64()
+    while i < s.to.to_u64() {
+        let first = g.bounds[i]
+        let last = g.bounds[i + 1]
+        if first > next { g.bounds.push(next); g.bounds.push(first - 1) }
+        if last == s.hi { open = false } else { next = last + 1 }
+        i += 2
+    }
+    if open { g.bounds.push(next); g.bounds.push(s.hi) }
+    g.finish_set(Set { text: false, within: true, from, to: 0, lo: s.lo, hi: s.hi, canon: 0 })
+}
+
+priv fn Dag.intersect(mut g: Dag, x: u32, y: u32) -> u32 {
+    let p = g.set(x)
+    let q = g.set(y)
+    if p.canon == q.canon { return x }
+    if p.text {
+        let all: Vec<u64> = []
+        if p.within && q.within {
+            for i in p.from..p.to { if g.holds(q, g.bounds[i.to_u64()]) { all.push(g.bounds[i.to_u64()]) } }
+            return g.texts(all, true)
+        }
+        if p.within || q.within {
+            let r = if p.within { p } else { q }
+            let o = if p.within { q } else { p }
+            for i in r.from..r.to { if !g.holds(o, g.bounds[i.to_u64()]) { all.push(g.bounds[i.to_u64()]) } }
+            return g.texts(all, true)
+        }
+        for i in p.from..p.to { all.push(g.bounds[i.to_u64()]) }
+        for i in q.from..q.to { if !g.holds(p, g.bounds[i.to_u64()]) { all.push(g.bounds[i.to_u64()]) } }
+        return g.texts(all, false)
+    }
+    let from = g.bounds.len().to_u32()
+    let i = p.from.to_u64()
+    let k = q.from.to_u64()
+    while i < p.to.to_u64() && k < q.to.to_u64() {
+        let first = std.num.max(g.bounds[i], g.bounds[k])
+        let last = std.num.min(g.bounds[i + 1], g.bounds[k + 1])
+        if first <= last { g.bounds.push(first); g.bounds.push(last) }
+        if g.bounds[i + 1] < g.bounds[k + 1] { i += 2 } else { k += 2 }
+    }
+    g.finish_set(Set { text: false, within: true, from, to: 0, lo: p.lo, hi: p.hi, canon: 0 })
+}
+
+priv fn Dag.union(mut g: Dag, x: u32, y: u32) -> u32 {
+    if g.set(x).canon == g.set(y).canon { return x }
+    let p = g.complement(x)
+    let q = g.complement(y)
+    let r = g.intersect(p, q)
+    g.complement(r)
+}
+
+/// Is the text among those listed?
+priv fn Dag.holds(g: Dag, s: Set, x: u64) -> bool {
+    let low = s.from.to_u64()
+    let high = s.to.to_u64()
+    while low < high {
+        let middle = (low + high) / 2
+        let y = g.bounds[middle] >> 32
+        if y == x >> 32 { return true }
+        if y < x >> 32 { low = middle + 1 } else { high = middle }
+    }
+    false
+}
+
+/// Does any value of the set stand in that relation to the constant? And do all?
+priv fn Dag.some(mut g: Dag, b: bound.Body, set: u32, mode: u8, value: u32) -> bool {
+    let s = g.set(set)
+    if s.text {
+        if mode != bound.EQ { return true }
+        let id = g.value_id(b, value)
+        return g.holds(s, id.to_u64() << 32) == s.within
+    }
+    if s.from == s.to { return false }
+    let v = g.place_at(b, value)
+    let first = g.bounds[s.from.to_u64()]
+    let last = g.bounds[s.to.to_u64() - 1]
+    if mode != bound.EQ && is_real(b.values[value.to_u64()].ty) && last == s.hi {
+        if v == s.hi { return mode == bound.LE || mode == bound.GE }
+        if first == last { return false }
+        last = if g.bounds[s.to.to_u64() - 2] == last { g.bounds[s.to.to_u64() - 3] } else { last - 1 }
+    }
+    match mode {
+        bound.LT => first < v
+        bound.LE => first <= v
+        bound.GT => last > v
+        bound.GE => last >= v
+        _ => {
+            // The last range that starts at or before it.
+            let low: u64 = 0
+            let high = (s.to - s.from).to_u64() / 2
+            while low < high {
+                let middle = (low + high) / 2
+                if g.bounds[s.from.to_u64() + middle * 2] <= v { low = middle + 1 } else { high = middle }
+            }
+            low > 0 && v <= g.bounds[s.from.to_u64() + low * 2 - 1]
+        }
+    }
+}
+
+priv fn Dag.every(mut g: Dag, b: bound.Body, set: u32, mode: u8, value: u32) -> bool {
+    let s = g.set(set)
+    if s.text {
+        if mode != bound.EQ || !s.within { return false }
+        let id = g.value_id(b, value)
+        return s.to == s.from || s.to - s.from == 1 && g.holds(s, id.to_u64() << 32)
+    }
+    if s.from == s.to { return true }
+    let v = g.place_at(b, value)
+    let first = g.bounds[s.from.to_u64()]
+    let last = g.bounds[s.to.to_u64() - 1]
+    if mode != bound.EQ && is_real(b.values[value.to_u64()].ty) && last == s.hi { return first == v && v == s.hi && (mode == bound.LE || mode == bound.GE) }
+    match mode {
+        bound.LT => last < v
+        bound.LE => last <= v
+        bound.GT => first > v
+        bound.GE => first >= v
+        _ => first == v && last == v
+    }
+}
+
+/// A value of the set to test for, as an index into `Body.values`.
+priv fn Dag.sample(mut g: Dag, mut b: bound.Body, d: code.Program, set: u32, ty: u32) -> u32 {
+    let s = g.set(set)
+    if s.text {
+        if !s.within { let _ = b.give_up("sample of excluded strings", NONE); return 0 }
+        let best = g.bounds[s.from.to_u64()]
+        for i in s.from + 1..s.to {
+            let x = g.bounds[i.to_u64()]
+            if comes_before(b.string_of(b.values[(x & 0xFFFFFFFF)]), b.string_of(b.values[(best & 0xFFFFFFFF)])) { best = x }
+        }
+        return (best & 0xFFFFFFFF).to_u32()
+    }
+    let u = b.under(d, ty)
+    let zero = if u == types.DECIMAL { 0x8000000000000000 } else { place_of(world.Const { ty: u, bits: 0 }) }
+    let v = g.bounds[s.to.to_u64() - 1]
+    if u != types.BOOL {
+        let i = s.from.to_u64()
+        while i < s.to.to_u64() {
+            if g.bounds[i + 1] >= zero { v = std.num.max(g.bounds[i], zero); break }
+            i += 2
+        }
+        if is_real(u) && v == s.hi && s.to - s.from > 2 { v = g.bounds[s.to.to_u64() - 3] }
+    }
+    if u == types.DECIMAL {
+        for m in g.marks {
+            if m.place != v { continue }
+            b.decimals.push(decimal.widened(m.of))
+            b.values.push(world.Const { ty: u, bits: b.decimals.len() - 1 })
+            return b.values.len().to_u32() - 1
+        }
+        let _ = b.give_up("a decimal between others", NONE)
+        return 0
+    }
+    b.values.push(world.Const { ty: u, bits: value_at(u, v) })
+    b.values.len().to_u32() - 1
+}
+
+/// The order of words in a dictionary: by letter first, then small letters before capitals.
+priv fn comes_before(x: [u16], y: [u16]) -> bool {
+    let n = std.num.min(x.len(), y.len())
+    for i in 0..n {
+        let p = weight(x[i])
+        let q = weight(y[i])
+        if p != q { return p < q }
+    }
+    if x.len() != y.len() { return x.len() < y.len() }
+    for i in 0..n { if x[i] != y[i] { return x[i] > y[i] } }
+    false
+}
+
+priv fn weight(c: u16) -> u32 {
+    let k = c.to_u32()
+    if k >= 65 && k <= 90 { return k + 0x20 + 0x20000 }
+    if k >= 97 && k <= 122 { return k + 0x20000 }
+    if k >= 48 && k <= 57 { return k + 0x10000 }
+    k
+}
+
+// ---- From patterns to tests ----
+
+/// Adds a case; false if nothing after it can be reached.
+pub fn Dag.add_case(mut g: Dag, mut b: bound.Body, d: code.Program, pat: u32, when: u32, label: u32, syntax: u32) -> bool {
+    let from = g.bindings.len().to_u32()
+    let made = g.make(mut b, d, 0, pat)
+    if b.stop { return false }
+    let tree = g.simplified(mut b, d, made.no, from)
+    if tree == FALSE { g.bindings.truncate(from.to_u64()); return true }
+    g.cases.push(Case { tree, from, to: g.bindings.len().to_u32(), when, label, syntax })
+    !(tree == TRUE && when == NONE)
+}
+
+/// Makes the tests of a pattern. Gives the temp that has the value once they pass, and the tree.
+priv fn Dag.make(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, pat: u32) -> Two {
+    if b.stop { return Two { yes: input, no: TRUE } }
+    let p = b.pat_at(pat)
+    let base = g.stack.len()
+    let at = input
+    match p.kind {
+        pattern.DISCARD | pattern.SLICE => {}
+        pattern.DECLARE => {
+            if p.flags & pattern.IS_VAR == 0 { at = g.convert(mut b, d, input, p.ty, false, p.syntax) }
+            if p.var != NONE { g.bindings.push(Binding { var: p.var, temp: at }) }
+        }
+        pattern.TYPE => at = g.convert(mut b, d, input, p.ty, p.flags & pattern.EXPLICIT != 0, p.syntax)
+        pattern.CONSTANT | pattern.RELATIONAL => at = g.compare(mut b, d, input, p)
+        pattern.NOT => {
+            let r = g.make(mut b, d, input, p.a)
+            let t = g.negate(r.no)
+            g.stack.push(t)
+        }
+        pattern.AND => {
+            let x = g.make(mut b, d, input, p.a)
+            g.stack.push(x.no)
+            let y = g.make(mut b, d, x.yes, p.b)
+            g.stack.push(y.no)
+            at = y.yes
+        }
+        pattern.OR => {
+            let t = g.either(mut b, d, input, p)
+            g.stack.push(t)
+            if b.f.types.plain(p.narrowed) != b.f.types.plain(p.input) {
+                let e = g.cast(b, input, p.narrowed, p.syntax)
+                let a = g.act(b, e)
+                g.stack.push(a)
+                at = g.eval(e).out
+            }
+        }
+        pattern.LIST => at = g.list(mut b, d, input, p)
+        _ => {
+            at = g.convert(mut b, d, input, p.narrowed, p.flags & pattern.EXPLICIT != 0, p.syntax)
+            if p.a != NONE { g.parts(mut b, d, at, p) }
+            let i: u32 = 0
+            while p.b != NONE && i < b.count(p.b) {
+                let of = g.member(mut b, d, at, b.item(p.b, i))
+                let r = g.make(mut b, d, of, b.item(p.b, i + 1))
+                g.stack.push(r.no)
+                i += 2
+            }
+            if p.var != NONE { g.bindings.push(Binding { var: p.var, temp: at }) }
+        }
+    }
+    let tree = g.all_of(base)
+    Two { yes: at, no: tree }
+}
+
+/// The tests of patterns joined with `or`. A long chain leans to the left, and what it starts with is
+/// mostly constants, whose set is made in one go.
+priv fn Dag.either(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, p: pattern.Pat) -> u32 {
+    let parts: Vec<u32> = [p.b]
+    let at = p.a
+    while true {
+        let q = b.pat_at(at)
+        if q.kind != pattern.OR || b.f.types.plain(q.narrowed) != b.f.types.plain(q.input) { break }
+        parts.push(q.b)
+        at = q.a
+    }
+    parts.push(at)
+    let base = g.stack.len()
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let r = g.make(mut b, d, input, parts[i])
+        if b.stop { return TRUE }
+        g.stack.push(r.no)
+    }
+    let trees: Vec<u32> = g.stack[base..g.stack.len()].to_vec()
+    g.stack.truncate(base)
+    let run = g.constants_first(trees)
+    let tree = trees[0]
+    let next: u64 = 1
+    if run > 2 {
+        let of = g.probe(g.tree(tree).x).input
+        let whole = g.everything(b, d, of)
+        if whole != NONE {
+            let set = g.of_constants(b, whole, trees, run)
+            tree = g.among(of, set, g.tree(tree).syntax)
+            next = run
+        }
+    }
+    for k in next..trees.len() {
+        g.stack.push(tree)
+        g.stack.push(trees[k])
+        tree = g.any_of(mut b, d, base)
+    }
+    tree
+}
+
+/// How many of the trees, from the first on, compare the same value with a constant.
+priv fn Dag.constants_first(g: Dag, trees: Vec<u32>) -> u64 {
+    let input = NONE
+    for i in 0..trees.len() {
+        let t = g.tree(trees[i])
+        if t.kind != ONE || g.probe(t.x).kind != IS_VALUE || i > 0 && g.probe(t.x).input != input { return i }
+        input = g.probe(t.x).input
+    }
+    trees.len()
+}
+
+/// The set of the constants that the first `count` trees compare with.
+priv fn Dag.of_constants(mut g: Dag, b: bound.Body, whole: u32, trees: Vec<u32>, count: u64) -> u32 {
+    let s = g.set(whole)
+    let all: Vec<u64> = []
+    for i in 0..count {
+        let v = g.probe(g.tree(trees[i]).x).value
+        all.push(if s.text { g.value_id(b, v).to_u64() << 32 | v.to_u64() } else { g.place_at(b, v) })
+    }
+    let n = all.len()
+    std.slice.sort_u64(mut all.slice_mut(0, n))
+    if s.text {
+        let once: Vec<u64> = []
+        for x in all { if once.len() == 0 || once[once.len() - 1] >> 32 != x >> 32 { once.push(x) } }
+        return g.texts(once, true)
+    }
+    let from = g.bounds.len().to_u32()
+    for x in all {
+        let last = g.bounds.len()
+        if last > from.to_u64() && x - g.bounds[last - 1] <= 1 { g.bounds[last - 1] = x } else { g.bounds.push(x); g.bounds.push(x) }
+    }
+    g.finish_set(Set { text: false, within: true, from, to: 0, lo: s.lo, hi: s.hi, canon: 0 })
+}
+
+/// Tests that the value is there and of type `ty`; gives it as that type.
+priv fn Dag.convert(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, ty: u32, explicit: bool, syntax: u32) -> u32 {
+    let from = g.temp(input).ty
+    if b.may_be_null(d, from) {
+        let t = g.add_test(b, Test { kind: NOT_NULL, mode: 0, explicit, input, ty: 0, value: 0, canon: 0, syntax })
+        let one = g.one(t)
+        g.stack.push(one)
+    }
+    if b.f.types.plain(from) == b.f.types.plain(ty) { return input }
+    let k = b.implicit(d, b.strip_nullable(d, from), ty)
+    if k == bound.NO_CONVERSION {
+        let t = g.add_test(b, Test { kind: IS_TYPE, mode: 0, explicit: false, input, ty, value: 0, canon: 0, syntax })
+        let one = g.one(t)
+        g.stack.push(one)
+    }
+    let e = g.cast(b, input, ty, syntax)
+    let a = g.act(b, e)
+    g.stack.push(a)
+    g.eval(e).out
+}
+
+pub fn bound.Body.may_be_null(b: bound.Body, d: code.Program, ty: u32) -> bool {
+    let k = b.f.types.kind(ty)
+    k == types.POINTER || k == types.FN_POINTER || !b.is_value(d, ty) || b.is_nullable(d, ty)
+}
+
+priv fn Dag.compare(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, p: pattern.Pat) -> u32 {
+    let n = b.node(p.a)
+    let c = b.constant_of(p.a)
+    if c.ty == types.NULL {
+        let t = g.add_test(b, Test { kind: IS_NULL, mode: 0, explicit: true, input, ty: 0, value: 0, canon: 0, syntax: p.syntax })
+        let one = g.one(t)
+        g.stack.push(one)
+        return input
+    }
+    let at = if c.ty == types.STRING && b.is_char_span(d, g.temp(input).ty) { input } else { g.convert(mut b, d, input, n.ty, false, p.syntax) }
+    let mode = if p.kind == pattern.CONSTANT { bound.EQ } else { p.mode }
+    let whole = g.everything(b, d, at)
+    if whole != NONE {
+        let set = g.related(b, whole, mode, n.value)
+        if g.is_empty(set) { g.stack.push(FALSE); return at }
+        if mode != bound.EQ && g.set(set).canon == g.set(whole).canon { return at }
+    }
+    let t = g.add_test(b, Test { kind: if mode == bound.EQ { IS_VALUE } else { RELATION }, mode: if mode == bound.EQ { 0 } else { mode }, explicit: false, input: at, ty: n.ty, value: n.value, canon: 0, syntax: p.syntax })
+    let one = g.one(t)
+    g.stack.push(one)
+    at
+}
+
+/// The positional patterns, for the elements of a tuple or the results of a `Deconstruct`.
+priv fn Dag.parts(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, p: pattern.Pat) {
+    let n = b.count(p.a)
+    if p.c != NONE {
+        let t = b.targets[p.c.to_u64()]
+        let tys = b.outs(d, p.c)
+        let symbol = g.pairs.id(g.pairs.id(C_DECONSTRUCT, t.method), b.f.types.plain(t.owner))
+        let e = g.add_eval(b, Eval { kind: DECONSTRUCT, ty: 0, member: p.c, input, x: 0, length: NONE, target: NONE, out: 0, count: 0, canon: 0, symbol, syntax: p.syntax }, tys)
+        let a = g.act(b, e)
+        g.stack.push(a)
+        let out = g.eval(e).out
+        for i in 0..n {
+            let r = g.make(mut b, d, out + i, b.item(p.a, i))
+            g.stack.push(r.no)
+        }
+        return
+    }
+    let ty = g.temp(input).ty
+    for i in 0..n {
+        let hold = b.add(bound.PLACEHOLDER, ty, NONE, 0, 0, p.syntax)
+        let m = b.item_field(d, hold, ty, i, p.syntax)
+        if b.stop { return }
+        let e = g.read(mut b, d, input, m)
+        let a = g.act(b, e)
+        g.stack.push(a)
+        let r = g.make(mut b, d, g.eval(e).out, b.item(p.a, i))
+        g.stack.push(r.no)
+    }
+}
+
+/// Reads a member, or the last of a chain of them.
+priv fn Dag.member(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, id: u32) -> u32 {
+    let hold = b.node(b.node(id).a)
+    let from = input
+    if hold.a != NONE {
+        from = g.member(mut b, d, input, hold.a)
+        from = g.convert(mut b, d, from, hold.ty, false, hold.syntax)
+    }
+    let e = g.read(mut b, d, from, id)
+    let a = g.act(b, e)
+    g.stack.push(a)
+    g.eval(e).out
+}
+
+/// `[a, .., b]`
+priv fn Dag.list(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, p: pattern.Pat) -> u32 {
+    let at = g.convert(mut b, d, input, p.narrowed, false, p.syntax)
+    let n = b.count(p.a)
+    let sliced = false
+    for i in 0..n { if b.pat_at(b.item(p.a, i)).kind == pattern.SLICE { sliced = true } }
+    if !(sliced && n == 1) {
+        let l = b.length_of(d, p.narrowed)
+        let hold = b.add(bound.PLACEHOLDER, p.narrowed, NONE, 0, 0, p.syntax)
+        b.targets.push(bound.Target { method: l.method, owner: l.owner, args: 0, ret: types.INT, ret_ref: 0 })
+        let member = b.add(bound.PROPERTY, types.INT, hold, b.targets.len().to_u32() - 1, NONE, p.syntax)
+        let symbol = g.pairs.id(g.pairs.id(C_PROPERTY, l.method), b.f.types.plain(l.owner))
+        let e = g.add_eval(b, Eval { kind: PROPERTY, ty: 0, member, input: at, x: 0, length: NONE, target: NONE, out: 0, count: 0, canon: 0, symbol, syntax: p.syntax }, [types.INT])
+        let length = g.eval(e).out
+        g.temps[length.to_u64()].is_length = true
+        let a = g.act(b, e)
+        g.stack.push(a)
+        let v = b.node(b.int((if sliced { n - 1 } else { n }).cast_signed(), p.syntax)).value
+        let t = g.add_test(b, Test { kind: if sliced { RELATION } else { IS_VALUE }, mode: if sliced { bound.GE } else { 0 }, explicit: false, input: length, ty: types.INT, value: v, canon: 0, syntax: p.syntax })
+        let one = g.one(t)
+        g.stack.push(one)
+        let after = false
+        for i in 0..n {
+            let q = b.item(p.a, i)
+            let kind = b.pat_at(q).kind
+            if kind == pattern.SLICE { after = true; continue }
+            if kind == pattern.DISCARD { continue }
+            let x = if after { i.cast_signed() - n.cast_signed() } else { i.cast_signed() }
+            let symbol = g.pairs.id(g.pairs.id(C_ITEM, x.cast_unsigned()), b.f.types.plain(p.narrowed))
+            let e = g.add_eval(b, Eval { kind: ITEM, ty: 0, member: p.c, input: at, x, length, target: NONE, out: 0, count: 0, canon: 0, symbol, syntax: p.syntax }, [b.ty(p.c)])
+            let a = g.act(b, e)
+            g.stack.push(a)
+            let r = g.make(mut b, d, g.eval(e).out, q)
+            g.stack.push(r.no)
+        }
+    }
+    if p.var != NONE { g.bindings.push(Binding { var: p.var, temp: at }) }
+    at
+}
+
+/// Leaves out evaluations that nothing after them needs.
+priv fn Dag.simplified(mut g: Dag, mut b: bound.Body, d: code.Program, tree: u32, from: u32) -> u32 {
+    if g.evals.len() == 0 { return tree }
+    let used: Vec<u32> = []
+    for i in from.to_u64()..g.bindings.len() {
+        let s = g.temp(g.bindings[i].temp).source
+        if s != NONE { used.push(g.eval(s).canon) }
+    }
+    g.scan(mut b, d, tree, mut used)
+}
+
+priv fn Dag.scan(mut g: Dag, mut b: bound.Body, d: code.Program, tree: u32, mut used: Vec<u32>) -> u32 {
+    let t = g.tree(tree)
+    match t.kind {
+        YES | NO => tree
+        NOT => {
+            let r = g.scan(mut b, d, t.x, mut used)
+            if r == t.x { tree } else { g.negate(r) }
+        }
+        ONE | AMONG => {
+            let input = t.x
+            if t.kind == ONE {
+                let x = g.probe(t.x)
+                input = x.input
+                if x.kind == EVALUATE {
+                    if !used.contains(g.eval(x.value).canon) { return TRUE }
+                    if g.eval(x.value).length != NONE { used.push(g.eval(g.temp(g.eval(x.value).length).source).canon) }
+                }
+            }
+            let s = g.temp(input).source
+            if s != NONE { used.push(g.eval(s).canon) }
+            tree
+        }
+        _ => {
+            let base = g.stack.len()
+            for i in t.x..t.y { g.stack.push(g.kids[i.to_u64()]) }
+            let i = g.stack.len()
+            let same = true
+            while i > base {
+                i -= 1
+                let old = g.stack[i]
+                let r = g.scan(mut b, d, old, mut used)
+                if r != old { same = false }
+                g.stack[i] = r
+            }
+            if same { g.stack.truncate(base); return tree }
+            if t.kind == AND { g.all_of(base) } else { g.any_of(mut b, d, base) }
+        }
+    }
+}
+
+// ---- States ----
+
+/// The state with these cases left, made if there is none yet.
+priv fn Dag.state(mut g: Dag, from: u64, known: u32, known_to: u32) -> u32 {
+    let h: u64 = 1
+    for i in from..g.rests.len() {
+        let r = g.rests[i]
+        h = mixed(h, r.case.to_u64() << 32 | g.tree(r.tree).canon.to_u64())
+    }
+    let canon = g.pairs.of_hash(C_STATE, h)
+    while g.place.len() <= canon.to_u64() { g.place.push(NONE) }
+    let old = g.place[canon.to_u64()]
+    if old == NONE {
+        let id = g.states.len().to_u32()
+        g.states.push(State { from: from.to_u32(), to: g.rests.len().to_u32(), known, known_to, probe: NONE, yes: NONE, no: NONE, waiting: true })
+        g.work.push(id)
+        g.place[canon.to_u64()] = id
+        return id
+    }
+    g.rests.truncate(from)
+    // What is known in both.
+    let s = g.states[old.to_u64()]
+    let at = g.known.len()
+    let changed = false
+    for i in s.known..s.known_to {
+        let k = g.known[i.to_u64()]
+        let found = false
+        for n in known..known_to {
+            let o = g.known[n.to_u64()]
+            if o.temp != k.temp { continue }
+            found = true
+            let set = g.union(k.set, o.set)
+            if g.set(set).canon != g.set(k.set).canon { changed = true }
+            g.known.push(Known { temp: k.temp, set })
+            break
+        }
+        if !found { changed = true }
+    }
+    if !changed { g.known.truncate(at); return old }
+    g.states[old.to_u64()] = State { known: at.to_u32(), known_to: g.known.len().to_u32(), probe: NONE, yes: NONE, no: NONE, waiting: true, ..s }
+    if !s.waiting { g.work.push(old) }
+    old
+}
+
+/// Works out all states from the cases on.
+priv fn Dag.explore(mut g: Dag, mut b: bound.Body, d: code.Program) {
+    for i in 0..g.cases.len() { g.rests.push(Rest { case: i.to_u32(), tree: g.cases[i].tree }) }
+    let _ = g.state(0, 0, 0)
+    while g.work.len() > 0 {
+        let id = g.work.pop() catch { _ => 0 }
+        g.states[id.to_u64()].waiting = false
+        let s = g.states[id.to_u64()]
+        if s.from == s.to { continue }
+        let first = g.rests[s.from.to_u64()]
+        if first.tree == TRUE {
+            if g.cases[first.case.to_u64()].when != NONE {
+                let at = g.rests.len()
+                for i in s.from + 1..s.to { g.rests.push(g.rests[i.to_u64()]) }
+                let no = g.state(at, s.known, s.known_to)
+                g.states[id.to_u64()].no = no
+            }
+            continue
+        }
+        let probe = g.select(mut b, d, first.tree)
+        if b.stop { return }
+        let t = g.probe(probe)
+        if t.kind == EVALUATE {
+            let at = g.rests.len()
+            for i in s.from..s.to {
+                let r = g.rests[i.to_u64()]
+                g.moved.clear()
+                let tree = g.without(mut b, d, r.tree, t.value, r.case)
+                if tree != FALSE { g.rests.push(Rest { case: r.case, tree }) }
+            }
+            let yes = g.state(at, s.known, s.known_to)
+            g.states[id.to_u64()].probe = probe
+            g.states[id.to_u64()].yes = yes
+            continue
+        }
+        g.split(mut b, d, id, probe)
+        if b.stop { return }
+    }
+}
+
+/// The next test for a case.
+priv fn Dag.select(mut g: Dag, mut b: bound.Body, d: code.Program, tree: u32) -> u32 {
+    let t = g.tree(tree)
+    match t.kind {
+        ONE => t.x
+        NOT => g.select(mut b, d, t.x)
+        AMONG => {
+            let ty = g.temp(t.x).ty
+            let value = g.sample(mut b, d, t.y, ty)
+            g.add_test(b, Test { kind: IS_VALUE, mode: 0, explicit: false, input: t.x, ty: if g.set(t.y).text { types.STRING } else { ty }, value, canon: 0, syntax: t.syntax })
+        }
+        _ => {
+            let x = g.tree(g.kids[t.x.to_u64()])
+            let y = g.tree(g.kids[t.x.to_u64() + 1])
+            // A test of the type or value looks at null as well.
+            if t.kind == AND && x.kind == ONE && y.kind == ONE {
+                let p = g.probe(x.x)
+                let q = g.probe(y.x)
+                if p.kind == NOT_NULL && (q.kind == IS_TYPE || q.kind == IS_VALUE) && g.temp(p.input).canon == g.temp(q.input).canon { return y.x }
+            }
+            g.select(mut b, d, g.kids[t.x.to_u64()])
+        }
+    }
+}
+
+/// Goes on from a state by the outcome of a test.
+priv fn Dag.split(mut g: Dag, mut b: bound.Body, d: code.Program, id: u32, probe: u32) {
+    let s = g.states[id.to_u64()]
+    let t = g.probe(probe)
+    let known_yes = Two { yes: s.known, no: s.known_to }
+    let known_no = known_yes
+    let can_yes = true
+    let can_no = true
+    g.yes_set = NONE
+    g.no_set = NONE
+    if t.kind == IS_VALUE || t.kind == RELATION {
+        let whole = g.everything(b, d, t.input)
+        if whole != NONE {
+            let canon = g.temp(t.input).canon
+            let set = g.related(b, whole, if t.kind == IS_VALUE { bound.EQ } else { t.mode }, t.value)
+            let other = g.complement(set)
+            for i in s.known..s.known_to {
+                if g.known[i.to_u64()].temp != canon { continue }
+                let had = g.known[i.to_u64()].set
+                set = g.intersect(set, had)
+                other = g.intersect(other, had)
+            }
+            can_yes = !g.is_empty(set)
+            can_no = !g.is_empty(other)
+            known_yes = g.with_known(s, canon, set)
+            known_no = g.with_known(s, canon, other)
+            g.yes_set = set
+            g.no_set = other
+        }
+    }
+    g.asks_null = false
+    // Both lists are made at once; the second goes behind the first afterwards.
+    let at = g.rests.len()
+    let others: Vec<Rest> = []
+    let full_yes = !can_yes
+    let full_no = !can_no
+    for i in s.from..s.to {
+        let r = g.rests[i.to_u64()]
+        let two = g.filter(mut b, d, r.tree, probe)
+        if b.stop { return }
+        let has_when = g.cases[r.case.to_u64()].when != NONE
+        if !full_yes && two.yes != FALSE {
+            g.rests.push(Rest { case: r.case, tree: two.yes })
+            if two.yes == TRUE && !has_when { full_yes = true }
+        }
+        if !full_no && two.no != FALSE {
+            others.push(Rest { case: r.case, tree: two.no })
+            if two.no == TRUE && !has_when { full_no = true }
+        }
+    }
+    let used = probe
+    if g.asks_null && t.kind == NOT_NULL && !t.explicit { used = g.add_test(b, Test { explicit: true, ..t }) }
+    let yes = g.state(at, known_yes.yes, known_yes.no)
+    let from = g.rests.len()
+    for r in others { g.rests.push(r) }
+    let no = g.state(from, known_no.yes, known_no.no)
+    g.states[id.to_u64()].probe = used
+    g.states[id.to_u64()].yes = yes
+    g.states[id.to_u64()].no = no
+}
+
+/// What a state knows, with the temp `canon` now in `set`; as a range of `known`.
+priv fn Dag.with_known(mut g: Dag, s: State, canon: u32, set: u32) -> Two {
+    let from = g.known.len().to_u32()
+    for i in s.known..s.known_to { if g.known[i.to_u64()].temp != canon { g.known.push(g.known[i.to_u64()]) } }
+    g.known.push(Known { temp: canon, set })
+    Two { yes: from, no: g.known.len().to_u32() }
+}
+
+/// What is left of a tree if the test passes and if it fails.
+priv fn Dag.filter(mut g: Dag, mut b: bound.Body, d: code.Program, tree: u32, probe: u32) -> Two {
+    let t = g.tree(tree)
+    match t.kind {
+        YES | NO => Two { yes: tree, no: tree }
+        NOT => {
+            let r = g.filter(mut b, d, t.x, probe)
+            let yes = if r.yes == t.x { tree } else { g.negate(r.yes) }
+            let no = if r.no == t.x { tree } else { g.negate(r.no) }
+            Two { yes, no }
+        }
+        ONE => g.filter_one(mut b, d, tree, t.x, probe)
+        AMONG => {
+            let x = g.probe(probe)
+            if !g.is_related(x, t.x, IS_VALUE, b.f.types.plain(g.temp(t.x).ty), b) { return Two { yes: tree, no: tree } }
+            match x.kind {
+                NOT_NULL => Two { yes: tree, no: FALSE }
+                IS_NULL => Two { yes: FALSE, no: tree }
+                IS_VALUE | RELATION => {
+                    let yes = g.narrowed(tree, g.yes_set)
+                    let no = g.narrowed(tree, g.no_set)
+                    Two { yes, no }
+                }
+                _ => Two { yes: tree, no: tree }
+            }
+        }
+        _ => {
+            // The results go on the stack in turn and are then taken apart.
+            let base = g.stack.len()
+            let same_yes = true
+            let same_no = true
+            for i in t.x..t.y {
+                let k = g.kids[i.to_u64()]
+                let r = g.filter(mut b, d, k, probe)
+                if r.yes != k { same_yes = false }
+                if r.no != k { same_no = false }
+                g.stack.push(r.yes)
+                g.stack.push(r.no)
+            }
+            let n = (t.y - t.x).to_u64()
+            let yes = tree
+            let no = tree
+            if !same_yes {
+                let at = g.stack.len()
+                for i in 0..n { g.stack.push(g.stack[base + i * 2]) }
+                yes = if t.kind == AND { g.all_of(at) } else { g.any_of(mut b, d, at) }
+            }
+            if !same_no {
+                let at = g.stack.len()
+                for i in 0..n { g.stack.push(g.stack[base + i * 2 + 1]) }
+                no = if t.kind == AND { g.all_of(at) } else { g.any_of(mut b, d, at) }
+            }
+            g.stack.truncate(base)
+            Two { yes, no }
+        }
+    }
+}
+
+/// What is left to ask of a set when only `possible` values remain.
+priv fn Dag.narrowed(mut g: Dag, tree: u32, possible: u32) -> u32 {
+    if possible == NONE { return tree }
+    let t = g.tree(tree)
+    let set = g.intersect(t.y, possible)
+    if g.is_empty(set) { return FALSE }
+    let canon = g.set(set).canon
+    if canon == g.set(possible).canon { return TRUE }
+    if canon == g.set(t.y).canon { return tree }
+    g.among(t.x, set, t.syntax)
+}
+
+/// Are the test and another of `kind` about the same thing, if perhaps seen as different types?
+priv fn Dag.is_related(g: Dag, t: Test, input: u32, kind: u8, ty: u32, b: bound.Body) -> bool {
+    if t.input == input { return true }
+    let x = g.temp(t.input)
+    if x.entity != g.temp(input).entity { return false }
+    let any = t.kind == NOT_NULL || t.kind == IS_NULL || kind == NOT_NULL || kind == IS_NULL || t.kind == IS_TYPE && kind == IS_TYPE
+    any || b.f.types.plain(x.ty) == ty
+}
+
+priv fn Dag.filter_one(mut g: Dag, mut b: bound.Body, d: code.Program, tree: u32, other: u32, probe: u32) -> Two {
+    let o = g.probe(other)
+    let t = g.probe(probe)
+    if o.kind == EVALUATE || !g.is_related(t, o.input, o.kind, b.f.types.plain(g.temp(o.input).ty), b) { return Two { yes: tree, no: tree } }
+    let same = Two { yes: tree, no: tree }
+    let null = o.kind == IS_NULL || o.kind == NOT_NULL && o.explicit
+    match t.kind {
+        NOT_NULL => {
+            if null { g.asks_null = true }
+            match o.kind {
+                IS_NULL => Two { yes: FALSE, no: TRUE }
+                NOT_NULL => Two { yes: TRUE, no: FALSE }
+                _ => Two { yes: tree, no: FALSE }
+            }
+        }
+        IS_NULL => {
+            if null { g.asks_null = true }
+            match o.kind {
+                IS_NULL => Two { yes: TRUE, no: FALSE }
+                NOT_NULL => Two { yes: FALSE, no: TRUE }
+                IS_TYPE | IS_VALUE => Two { yes: FALSE, no: tree }
+                _ => same
+            }
+        }
+        IS_TYPE => {
+            if null { g.asks_null = true }
+            match o.kind {
+                NOT_NULL => Two { yes: TRUE, no: tree }
+                IS_NULL => Two { yes: FALSE, no: tree }
+                IS_TYPE => {
+                    let r = same
+                    match b.type_learned(d, t.ty, o.ty) { 0 => r.yes = FALSE, 1 => r.yes = TRUE, _ => {} }
+                    if b.type_learned(d, o.ty, t.ty) == 1 { r.no = FALSE }
+                    r
+                }
+                _ => same
+            }
+        }
+        _ => {
+            if null { g.asks_null = true }
+            match o.kind {
+                NOT_NULL => Two { yes: TRUE, no: tree }
+                IS_NULL => Two { yes: FALSE, no: tree }
+                IS_VALUE | RELATION => {
+                    let equal = t.kind == o.kind && t.mode == o.mode && g.value_id(b, t.value) == g.value_id(b, o.value)
+                    if g.yes_set == NONE {
+                        if equal { return Two { yes: TRUE, no: FALSE } }
+                        if t.kind == IS_VALUE && o.kind == IS_VALUE { return Two { yes: FALSE, no: tree } }
+                        let _ = b.give_up("relations between floating point numbers", t.syntax)
+                        return same
+                    }
+                    let mode = if o.kind == IS_VALUE { bound.EQ } else { o.mode }
+                    let r = Two { yes: FALSE, no: FALSE }
+                    if equal { r.yes = TRUE }
+                    else if g.some(b, g.yes_set, mode, o.value) { r.yes = if g.every(b, g.yes_set, mode, o.value) { TRUE } else { tree } }
+                    if !equal && g.some(b, g.no_set, mode, o.value) { r.no = if g.every(b, g.no_set, mode, o.value) { TRUE } else { tree } }
+                    r
+                }
+                _ => same
+            }
+        }
+    }
+}
+
+/// Is something known to be a `from`, and not null, also a `to`? 0 no, 1 yes, 2 not known.
+priv fn bound.Body.type_learned(mut b: bound.Body, d: code.Program, from: u32, to: u32) -> u8 {
+    if b.f.types.plain(from) == b.f.types.plain(to) { return 1 }
+    let k = b.kind_between(d, from, to)
+    if k == bound.NO_CONVERSION && b.f.types.kind(from) == types.SZ_ARRAY && b.f.types.kind(to) == types.SZ_ARRAY { return 2 }
+    b.known_of_type(d, from, to, k, false)
+}
+
+/// The tree once the evaluation has been made.
+priv fn Dag.without(mut g: Dag, mut b: bound.Body, d: code.Program, tree: u32, eval: u32, case: u32) -> u32 {
+    let t = g.tree(tree)
+    match t.kind {
+        YES | NO => tree
+        ONE => {
+            let x = g.probe(t.x)
+            if x.kind != EVALUATE {
+                if g.moved.len() == 0 { return tree }
+                let input = g.replaced(b, x.input)
+                if input == x.input { return tree }
+                let n = g.add_test(b, Test { input, ..x })
+                return g.one(n)
+            }
+            let o = if g.moved.len() == 0 { x.value } else { g.replaced_eval(b, x.value) }
+            let p = g.eval(eval)
+            let q = g.eval(o)
+            if p.canon == q.canon { return TRUE }
+            if p.symbol == q.symbol && p.kind != STORE && g.temp(p.input).entity == g.temp(q.input).entity {
+                for i in 0..p.count { g.moved.push(Two { yes: q.out + i, no: p.out + i }) }
+                return TRUE
+            }
+            if o == x.value { tree } else { g.act(b, o) }
+        }
+        AMONG => {
+            if g.moved.len() == 0 { return tree }
+            let input = g.replaced(b, t.x)
+            if input == t.x { tree } else { g.among(input, t.y, t.syntax) }
+        }
+        NOT => {
+            let was = g.moved.len()
+            let r = g.without(mut b, d, t.x, eval, case)
+            g.moved.truncate(was)
+            if r == t.x { tree } else { g.negate(r) }
+        }
+        _ => {
+            let base = g.stack.len()
+            let was = g.moved.len()
+            let same = true
+            for i in t.x..t.y {
+                let k = g.kids[i.to_u64()]
+                let r = g.without(mut b, d, k, eval, case)
+                if r != k { same = false }
+                g.stack.push(r)
+                if t.kind == OR { g.moved.truncate(was) }
+            }
+            // Variables that wait for a value which is now somewhere else.
+            for m in was..g.moved.len() {
+                let two = g.moved[m]
+                let c = g.cases[case.to_u64()]
+                for i in c.from..c.to {
+                    let v = g.bindings[i.to_u64()].temp
+                    if g.temp(v).canon != g.temp(two.yes).canon { continue }
+                    let e = g.add_eval(b, Eval { kind: STORE, ty: 0, member: NONE, input: two.no, x: 0, length: NONE, target: v, out: 0, count: 0, canon: 0, symbol: C_STORE, syntax: t.syntax }, [])
+                    let a = g.act(b, e)
+                    g.stack.push(a)
+                    same = false
+                }
+            }
+            g.moved.truncate(was)
+            if same { g.stack.truncate(base); return tree }
+            if t.kind == AND { g.all_of(base) } else { g.any_of(mut b, d, base) }
+        }
+    }
+}
+
+priv fn Dag.replaced(mut g: Dag, b: bound.Body, temp: u32) -> u32 {
+    let t = g.temp(temp)
+    for m in g.moved { if g.temp(m.yes).canon == t.canon { return m.no } }
+    if t.source == NONE { return temp }
+    let e = g.replaced_eval(b, t.source)
+    if e == t.source { temp } else { g.eval(e).out + t.index }
+}
+
+priv fn Dag.replaced_eval(mut g: Dag, b: bound.Body, eval: u32) -> u32 {
+    let e = g.eval(eval)
+    let input = g.replaced(b, e.input)
+    if input == e.input { return eval }
+    let tys: Vec<u32> = []
+    for i in 0..e.count { tys.push(g.temp(e.out + i).ty) }
+    g.add_eval(b, Eval { input, ..e }, tys)
+}
+
+// ---- The graph ----
+
+/// Puts what can be reached from `root` in order, each before those it leads to.
+priv fn sorted(root: u32, p: [u32], q: [u32]) -> Vec<u32> {
+    let before: Vec<u32> = Vec.filled(p.len(), 0u32)
+    let seen: Vec<bool> = Vec.filled(p.len(), false)
+    let stack: Vec<u32> = [root]
+    while stack.len() > 0 {
+        let n = (stack.pop() catch { _ => 0 }).to_u64()
+        if seen[n] { continue }
+        seen[n] = true
+        if p[n] != NONE { before[p[n].to_u64()] += 1; stack.push(p[n]) }
+        if q[n] != NONE { before[q[n].to_u64()] += 1; stack.push(q[n]) }
+    }
+    let out: Vec<u32> = []
+    stack.push(root)
+    while stack.len() > 0 {
+        let n = stack.pop() catch { _ => 0 }
+        out.push(n)
+        for k in [p[n.to_u64()], q[n.to_u64()]] {
+            if k == NONE { continue }
+            before[k.to_u64()] -= 1
+            if before[k.to_u64()] == 0 { stack.push(k) }
+        }
+    }
+    out
+}
+
+priv fn Dag.sorted_states(g: Dag) -> Vec<u32> {
+    let p: Vec<u32> = []
+    let q: Vec<u32> = []
+    for s in g.states { p.push(s.yes); q.push(s.no) }
+    sorted(0, p, q)
+}
+
+/// Builds the graph for the cases added; `otherwise` is where to go if none matches. Afterwards
+/// `nodes` are linked and `order` has them in the order to write them.
+pub fn Dag.build(mut g: Dag, mut b: bound.Body, d: code.Program, otherwise: u32, syntax: u32) {
+    g.explore(mut b, d)
+    if b.stop { return }
+    let order = g.sorted_states()
+    if g.drop_unneeded(order) { order = g.sorted_states() }
+    let made: Vec<u32> = Vec.filled(g.states.len(), NONE)
+    let last = g.add_node(g.pairs.id(C_LEAF, otherwise), Node { kind: LEAF, probe: NONE, yes: NONE, no: NONE, label: otherwise, when: NONE, from: 0, to: 0, syntax })
+    let i = order.len()
+    while i > 0 {
+        i -= 1
+        let id = order[i]
+        let s = g.states[id.to_u64()]
+        let yes = if s.yes == NONE { NONE } else { made[s.yes.to_u64()] }
+        let no = if s.no == NONE { NONE } else { made[s.no.to_u64()] }
+        let n = last
+        if s.probe != NONE {
+            let t = g.probe(s.probe)
+            let canon = g.pairs.id(g.pairs.id(g.pairs.id(C_NODE, t.canon), yes), no)
+            n = g.add_node(canon, Node { kind: if t.kind == EVALUATE { ACT } else { TEST }, probe: if t.kind == EVALUATE { t.value } else { s.probe }, yes, no, label: NONE, when: NONE, from: 0, to: 0, syntax: t.syntax })
+        } else if s.from != s.to {
+            let c = g.cases[g.rests[s.from.to_u64()].case.to_u64()]
+            n = g.add_node(g.pairs.id(C_LEAF, c.label), Node { kind: LEAF, probe: NONE, yes: NONE, no: NONE, label: c.label, when: NONE, from: 0, to: 0, syntax: c.syntax })
+            if c.from != c.to || c.when != NONE {
+                let canon = g.pairs.id(g.pairs.id(g.pairs.id(C_WHEN, c.when), n), no)
+                n = g.add_node(canon, Node { kind: WHEN, probe: NONE, yes: n, no, label: NONE, when: c.when, from: c.from, to: c.to, syntax: c.syntax })
+            }
+        }
+        made[id.to_u64()] = n
+    }
+    g.arrange(made[0])
+}
+
+/// Puts the nodes that can be reached from `root` into `order`.
+priv fn Dag.arrange(mut g: Dag, root: u32) {
+    let p: Vec<u32> = []
+    let q: Vec<u32> = []
+    for n in g.nodes { if n.kind == TEST { p.push(n.no); q.push(n.yes) } else { p.push(n.yes); q.push(n.no) } }
+    g.order = sorted(root, p, q)
+}
+
+/// Takes out the reading of elements of the matched tuple, which are in variables of their own.
+pub fn Dag.skip_elements(mut g: Dag) {
+    let to: Vec<u32> = []
+    for i in 0..g.nodes.len() {
+        let at = i.to_u32()
+        while g.nodes[at.to_u64()].kind == ACT && g.eval(g.nodes[at.to_u64()].probe).kind == FIELD && g.temp(g.eval(g.nodes[at.to_u64()].probe).input).canon == g.temps[0].canon { at = g.nodes[at.to_u64()].yes }
+        to.push(at)
+    }
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].yes != NONE { g.nodes[i].yes = to[g.nodes[i].yes.to_u64()] }
+        if g.nodes[i].no != NONE { g.nodes[i].no = to[g.nodes[i].no.to_u64()] }
+    }
+    g.arrange(to[g.order[0].to_u64()])
+}
+
+priv fn Dag.add_node(mut g: Dag, canon: u32, n: Node) -> u32 {
+    while g.place.len() <= canon.to_u64() { g.place.push(NONE) }
+    if g.place[canon.to_u64()] != NONE { return g.place[canon.to_u64()] }
+    g.nodes.push(n)
+    let id = g.nodes.len().to_u32() - 1
+    g.place[canon.to_u64()] = id
+    id
+}
+
+/// Takes out states whose test decides nothing or whose evaluation nobody needs. True if there were any.
+priv fn Dag.drop_unneeded(mut g: Dag, order: Vec<u32>) -> bool {
+    let any = false
+    let dropped: Vec<bool> = Vec.filled(g.states.len(), false)
+    // The temps each state and those after it use.
+    let used: Vec<u32> = []
+    let from: Vec<u32> = Vec.filled(g.states.len(), 0u32)
+    let to: Vec<u32> = Vec.filled(g.states.len(), 0u32)
+    let i = order.len()
+    while i > 0 {
+        i -= 1
+        let id = order[i].to_u64()
+        let s = g.states[id]
+        if s.yes != NONE && dropped[s.yes.to_u64()] { s.yes = g.states[s.yes.to_u64()].yes }
+        if s.no != NONE && dropped[s.no.to_u64()] { s.no = g.states[s.no.to_u64()].yes }
+        g.states[id].yes = s.yes
+        g.states[id].no = s.no
+        let at = used.len().to_u32()
+        if s.from != s.to {
+            if s.probe == NONE {
+                let c = g.cases[g.rests[s.from.to_u64()].case.to_u64()]
+                for k in c.from..c.to { g.use(mut used, at, g.bindings[k.to_u64()].temp) }
+                if s.no != NONE { for k in from[s.no.to_u64()]..to[s.no.to_u64()] { g.use(mut used, at, used[k.to_u64()]) } }
+            } else {
+                let t = g.probe(s.probe)
+                if t.kind == EVALUATE {
+                    let e = g.eval(t.value)
+                    let next = s.yes.to_u64()
+                    let needed = e.kind == STORE
+                    for k in from[next]..to[next] {
+                        let v = used[k.to_u64()]
+                        let own = false
+                        for o in 0..e.count { if g.temp(e.out + o).canon == g.temp(v).canon { own = true } }
+                        if own { needed = true } else { g.use(mut used, at, v) }
+                    }
+                    if needed {
+                        g.use(mut used, at, e.input)
+                        if e.length != NONE { g.use(mut used, at, e.length) }
+                    } else { dropped[id] = true }
+                } else {
+                    for k in from[s.yes.to_u64()]..to[s.yes.to_u64()] { g.use(mut used, at, used[k.to_u64()]) }
+                    if s.yes == s.no { dropped[id] = true }
+                    else {
+                        for k in from[s.no.to_u64()]..to[s.no.to_u64()] { g.use(mut used, at, used[k.to_u64()]) }
+                        g.use(mut used, at, t.input)
+                    }
+                }
+            }
+        }
+        if dropped[id] { any = true }
+        from[id] = at
+        to[id] = used.len().to_u32()
+    }
+    // The first state keeps its place, so what it leads to moves there.
+    while dropped[0] {
+        let next = g.states[0].yes.to_u64()
+        dropped[0] = dropped[next]
+        g.states[0] = g.states[next]
+    }
+    any
+}
+
+priv fn Dag.use(g: Dag, mut used: Vec<u32>, from: u32, temp: u32) {
+    let t = g.temp(temp)
+    if t.source == NONE { return }
+    for i in from.to_u64()..used.len() { if g.temp(used[i]).canon == t.canon { return } }
+    used.push(temp)
+}

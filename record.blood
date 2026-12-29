@@ -1,0 +1,485 @@
+/// The members a record has without the source writing them: Roslyn's `SynthesizedRecord*` symbols.
+///
+/// The first half declares them, those that the source does not write itself; the second half makes
+/// their bodies as lowered trees.
+namespace record
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+pub fn is_record(what: u16) -> bool { what == node.RECORD_DECLARATION || what == node.RECORD_STRUCT_DECLARATION }
+
+/// The part of a type that is a record with parameters if there is one, else its first part.
+priv fn main_part(d: code.Program, def: u32) -> code.Part {
+    let parts = d.parts_of(def)
+    for p in parts { if d.units[p.file.to_u64()].find(p.node, node.PARAMETER_LIST) != NONE { return p } }
+    parts[0]
+}
+
+pub fn code.Program.is_record_def(d: code.Program, def: u32) -> bool {
+    if def >= world.MADE || d.w.def(def).image != d.image || d.is_anonymous(def) { return false }
+    let parts = d.parts_of(def)
+    parts.len() > 0 && is_record(d.units[parts[0].file.to_u64()].kind(parts[0].node))
+}
+
+// ---- What the source already has ----
+
+const HAS: u8 = 1
+const HAS_ABSTRACT: u8 = 2
+
+/// Does a part of a type write a property or field of this name? With `inherited` only what others see.
+priv fn writes(u: code.Unit, part: u32, name: u32, inherited: bool) -> u8 {
+    for k in u.kids(part) {
+        let mods = u.modifiers(k)
+        if inherited && mods & code.ACCESS & ~code.PRIVATE == 0 && u.kind(k) != node.PARAMETER_LIST { continue }
+        match u.kind(k) {
+            node.PROPERTY_DECLARATION => if u.name(k) == name && u.find(k, node.EXPLICIT_INTERFACE_SPECIFIER) == NONE { return if mods & code.ABSTRACT != 0 { HAS_ABSTRACT } else { HAS } }
+            node.FIELD_DECLARATION => {
+                let all = u.kids(k)
+                for v in u.kids(all[all.len() - 1]) { if u.kind(v) == node.VARIABLE_DECLARATOR && u.name(v) == name { return HAS } }
+            }
+            node.PARAMETER_LIST => if inherited && is_record(u.kind(part)) { for p in u.kids(k) { if u.tokens.names[u.node(p).main.to_u64()] == name { return HAS } } }
+            _ => ()
+        }
+    }
+    0
+}
+
+/// Has the type or one of its bases a member that a parameter called `name` stands for?
+priv fn code.Program.stands_for(d: code.Program, f: find.Finder, def: u32, name: u32) -> u8 {
+    for p in d.parts_of(def) { let r = writes(d.units[p.file.to_u64()], p.node, name, false); if r != 0 { return HAS } }
+    let ty = d.w.def(def).base
+    while ty != 0 && ty != types.OBJECT {
+        let of = f.types.def(ty)
+        if of == types.NO_DEF { break }
+        let x = d.w.def(of)
+        if x.image == d.image {
+            for p in d.parts_of(of) { let r = writes(d.units[p.file.to_u64()], p.node, name, true); if r != 0 { return r } }
+        } else {
+            for m in d.w.named(of, name) {
+                let i = world.member_index(m)
+                if world.member_kind(m) == world.FIELDS && d.w.field(i).flags & world.ACCESS > 1 { return HAS }
+                if world.member_kind(m) == world.PROPERTIES && d.w.properties[i.to_u64()].flags & world.ACCESS > 1 {
+                    return if d.w.properties[i.to_u64()].flags & world.ABSTRACT != 0 { HAS_ABSTRACT } else { HAS }
+                }
+            }
+        }
+        ty = x.base
+    }
+    0
+}
+
+/// Is `ToString` sealed in a base?
+priv fn code.Program.text_is_sealed(d: code.Program, f: find.Finder, def: u32) -> bool {
+    let ty = d.w.def(def).base
+    while ty != 0 && ty != types.OBJECT {
+        let of = f.types.def(ty)
+        if of == types.NO_DEF { break }
+        let x = d.w.def(of)
+        if x.image == d.image {
+            for p in d.parts_of(of) {
+                let u = d.units[p.file.to_u64()]
+                for k in u.kids(p.node) {
+                    if u.kind(k) == node.METHOD_DECLARATION && u.name(k) == import.name_of(import.TO_STRING) && u.kids(u.find(k, node.PARAMETER_LIST)).len() == 0 { return u.modifiers(k) & code.SEALED != 0 }
+                }
+            }
+        } else {
+            for m in d.w.named(of, import.name_of(import.TO_STRING)) {
+                if world.member_kind(m) != world.METHODS { continue }
+                let r = d.w.method(world.member_index(m))
+                if r.count == 0 && r.flags & world.VIRTUAL != 0 { return r.flags & world.FINAL != 0 }
+            }
+        }
+        ty = x.base
+    }
+    false
+}
+
+/// Does the source write this method? Its rows start at `from`.
+priv fn code.Program.has_method(d: code.Program, from: u64, def: u32, name: u32, params: Vec<world.Param>) -> bool {
+    for i in from..d.w.methods.len() {
+        let m = d.w.methods[i]
+        if m.owner != def || m.name != name || m.count.to_u64() != params.len() || m.arity != 0 { continue }
+        let same = true
+        for k in 0..m.count {
+            let p = d.w.param(m, k)
+            if p.ty != params[k.to_u64()].ty || (p.ref_kind != 0) != (params[k.to_u64()].ref_kind != 0) { same = false }
+        }
+        if same { return true }
+    }
+    false
+}
+
+// ---- Declaring ----
+
+/// The properties for the parameters of a record, whose constructor was the last method declared.
+pub fn code.Program.positional(mut d: code.Program, mut f: find.Finder, c: code.Context, list: u32, x: world.Def) {
+    let ctor = d.w.methods[d.w.methods.len() - 1]
+    let kids = d.units[c.file.to_u64()].kids(list).to_vec()
+    for i in 0..ctor.count {
+        let q = d.w.param(ctor, i)
+        let have = d.stands_for(f, c.def, q.name)
+        if have == HAS { continue }
+        let mods = code.PUBLIC | (if have == HAS_ABSTRACT { code.OVERRIDE } else { 0 })
+        let marks = (if have == HAS_ABSTRACT { world.OVERRIDE } else { 0 }) | world.AUTO
+        let flags = declare.method_flags(mods, x, false)
+        let k = kids[i.to_u64()]
+        let getter = d.accessor(mut f, c, k, "get_", q.name, q.ty, 0, flags, if x.kind == world.STRUCT { marks | world.READONLY } else { marks })
+        let fixed = x.kind != world.STRUCT || x.marks & world.READONLY != 0
+        let setter = d.accessor(mut f, c, k, "set_", q.name, types.VOID, 0, flags, if fixed { marks | world.INIT } else { marks })
+        d.value_param(setter, q.ty)
+        let name = std.bytes.Bytes.with_capacity(64)
+        name.push_byte('<')
+        name.push_bytes(d.names.text(q.name))
+        name.push_str(">k__BackingField")
+        let field = d.w.fields.len().to_u32()
+        d.w.fields.push(world.Field { name: import.add_name(mut d.names, name), owner: c.def, flags: 1 | (if fixed { world.INIT_ONLY } else { 0 }), marks: 0, ty: q.ty, value: 0, file: c.file, node: k })
+        d.w.properties.push(world.Property { name: q.name, owner: c.def, flags, marks: marks & world.OVERRIDE, ty: q.ty, ref_kind: 0, getter, setter, count: 0, file: c.file, node: k, field })
+    }
+}
+
+priv fn code.Program.synthesize(mut d: code.Program, from: u64, c: code.Context, id: u32, name: u32, mods: u32, ret: u32, params: Vec<world.Param>, x: world.Def) {
+    if d.has_method(from, c.def, name, params) { return }
+    let first = d.w.params.len().to_u32()
+    for p in params { d.w.params.push(p) }
+    let marks = world.SYNTHESIZED | (if mods & code.ABSTRACT == 0 { world.HAS_BODY } else { 0 }) | (if mods & code.OVERRIDE != 0 { world.OVERRIDE } else { 0 }) | (if mods & code.READONLY != 0 { world.READONLY } else { 0 })
+    let special: u32 = if mods & code.STATIC != 0 { world.SPECIAL_NAME } else if name == import.name_of(import.CTOR) { 0x1800 } else { 0 }
+    d.w.methods.push(world.Method {
+        name, owner: c.def, flags: declare.method_flags(mods, x, false) | special, marks, ret, ret_ref: 0, params: first, count: params.len().to_u32(),
+        type_params: 0, arity: 0, outer_arity: 0, priority: 0, only_if: 0, file: c.file, node: id,
+    })
+}
+
+pub fn code.Program.param(mut d: code.Program, name: str, ty: u32) -> world.Param { world.Param { name: import.add_name(mut d.names, name), ty, ref_kind: 0, marks: 0, value: 0, takes: 0 } }
+
+/// The members of a record after those of the source, whose methods start at `from`.
+pub fn code.Program.record_members(mut d: code.Program, mut f: find.Finder, def: u32, from: u64) {
+    let x = d.w.def(def)
+    let p = main_part(d, def)
+    let c = code.Context { file: p.file, scope: p.scope, def, method: NONE }
+    let id = p.node
+    let is_struct = x.kind == world.STRUCT
+    let derived = !is_struct && x.base != types.OBJECT
+    let is_sealed = x.flags & world.TYPE_SEALED != 0
+    // Can others derive from it, and is it the first in its line?
+    let open: u32 = if derived { code.OVERRIDE } else if is_sealed { 0 } else { code.VIRTUAL }
+    let own: u32 = if is_struct || !derived && is_sealed { code.PRIVATE } else { code.PROTECTED }
+    let fixed: u32 = if is_struct { code.READONLY } else { 0 }
+    let none: Vec<world.Param> = []
+    let list = d.units[p.file.to_u64()].find(id, node.PARAMETER_LIST)
+    let reads_only = !is_struct || x.marks & world.READONLY != 0 || d.getters_are_readonly(def, [], true)
+    if list != NONE {
+        let ctor = d.w.methods[from]
+        for i in from..d.w.methods.len() { if d.w.methods[i].node == list && d.w.methods[i].file == p.file { ctor = d.w.methods[i]; break } }
+        let outs: Vec<world.Param> = []
+        for i in 0..ctor.count { let q = d.w.param(ctor, i); outs.push(world.Param { name: q.name, ty: q.ty, ref_kind: world.OUT, marks: 0, value: 0, takes: 0 }) }
+        let plain = x.marks & world.READONLY != 0 || d.getters_are_readonly(def, outs, false)
+        if outs.len() > 0 { d.synthesize(from, c, id, import.name_of(import.DECONSTRUCT), code.PUBLIC | (if is_struct && plain { code.READONLY } else { 0 }), types.VOID, outs, x) }
+    }
+    if !is_struct {
+        let params: Vec<world.Param> = Vec.filled(1, d.param("original", x.this))
+        d.synthesize(from, c, id, import.name_of(import.CTOR), if is_sealed { code.PRIVATE } else { code.PROTECTED }, types.VOID, params, x)
+        let clone = import.add_name(mut d.names, CLONE)
+        let mods = if x.flags & world.TYPE_ABSTRACT != 0 { open & ~code.VIRTUAL | code.ABSTRACT } else { open }
+        d.synthesize(from, c, id, clone, code.PUBLIC | mods, x.this, none, x)
+        let contract = import.add_name(mut d.names, CONTRACT)
+        if writes_contract(d, def, contract) == 0 {
+            let flags = declare.method_flags(own | open, x, false)
+            let marks = world.SYNTHESIZED | (if derived { world.OVERRIDE } else { 0 })
+            let getter = d.accessor(mut f, c, id, "get_", contract, types.TYPE, 0, flags, marks | world.HAS_BODY)
+            d.w.properties.push(world.Property { name: contract, owner: def, flags, marks, ty: types.TYPE, ref_kind: 0, getter, setter: NONE, count: 0, file: c.file, node: id, field: NONE })
+        }
+    }
+    let equals = import.name_of(import.EQUALS)
+    let other: Vec<world.Param> = Vec.filled(1, d.param("other", x.this))
+    d.synthesize(from, c, id, equals, code.PUBLIC | (if is_struct || is_sealed { 0 } else { code.VIRTUAL }) | fixed, types.BOOL, other, x)
+    if derived {
+        let base: Vec<world.Param> = Vec.filled(1, d.param("other", x.base))
+        d.synthesize(from, c, id, equals, code.PUBLIC | code.OVERRIDE | code.SEALED, types.BOOL, base, x)
+    }
+    let any: Vec<world.Param> = Vec.filled(1, d.param("obj", types.OBJECT))
+    d.synthesize(from, c, id, equals, code.PUBLIC | code.OVERRIDE | fixed, types.BOOL, any, x)
+    d.synthesize(from, c, id, import.name_of(import.GET_HASH_CODE), code.PUBLIC | code.OVERRIDE | fixed, types.INT, none, x)
+    let pair: Vec<world.Param> = [d.param("left", x.this), d.param("right", x.this)].to_vec()
+    let same = import.add_name(mut d.names, "op_Equality")
+    let not_same = import.add_name(mut d.names, "op_Inequality")
+    d.synthesize(from, c, id, same, code.PUBLIC | code.STATIC, types.BOOL, pair, x)
+    d.synthesize(from, c, id, not_same, code.PUBLIC | code.STATIC, types.BOOL, pair, x)
+    let builder = lib.find_type(d, std.bytes.of_str("System.Text.StringBuilder"))
+    let readonly: u32 = if is_struct && reads_only { code.READONLY } else { 0 }
+    if builder != NONE {
+        let on: Vec<world.Param> = Vec.filled(1, d.param("builder", d.w.def(builder).this))
+        let print = import.add_name(mut d.names, PRINT)
+        d.synthesize(from, c, id, print, own | open | readonly, types.BOOL, on, x)
+    }
+    if is_struct || !d.text_is_sealed(f, def) { d.synthesize(from, c, id, import.name_of(import.TO_STRING), code.PUBLIC | code.OVERRIDE | readonly, types.STRING, none, x) }
+}
+
+const CLONE: str = "<Clone>$"
+const CONTRACT: str = "EqualityContract"
+const PRINT: str = "PrintMembers"
+
+priv fn writes_contract(d: code.Program, def: u32, name: u32) -> u8 {
+    for p in d.parts_of(def) { let r = writes(d.units[p.file.to_u64()], p.node, name, false); if r != 0 { return r } }
+    0
+}
+
+/// Can the public properties of a struct, or those for `params`, be read without changing it?
+priv fn code.Program.getters_are_readonly(d: code.Program, def: u32, params: Vec<world.Param>, all: bool) -> bool {
+    for p in d.w.properties {
+        if p.owner != def { continue }
+        let one = all
+        for q in params { if q.name == p.name { one = true } }
+        if !one || p.flags & world.STATIC != 0 || p.flags & world.ACCESS != 6 || p.count > 0 || p.getter == NONE { continue }
+        if d.w.method(p.getter).marks & world.READONLY == 0 { return false }
+    }
+    true
+}
+
+// ---- Bodies ----
+
+/// The instance fields of a record as they are written.
+priv fn code.Program.own_fields(d: code.Program, def: u32) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for i in d.source.field..d.w.fields.len().to_u32() { let f = d.w.field(i); if f.owner == def && f.flags & world.STATIC == 0 { all.push(i) } }
+    all
+}
+
+/// A method of a type itself that takes one value of type `ty`, or none if that is 0.
+priv fn bound.Body.own_method(mut b: bound.Body, d: code.Program, of: u32, name: u32, ty: u32) -> u32 {
+    let s = b.f.types.subst_of(of)
+    for m in d.w.named(b.f.types.def(of), name) {
+        if world.member_kind(m) != world.METHODS { continue }
+        let i = world.member_index(m)
+        let x = d.w.method(i)
+        if x.arity != 0 { continue }
+        if ty == 0 { if x.count == 0 { return i }; continue }
+        if x.count == 1 && d.w.param(x, 0).ref_kind == 0 && b.f.types.plain(b.f.types.subst(d.w.param(x, 0).ty, s)) == b.f.types.plain(ty) { return i }
+    }
+    NONE
+}
+
+/// The method behind `with` for a record class, or NONE.
+pub fn bound.Body.clone_method(mut b: bound.Body, d: code.Program, ty: u32) -> u32 {
+    let name = d.names.find(std.bytes.of_str(CLONE))
+    if name == NONE || b.f.types.def(ty) == types.NO_DEF { return NONE }
+    b.own_method(d, ty, name, 0)
+}
+
+priv fn bound.Body.on_base(mut b: bound.Body, d: code.Program, method: u32, owner: u32, items: [u32]) -> u32 {
+    let me = b.add(bound.BASE, b.base_of(d, b.me.ty), 0, 0, 0, 0)
+    let r = b.call_of(d, method, owner, me, items, 0)
+    b.nodes[r.to_u64()].flags |= bound.NOT_VIRTUAL
+    r
+}
+
+priv fn bound.Body.both(mut b: bound.Body, how: u8, x: u32, y: u32) -> u32 { b.add_as(bound.BINARY, how, 0, types.BOOL, x, y, types.BOOL, 0) }
+
+priv fn bound.Body.same_object(mut b: bound.Body, how: u8, x: u32, y: u32) -> u32 { b.add_as(bound.BINARY, how, 0, types.BOOL, x, y, bound.ON_OBJECT, 0) }
+
+priv fn bound.Body.returns(mut b: bound.Body, e: u32) -> u32 { b.block_of(NONE, [b.add(bound.RETURN, 0, e, 0, 0, 0)], 0) }
+
+/// `this.EqualityContract` or that of another.
+priv fn bound.Body.contract(mut b: bound.Body, d: code.Program, me: u32) -> u32 {
+    for m in d.w.named(b.at.def, d.names.find(std.bytes.of_str(CONTRACT))) {
+        if world.member_kind(m) == world.PROPERTIES { return b.call_of(d, d.w.properties[world.member_index(m).to_u64()].getter, b.me.ty, me, [], 0) }
+    }
+    b.give_up("record without a contract", 0)
+}
+
+/// The body of a member that `record_members` declared. Its parameters are in `vars`.
+pub fn bound.Body.record_member(mut b: bound.Body, d: code.Program, m: world.Method) -> u32 {
+    let this = b.me.ty
+    let x = d.w.def(m.owner)
+    let is_struct = x.kind == world.STRUCT
+    let derived = !is_struct && x.base != types.OBJECT
+    if m.marks & world.ACCESSOR != 0 { return b.returns(b.add(bound.TYPE_OF, types.TYPE, this, 0, 0, 0)) }
+    let fields = d.own_fields(m.owner)
+    if m.name == import.name_of(import.CTOR) {
+        let all: Vec<u32> = []
+        if derived {
+            let base = b.base_of(d, this)
+            let up = b.own_method(d, base, m.name, base)
+            if up == NONE { return b.give_up("no copy constructor in the base", 0) }
+            all.push(b.effect(b.call_of(d, up, base, b.this(0), [b.add_as(bound.CONVERT, bound.REFERENCE, 0, base, b.variable(0, 0), 0, 0, 0)], 0), 0))
+        } else { all.push(b.object_ctor(d, m.owner, 0)) }
+        for f in fields { all.push(b.effect(b.assign(b.own_field(d, f), b.field_of(d, b.variable(0, 0), f, this, 0), false, 0), 0)) }
+        all.push(b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, 0))
+        return b.block_of(NONE, all, 0)
+    }
+    if m.name == import.name_of(import.EQUALS) { return b.record_equals(d, m, fields, is_struct, derived) }
+    if m.name == import.name_of(import.GET_HASH_CODE) {
+        let e = NONE
+        if derived { e = b.on_base(d, d.lib[lib.OBJECT_HASH], types.OBJECT, []) }
+        else if !is_struct { e = b.compared(d, lib.COMPARER_HASH, types.TYPE, [b.contract(d, b.this(0))]) }
+        for f in fields {
+            let one = b.on_comparer(d, lib.COMPARER_HASH, f, [b.own_field(d, f)])
+            if e == NONE { e = one; continue }
+            let product = b.add_as(bound.BINARY, bound.MUL, 0, types.INT, e, b.int(anonymous.FACTOR.cast_signed(), 0), types.INT, 0)
+            e = b.add_as(bound.BINARY, bound.ADD, 0, types.INT, product, one, types.INT, 0)
+        }
+        return b.returns(if e == NONE { b.int(0, 0) } else { e })
+    }
+    if m.name == import.name_of(import.TO_STRING) { return b.record_text(d, x) }
+    if m.name == import.name_of(import.DECONSTRUCT) {
+        let all: Vec<u32> = []
+        for i in 0..m.count {
+            let from = NONE
+            let q = d.w.param(m, i)
+            let ty = this
+            while from == NONE && ty != 0 {
+                for k in d.w.named(b.f.types.def(ty), q.name) {
+                    let j = world.member_index(k)
+                    if world.member_kind(k) == world.FIELDS { from = b.field_of(d, b.this(0), j, ty, 0); break }
+                    if world.member_kind(k) == world.PROPERTIES && d.w.properties[j.to_u64()].getter != NONE { from = b.call_of(d, d.w.properties[j.to_u64()].getter, ty, b.this(0), [], 0); break }
+                }
+                ty = b.base_of(d, ty)
+            }
+            if from == NONE { return b.give_up("record parameter without a member", 0) }
+            all.push(b.effect(b.assign(b.variable(i, 0), from, false, 0), 0))
+        }
+        all.push(b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, 0))
+        return b.block_of(NONE, all, 0)
+    }
+    let name = d.names.text(m.name)
+    if std.slice.eq(name, CLONE) {
+        let ctor = b.own_method(d, this, import.name_of(import.CTOR), this)
+        b.targets.push(bound.Target { method: ctor, owner: this, args: 0, ret: types.VOID, ret_ref: 0 })
+        return b.returns(b.add(bound.NEW, this, NONE, b.targets.len().to_u32() - 1, b.list([b.this(0)]), 0))
+    }
+    if std.slice.eq(name, "op_Equality") {
+        let equals = b.own_method(d, this, import.name_of(import.EQUALS), this)
+        let call = b.call_of(d, equals, this, b.variable(0, 0), [b.variable(1, 0)], 0)
+        if is_struct { return b.returns(call) }
+        let same = b.same_object(bound.EQ, b.variable(0, 0), b.variable(1, 0))
+        let there = b.same_object(bound.NE, b.variable(0, 0), b.null(types.OBJECT, 0))
+        return b.returns(b.both(bound.OR_ELSE, same, b.both(bound.AND_ALSO, there, call)))
+    }
+    if std.slice.eq(name, "op_Inequality") {
+        for k in d.w.named(m.owner, d.names.find(std.bytes.of_str("op_Equality"))) {
+            let i = world.member_index(k)
+            if world.member_kind(k) != world.METHODS || d.w.method(i).marks & world.SYNTHESIZED == 0 { continue }
+            let call = b.call_of(d, i, this, NONE, [b.variable(0, 0), b.variable(1, 0)], 0)
+            return b.returns(b.add_as(bound.UNARY, bound.NOT, 0, types.BOOL, call, 0, 0, 0))
+        }
+    }
+    b.record_print(d, m, is_struct, derived)
+}
+
+priv fn bound.Body.record_equals(mut b: bound.Body, d: code.Program, m: world.Method, fields: Vec<u32>, is_struct: bool, derived: bool) -> u32 {
+    let this = b.me.ty
+    let equals = m.name
+    let takes = d.w.param(m, 0).ty
+    let other = b.variable(0, 0)
+    if takes == types.OBJECT {
+        let mine = b.own_method(d, this, equals, this)
+        if is_struct {
+            let is = b.add(bound.IS, types.BOOL, other, this, 0, 0)
+            let call = b.call_of(d, mine, this, b.this(0), [b.add_as(bound.CONVERT, bound.UNBOXING, 0, this, b.variable(0, 0), 0, 0, 0)], 0)
+            return b.returns(b.both(bound.AND_ALSO, is, call))
+        }
+        return b.returns(b.call_of(d, mine, this, b.this(0), [b.add(bound.AS, this, other, this, 0, 0)], 0))
+    }
+    if takes != this {
+        // The one for the base: `Equals((object)other)`.
+        let any = b.own_method(d, this, equals, types.OBJECT)
+        return b.returns(b.call_of(d, any, this, b.this(0), [b.add_as(bound.CONVERT, bound.REFERENCE, 0, types.OBJECT, other, 0, 0, 0)], 0))
+    }
+    let e = NONE
+    if derived {
+        let base = b.base_of(d, this)
+        let up = b.own_method(d, base, equals, base)
+        if up == NONE { return b.give_up("no Equals in the base", 0) }
+        e = b.on_base(d, up, base, [b.add_as(bound.CONVERT, bound.REFERENCE, 0, base, other, 0, 0, 0)])
+    } else if !is_struct {
+        let there = b.same_object(bound.NE, other, b.null(types.OBJECT, 0))
+        let one = b.contract(d, b.this(0))
+        let two = b.contract(d, b.variable(0, 0))
+        if b.stop { return NONE }
+        e = b.both(bound.AND_ALSO, there, b.library(d, lib.TYPE_EQUALITY, NONE, [one, two], 0))
+    }
+    for f in fields {
+        let same = b.on_comparer(d, lib.COMPARER_EQUALS, f, [b.own_field(d, f), b.field_of(d, b.variable(0, 0), f, this, 0)])
+        e = if e == NONE { same } else { b.both(bound.AND_ALSO, e, same) }
+    }
+    if e == NONE { e = b.bool(true, 0) }
+    if !is_struct { e = b.both(bound.OR_ELSE, b.same_object(bound.EQ, b.this(0), b.variable(0, 0)), e) }
+    b.returns(e)
+}
+
+/// `builder.Append(text);`
+priv fn bound.Body.append(mut b: bound.Body, d: code.Program, builder: u32, text: [u8]) -> u32 {
+    let units: Vec<u16> = []
+    literal.as_is(text, mut units)
+    b.effect(b.library(d, lib.APPEND_STRING, b.variable(builder, 0), [b.string(units, 0)], 0), 0)
+}
+
+priv fn bound.Body.append_char(mut b: bound.Body, d: code.Program, builder: u32, c: u8) -> u32 {
+    b.effect(b.library(d, lib.APPEND_CHAR, b.variable(builder, 0), [b.constant(types.CHAR, types.CHAR, c.to_u64(), 0)], 0), 0)
+}
+
+priv fn bound.Body.record_text(mut b: bound.Body, d: code.Program, x: world.Def) -> u32 {
+    let ctor = d.lib[lib.BUILDER_NEW]
+    let ty = b.def(d, b.method(d, ctor).owner).this
+    let v = b.temp(ty, 0, 0)
+    b.targets.push(bound.Target { method: ctor, owner: ty, args: 0, ret: types.VOID, ret_ref: 0 })
+    let all: Vec<u32> = [b.set(v, b.add(bound.NEW, ty, NONE, b.targets.len().to_u32() - 1, b.list([]), 0), 0)]
+    all.push(b.append(d, v, d.names.text(x.name)))
+    all.push(b.append(d, v, " { "))
+    let print = b.own_method(d, b.me.ty, d.names.find(std.bytes.of_str(PRINT)), ty)
+    let check = b.call_of(d, print, b.me.ty, b.this(0), [b.variable(v, 0)], 0)
+    all.push(b.either(check, b.append_char(d, v, ' '), NONE, 0))
+    all.push(b.append_char(d, v, '}'))
+    all.push(b.add(bound.RETURN, 0, b.call_of(d, d.lib[lib.TO_STRING], types.OBJECT, b.variable(v, 0), [], 0), 0, 0, 0))
+    b.block_of(b.list([v]), all, 0)
+}
+
+/// `PrintMembers`: the public fields and properties in the order of the source.
+priv fn bound.Body.record_print(mut b: bound.Body, d: code.Program, m: world.Method, is_struct: bool, derived: bool) -> u32 {
+    let this = b.me.ty
+    let shown: Vec<u64> = []
+    let x = d.w.def(m.owner)
+    for i in x.members..x.members + x.member_count {
+        let k = d.w.members[i.to_u64()]
+        let at = world.member_index(k)
+        if world.member_kind(k) == world.FIELDS {
+            let f = d.w.field(at)
+            if f.flags & world.ACCESS == 6 && f.flags & world.STATIC == 0 { shown.push(closure.position(d, f.file, f.node) << 22 | (at - d.source.field).to_u64()) }
+        } else if world.member_kind(k) == world.PROPERTIES {
+            let p = d.w.properties[at.to_u64()]
+            if p.flags & world.ACCESS == 6 && p.flags & world.STATIC == 0 && p.count == 0 && p.getter != NONE && p.marks & world.OVERRIDE == 0 { shown.push(closure.position(d, p.file, p.node) << 22 | 1 << 21 | (at - d.source.property).to_u64()) }
+        }
+    }
+    std.slice.sort_u64(mut shown)
+    let all: Vec<u32> = []
+    if derived {
+        let up = NONE
+        let ty = b.base_of(d, this)
+        while up == NONE && ty != 0 && ty != types.OBJECT { up = b.own_method(d, ty, m.name, d.w.param(m, 0).ty); if up == NONE { ty = b.base_of(d, ty) } }
+        if up == NONE { return b.give_up("no PrintMembers in the base", 0) }
+        let call = b.on_base(d, up, ty, [b.variable(0, 0)])
+        if shown.len() == 0 { return b.returns(call) }
+        all.push(b.either(call, b.append(d, 0, ", "), NONE, 0))
+    } else {
+        if shown.len() == 0 { return b.returns(b.bool(false, 0)) }
+        if !is_struct { all.push(b.effect(b.library(d, lib.ENSURE_STACK, NONE, [], 0), 0)) }
+    }
+    for i in 0..shown.len() {
+        let at = (shown[i] & 0x1FFFFF).to_u32()
+        let is_property = shown[i] >> 21 & 1 != 0
+        let text = std.bytes.Bytes.new()
+        if i > 0 { text.push_str(", ") }
+        text.push_bytes(d.names.text(if is_property { d.w.properties[(at + d.source.property).to_u64()].name } else { d.w.field(at + d.source.field).name }))
+        text.push_str(" = ")
+        all.push(b.append(d, 0, text))
+        let value = if is_property { b.call_of(d, d.w.properties[(at + d.source.property).to_u64()].getter, this, b.this(0), [], 0) } else { b.own_field(d, at + d.source.field) }
+        let ty = b.ty(value)
+        if b.is_value(d, ty) {
+            all.push(b.effect(b.library(d, lib.APPEND_STRING, b.variable(0, 0), [b.call_of(d, d.lib[lib.TO_STRING], types.OBJECT, value, [], 0)], 0), 0))
+        } else {
+            let any = if ty == types.OBJECT { value } else { b.add_as(bound.CONVERT, if b.is_reference(d, ty) { bound.REFERENCE } else { bound.BOXING }, 0, types.OBJECT, value, 0, 0, 0) }
+            all.push(b.effect(b.library(d, lib.APPEND_OBJECT, b.variable(0, 0), [any], 0), 0))
+        }
+    }
+    all.push(b.add(bound.RETURN, 0, b.bool(true, 0), 0, 0, 0))
+    b.block_of(NONE, all, 0)
+}

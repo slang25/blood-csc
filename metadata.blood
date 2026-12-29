@@ -1,0 +1,314 @@
+/// Reads the tables and heaps of ECMA-335 assemblies straight out of mapped pages.
+/// Opening one only works out where every column lives; rows are decoded when asked for.
+namespace metadata
+
+pub struct BadImage { pub why: str }
+
+// Table numbers.
+pub const TYPE_REF: u32 = 0x01
+pub const TYPE_DEF: u32 = 0x02
+pub const FIELD: u32 = 0x04
+pub const METHOD: u32 = 0x06
+pub const PARAM: u32 = 0x08
+pub const INTERFACE_IMPL: u32 = 0x09
+pub const MEMBER_REF: u32 = 0x0A
+pub const CONSTANT: u32 = 0x0B
+pub const ATTRIBUTE: u32 = 0x0C
+pub const STANDALONE_SIG: u32 = 0x11
+pub const EVENT_MAP: u32 = 0x12
+pub const EVENT: u32 = 0x14
+pub const PROPERTY_MAP: u32 = 0x15
+pub const PROPERTY: u32 = 0x17
+pub const SEMANTICS: u32 = 0x18
+pub const METHOD_IMPL: u32 = 0x19
+pub const TYPE_SPEC: u32 = 0x1B
+pub const FIELD_MARSHAL: u32 = 0x0D
+pub const SECURITY: u32 = 0x0E
+pub const CLASS_LAYOUT: u32 = 0x0F
+pub const FIELD_LAYOUT: u32 = 0x10
+pub const MODULE_REF: u32 = 0x1A
+pub const IMPL_MAP: u32 = 0x1C
+pub const FIELD_RVA: u32 = 0x1D
+pub const RESOURCE: u32 = 0x28
+pub const ASSEMBLY: u32 = 0x20
+pub const ASSEMBLY_REF: u32 = 0x23
+pub const EXPORTED_TYPE: u32 = 0x27
+pub const NESTED_CLASS: u32 = 0x29
+pub const GENERIC_PARAM: u32 = 0x2A
+pub const METHOD_SPEC: u32 = 0x2B
+pub const GENERIC_CONSTRAINT: u32 = 0x2C
+
+// What a column holds: a number, a heap index, an index into table `T | n` or a coded index `X | n`.
+priv const E: u8 = 0
+pub const U2: u8 = 1
+pub const U4: u8 = 2
+pub const STR: u8 = 3
+pub const GUID: u8 = 4
+pub const BLOB: u8 = 5
+priv const T: u8 = 0x40
+priv const X: u8 = 0x80
+
+/// Nine columns for each of the 45 tables.
+pub const SCHEMA: [u8; 405] = [
+    U2, STR, GUID, GUID, GUID, E, E, E, E, // 00 Module
+    X | 11, STR, STR, E, E, E, E, E, E, // 01 TypeRef
+    U4, STR, STR, X | 0, T | 4, T | 6, E, E, E, // 02 TypeDef
+    T | 4, E, E, E, E, E, E, E, E, // 03 FieldPtr
+    U2, STR, BLOB, E, E, E, E, E, E, // 04 Field
+    T | 6, E, E, E, E, E, E, E, E, // 05 MethodPtr
+    U4, U2, U2, STR, BLOB, T | 8, E, E, E, // 06 MethodDef
+    T | 8, E, E, E, E, E, E, E, E, // 07 ParamPtr
+    U2, U2, STR, E, E, E, E, E, E, // 08 Param
+    T | 2, X | 0, E, E, E, E, E, E, E, // 09 InterfaceImpl
+    X | 5, STR, BLOB, E, E, E, E, E, E, // 0A MemberRef
+    U2, X | 1, BLOB, E, E, E, E, E, E, // 0B Constant
+    X | 2, X | 10, BLOB, E, E, E, E, E, E, // 0C CustomAttribute
+    X | 3, BLOB, E, E, E, E, E, E, E, // 0D FieldMarshal
+    U2, X | 4, BLOB, E, E, E, E, E, E, // 0E DeclSecurity
+    U2, U4, T | 2, E, E, E, E, E, E, // 0F ClassLayout
+    U4, T | 4, E, E, E, E, E, E, E, // 10 FieldLayout
+    BLOB, E, E, E, E, E, E, E, E, // 11 StandAloneSig
+    T | 2, T | 0x14, E, E, E, E, E, E, E, // 12 EventMap
+    T | 0x14, E, E, E, E, E, E, E, E, // 13 EventPtr
+    U2, STR, X | 0, E, E, E, E, E, E, // 14 Event
+    T | 2, T | 0x17, E, E, E, E, E, E, E, // 15 PropertyMap
+    T | 0x17, E, E, E, E, E, E, E, E, // 16 PropertyPtr
+    U2, STR, BLOB, E, E, E, E, E, E, // 17 Property
+    U2, T | 6, X | 6, E, E, E, E, E, E, // 18 MethodSemantics
+    T | 2, X | 7, X | 7, E, E, E, E, E, E, // 19 MethodImpl
+    STR, E, E, E, E, E, E, E, E, // 1A ModuleRef
+    BLOB, E, E, E, E, E, E, E, E, // 1B TypeSpec
+    U2, X | 8, STR, T | 0x1A, E, E, E, E, E, // 1C ImplMap
+    U4, T | 4, E, E, E, E, E, E, E, // 1D FieldRva
+    U4, U4, E, E, E, E, E, E, E, // 1E EncLog
+    U4, E, E, E, E, E, E, E, E, // 1F EncMap
+    U4, U2, U2, U2, U2, U4, BLOB, STR, STR, // 20 Assembly
+    U4, E, E, E, E, E, E, E, E, // 21 AssemblyProcessor
+    U4, U4, U4, E, E, E, E, E, E, // 22 AssemblyOs
+    U2, U2, U2, U2, U4, BLOB, STR, STR, BLOB, // 23 AssemblyRef
+    U4, T | 0x23, E, E, E, E, E, E, E, // 24 AssemblyRefProcessor
+    U4, U4, U4, T | 0x23, E, E, E, E, E, // 25 AssemblyRefOs
+    U4, STR, BLOB, E, E, E, E, E, E, // 26 File
+    U4, U4, STR, STR, X | 9, E, E, E, E, // 27 ExportedType
+    U4, U4, STR, X | 9, E, E, E, E, E, // 28 ManifestResource
+    T | 2, T | 2, E, E, E, E, E, E, E, // 29 NestedClass
+    U2, U2, X | 12, STR, E, E, E, E, E, // 2A GenericParam
+    X | 7, BLOB, E, E, E, E, E, E, E, // 2B MethodSpec
+    T | 0x2A, X | 0, E, E, E, E, E, E, E, // 2C GenericParamConstraint
+]
+
+priv const NO: u8 = 63
+
+/// The tables a coded index can point at, by tag.
+priv const CODED: [[u8; 24]; 13] = [
+    [0x02, 0x01, 0x1B, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO], // TypeDefOrRef
+    [0x04, 0x08, 0x17, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO], // HasConstant
+    [0x06, 0x04, 0x01, 0x02, 0x08, 0x09, 0x0A, 0x00, 0x0E, 0x17, 0x14, 0x11, 0x1A, 0x1B, 0x20, 0x23, 0x26, 0x27, 0x28, 0x2A, 0x2C, 0x2B, NO, NO], // HasCustomAttribute
+    [0x04, 0x08, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO], // HasFieldMarshal
+    [0x02, 0x06, 0x20, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO], // HasDeclSecurity
+    [0x02, 0x01, 0x1A, 0x06, 0x1B, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO], // MemberRefParent
+    [0x14, 0x17, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO], // HasSemantics
+    [0x06, 0x0A, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO], // MethodDefOrRef
+    [0x04, 0x06, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO], // MemberForwarded
+    [0x26, 0x23, 0x27, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO], // Implementation
+    [NO, NO, 0x06, 0x0A, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO], // CustomAttributeType
+    [0x00, 0x1A, 0x23, 0x01, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO], // ResolutionScope
+    [0x02, 0x06, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO], // TypeOrMethodDef
+]
+priv const TAG_BITS: [u32; 13] = [2, 2, 5, 1, 2, 3, 1, 1, 1, 2, 3, 2, 1]
+
+// Which coded index, for `Image.target`.
+pub const TYPE_DEF_OR_REF: u64 = 0
+pub const HAS_CONSTANT: u64 = 1
+pub const HAS_ATTRIBUTE: u64 = 2
+pub const HAS_MARSHAL: u64 = 3
+pub const HAS_SECURITY: u64 = 4
+pub const MEMBER_REF_PARENT: u64 = 5
+pub const HAS_SEMANTICS: u64 = 6
+pub const METHOD_DEF_OR_REF: u64 = 7
+pub const MEMBER_FORWARDED: u64 = 8
+pub const IMPLEMENTATION: u64 = 9
+pub const ATTRIBUTE_TYPE: u64 = 10
+pub const RESOLUTION_SCOPE: u64 = 11
+pub const TYPE_OR_METHOD: u64 = 12
+
+/// Where one assembly's metadata lives. All offsets are into the file.
+pub struct Image {
+    pub strings: u64
+    pub blobs: u64
+    pub user_strings: u64
+    /// The section table, for turning addresses into offsets.
+    sections: u64
+    section_count: u64
+    pub rows: [u32; 64]
+    at: [u64; 64]
+    size: [u64; 64]
+    /// Offset in the row and width of column `table * 9 + column`.
+    offset: [u8; 405]
+    width: [u8; 405]
+}
+
+@inline
+pub fn u16_at(d: [u8], i: u64) -> u64 { std.bytes.load_u16_le(d, i).to_u64() }
+@inline
+pub fn u32_at(d: [u8], i: u64) -> u64 { std.bytes.load_u32_le(d, i).to_u64() }
+
+pub fn Image.open(d: [u8]) -> Image fails { BadImage } {
+    if d.len() < 512 || u16_at(d, 0) != 0x5A4D { fail BadImage { why: "no MZ header" } }
+    let pe = u32_at(d, 0x3C)
+    if pe + 512 > d.len() || u32_at(d, pe) != 0x4550 { fail BadImage { why: "no PE header" } }
+    let section_count = u16_at(d, pe + 6)
+    let opt = pe + 24
+    let sections = opt + u16_at(d, pe + 20)
+    let dirs = opt + if u16_at(d, opt) == 0x20B { 112u64 } else { 96u64 }
+    let cli = offset_of(d, sections, section_count, u32_at(d, dirs + 14 * 8))
+    let root = offset_of(d, sections, section_count, u32_at(d, cli + 8))
+    if cli == 0 || root == 0 || u32_at(d, root) != 0x424A5342 { fail BadImage { why: "no metadata root" } }
+    let p = root + 16 + u32_at(d, root + 12)
+    let streams = u16_at(d, p + 2)
+    p += 4
+    let tables: u64 = 0
+    let strings: u64 = 0
+    let blobs: u64 = 0
+    let user_strings: u64 = 0
+    for _ in 0..streams {
+        let off = root + u32_at(d, p)
+        let name = p + 8
+        let end = std.bytes.find_byte(d, name, d.len(), 0)
+        let s = d[name..end]
+        if std.slice.eq(s, "#~") { tables = off }
+        else if std.slice.eq(s, "#Strings") { strings = off }
+        else if std.slice.eq(s, "#Blob") { blobs = off }
+        else if std.slice.eq(s, "#US") { user_strings = off }
+        p = name + (end - name + 4) / 4 * 4
+    }
+    if tables == 0 || strings == 0 { fail BadImage { why: "missing stream" } }
+
+    let heaps = d[tables + 6]
+    let valid = std.bytes.load_u64_le(d, tables + 8)
+    let rows: [u32; 64] = [0u32; 64]
+    p = tables + 24
+    for t in 0..64 {
+        if (valid >> t) & 1 == 1 {
+            rows[t] = std.bytes.load_u32_le(d, p)
+            p += 4
+        }
+    }
+    let at: [u64; 64] = [0u64; 64]
+    let size: [u64; 64] = [0u64; 64]
+    let offset: [u8; 405] = [0u8; 405]
+    let width: [u8; 405] = [0u8; 405]
+    for t in 0..45 {
+        let sum: u64 = 0
+        for c in 0..9 {
+            let i = t * 9 + c
+            let w = column_width(SCHEMA[i], heaps, rows)
+            offset[i] = sum.to_u8()
+            width[i] = w.to_u8()
+            sum += w
+        }
+        at[t] = p
+        size[t] = sum
+        p += sum * rows[t].to_u64()
+    }
+    Image { strings, blobs, user_strings, sections, section_count, rows, at, size, offset, width }
+}
+
+pub fn column_width(c: u8, heaps: u8, rows: [u32; 64]) -> u64 {
+    if c >= X {
+        let i = (c - X).to_u64()
+        for t in CODED[i] { if rows[t.to_u64()] >= 0x10000 >> TAG_BITS[i] { return 4 } }
+        return 2
+    }
+    if c >= T { return if rows[(c - T).to_u64()] > 0xFFFF { 4 } else { 2 } }
+    match c {
+        U2 => 2
+        U4 => 4
+        STR => if heaps & 1 != 0 { 4 } else { 2 }
+        GUID => if heaps & 2 != 0 { 4 } else { 2 }
+        BLOB => if heaps & 4 != 0 { 4 } else { 2 }
+        _ => 0
+    }
+}
+
+/// The file offset of an address, or 0.
+priv fn offset_of(d: [u8], sections: u64, count: u64, rva: u64) -> u64 {
+    for i in 0..count {
+        let s = sections + i * 40
+        let base = u32_at(d, s + 12)
+        if rva >= base && rva < base + std.num.max(u32_at(d, s + 8), u32_at(d, s + 16)) { return rva - base + u32_at(d, s + 20) }
+    }
+    0
+}
+
+pub fn Image.offset(m: Image, d: [u8], rva: u32) -> u64 { offset_of(d, m.sections, m.section_count, rva.to_u64()) }
+
+/// Column `c` of row `r` (from 1) of table `t`.
+@inline
+pub fn Image.get(m: Image, d: [u8], t: u32, r: u32, c: u64) -> u32 {
+    let i = t.to_u64() * 9 + c
+    let p = m.at[t.to_u64()] + (r - 1).to_u64() * m.size[t.to_u64()] + m.offset[i].to_u64()
+    if m.width[i] == 2 { std.bytes.load_u16_le(d, p).to_u32() } else { std.bytes.load_u32_le(d, p) }
+}
+
+@inline
+pub fn Image.count(m: Image, t: u32) -> u32 { m.rows[t.to_u64()] }
+
+/// The rows of a child table owned by row `r` of `t`, whose column `c` holds the first one.
+pub fn Image.span(m: Image, d: [u8], t: u32, r: u32, c: u64, child: u32) -> Span {
+    let from = m.get(d, t, r, c)
+    let to = if r < m.count(t) { m.get(d, t, r + 1, c) } else { m.count(child) + 1 }
+    Span { from, to }
+}
+
+@derive(Copy)
+pub struct Span { pub from: u32, pub to: u32 }
+
+@derive(Copy)
+pub struct Target { pub table: u32, pub row: u32 }
+
+/// Decodes a coded index of kind `x`.
+pub fn target(x: u64, v: u32) -> Target {
+    let bits = TAG_BITS[x]
+    Target { table: CODED[x][(v & ((1u32 << bits) - 1)).to_u64()].to_u32(), row: v >> bits }
+}
+
+/// The value a coded index of kind `x` has for that table and row.
+pub fn coded(x: u64, table: u32, row: u32) -> u32 {
+    let tag: u32 = 0
+    for t in CODED[x] {
+        if t.to_u32() == table { break }
+        tag += 1
+    }
+    row << TAG_BITS[x] | tag
+}
+
+/// The first row of `t`, sorted by column `c`, whose value there is at least `v`.
+pub fn Image.seek(m: Image, d: [u8], t: u32, c: u64, v: u32) -> u32 {
+    let lo: u32 = 1
+    let hi = m.count(t) + 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.get(d, t, mid, c) < v { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@inline
+pub fn cstr_len(d: [u8], at: u64) -> u64 { std.bytes.find_byte(d, at, d.len(), 0) - at }
+
+/// Reads a compressed number and steps over it.
+@inline
+pub fn number(d: [u8], mut p: u64) -> u32 {
+    let a = d[p].to_u32()
+    if a < 0x80 {
+        p += 1
+        a
+    } else if a < 0xC0 {
+        p += 2
+        (a & 0x3F) << 8 | d[p - 1].to_u32()
+    } else {
+        p += 4
+        (a & 0x1F) << 24 | d[p - 3].to_u32() << 16 | d[p - 2].to_u32() << 8 | d[p - 1].to_u32()
+    }
+}

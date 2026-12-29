@@ -1,0 +1,23 @@
+using System.Text;using Microsoft.CodeAnalysis;using Microsoft.CodeAnalysis.CSharp;using Microsoft.CodeAnalysis.CSharp.Syntax;
+static class Snippets{
+ // Every C#-looking string literal in FILES, parsed alone. src.pack: u32 length + UTF-8 bytes each.
+ // tree.pack: u32 node count + nodes as in Trees.cs. errors.txt: a line of distinct error ids per snippet.
+ public static void Dump(string[] files,CSharpParseOptions po,string dir){
+  Directory.CreateDirectory(dir);var set=new System.Collections.Concurrent.ConcurrentDictionary<string,int>();
+  Parallel.For(0,files.Length,k=>{
+   foreach(var t in CSharpSyntaxTree.ParseText(File.ReadAllText(files[k]),po).GetRoot().DescendantTokens()){
+    if(t.Value is not string s||t.IsKind(SyntaxKind.IdentifierToken)||s.Length<4||s.IndexOfAny(['{','(',';','=','<','['])<0)continue;
+    if(s.Contains('\0')||!Whole(s))continue;
+    s=s.TrimEnd();set.TryAdd(s,0);if(!s.EndsWith(';')&&!s.EndsWith('}'))set.TryAdd(s+";",0);}});
+  var all=set.Keys.OrderBy(x=>x,StringComparer.Ordinal).ToArray();var trees=new byte[all.Length][];var errors=new string[all.Length];
+  po=po.WithPreprocessorSymbols();
+  Parallel.For(0,all.Length,k=>{var txt=all[k];var map=new int[txt.Length+1];int b=0;for(int i=0;i<txt.Length;i++){map[i]=b;char c=txt[i];b+=c<0x80?1:c<0x800?2:char.IsSurrogate(c)?2:3;}map[txt.Length]=b;
+   var tree=CSharpSyntaxTree.ParseText(txt,po);errors[k]=string.Join(' ',tree.GetDiagnostics().Where(d=>d.Severity==DiagnosticSeverity.Error).Select(d=>d.Id).Distinct());
+   var m=new MemoryStream();using var w=new BinaryWriter(m);w.Write(0);int count=0;
+   foreach(var n in tree.GetRoot().DescendantNodesAndSelf()){count++;w.Write((ushort)n.RawKind);w.Write((ushort)Math.Min(65535,n.ChildNodes().Count()));var s=n.Span;if(s.Length==0){w.Write(0);w.Write(0);}else{w.Write(map[s.Start]);w.Write(map[s.End]);}}
+   w.Flush();var a=m.ToArray();BitConverter.TryWriteBytes(a,count);trees[k]=a;});
+  using(var o=new BinaryWriter(File.Create(dir+"/src.pack")))foreach(var s in all){var x=Encoding.UTF8.GetBytes(s);o.Write(x.Length);o.Write(x);}
+  using(var o=File.Create(dir+"/tree.pack"))foreach(var x in trees)o.Write(x);
+  File.WriteAllLines(dir+"/errors.txt",errors);Console.WriteLine($"{all.Length} snippets, {errors.Count(e=>e!="")} with errors");}
+ static bool Whole(string s){for(int i=0;i<s.Length;i++)if(char.IsSurrogate(s[i])){if(i+1<s.Length&&char.IsSurrogatePair(s[i],s[i+1]))i++;else return false;}return true;}
+}

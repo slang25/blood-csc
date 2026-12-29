@@ -1,0 +1,186 @@
+/// Which fields a struct constructor leaves unset, or uses too early: those start out as their default.
+namespace settle
+
+priv const NONE: u32 = 0xFFFFFFFF
+priv const ALL: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Bit `i` of a set is for `fields[i]`. Code that is never reached has every field set.
+priv struct State {
+    fields: Vec<u32>
+    set: u64
+    /// Fields that need a default.
+    wanted: u64
+    /// What is set at each label, wherever it is reached from.
+    labels: Vec<u64>
+    changed: bool
+}
+
+/// Puts the defaults before the body of a constructor; all of its lowered tree but the spills taken out.
+pub fn bound.Body.settle_fields(mut b: bound.Body, d: code.Program, body: u32, all: Vec<u32>) {
+    let s = State { fields: all.clone(), set: 0, wanted: 0, labels: [], changed: true }
+    if s.fields.len() == 0 { return }
+    if s.fields.len() > 64 { let _ = b.give_up("struct with many fields", b.node(body).syntax); return }
+    while s.changed {
+        s.changed = false
+        s.wanted = 0
+        s.set = 0
+        b.settle_statement(d, body, mut s)
+        if b.stop { return }
+    }
+    let all: Vec<u32> = []
+    let id = b.node(body).syntax
+    for i in 0..s.fields.len() {
+        if s.wanted >> i & 1 == 0 { continue }
+        let f = s.fields[i]
+        let place = b.field(d, f, b.me.ty, id)
+        let value = b.lower(d, b.default_of(d, b.ty(place), id), true)
+        all.push(b.effect(b.assign(place, value, false, id), id))
+    }
+    if all.len() == 0 { return }
+    for x in b.items(b.node(body).b) { all.push(x) }
+    let list = b.list(all)
+    b.nodes[body.to_u64()].b = list
+}
+
+/// The field is read, or the whole object if it is NONE.
+priv fn State.used(mut s: State, field: u32) {
+    for i in 0..s.fields.len() {
+        if field != NONE && s.fields[i] != field { continue }
+        if s.set >> i & 1 == 0 { s.wanted |= 1 << i }
+        s.set |= 1 << i
+    }
+}
+
+priv fn State.assigned(mut s: State, field: u32) { for i in 0..s.fields.len() { if field == NONE || s.fields[i] == field { s.set |= 1 << i } } }
+
+/// The label is reached with what is set now.
+priv fn State.reach(mut s: State, label: u32) {
+    while s.labels.len() <= label.to_u64() { s.labels.push(ALL) }
+    let both = s.labels[label.to_u64()] & s.set
+    if both != s.labels[label.to_u64()] { s.labels[label.to_u64()] = both; s.changed = true }
+}
+
+priv fn bound.Body.settle_list(mut b: bound.Body, d: code.Program, list: u32, mut s: State) {
+    for i in 0..b.count(list) { b.settle_statement(d, b.item(list, i), mut s) }
+}
+
+priv fn bound.Body.settle_statement(mut b: bound.Body, d: code.Program, id: u32, mut s: State) {
+    if id == NONE || b.stop { return }
+    let n = b.node(id)
+    match n.op {
+        bound.BLOCK | bound.SCOPE => b.settle_list(d, n.b, mut s)
+        bound.EXPRESSION => b.settle_value(d, n.a, mut s)
+        bound.RETURN => { b.settle_value(d, n.a, mut s); s.used(NONE); s.set = ALL }
+        bound.THROW | bound.THROW_SWITCH => { b.settle_value(d, n.a, mut s); s.set = ALL }
+        bound.GOTO => { s.reach(n.a); s.set = ALL }
+        bound.LABEL => { s.reach(n.a); s.set = s.labels[n.a.to_u64()] }
+        bound.BRANCH => { b.settle_value(d, n.a, mut s); s.reach(n.b) }
+        bound.SWITCH => {
+            b.settle_value(d, n.a, mut s)
+            let i: u32 = 1
+            while i < b.count(n.b) { s.reach(b.item(n.b, i)); i += 2 }
+            s.reach(n.c)
+            s.set = ALL
+        }
+        bound.TRY => {
+            let before = s.set
+            b.settle_statement(d, n.a, mut s)
+            let after = s.set
+            for i in 0..b.count(n.b) {
+                let c = b.catches[b.node(b.item(n.b, i)).c.to_u64()]
+                s.set = before
+                if c.prologue != NONE { b.settle_list(d, c.prologue, mut s) }
+                b.settle_value(d, c.filter, mut s)
+                b.settle_statement(d, c.body, mut s)
+                after &= s.set
+            }
+            s.set = after
+            if n.c != NONE {
+                s.set = before
+                b.settle_statement(d, n.c, mut s)
+                s.set |= after
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn bound.Body.settle_items(mut b: bound.Body, d: code.Program, list: u32, mut s: State) {
+    let outs: Vec<u32> = []
+    for i in 0..b.count(list) {
+        let x = b.item(list, i)
+        let n = b.node(x)
+        if n.op == bound.FIELD && n.a != NONE && b.op(n.a) == bound.THIS && b.arg_ref(list, i) == world.OUT { outs.push(n.b) }
+        else { b.settle_value(d, x, mut s) }
+    }
+    for f in outs { s.assigned(f) }
+}
+
+/// Runs `id` only sometimes.
+priv fn bound.Body.settle_maybe(mut b: bound.Body, d: code.Program, id: u32, mut s: State) {
+    let was = s.set
+    b.settle_value(d, id, mut s)
+    s.set &= was
+}
+
+priv fn bound.Body.settle_value(mut b: bound.Body, d: code.Program, id: u32, mut s: State) {
+    if id == NONE || b.stop { return }
+    let n = b.node(id)
+    match n.op {
+        bound.THIS | bound.BASE => s.used(NONE)
+        bound.FIELD => if n.a != NONE && b.op(n.a) == bound.THIS { s.used(n.b) } else { b.settle_value(d, n.a, mut s) }
+        bound.LITERAL | bound.LOCAL | bound.PARAM | bound.DEFAULT | bound.TYPE_OF | bound.SIZE_OF | bound.RECEIVER | bound.FUNCTION | bound.CLOSURE | bound.TREE | bound.TYPE | bound.METHOD_INFO | bound.FIELD_INFO => {}
+        bound.CONVERT | bound.BY_COPY | bound.UNARY | bound.ADDRESS_OF | bound.REF_ACCESS | bound.LENGTH | bound.DEREF | bound.SPAN_OF_ARRAY | bound.IS | bound.AS | bound.NEW_DELEGATE => b.settle_value(d, n.a, mut s)
+        bound.THROW_VALUE => { b.settle_value(d, n.a, mut s); s.set = ALL }
+        bound.ASSIGN => {
+            let x = b.node(n.a)
+            if x.op == bound.THIS { b.settle_value(d, n.b, mut s); s.assigned(NONE); return }
+            // Part of a field is neither read nor set as a whole.
+            let at = x
+            while at.op == bound.FIELD && at.a != NONE && b.op(at.a) == bound.FIELD { at = b.node(at.a) }
+            if at.op == bound.FIELD && at.a != NONE && b.op(at.a) == bound.THIS {
+                b.settle_value(d, n.b, mut s)
+                if x.a == at.a { s.assigned(x.b) }
+                return
+            }
+            if x.op != bound.LOCAL && x.op != bound.PARAM { b.settle_value(d, n.a, mut s) }
+            b.settle_value(d, n.b, mut s)
+        }
+        bound.BINARY => {
+            b.settle_value(d, n.a, mut s)
+            if n.mode == bound.AND_ALSO || n.mode == bound.OR_ELSE { b.settle_maybe(d, n.b, mut s) } else { b.settle_value(d, n.b, mut s) }
+        }
+        bound.COALESCE | bound.ACCESS => { b.settle_value(d, n.a, mut s); b.settle_maybe(d, n.b, mut s) }
+        bound.CONDITIONAL => {
+            b.settle_value(d, n.a, mut s)
+            let was = s.set
+            b.settle_value(d, n.b, mut s)
+            let one = s.set
+            s.set = was
+            b.settle_value(d, n.c, mut s)
+            s.set &= one
+        }
+        bound.SEQUENCE => { b.settle_items(d, n.b, mut s); b.settle_value(d, n.c, mut s) }
+        bound.SPILL => { b.settle_list(d, n.b, mut s); b.settle_value(d, n.c, mut s) }
+        bound.CALL | bound.NEW | bound.CALL_POINTER => {
+            // An automatic property is its field.
+            if n.op == bound.CALL && n.a != NONE && b.op(n.a) == bound.THIS {
+                let k = b.targets[n.b.to_u64()].method
+                let m = b.method(d, k)
+                if m.marks & world.ACCESSOR != 0 && m.marks & world.AUTO != 0 && d.w.property_of(k) != NONE {
+                    b.settle_items(d, n.c, mut s)
+                    let f = d.w.properties[d.w.property_of(k).to_u64()].field
+                    if m.ret == types.VOID { s.assigned(f) } else { s.used(f) }
+                    return
+                }
+            }
+            if n.op != bound.NEW { b.settle_value(d, n.a, mut s) }
+            b.settle_items(d, n.c, mut s)
+        }
+        bound.ELEMENT => { b.settle_value(d, n.a, mut s); b.settle_items(d, n.b, mut s) }
+        bound.NEW_ARRAY => { b.settle_items(d, n.a, mut s); b.settle_value(d, n.b, mut s) }
+        bound.ARRAY_INIT => b.settle_items(d, n.a, mut s)
+        bound.COMPLEX_RECEIVER | bound.STACK_ALLOC => { b.settle_value(d, n.a, mut s); b.settle_value(d, n.b, mut s) }
+        _ => { let _ = b.give_up("op ${n.op} in a struct constructor", n.syntax) }
+    }
+}

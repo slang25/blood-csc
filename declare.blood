@@ -1,0 +1,1338 @@
+/// Turns the declarations of the source files into definitions and members.
+namespace declare
+
+/// Runs every declaration phase.
+pub fn run(move w: world.World, move names: intern.Names, move units: Vec<code.Unit>, mut f: find.Finder) -> code.Program {
+    let d = code.Program.new(move w, move names, move units)
+    let parts: Vec<code.Part> = []
+    for i in 0..d.units.len() { d.file(mut f, i.to_u32(), mut parts) }
+    d.group_parts(parts)
+    import.prefer_source(mut d.w, mut d.names, d.first)
+    d.usings(mut f)
+    // Known early: names in it are not spelled as in other files.
+    d.made.file = d.units.len().to_u32() - 1
+    let first = d.first.to_u64()
+    for i in first..d.w.defs.len() { d.bases(mut f, i.to_u32()) }
+    for i in first..d.w.defs.len() { d.bounds(mut f, i.to_u32()) }
+    for i in first..d.w.defs.len() { d.members(mut f, i.to_u32()) }
+    d.find_builders(mut f)
+    extend.shells(mut d, mut f)
+    generated.find(mut d)
+    anonymous.declare_all(mut d, mut f)
+    d.w.group_members(d.first, d.source.method, d.source.field, d.source.property, d.source.event)
+    for i in d.source.method.to_u64()..d.w.methods.len() { if d.w.methods[i].arity > 0 && d.w.methods[i].marks & (world.OVERRIDE | world.EXPLICIT) != 0 { d.inherit_bounds(mut f, i.to_u32()) } }
+    d
+}
+
+/// What the `CollectionBuilder` and `AsyncMethodBuilder` attributes of the source name.
+priv fn code.Program.find_builders(mut d: code.Program, mut f: find.Finder) {
+    for p in d.parts.clone() {
+        if d.w.def(p.def).marks & world.BUILDER == 0 { continue }
+        for l in d.units[p.file.to_u64()].kids(p.node).to_vec() {
+            let u = d.units[p.file.to_u64()]
+            if u.kind(l) != node.ATTRIBUTE_LIST { break }
+            for a in u.kids(l).to_vec() {
+                let u = d.units[p.file.to_u64()]
+                if u.kind(a) != node.ATTRIBUTE || u.kids(a).len() < 2 { continue }
+                if std.slice.eq(attribute_name(u, a), "AsyncMethodBuilder") {
+                    let arg = u.kid(u.kid(a, 1), 0)
+                    let ty = u.kid(arg, u.kids(arg).len() - 1)
+                    if u.kind(ty) != node.TYPE_OF_EXPRESSION { continue }
+                    let t = d.ty(mut f, code.Context { file: p.file, scope: p.scope, def: p.def, method: world.NONE }, u.kid(ty, 0))
+                    d.w.builders.push(world.Builder { def: p.def, by: f.types.def(t), name: 0, method: world.NONE })
+                    continue
+                }
+                if !std.slice.eq(attribute_name(u, a), "CollectionBuilder") { continue }
+                let args = u.kids(u.kid(a, 1)).to_vec()
+                if args.len() != 2 { continue }
+                let ty = u.kid(args[0], u.kids(args[0]).len() - 1)
+                let name = u.kid(args[1], u.kids(args[1]).len() - 1)
+                if u.kind(ty) != node.TYPE_OF_EXPRESSION { continue }
+                let method = world.NONE
+                if u.kind(name) == node.INVOCATION_EXPRESSION {
+                    let x = u.kid(u.kid(u.kid(name, 1), 0), 0)
+                    while u.kind(x) == node.SIMPLE_MEMBER_ACCESS_EXPRESSION { x = u.kid(x, 1) }
+                    method = u.name(x)
+                } else {
+                    let s = u.token_text(u.node(name).main)
+                    if s.len() > 2 { method = d.names.find(s[1..s.len() - 1]) }
+                }
+                let of = u.kid(ty, 0)
+                let t = d.ty(mut f, code.Context { file: p.file, scope: p.scope, def: p.def, method: world.NONE }, of)
+                d.w.builders.push(world.Builder { def: p.def, by: f.types.def(t), name: 0, method })
+            }
+        }
+    }
+}
+
+/// The type a node names; works out the bases of other types where the answer depends on them.
+pub fn code.Program.ty(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32) -> u32 {
+    while true {
+        let t = f.ty(d, c, id)
+        if f.need == world.NONE { return t }
+        let def = f.need
+        f.need = world.NONE
+        d.bases(mut f, def)
+    }
+    0
+}
+
+priv fn code.Program.space_or_type(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, usings: bool) -> find.Found {
+    while true {
+        let g = f.space_or_type(d, c, id, usings)
+        if f.need == world.NONE { return g }
+        let def = f.need
+        f.need = world.NONE
+        d.bases(mut f, def)
+    }
+    find.Found { ty: 0, space: world.NONE }
+}
+
+// ---- Types and namespaces ----
+
+priv fn code.Program.file(mut d: code.Program, mut f: find.Finder, file: u32, mut parts: Vec<code.Part>) {
+    let root = d.units[file.to_u64()].tree.nodes.len().to_u32() - 1
+    let scope = d.scope(world.NONE, 0, file, root)
+    d.container(mut f, file, root, scope, world.NONE, mut parts)
+}
+
+priv fn code.Program.scope(mut d: code.Program, parent: u32, space: u32, file: u32, id: u32) -> u32 {
+    d.scopes.push(code.Scope { parent, space, file, node: id, spaces: [], statics: [], aliases: [] })
+    d.scopes.len().to_u32() - 1
+}
+
+/// Declares the types and namespaces directly inside a node.
+priv fn code.Program.container(mut d: code.Program, mut f: find.Finder, file: u32, id: u32, scope: u32, outer: u32, mut parts: Vec<code.Part>) {
+    let kids = d.units[file.to_u64()].kids(id).to_vec()
+    for k in kids {
+        let what = d.units[file.to_u64()].kind(k)
+        if what == node.NAMESPACE_DECLARATION || what == node.FILE_SCOPED_NAMESPACE_DECLARATION {
+            let space = d.add_space(d.scopes[scope.to_u64()].space, file, d.units[file.to_u64()].kid(k, 0))
+            let inner = d.scope(scope, space, file, k)
+            d.container(mut f, file, k, inner, world.NONE, mut parts)
+        } else if code.is_type_declaration(what) && what != node.EXTENSION_BLOCK_DECLARATION {
+            let def = d.type_part(mut f, file, k, scope, outer, mut parts)
+            if what != node.ENUM_DECLARATION && what != node.DELEGATE_DECLARATION { d.container(mut f, file, k, scope, def, mut parts) }
+        }
+    }
+}
+
+priv fn code.Program.add_space(mut d: code.Program, parent: u32, file: u32, name: u32) -> u32 {
+    let u = d.units[file.to_u64()]
+    if u.kind(name) == node.QUALIFIED_NAME {
+        let left = u.kid(name, 0)
+        let right = u.name(u.kid(name, 1))
+        let space = d.add_space(parent, file, left)
+        return d.w.add_space(space, right)
+    }
+    let n = u.name(name)
+    d.w.add_space(parent, n)
+}
+
+/// The definition for one part of a type, new unless another part came first.
+priv fn code.Program.type_part(mut d: code.Program, mut f: find.Finder, file: u32, id: u32, scope: u32, outer: u32, mut parts: Vec<code.Part>) -> u32 {
+    let u = d.units[file.to_u64()]
+    let name = u.name(id)
+    let mods = u.modifiers(id)
+    let list = u.find(id, node.TYPE_PARAMETER_LIST)
+    let own: u32 = if list == world.NONE { 0 } else { u.kids(list).len().to_u32() }
+    let space = d.scopes[scope.to_u64()].space
+    let found = d.w.find_def(if outer == world.NONE { space } else { outer | world.IN_TYPE }, name, own)
+    let alone = mods & code.FILE != 0
+    while found != world.NONE {
+        let x = d.w.def(found)
+        if x.image == d.image && (x.marks & world.FILE_LOCAL != 0) == alone && (!alone || x.row == file) { break }
+        found = x.twin
+    }
+    if found != world.NONE {
+        parts.push(code.Part { def: found, file, node: id, scope, mods })
+        return found
+    }
+    if alone {
+        while d.w.files.len() <= file.to_u64() { d.w.files.push("") }
+        d.w.files[file.to_u64()] = file_prefix(u.path)
+    }
+    let what = u.kind(id)
+    let kind = match what {
+        node.STRUCT_DECLARATION | node.RECORD_STRUCT_DECLARATION => world.STRUCT
+        node.INTERFACE_DECLARATION => world.INTERFACE
+        node.ENUM_DECLARATION => world.ENUM
+        node.DELEGATE_DECLARATION => world.DELEGATE
+        _ => world.CLASS
+    }
+    let outer_arity: u32 = if outer == world.NONE { 0 } else { d.w.def(outer).arity }
+    let type_params = d.w.type_params.len().to_u32()
+    if outer_arity > 0 {
+        let from = d.w.def(outer).type_params
+        for i in 0..outer_arity {
+            let g = d.w.type_params[(from + i).to_u64()]
+            d.w.type_params.push(g)
+        }
+    }
+    if list != world.NONE { d.type_params(file, id, list) }
+    let def = d.w.add_def(world.Def {
+        name, space, outer, image: d.image, row: if alone { file } else { 0 }, flags: 0, marks: if alone { world.FILE_LOCAL } else { 0 }, kind, arity: outer_arity + own, outer_arity, base: 0,
+        interfaces: 0, interface_count: 0, type_params, members: 0, member_count: 0, under: 0, this: 0, twin: world.NONE, indexer: 0,
+    }, own)
+    d.w.defs[def.to_u64()].this = f.types.open(def, outer_arity + own)
+    d.based.push(0)
+    parts.push(code.Part { def, file, node: id, scope, mods })
+    def
+}
+
+/// How the names of `file` types in a file start: with the file's name and the hash of its path.
+priv fn file_prefix(path: str) -> str {
+    let name = path.split("/")
+    let bytes = std.bytes.of_str(name[name.len() - 1])
+    let end = bytes.len()
+    for i in 0..bytes.len() { if bytes[i] == '.' { end = i } }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('<')
+    for c in bytes[0..end] { out.push_byte(if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' { c } else { '_' }) }
+    out.push_str(">F")
+    let digits = "0123456789ABCDEF"
+    let from = std.bytes.of_str(digits)
+    for x in std.crypto.sha256(std.bytes.of_str(path)) { out.push_byte(from[(x >> 4).to_u64()]); out.push_byte(from[(x & 15).to_u64()]) }
+    out.push_str("__")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Adds the parameters of a TypeParameterList, with what the constraint clauses of `owner` say in
+/// keywords. Their other bounds need names to be known.
+pub fn code.Program.type_params(mut d: code.Program, file: u32, owner: u32, list: u32) {
+    let u = d.units[file.to_u64()]
+    for p in u.kids(list) {
+        let name = u.name(p)
+        let flags = constraint_flags(u, owner, name)
+        let at = u.after_attributes(p)
+        if u.token(at) == kind.OUT_KW { flags |= 1 } else if u.token(at) == kind.IN_KW { flags |= 2 }
+        d.w.type_params.push(world.TypeParam { name, flags, bounds: 0, bound_count: 0 })
+    }
+}
+
+/// What the constraint clauses of `owner` say of a type parameter in keywords.
+pub fn constraint_flags(u: code.Unit, owner: u32, name: u32) -> u32 {
+    let flags: u32 = 0
+    for c in u.kids(owner) {
+        if u.kind(c) != node.TYPE_PARAMETER_CONSTRAINT_CLAUSE || u.name(u.kid(c, 0)) != name { continue }
+        for b in u.kids(c) {
+            match u.kind(b) {
+                node.CLASS_CONSTRAINT => flags |= world.MUST_BE_CLASS
+                node.STRUCT_CONSTRAINT => flags |= world.MUST_BE_STRUCT | world.MUST_HAVE_NEW
+                node.CONSTRUCTOR_CONSTRAINT => flags |= world.MUST_HAVE_NEW
+                node.ALLOWS_CONSTRAINT_CLAUSE => flags |= 0x20
+                node.TYPE_CONSTRAINT => {
+                    let t = u.kid(b, 0)
+                    if u.kind(t) == node.IDENTIFIER_NAME && std.slice.eq(u.token_text(u.node(t).main), "unmanaged") { flags |= world.MUST_BE_UNMANAGED | world.MUST_BE_STRUCT | world.MUST_HAVE_NEW }
+                }
+                _ => ()
+            }
+        }
+    }
+    flags
+}
+
+/// Puts the parts of each type side by side.
+priv fn code.Program.group_parts(mut d: code.Program, parts: Vec<code.Part>) {
+    let n = d.w.defs.len() - d.first.to_u64()
+    let from: Vec<u32> = Vec.filled(n + 1, 0u32)
+    for p in parts { from[(p.def - d.first).to_u64() + 1] += 1 }
+    for i in 0..n { from[i + 1] += from[i] }
+    let next = from.clone()
+    let out: Vec<code.Part> = parts.clone()
+    for p in parts {
+        let i = (p.def - d.first).to_u64()
+        out[next[i].to_u64()] = p
+        next[i] += 1
+    }
+    d.parts = move out
+    d.part_from = move from
+    for i in 0..n {
+        let mods: u32 = 0
+        let marks: u32 = 0
+        let symbols: Vec<Vec<u8>> = []
+        for p in d.parts_of(d.first + i.to_u32()) {
+            mods |= p.mods
+            let u = d.units[p.file.to_u64()]
+            for l in u.kids(p.node) {
+                if u.kind(l) != node.ATTRIBUTE_LIST { break }
+                for a in u.kids(l) {
+                    if u.kind(a) != node.ATTRIBUTE { continue }
+                    let n = attribute_name(u, a)
+                    if std.slice.eq(n, "InterpolatedStringHandler") { marks |= world.HANDLER }
+                    if std.slice.eq(n, "CompilerLoweringPreserve") { marks |= world.PRESERVED }
+                    if std.slice.eq(n, "CollectionBuilder") || std.slice.eq(n, "AsyncMethodBuilder") { marks |= world.BUILDER }
+                    if std.slice.eq(n, "Conditional") && u.kids(a).len() > 1 {
+                        let t = u.token_text(u.node(u.kid(u.kid(u.kid(a, 1), 0), 0)).main)
+                        if t.len() > 2 && t[0] == '"' { symbols.push(t[1..t.len() - 1].to_vec()) }
+                    }
+                }
+            }
+        }
+        for s in symbols { let name = import.add_name(mut d.names, s); d.w.conditional_types.push(world.Conditional { def: d.first + i.to_u32(), name }) }
+        let x = d.w.defs[d.first.to_u64() + i]
+        x.marks |= marks
+        if mods & code.STATIC != 0 { x.marks |= world.STATIC_CLASS }
+        if mods & code.READONLY != 0 { x.marks |= world.READONLY }
+        if mods & code.REF != 0 { x.marks |= world.BYREF_LIKE }
+        x.flags = type_flags(mods, x)
+        d.w.defs[d.first.to_u64() + i] = x
+    }
+}
+
+pub fn code.Program.parts_of(d: code.Program, def: u32) -> [code.Part] from { d } {
+    let i = (def - d.first).to_u64()
+    d.parts[d.part_from[i].to_u64()..d.part_from[i + 1].to_u64()]
+}
+
+priv fn type_flags(mods: u32, x: world.Def) -> u32 {
+    let access: u32 = match mods & code.ACCESS {
+        code.PUBLIC => if x.outer == world.NONE { 1 } else { 2 }
+        code.PRIVATE => 3
+        code.PROTECTED => 4
+        code.INTERNAL => if x.outer == world.NONE { 0 } else { 5 }
+        6 => 6
+        12 => 7
+        _ => if x.outer == world.NONE { 0 } else { 3 }
+    }
+    if access == 6 || access == 7 { access = 13 - access; access = if mods & code.PRIVATE != 0 { 6 } else { 7 } }
+    let f = access
+    match x.kind {
+        world.INTERFACE => f |= world.TYPE_INTERFACE | world.TYPE_ABSTRACT
+        world.STRUCT => f |= world.TYPE_SEALED | 8
+        world.ENUM | world.DELEGATE => f |= world.TYPE_SEALED
+        _ => {
+            if mods & code.STATIC != 0 { f |= world.TYPE_SEALED | world.TYPE_ABSTRACT }
+            if mods & code.SEALED != 0 { f |= world.TYPE_SEALED }
+            if mods & code.ABSTRACT != 0 { f |= world.TYPE_ABSTRACT }
+        }
+    }
+    f
+}
+
+// ---- Using directives ----
+
+priv fn code.Program.usings(mut d: code.Program, mut f: find.Finder) {
+    // Namespaces first: aliases and `using static` can depend on them.
+    let global_spaces: Vec<u32> = []
+    let global_statics: Vec<u32> = []
+    let global_aliases: Vec<code.Alias> = []
+    for round in 0..2 {
+        for s in 0..d.scopes.len() {
+            let file = d.scopes[s].file
+            let kids = d.units[file.to_u64()].kids(d.scopes[s].node).to_vec()
+            for k in kids {
+                let u = d.units[file.to_u64()]
+                if u.kind(k) != node.USING_DIRECTIVE { continue }
+                let at = u.node(k).first
+                let everywhere = u.token(at) == kind.C_GLOBAL
+                if everywhere { at += 1 }
+                let is_static = u.token(at + 1) == kind.STATIC_KW
+                let last = u.kids(k)[u.kids(k).len() - 1]
+                let named = u.kind(u.kid(k, 0)) == node.NAME_EQUALS
+                if (is_static || named) != (round == 1) { continue }
+                let context = code.Context { file, scope: s.to_u32(), def: world.NONE, method: world.NONE }
+                if round == 0 {
+                    // Not `this` scope's own usings: they cannot see each other.
+                    let found = d.space_or_type(mut f, context, last, false)
+                    if found.space == world.NONE { f.error(d, file, k, "unknown namespace"); continue }
+                    if everywhere { global_spaces.push(found.space) } else { d.scopes[s].spaces.push(found.space) }
+                } else if is_static {
+                    let ty = d.ty(mut f, context, last)
+                    if everywhere { global_statics.push(ty) } else { d.scopes[s].statics.push(ty) }
+                } else {
+                    let name = u.name(u.kid(u.kid(k, 0), 0))
+                    let what = u.kind(last)
+                    let found = find.Found { ty: 0, space: world.NONE }
+                    if what == node.IDENTIFIER_NAME || what == node.QUALIFIED_NAME || what == node.ALIAS_QUALIFIED_NAME || what == node.GENERIC_NAME { found = d.space_or_type(mut f, context, last, true) }
+                    else { found.ty = d.ty(mut f, context, last) }
+                    let a = code.Alias { name, ty: found.ty, space: found.space, file, node: last }
+                    if everywhere { global_aliases.push(a) } else { d.scopes[s].aliases.push(a) }
+                }
+            }
+        }
+        if round == 0 { for s in mut d.scopes { if s.parent == world.NONE { for g in global_spaces { s.spaces.push(g) } } } }
+    }
+    for s in mut d.scopes { if s.parent == world.NONE { for t in global_statics { s.statics.push(t) }; for a in global_aliases { s.aliases.push(a) } } }
+}
+
+// ---- Bases and bounds ----
+
+/// Works out the base type and interfaces of a source type, and first those of the types around it.
+priv fn code.Program.bases(mut d: code.Program, mut f: find.Finder, def: u32) {
+    let i = (def - d.first).to_u64()
+    if d.based[i] != 0 { return }
+    d.based[i] = 1
+    let x = d.w.def(def)
+    if x.outer != world.NONE { d.bases(mut f, x.outer) }
+    let base: u32 = match x.kind {
+        world.STRUCT => types.VALUE_TYPE
+        world.ENUM => types.ENUM
+        world.DELEGATE => types.MULTICAST
+        world.INTERFACE => 0
+        _ => types.OBJECT
+    }
+    let under: u32 = if x.kind == world.ENUM { types.INT } else { 0 }
+    let interfaces: Vec<u32> = []
+    let parts = d.parts_of(def).to_vec()
+    for p in parts {
+        let u = d.units[p.file.to_u64()]
+        let list = u.find(p.node, node.BASE_LIST)
+        if list == world.NONE { continue }
+        // The type itself is not in scope of its own bases, but its type parameters are.
+        let c = code.Context { file: p.file, scope: p.scope, def, method: world.NONE }
+        let kids = u.kids(list).to_vec()
+        for k in kids {
+            let ty = d.ty(mut f, c, d.units[p.file.to_u64()].kid(k, 0))
+            if ty == 0 { continue }
+            if x.kind == world.ENUM { under = ty; continue }
+            let of = f.types.def(ty)
+            if of != types.NO_DEF && d.w.def(of).kind != world.INTERFACE { base = ty }
+            else { d.add_interface(mut f, ty, mut interfaces) }
+        }
+    }
+    if parts.len() > 0 && record.is_record(d.units[parts[0].file.to_u64()].kind(parts[0].node)) {
+        let equatable = lib.find_type(d, std.bytes.of_str("System.IEquatable`1"))
+        if equatable != world.NONE {
+            let ty = f.types.of_one(equatable, x.this)
+            d.add_interface(mut f, ty, mut interfaces)
+        }
+    }
+    d.w.defs[def.to_u64()].base = base
+    d.w.defs[def.to_u64()].under = under
+    for t in interfaces { f.types.stack.push(t) }
+    let at = f.types.keep(interfaces.len().to_u32())
+    d.w.defs[def.to_u64()].interfaces = at
+    d.w.defs[def.to_u64()].interface_count = interfaces.len().to_u32()
+    d.based[i] = 2
+}
+
+/// Adds an interface and those it stands for, in the order Roslyn writes them.
+priv fn code.Program.add_interface(mut d: code.Program, mut f: find.Finder, ty: u32, mut all: Vec<u32>) {
+    if all.contains(ty) { return }
+    all.push(ty)
+    let def = f.types.def(ty)
+    if def == types.NO_DEF { return }
+    if d.w.def(def).image == d.image { d.bases(mut f, def) }
+    let s = f.types.subst_of(ty)
+    for i in 0..d.w.def(def).interface_count {
+        let t = f.types.subst(f.types.lists[(d.w.def(def).interfaces + i).to_u64()], s)
+        d.add_interface(mut f, t, mut all)
+    }
+}
+
+priv fn code.Program.bounds(mut d: code.Program, mut f: find.Finder, def: u32) {
+    let x = d.w.def(def)
+    if x.arity == x.outer_arity {
+        d.copy_outer_bounds(x)
+        return
+    }
+    let parts = d.parts_of(def).to_vec()
+    for p in parts {
+        let c = code.Context { file: p.file, scope: p.scope, def, method: world.NONE }
+        d.clause_bounds(mut f, c, p.node, x.type_params + x.outer_arity, x.arity - x.outer_arity)
+        // Any part may have the clauses.
+        for i in x.type_params + x.outer_arity..x.type_params + x.arity {
+            let more = constraint_flags(d.units[p.file.to_u64()], p.node, d.w.type_params[i.to_u64()].name)
+            d.w.type_params[i.to_u64()].flags |= more
+        }
+    }
+    d.copy_outer_bounds(x)
+}
+
+/// A nested type repeats the parameters of the types around it, which come earlier.
+priv fn code.Program.copy_outer_bounds(mut d: code.Program, x: world.Def) {
+    if x.outer_arity == 0 { return }
+    let from = d.w.def(x.outer).type_params
+    for i in 0..x.outer_arity {
+        let g = d.w.type_params[(from + i).to_u64()]
+        d.w.type_params[(x.type_params + i).to_u64()] = g
+    }
+}
+
+pub fn code.Program.clause_bounds(mut d: code.Program, mut f: find.Finder, c: code.Context, owner: u32, first: u32, count: u32) {
+    let kids = d.units[c.file.to_u64()].kids(owner).to_vec()
+    for k in kids {
+        let u = d.units[c.file.to_u64()]
+        if u.kind(k) != node.TYPE_PARAMETER_CONSTRAINT_CLAUSE { continue }
+        let name = u.name(u.kid(k, 0))
+        let n: u32 = 0
+        let bounds = u.kids(k).to_vec()
+        for b in bounds {
+            let v = d.units[c.file.to_u64()]
+            if v.kind(b) != node.TYPE_CONSTRAINT { continue }
+            let t = v.kid(b, 0)
+            if v.kind(t) == node.IDENTIFIER_NAME {
+                let word = v.token_text(v.node(t).main)
+                if std.slice.eq(word, "unmanaged") || std.slice.eq(word, "notnull") { continue }
+            }
+            let ty = d.ty(mut f, c, t)
+            f.types.stack.push(ty)
+            n += 1
+        }
+        let at = f.types.keep(n)
+        for i in 0..count {
+            let g = (first + i).to_u64()
+            if d.w.type_params[g].name == name {
+                d.w.type_params[g].bounds = at
+                d.w.type_params[g].bound_count = n
+            }
+        }
+    }
+}
+
+// ---- Members ----
+
+/// Fields for the parameters of the primary constructor, the last method declared, that members use.
+priv fn code.Program.capture(mut d: code.Program, c: code.Context, list: u32, parts: Vec<code.Part>, x: world.Def) {
+    let ctor = d.w.methods[d.w.methods.len() - 1]
+    let kids = d.units[c.file.to_u64()].kids(list).to_vec()
+    for i in 0..ctor.count {
+        let q = d.w.param(ctor, i)
+        let used = false
+        let taken = false
+        for p in parts {
+            let u = d.units[p.file.to_u64()]
+            for m in u.kids(p.node) { if captured.is_called(u, m, q.name) { taken = true } else if !used && captured.uses(u, m, q.name) { used = true } }
+        }
+        if !used || taken { continue }
+        let name = std.bytes.Bytes.with_capacity(64)
+        name.push_byte('<')
+        name.push_bytes(d.names.text(q.name))
+        name.push_str(">P")
+        d.captured.push(code.Captured { def: c.def, name: q.name, field: d.w.fields.len().to_u32() })
+        d.w.fields.push(world.Field { name: import.add_name(mut d.names, name), owner: c.def, flags: 1 | (if x.marks & world.READONLY != 0 { world.INIT_ONLY } else { 0 }), marks: 0, ty: q.ty, value: 0, file: c.file, node: kids[i.to_u64()] })
+    }
+}
+
+priv fn code.Program.members(mut d: code.Program, mut f: find.Finder, def: u32) {
+    let x = d.w.def(def)
+    let parts = d.parts_of(def).to_vec()
+    if x.kind == world.ENUM { return d.enum_members(mut f, def, parts[0]) }
+    if x.kind == world.DELEGATE { return d.delegate_members(mut f, def, parts[0]) }
+    let has_ctor = false
+    let has_cctor = false
+    let static_init = false
+    let from = d.w.methods.len()
+    let is_record = record.is_record(d.units[parts[0].file.to_u64()].kind(parts[0].node))
+    if !is_record {
+        // A primary constructor comes first, and after it the parameters that others use.
+        for p in parts {
+            let k = d.units[p.file.to_u64()].find(p.node, node.PARAMETER_LIST)
+            if k == world.NONE { continue }
+            has_ctor = true
+            let c = code.Context { file: p.file, scope: p.scope, def, method: world.NONE }
+            d.constructor(mut f, c, k, if x.flags & world.TYPE_ABSTRACT != 0 { code.PROTECTED } else { code.PUBLIC }, x)
+            d.capture(c, k, parts, x)
+        }
+    }
+    for p in parts {
+        let c = code.Context { file: p.file, scope: p.scope, def, method: world.NONE }
+        let kids = d.units[p.file.to_u64()].kids(p.node).to_vec()
+        for k in kids {
+            let u = d.units[p.file.to_u64()]
+            let mods = u.modifiers(k)
+            match u.kind(k) {
+                node.METHOD_DECLARATION => d.method(mut f, c, k, mods, x)
+                node.CONSTRUCTOR_DECLARATION => {
+                    if mods & code.STATIC != 0 { has_cctor = true } else { has_ctor = true }
+                    d.constructor(mut f, c, k, mods, x)
+                }
+                node.PARAMETER_LIST => {
+                    if !is_record { continue }
+                    has_ctor = true
+                    d.constructor(mut f, c, k, if x.flags & world.TYPE_ABSTRACT != 0 { code.PROTECTED } else { code.PUBLIC }, x)
+                    d.positional(mut f, c, k, x)
+                }
+                node.DESTRUCTOR_DECLARATION => {
+                    let m = d.blank_method(c, k, "Finalize", x)
+                    m.flags = 4 | world.VIRTUAL | 0x80
+                    m.marks = world.OVERRIDE | world.HAS_BODY
+                    m.ret = types.VOID
+                    d.w.methods.push(m)
+                }
+                node.OPERATOR_DECLARATION | node.CONVERSION_OPERATOR_DECLARATION => d.operator(mut f, c, k, mods, x)
+                node.FIELD_DECLARATION => { if d.fields(mut f, c, k, mods, x) { static_init = true } }
+                node.EVENT_FIELD_DECLARATION => d.event_fields(mut f, c, k, mods, x)
+                node.EVENT_DECLARATION => d.event(mut f, c, k, mods, x)
+                node.EXTENSION_BLOCK_DECLARATION => d.extension_block(mut f, c, k, x)
+                node.PROPERTY_DECLARATION | node.INDEXER_DECLARATION => { if d.property(mut f, c, k, mods, x) && mods & code.STATIC != 0 { static_init = true } }
+                _ => ()
+            }
+        }
+    }
+    let c = code.Context { file: parts[0].file, scope: parts[0].scope, def, method: world.NONE }
+    if is_record && has_ctor {
+        // One that copies does not count.
+        has_ctor = false
+        for i in from..d.w.methods.len() {
+            let m = d.w.methods[i]
+            if m.name == import.name_of(import.CTOR) && (m.count != 1 || d.w.param(m, 0).ty != x.this) { has_ctor = true }
+        }
+    }
+    if x.kind == world.CLASS && !has_ctor && x.marks & world.STATIC_CLASS == 0 {
+        let m = d.blank_method(c, parts[0].node, ".ctor", x)
+        m.flags = (if x.flags & world.TYPE_ABSTRACT != 0 { 4 } else { 6 }) | 0x1880
+        m.marks = world.IMPLICIT | world.HAS_BODY
+        m.ret = types.VOID
+        d.w.methods.push(m)
+    }
+    if static_init && !has_cctor {
+        let m = d.blank_method(c, parts[0].node, ".cctor", x)
+        m.flags = 1 | world.STATIC | 0x1880
+        m.marks = world.IMPLICIT | world.HAS_BODY
+        m.ret = types.VOID
+        d.w.methods.push(m)
+    }
+    if is_record { d.record_members(mut f, def, from) }
+    if has_cctor { d.w.defs[def.to_u64()].marks |= world.HAS_CCTOR }
+}
+
+/// Declares the members of an `extension` block as those of the class around it.
+priv fn code.Program.extension_block(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, x: world.Def) {
+    d.w.defs[c.def.to_u64()].marks |= world.EXTENSION
+    d.block = id
+    let index = d.blocks.len()
+    d.blocks.push(extend.Block { file: c.file, scope: c.scope, node: id, def: c.def, members: [] })
+    for k in d.units[c.file.to_u64()].kids(id).to_vec() {
+        let u = d.units[c.file.to_u64()]
+        let mods = u.modifiers(k)
+        let is_static = mods & code.STATIC != 0
+        d.receives = !is_static
+        match u.kind(k) {
+            node.METHOD_DECLARATION => {
+                let i = d.w.methods.len()
+                d.method(mut f, c, k, mods | code.STATIC, x)
+                d.blocks[index].members.push(world.member(d.w.methods[i].name, world.METHODS, i.to_u32()))
+                if !is_static { d.w.methods[i].marks |= world.EXTENSION; continue }
+                let m = d.w.methods[i]
+                d.w.methods.push(world.Method { marks: world.PROBE | m.marks & world.VARARG, ..m })
+                d.receives = true
+                d.parameters(mut f, code.Context { method: i.to_u32() + 1, ..c }, k, i + 1)
+                d.w.added.push(extend.Added { name: m.name, kind: world.METHODS, is_static, probe: i.to_u32() + 1, member: i.to_u32() })
+            }
+            node.PROPERTY_DECLARATION => {
+                d.added_property(mut f, c, k, mods, x)
+                let i = d.w.properties.len() - 1
+                d.blocks[index].members.push(world.member(d.w.properties[i].name, world.PROPERTIES, i.to_u32()))
+            }
+            node.OPERATOR_DECLARATION => {
+                d.receives = false
+                d.operator(mut f, c, k, mods, x)
+                let i = d.w.methods.len() - 1
+                d.blocks[index].members.push(world.member(d.w.methods[i].name, world.METHODS, i.to_u32()))
+            }
+            _ => ()
+        }
+    }
+    d.block = world.NONE
+    d.receives = false
+}
+
+/// The type parameters of the block for the next method; how many there are.
+pub fn code.Program.block_params(mut d: code.Program, file: u32) -> u32 {
+    if d.block == world.NONE { return 0 }
+    let u = d.units[file.to_u64()]
+    let list = u.find(d.block, node.TYPE_PARAMETER_LIST)
+    if list == world.NONE { return 0 }
+    let n = u.kids(list).len().to_u32()
+    d.type_params(file, d.block, list)
+    n
+}
+
+pub fn code.Program.added_property(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, mods: u32, x: world.Def) {
+    let is_static = mods & code.STATIC != 0
+    let name = d.units[c.file.to_u64()].name(id)
+    let flags = method_flags(mods | code.STATIC, x, false)
+    let first = d.w.type_params.len().to_u32()
+    let arity = d.block_params(c.file)
+    let probe = d.w.methods.len().to_u32()
+    let blank = world.Method {
+        name, owner: c.def, flags, marks: world.PROBE, ret: 0, ret_ref: 0, params: 0, count: 0, type_params: first, arity, outer_arity: 0, priority: 0, only_if: 0, file: c.file, node: id,
+    }
+    d.w.methods.push(blank)
+    let inner = code.Context { method: probe, ..c }
+    if arity > 0 { d.clause_bounds(mut f, inner, d.block, first, arity) }
+    let ty_node = type_child(d.units[c.file.to_u64()], id)
+    let ref_kind = ref_kind_of(d.units[c.file.to_u64()], ty_node)
+    let ty = d.ty(mut f, inner, ty_node)
+    d.w.methods[probe.to_u64()].ret = ty
+    d.w.methods[probe.to_u64()].ret_ref = ref_kind
+    d.receives = true
+    d.parameters(mut f, inner, id, probe.to_u64())
+    d.receives = !is_static
+    let p = world.Property { name, owner: c.def, flags, marks: world.EXTENSION, ty, ref_kind, getter: world.NONE, setter: world.NONE, count: 0, file: c.file, node: id, field: world.NONE }
+    let u = d.units[c.file.to_u64()]
+    let list = u.find(id, node.ACCESSOR_LIST)
+    let kids: Vec<u32> = if list == world.NONE { Vec.filled(1, u.find(id, node.ARROW_EXPRESSION_CLAUSE)) } else { u.kids(list).to_vec() }
+    for k in kids {
+        let own = d.units[c.file.to_u64()].modifiers(k)
+        let bits = if own & code.ACCESS != 0 { own_access(flags, access_flags(own, x, false)) } else { flags }
+        let getter = list == world.NONE || d.units[c.file.to_u64()].kind(k) == node.GET_ACCESSOR_DECLARATION
+        let m = d.accessor(mut f, inner, k, if getter { "get_" } else { "set_" }, name, if getter { ty } else { types.VOID }, 0, bits, world.ADDED | world.HAS_BODY)
+        let i = m.to_u64()
+        d.w.methods[i].marks = world.ADDED | world.HAS_BODY
+        d.w.methods[i].flags &= ~world.SPECIAL_NAME
+        d.w.methods[i].type_params = first
+        d.w.methods[i].arity = arity
+        if getter { d.w.methods[i].ret_ref = ref_kind }
+        d.parameters(mut f, inner, id, i)
+        if getter { p.getter = m } else { d.value_param(m, ty); p.setter = m }
+    }
+    d.w.properties.push(p)
+    d.w.added.push(extend.Added { name, kind: world.PROPERTIES, is_static, probe, member: d.w.properties.len().to_u32() - 1 })
+}
+
+priv fn code.Program.intern(mut d: code.Program, s: [u8]) -> u32 { import.add_name(mut d.names, s) }
+
+priv fn code.Program.blank_method(mut d: code.Program, c: code.Context, id: u32, name: str, x: world.Def) -> world.Method {
+    world.Method {
+        name: d.intern(name), owner: c.def, flags: 0, marks: 0, ret: 0, ret_ref: 0, params: d.w.params.len().to_u32(), count: 0,
+        type_params: 0, arity: 0, outer_arity: 0, priority: 0, only_if: 0, file: c.file, node: id,
+    }
+}
+
+/// Accessibility and the like as metadata writes them.
+pub fn method_flags(mods: u32, x: world.Def, explicit: bool) -> u32 {
+    let f = access_flags(mods, x, explicit) | 0x80
+    if mods & code.STATIC != 0 { f |= world.STATIC }
+    if mods & code.EXTERN != 0 { f |= world.ELSEWHERE }
+    if x.kind == world.INTERFACE && mods & code.STATIC == 0 && !explicit {
+        if mods & (code.PRIVATE | code.SEALED) != 0 { return f }
+        f |= world.VIRTUAL | world.NEW_SLOT
+        if mods & code.VIRTUAL == 0 { f |= world.ABSTRACT }
+        return f
+    }
+    if mods & code.ABSTRACT != 0 { f |= world.ABSTRACT | world.VIRTUAL }
+    if mods & code.VIRTUAL != 0 { f |= world.VIRTUAL }
+    if mods & code.OVERRIDE != 0 { f |= world.VIRTUAL }
+    if mods & (code.ABSTRACT | code.VIRTUAL) != 0 && mods & (code.OVERRIDE | code.STATIC) == 0 { f |= world.NEW_SLOT }
+    if mods & code.SEALED != 0 { f |= world.FINAL }
+    if explicit { if f & world.STATIC == 0 { f |= world.VIRTUAL | world.FINAL | world.NEW_SLOT } }
+    // An internal virtual can only be overridden by those who see it: the `strict` bit.
+    else { f = strict(f) }
+    f
+}
+
+/// The flags of an accessor that says itself who sees it. A private one is not virtual.
+priv fn own_access(flags: u32, access: u32) -> u32 { if access == 1 { flags & ~(0x207u32 | world.VIRTUAL | world.NEW_SLOT | world.FINAL) | 1 } else { strict(flags & ~0x207u32 | access) } }
+
+priv fn strict(f: u32) -> u32 { if f & (world.VIRTUAL | world.FINAL) == world.VIRTUAL && f & world.ACCESS <= 3 { f | 0x200 } else { f } }
+
+priv fn access_flags(mods: u32, x: world.Def, explicit: bool) -> u32 {
+    if explicit { return 1 }
+    match mods & code.ACCESS {
+        code.PUBLIC => 6
+        code.PRIVATE => 1
+        code.PROTECTED => 4
+        code.INTERNAL => 3
+        0 => if x.kind == world.INTERFACE { 6 } else { 1 }
+        _ => if mods & code.PRIVATE != 0 { 2 } else { 5 }
+    }
+}
+
+priv fn method_marks(u: code.Unit, id: u32, mods: u32) -> u32 {
+    let m: u32 = 0
+    if mods & code.OVERRIDE != 0 { m |= world.OVERRIDE }
+    if mods & code.ASYNC != 0 { m |= world.ASYNC }
+    if mods & code.READONLY != 0 { m |= world.READONLY }
+    if mods & code.PARTIAL != 0 { m |= world.PARTIAL }
+    if u.find(id, node.BLOCK) != world.NONE || u.find(id, node.ARROW_EXPRESSION_CLAUSE) != world.NONE { m |= world.HAS_BODY }
+    m
+}
+
+/// A member of an interface that has a body is not abstract. Gives the modifier that says so, or 0.
+priv fn body_makes_virtual(u: code.Unit, id: u32, x: world.Def) -> u32 {
+    if x.kind != world.INTERFACE { return 0 }
+    if u.find(id, node.BLOCK) != world.NONE || u.find(id, node.ARROW_EXPRESSION_CLAUSE) != world.NONE { return code.VIRTUAL }
+    let list = u.find(id, node.ACCESSOR_LIST)
+    if list != world.NONE { for k in u.kids(list) { if u.find(k, node.BLOCK) != world.NONE || u.find(k, node.ARROW_EXPRESSION_CLAUSE) != world.NONE { return code.VIRTUAL } } }
+    0
+}
+
+/// How a REF_TYPE passes its value.
+pub fn ref_kind_of(u: code.Unit, id: u32) -> u8 {
+    if u.kind(id) == node.SCOPED_TYPE { return ref_kind_of(u, u.kid(id, 0)) }
+    if u.kind(id) != node.REF_TYPE { return world.BY_VALUE }
+    if u.token(u.node(id).first + 1) == kind.READONLY_KW { world.REF_READONLY } else { world.REF }
+}
+
+/// The child that is the type of a member: the first that is neither attributes nor explicit interface.
+pub fn type_child(u: code.Unit, id: u32) -> u32 {
+    for c in u.kids(id) { if u.kind(c) != node.ATTRIBUTE_LIST && u.kind(c) != node.EXPLICIT_INTERFACE_SPECIFIER { return c } }
+    world.NONE
+}
+
+/// The interface of an explicit implementation, or 0, and the name a member gets for it.
+pub fn code.Program.explicit(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, name: u32) -> Explicit {
+    let u = d.units[c.file.to_u64()]
+    let e = u.find(id, node.EXPLICIT_INTERFACE_SPECIFIER)
+    if e == world.NONE { return Explicit { interface: 0, name } }
+    let ty = d.ty(mut f, c, u.kid(e, 0))
+    let out = std.bytes.Bytes.with_capacity(64)
+    let first = u.kid(e, 0)
+    while u.kind(first) == node.QUALIFIED_NAME { first = u.kid(first, 0) }
+    if u.kind(first) == node.ALIAS_QUALIFIED_NAME && c.file != d.made.file { out.push_bytes(u.token_text(u.node(u.kid(first, 0)).main)); out.push_str("::") }
+    f.display(d, c, ty, mut out)
+    out.push_byte('.')
+    out.push_bytes(d.names.text(name))
+    Explicit { interface: ty, name: d.intern(out) }
+}
+
+@derive(Copy)
+priv struct Explicit { interface: u32, name: u32 }
+
+pub fn code.Program.method(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, mods: u32, x: world.Def) {
+    let e = d.explicit(mut f, c, id, d.units[c.file.to_u64()].name(id))
+    let u = d.units[c.file.to_u64()]
+    let index = d.w.methods.len().to_u32()
+    let list = u.find(id, node.TYPE_PARAMETER_LIST)
+    let first = d.w.type_params.len().to_u32()
+    let before = d.block_params(c.file)
+    let arity = before
+    if list != world.NONE {
+        arity += d.units[c.file.to_u64()].kids(list).len().to_u32()
+        d.type_params(c.file, id, list)
+    }
+    d.w.methods.push(world.Method {
+        name: e.name, owner: c.def, flags: method_flags(mods | body_makes_virtual(u, id, x), x, e.interface != 0), marks: method_marks(u, id, mods) | (if e.interface != 0 { world.EXPLICIT } else { 0 }),
+        ret: 0, ret_ref: 0, params: 0, count: 0, type_params: first, arity, outer_arity: 0, priority: 0, only_if: 0, file: c.file, node: id,
+    })
+    let inner = code.Context { file: c.file, scope: c.scope, def: c.def, method: index }
+    if before > 0 { d.clause_bounds(mut f, inner, d.block, first, before) }
+    if arity > before { d.clause_bounds(mut f, inner, id, first + before, arity - before) }
+    let ty = type_child(d.units[c.file.to_u64()], id)
+    let i = index.to_u64()
+    d.w.methods[i].ret_ref = ref_kind_of(d.units[c.file.to_u64()], ty)
+    d.w.methods[i].ret = d.ty(mut f, inner, ty)
+    d.parameters(mut f, inner, id, i)
+    d.method_attributes(c.file, id, i)
+    // Such a name keeps places free in the table of a COM interface.
+    if x.kind == world.INTERFACE && std.bytes.starts_with(d.names.text(e.name), std.bytes.of_str("_VtblGap")) { d.w.methods[i].flags |= world.SPECIAL_NAME | 0x1000 }
+    if mods & code.PARTIAL != 0 { d.join_partial(index) }
+}
+
+/// Two halves of a partial method are one method: the later one takes the earlier's place.
+priv fn code.Program.join_partial(mut d: code.Program, index: u32) {
+    let m = d.w.method(index)
+    let i = d.source.method
+    while i < index {
+        let o = d.w.method(i)
+        if o.name == m.name && o.owner == m.owner && o.arity == m.arity && o.count == m.count && o.marks & world.PARTIAL != 0 && o.ret == m.ret {
+            let same = true
+            for p in 0..m.count { if d.w.param(o, p).ty != d.w.param(m, p).ty { same = false } }
+            if same {
+                let keep = if m.marks & world.HAS_BODY != 0 { m } else { o }
+                keep.marks |= (o.marks | m.marks) & (world.EXTENSION | world.HAS_BODY)
+                let shown = if m.marks & world.HAS_BODY != 0 { o } else { m }
+                d.halves.push(code.Half { method: i, file: shown.file, node: shown.node })
+                keep.only_if = std.num.max(o.only_if, m.only_if)
+                d.w.methods[i.to_u64()] = keep
+                d.w.methods.truncate(index.to_u64())
+                return
+            }
+        }
+        i += 1
+    }
+}
+
+/// Reads a parameter list into the method with index `i`.
+pub fn code.Program.parameters(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, i: u64) {
+    let u = d.units[c.file.to_u64()]
+    let list = if u.kind(id) == node.PARAMETER_LIST { id } else { u.find(id, node.PARAMETER_LIST) }
+    if list == world.NONE { list = u.find(id, node.BRACKETED_PARAMETER_LIST) }
+    let made: Vec<world.Param> = []
+    if list != world.NONE || d.receives {
+        let kids: Vec<u32> = if d.receives { u.kids(u.find(d.block, node.PARAMETER_LIST)).to_vec() } else { [] }
+        if list != world.NONE { for k in u.kids(list) { kids.push(k) } }
+        for k in kids {
+            let v = d.units[c.file.to_u64()]
+            let n = v.node(k)
+            if v.token(n.main) == kind.ARGLIST_KW { d.w.methods[i].marks |= world.VARARG; continue }
+            let p = world.Param { name: v.tokens.names[n.main.to_u64()], ty: 0, ref_kind: 0, marks: 0, value: 0, takes: 0 }
+            let at = v.after_attributes(k)
+            let takes = world.NONE
+            while at < n.main {
+                match v.token(at) {
+                    kind.REF_KW => p.ref_kind = world.REF
+                    kind.OUT_KW => p.ref_kind = world.OUT
+                    kind.IN_KW => p.ref_kind = world.IN
+                    kind.READONLY_KW => p.ref_kind = world.REF_READONLY
+                    kind.PARAMS_KW => p.marks |= world.PARAMS
+                    kind.THIS_KW => {
+                        d.w.methods[i].marks |= world.EXTENSION
+                        d.w.defs[d.w.methods[i].owner.to_u64()].marks |= world.EXTENSION
+                    }
+                    kind.C_SCOPED => p.marks |= world.SCOPED
+                    _ => break
+                }
+                at += 1
+            }
+            for a in v.kids(k) {
+                if v.kind(a) == node.EQUALS_VALUE_CLAUSE { p.marks |= world.OPTIONAL }
+                if v.kind(a) != node.ATTRIBUTE_LIST { continue }
+                for t in v.kids(a) {
+                    if v.kind(t) != node.ATTRIBUTE { continue }
+                    let name = attribute_name(v, t)
+                    if std.slice.eq(name, "CallerLineNumber") { p.marks |= world.CALLER_LINE }
+                    else if std.slice.eq(name, "CallerFilePath") { p.marks |= world.CALLER_FILE }
+                    else if std.slice.eq(name, "CallerMemberName") { p.marks |= world.CALLER_MEMBER }
+                    else if std.slice.eq(name, "CallerArgumentExpression") { p.marks |= world.CALLER_ARGUMENT; takes = t }
+                    else if std.slice.eq(name, "Optional") { p.marks |= world.OPTIONAL }
+                    else if std.slice.eq(name, "DefaultParameterValue") { p.marks |= world.VALUE_LATER }
+                    else if std.slice.eq(name, "MarshalAs") || std.slice.eq(name, "IUnknownConstant") || std.slice.eq(name, "IDispatchConstant") { p.marks |= world.FROM_COM }
+                    else if std.slice.eq(name, "EnumeratorCancellation") { p.marks |= world.CANCELS }
+                    else if std.slice.eq(name, "InterpolatedStringHandlerArgument") { takes = t }
+                }
+            }
+            let ty = type_child(v, k)
+            p.ty = d.ty(mut f, c, ty)
+            if takes != world.NONE { p.takes = d.handler_takes(c.file, takes) }
+            made.push(p)
+        }
+    }
+    d.w.methods[i].params = d.w.params.len().to_u32()
+    d.w.methods[i].count = made.len().to_u32()
+    for p in made { d.w.params.push(p) }
+}
+
+/// The names an InterpolatedStringHandlerArgument or CallerArgumentExpression attribute gives, as `world.Param.takes`.
+priv fn code.Program.handler_takes(mut d: code.Program, file: u32, id: u32) -> u32 {
+    let u = d.units[file.to_u64()]
+    let all: Vec<u32> = []
+    if u.kids(id).len() > 1 {
+        for a in u.kids(u.kid(id, 1)) {
+            let e = u.kid(a, 0)
+            if u.kind(e) == node.STRING_LITERAL_EXPRESSION {
+                let t = u.token_text(u.node(e).main)
+                all.push(if t.len() == 2 { 0 } else { import.add_name(mut d.names, t[1..t.len() - 1]) })
+            } else if u.kind(e) == node.INVOCATION_EXPRESSION { all.push(u.name(u.kid(u.kid(u.kid(e, 1), 0), 0))) }
+        }
+    }
+    let at = d.w.takes.len().to_u32()
+    d.w.takes.push(all.len().to_u32())
+    for n in all { d.w.takes.push(if n == 0 { import.name_of(import.UNNAMED) } else { n }) }
+    at
+}
+
+/// The last part of an attribute's name, without `Attribute`.
+pub fn attribute_name(u: code.Unit, id: u32) -> [u8] from { u } {
+    let n = u.kid(id, 0)
+    while u.kind(n) == node.QUALIFIED_NAME || u.kind(n) == node.ALIAS_QUALIFIED_NAME { n = u.kid(n, 1) }
+    let s = u.token_text(u.node(n).main)
+    if s.len() > 9 && std.slice.eq(s[s.len() - 9..s.len()], "Attribute") { s[0..s.len() - 9] } else { s }
+}
+
+priv fn code.Program.method_attributes(mut d: code.Program, file: u32, id: u32, i: u64) {
+    let u = d.units[file.to_u64()]
+    let lists = u.kids(id).to_vec()
+    for l in lists {
+        let v = d.units[file.to_u64()]
+        if v.kind(l) != node.ATTRIBUTE_LIST { break }
+        for a in v.kids(l) {
+            if v.kind(a) != node.ATTRIBUTE { continue }
+            let name = attribute_name(v, a)
+            if std.slice.eq(name, "Conditional") {
+                let e = v.kid(v.kid(v.kid(a, 1), 0), 0)
+                let t = v.token_text(v.node(e).main)
+                if v.kind(e) == node.STRING_LITERAL_EXPRESSION { d.w.methods[i].only_if = import.add_name(mut d.names, t[1..t.len() - 1]) }
+                else { d.w.methods[i].marks |= world.CONDITIONAL_LATER }
+            } else if std.slice.eq(name, "OverloadResolutionPriority") {
+                let e = v.kid(v.kid(v.kid(a, 1), 0), 0)
+                let minus = v.kind(e) == node.UNARY_MINUS_EXPRESSION
+                let text = v.token_text(if minus { v.node(e).end - 1 } else { v.node(e).main }).to_str() ?? "0"
+                let n = (std.num.parse_i64(text) catch { _ => 0 }).to_i32()
+                d.w.methods[i].priority = if minus { -n } else { n }
+            }
+        }
+    }
+}
+
+priv fn code.Program.constructor(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, mods: u32, x: world.Def) {
+    let is_static = mods & code.STATIC != 0
+    let m = d.blank_method(c, id, if is_static { ".cctor" } else { ".ctor" }, x)
+    m.flags = method_flags(mods, x, false) | 0x1800
+    m.marks = world.HAS_BODY
+    m.ret = types.VOID
+    let i = d.w.methods.len()
+    d.w.methods.push(m)
+    d.parameters(mut f, c, id, i)
+}
+
+/// The metadata name of an operator: without what `checked` adds, and `Assignment` for those like `+=`.
+priv fn operator_name(u: code.Unit, id: u32, count: u64) -> str {
+    let at = u.node(id).main
+    let k = u.token(at)
+    if u.kind(id) == node.CONVERSION_OPERATOR_DECLARATION { return if k == kind.IMPLICIT_KW { "Implicit" } else { "Explicit" } }
+    let n = u.token(at + 1)
+    if k == kind.GREATER_THAN && n == kind.GREATER_THAN { return match u.token(at + 2) { kind.GREATER_THAN => "UnsignedRightShift", kind.GREATER_THAN_EQUALS => "UnsignedRightShiftAssignment", _ => "RightShift" } }
+    if k == kind.GREATER_THAN && n == kind.GREATER_THAN_EQUALS { return "RightShiftAssignment" }
+    match k {
+        kind.PLUS => if count == 1 { "UnaryPlus" } else { "Addition" }
+        kind.MINUS => if count == 1 { "UnaryNegation" } else { "Subtraction" }
+        kind.ASTERISK => "Multiply"
+        kind.SLASH => "Division"
+        kind.PERCENT => "Modulus"
+        kind.AMPERSAND => "BitwiseAnd"
+        kind.BAR => "BitwiseOr"
+        kind.CARET => "ExclusiveOr"
+        kind.LESS_THAN_LESS_THAN => "LeftShift"
+        kind.EQUALS_EQUALS => "Equality"
+        kind.EXCLAMATION_EQUALS => "Inequality"
+        kind.LESS_THAN => "LessThan"
+        kind.GREATER_THAN => "GreaterThan"
+        kind.LESS_THAN_EQUALS => "LessThanOrEqual"
+        kind.GREATER_THAN_EQUALS => "GreaterThanOrEqual"
+        kind.EXCLAMATION => "LogicalNot"
+        kind.TILDE => "OnesComplement"
+        kind.PLUS_PLUS => if count == 0 { "IncrementAssignment" } else { "Increment" }
+        kind.MINUS_MINUS => if count == 0 { "DecrementAssignment" } else { "Decrement" }
+        kind.TRUE_KW => "True"
+        kind.FALSE_KW => "False"
+        kind.PLUS_EQUALS => "AdditionAssignment"
+        kind.MINUS_EQUALS => "SubtractionAssignment"
+        kind.ASTERISK_EQUALS => "MultiplicationAssignment"
+        kind.SLASH_EQUALS => "DivisionAssignment"
+        kind.PERCENT_EQUALS => "ModulusAssignment"
+        kind.AMPERSAND_EQUALS => "BitwiseAndAssignment"
+        kind.BAR_EQUALS => "BitwiseOrAssignment"
+        kind.CARET_EQUALS => "ExclusiveOrAssignment"
+        kind.LESS_THAN_LESS_THAN_EQUALS => "LeftShiftAssignment"
+        _ => "Unknown"
+    }
+}
+
+priv fn code.Program.operator(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, mods: u32, x: world.Def) {
+    let u = d.units[c.file.to_u64()]
+    let count = u.kids(u.find(id, node.PARAMETER_LIST)).len()
+    let at = u.node(id).main
+    let checked = if u.kind(id) == node.CONVERSION_OPERATOR_DECLARATION { false } else { u.token(at - 1) == kind.CHECKED_KW }
+    // `explicit I.operator checked int`: between the names of the interface and the type.
+    if u.kind(id) == node.CONVERSION_OPERATOR_DECLARATION { let i = at; while u.token(i) != kind.OPERATOR_KW { i += 1 }; checked = u.token(i + 1) == kind.CHECKED_KW }
+    let m = d.blank_method(c, id, "op_${if checked { "Checked" } else { "" }}${operator_name(u, id, count)}", x)
+    let e = d.explicit(mut f, c, id, m.name)
+    m.name = e.name
+    m.flags = method_flags(mods, x, e.interface != 0) | (if e.interface != 0 { 0 } else { world.SPECIAL_NAME })
+    m.marks = method_marks(d.units[c.file.to_u64()], id, mods) | (if e.interface != 0 { world.EXPLICIT } else { 0 })
+    let ty = type_child(d.units[c.file.to_u64()], id)
+    m.ret_ref = ref_kind_of(d.units[c.file.to_u64()], ty)
+    m.ret = d.ty(mut f, c, ty)
+    let i = d.w.methods.len()
+    d.w.methods.push(m)
+    d.parameters(mut f, c, id, i)
+}
+
+/// Returns whether one of the fields is static and has an initializer.
+priv fn code.Program.fields(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, mods: u32, x: world.Def) -> bool {
+    let u = d.units[c.file.to_u64()]
+    let all = u.kids(id)
+    let declaration = all[all.len() - 1]
+    let kids = u.kids(declaration).to_vec()
+    let ty = d.ty(mut f, c, kids[0])
+    let by_ref = ref_kind_of(d.units[c.file.to_u64()], kids[0]) != 0
+    if by_ref { ty = f.types.wrap(types.BYREF, ty) }
+    let flags = access_flags(mods, x, false)
+    if mods & (code.STATIC | code.CONST) != 0 { flags |= world.STATIC }
+    if mods & code.CONST != 0 { flags |= if ty == types.DECIMAL { world.INIT_ONLY } else { world.LITERAL | 0x8000 } }
+    if mods & code.READONLY != 0 { flags |= world.INIT_ONLY }
+    let marks: u32 = 0
+    if mods & code.VOLATILE != 0 { marks |= world.VOLATILE }
+    if mods & code.REQUIRED != 0 { marks |= world.REQUIRED }
+    if mods & code.CONST != 0 && ty == types.DECIMAL { marks |= world.CONST_DECIMAL }
+    if mods & code.FIXED != 0 { marks |= world.FIXED_BUFFER }
+    let any = false
+    for k in 1..kids.len() {
+        let v = d.units[c.file.to_u64()]
+        if v.find(kids[k], node.EQUALS_VALUE_CLAUSE) != world.NONE && (mods & code.STATIC != 0 || mods & code.CONST != 0 && ty == types.DECIMAL) { any = true }
+        d.w.fields.push(world.Field { name: v.name(kids[k]), owner: c.def, flags, marks, ty, value: 0, file: c.file, node: kids[k] })
+    }
+    any
+}
+
+/// The method behind a property or event accessor.
+pub fn code.Program.accessor(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, prefix: str, name: u32, ret: u32, params_from: u64, flags: u32, marks: u32) -> u32 {
+    let full = std.bytes.Bytes.with_capacity(64)
+    // `I<T>.get_P` for an explicit implementation.
+    let text = d.names.text(name)
+    let dot = text.len()
+    if marks & world.EXPLICIT != 0 { while dot > 0 && text[dot - 1] != '.' { dot -= 1 } } else { dot = 0 }
+    full.push_bytes(text[0..dot])
+    full.push_str(prefix)
+    full.push_bytes(text[dot..text.len()])
+    let params = d.w.params.len().to_u32()
+    let _ = params_from
+    d.w.methods.push(world.Method {
+        name: d.intern(full), owner: c.def, flags: flags | world.SPECIAL_NAME, marks: marks | world.ACCESSOR, ret, ret_ref: 0, params, count: 0,
+        type_params: 0, arity: 0, outer_arity: 0, priority: 0, only_if: 0, file: c.file, node: id,
+    })
+    d.w.methods.len().to_u32() - 1
+}
+
+pub fn code.Program.value_param(mut d: code.Program, m: u32, ty: u32) {
+    let name = d.intern("value")
+    d.w.params.push(world.Param { name, ty, ref_kind: 0, marks: 0, value: 0, takes: 0 })
+    d.w.methods[m.to_u64()].count += 1
+}
+
+/// Returns whether it has an initializer.
+priv fn code.Program.property(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, mods: u32, x: world.Def) -> bool {
+    let u = d.units[c.file.to_u64()]
+    let indexer = u.kind(id) == node.INDEXER_DECLARATION
+    let plain = if indexer { import.name_of(import.ITEM) } else { u.name(id) }
+    if indexer {
+        for l in u.kids(id) {
+            if u.kind(l) != node.ATTRIBUTE_LIST { break }
+            for a in u.kids(l) {
+                if u.kind(a) == node.ATTRIBUTE && std.slice.eq(attribute_name(u, a), "IndexerName") {
+                    let e = u.token_text(u.node(u.kid(u.kid(u.kid(a, 1), 0), 0)).main)
+                    plain = import.add_name(mut d.names, e[1..e.len() - 1])
+                }
+            }
+        }
+    }
+    let e = d.explicit(mut f, c, id, plain)
+    if indexer && e.interface == 0 { d.w.defs[c.def.to_u64()].indexer = plain }
+    let explicit: u32 = if e.interface != 0 { world.EXPLICIT } else { 0 }
+    let v = d.units[c.file.to_u64()]
+    let type_node = type_child(v, id)
+    let ref_kind = ref_kind_of(v, type_node)
+    let flags = method_flags(mods | body_makes_virtual(d.units[c.file.to_u64()], id, x), x, explicit != 0)
+    let ty = d.ty(mut f, c, type_node)
+    let index = d.w.properties.len()
+    let p = world.Property {
+        name: e.name, owner: c.def, flags, marks: explicit | (if mods & code.OVERRIDE != 0 { world.OVERRIDE } else { 0 }) | (if mods & code.REQUIRED != 0 { world.REQUIRED } else { 0 }),
+        ty, ref_kind, getter: world.NONE, setter: world.NONE, count: 0, file: c.file, node: id, field: world.NONE,
+    }
+    let marks = explicit | (if mods & code.OVERRIDE != 0 { world.OVERRIDE } else { 0 }) | (if mods & code.READONLY != 0 { world.READONLY } else { 0 })
+    let list = d.units[c.file.to_u64()].find(id, node.ACCESSOR_LIST)
+    let arrow = d.units[c.file.to_u64()].find(id, node.ARROW_EXPRESSION_CLAUSE)
+    let kids: Vec<u32> = []
+    let auto = false
+    if list == world.NONE {
+        let m = d.accessor(mut f, c, arrow, "get_", e.name, ty, 0, flags, marks | world.HAS_BODY)
+        d.w.methods[m.to_u64()].ret_ref = ref_kind
+        d.parameters(mut f, c, id, m.to_u64())
+        p.getter = m
+        p.count = d.w.method(m).count
+        auto = d.uses_field(c.file, arrow)
+    } else { kids = d.units[c.file.to_u64()].kids(list).to_vec() }
+    for k in kids {
+        let a = d.units[c.file.to_u64()]
+        let what = a.kind(k)
+        let own = a.modifiers(k)
+        let body = method_marks(a, k, own) & world.HAS_BODY
+        if body == 0 && (x.kind != world.INTERFACE || mods & code.STATIC != 0) && mods & (code.ABSTRACT | code.EXTERN | code.PARTIAL) == 0 { auto = true }
+        if d.uses_field(c.file, k) { auto = true }
+        let bits = if own & code.ACCESS != 0 { own_access(flags, access_flags(own, x, false)) } else { flags }
+        let more = marks | body | (if own & code.READONLY != 0 { world.READONLY } else { 0 }) | (if body == 0 && bits & world.ABSTRACT == 0 { world.AUTO } else { 0 })
+        if what == node.GET_ACCESSOR_DECLARATION {
+            let m = d.accessor(mut f, c, k, "get_", e.name, ty, 0, bits, if x.kind == world.STRUCT && more & world.AUTO != 0 && bits & world.STATIC == 0 { more | world.READONLY } else { more })
+            d.w.methods[m.to_u64()].ret_ref = ref_kind
+            d.parameters(mut f, c, id, m.to_u64())
+            p.count = d.w.method(m).count
+            p.getter = m
+        } else {
+            let m = d.accessor(mut f, c, k, "set_", e.name, types.VOID, 0, bits, more | (if what == node.INIT_ACCESSOR_DECLARATION { world.INIT } else { 0 }))
+            d.parameters(mut f, c, id, m.to_u64())
+            p.count = d.w.method(m).count
+            d.value_param(m, ty)
+            p.setter = m
+        }
+    }
+    if auto {
+        // As Roslyn: read-only unless some accessor can write it.
+        let writes = p.setter != world.NONE && d.w.method(p.setter).marks & (world.INIT | world.READONLY) == 0
+        let reads = p.getter == world.NONE || d.w.method(p.getter).marks & (world.AUTO | world.READONLY) != 0
+        let fixed = flags & world.STATIC == 0 && x.marks & world.READONLY != 0 || mods & code.READONLY != 0 || !writes && reads
+        let name = std.bytes.Bytes.with_capacity(64)
+        name.push_byte('<')
+        name.push_bytes(d.names.text(e.name))
+        name.push_str(">k__BackingField")
+        p.field = d.w.fields.len().to_u32()
+        d.w.fields.push(world.Field {
+            name: d.intern(name), owner: c.def, flags: 1 | flags & world.STATIC | (if fixed { world.INIT_ONLY } else { 0 }), marks: 0, ty, value: 0, file: c.file, node: id,
+        })
+    }
+    d.w.properties.push(p)
+    let _ = index
+    d.units[c.file.to_u64()].find(id, node.EQUALS_VALUE_CLAUSE) != world.NONE
+}
+
+/// Does the accessor mention `field`, the property's own storage?
+priv fn code.Program.uses_field(d: code.Program, file: u32, id: u32) -> bool {
+    let u = d.units[file.to_u64()]
+    let n = u.node(id)
+    // A token test first; nearly no accessor has the word.
+    for i in n.first..n.end {
+        if u.token(i) == kind.C_FIELD { return contains_kind(u, id, node.FIELD_EXPRESSION) }
+    }
+    false
+}
+
+priv fn contains_kind(u: code.Unit, id: u32, k: u16) -> bool {
+    if u.kind(id) == k { return true }
+    for c in u.kids(id) { if contains_kind(u, c, k) { return true } }
+    false
+}
+
+priv fn code.Program.event_fields(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, mods: u32, x: world.Def) {
+    let u = d.units[c.file.to_u64()]
+    let all = u.kids(id)
+    let kids = u.kids(all[all.len() - 1]).to_vec()
+    let ty = d.ty(mut f, c, kids[0])
+    let flags = method_flags(mods, x, false)
+    for k in 1..kids.len() {
+        let name = d.units[c.file.to_u64()].name(kids[k])
+        let field = world.NONE
+        if flags & world.ABSTRACT == 0 {
+            field = d.w.fields.len().to_u32()
+            d.w.fields.push(world.Field { name, owner: c.def, flags: 1 | flags & world.STATIC, marks: world.IMPLICIT, ty, value: 0, file: c.file, node: kids[k] })
+        }
+        d.add_event(mut f, c, kids[k], name, ty, flags, if mods & code.OVERRIDE != 0 { world.OVERRIDE } else { 0 }, field, world.NONE, world.NONE)
+    }
+}
+
+priv fn code.Program.add_event(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, name: u32, ty: u32, flags: u32, marks: u32, field: u32, add: u32, remove: u32) {
+    let auto: u32 = if field != world.NONE { world.AUTO } else if add != world.NONE { world.HAS_BODY } else { 0 }
+    let a = d.accessor(mut f, c, if add != world.NONE { add } else { id }, "add_", name, types.VOID, 0, flags, marks | auto)
+    d.value_param(a, ty)
+    let r = d.accessor(mut f, c, if remove != world.NONE { remove } else { id }, "remove_", name, types.VOID, 0, flags, marks | auto)
+    d.value_param(r, ty)
+    d.w.events.push(world.Event { name, owner: c.def, flags, marks, ty, adder: a, remover: r, field, file: c.file, node: id })
+}
+
+priv fn code.Program.event(mut d: code.Program, mut f: find.Finder, c: code.Context, id: u32, mods: u32, x: world.Def) {
+    let e = d.explicit(mut f, c, id, d.units[c.file.to_u64()].name(id))
+    let u = d.units[c.file.to_u64()]
+    let list = u.find(id, node.ACCESSOR_LIST)
+    let add = if list == world.NONE { world.NONE } else { u.find(list, node.ADD_ACCESSOR_DECLARATION) }
+    let remove = if list == world.NONE { world.NONE } else { u.find(list, node.REMOVE_ACCESSOR_DECLARATION) }
+    let ty = d.ty(mut f, c, type_child(u, id))
+    d.add_event(mut f, c, id, e.name, ty, method_flags(mods | body_makes_virtual(d.units[c.file.to_u64()], id, x), x, e.interface != 0), if e.interface != 0 { world.EXPLICIT } else { 0 }, world.NONE, add, remove)
+}
+
+priv fn code.Program.enum_members(mut d: code.Program, mut f: find.Finder, def: u32, p: code.Part) {
+    let x = d.w.def(def)
+    d.w.fields.push(world.Field { name: import.name_of(import.VALUE), owner: def, flags: 0x606, marks: 0, ty: x.under, value: 0, file: p.file, node: p.node })
+    let kids = d.units[p.file.to_u64()].kids(p.node).to_vec()
+    for k in kids {
+        let u = d.units[p.file.to_u64()]
+        if u.kind(k) != node.ENUM_MEMBER_DECLARATION { continue }
+        d.w.fields.push(world.Field { name: u.name(k), owner: def, flags: 0x8056, marks: 0, ty: x.this, value: 0, file: p.file, node: k })
+    }
+}
+
+priv fn code.Program.delegate_members(mut d: code.Program, mut f: find.Finder, def: u32, p: code.Part) {
+    let x = d.w.def(def)
+    let c = code.Context { file: p.file, scope: p.scope, def, method: world.NONE }
+    let ctor = d.blank_method(c, p.node, ".ctor", x)
+    ctor.flags = 0x1886
+    ctor.ret = types.VOID
+    ctor.count = 2
+    let object = d.intern("object")
+    let method = d.intern("method")
+    d.w.params.push(world.Param { name: object, ty: types.OBJECT, ref_kind: 0, marks: 0, value: 0, takes: 0 })
+    d.w.params.push(world.Param { name: method, ty: types.NINT, ref_kind: 0, marks: 0, value: 0, takes: 0 })
+    d.w.methods.push(ctor)
+    let invoke = d.blank_method(c, p.node, "Invoke", x)
+    invoke.flags = 0x1C6
+    let ty = type_child(d.units[p.file.to_u64()], p.node)
+    invoke.ret = d.ty(mut f, c, ty)
+    invoke.ret_ref = ref_kind_of(d.units[p.file.to_u64()], ty)
+    let i = d.w.methods.len()
+    d.w.methods.push(invoke)
+    d.parameters(mut f, c, p.node, i)
+    let result = d.w.known[import.IASYNC_RESULT.to_u64()]
+    let callback = d.w.known[import.ASYNC_CALLBACK.to_u64()]
+    if result == world.NONE || callback == world.NONE { return }
+    result = d.w.def(result).this
+    callback = d.w.def(callback).this
+    let from = d.w.methods[i]
+    let begin = d.blank_method(c, p.node, "BeginInvoke", x)
+    begin.flags = 0x1C6
+    begin.ret = result
+    begin.count = from.count + 2
+    for k in 0..from.count {
+        let q = d.w.param(from, k)
+        // Only the attributes of `Invoke` say more than passing and type.
+        q.marks = 0
+        d.w.params.push(q)
+    }
+    d.w.params.push(world.Param { name: d.free_name(d.intern("callback"), begin.params), ty: callback, ref_kind: 0, marks: 0, value: 0, takes: 0 })
+    d.w.params.push(world.Param { name: d.free_name(object, begin.params), ty: types.OBJECT, ref_kind: 0, marks: 0, value: 0, takes: 0 })
+    d.w.methods.push(begin)
+    let end = d.blank_method(c, p.node, "EndInvoke", x)
+    end.flags = 0x1C6
+    end.ret = from.ret
+    end.ret_ref = from.ret_ref
+    end.count = 1
+    for k in 0..from.count {
+        let q = d.w.param(from, k)
+        if q.ref_kind == world.BY_VALUE { continue }
+        q.marks = 0
+        d.w.params.push(q)
+        end.count += 1
+    }
+    d.w.params.push(world.Param { name: d.free_name(d.intern("result"), end.params), ty: result, ref_kind: 0, marks: 0, value: 0, takes: 0 })
+    d.w.methods.push(end)
+}
+
+/// The name, with `__` before it as often as a parameter from `first` on has it already.
+priv fn code.Program.free_name(mut d: code.Program, name: u32, first: u32) -> u32 {
+    let r = name
+    let again = true
+    while again {
+        again = false
+        for i in first.to_u64()..d.w.params.len() { if d.w.params[i].name == r { again = true } }
+        if again {
+            let s = std.bytes.Bytes.new()
+            s.push_str("__")
+            s.push_bytes(d.names.text(r))
+            r = d.intern(s)
+        }
+    }
+    r
+}
+
+// ---- Overriding ----
+
+/// The interface method that an explicit implementation is for.
+priv fn code.Program.stood_for(mut d: code.Program, mut f: find.Finder, m: world.Method) -> find.Slot {
+    let none = find.Slot { method: world.NONE, ty: 0 }
+    let u = d.units[m.file.to_u64()]
+    if u.kind(m.node) != node.METHOD_DECLARATION { return none }
+    let scope = world.NONE
+    for p in d.parts_of(m.owner) { if p.file == m.file && u.node(p.node).first <= u.node(m.node).first && u.node(p.node).end >= u.node(m.node).end { scope = p.scope } }
+    let simple = u.name(m.node)
+    let of = u.kid(u.find(m.node, node.EXPLICIT_INTERFACE_SPECIFIER), 0)
+    let at = d.ty(mut f, code.Context { file: m.file, scope, def: m.owner, method: world.NONE }, of)
+    if f.types.def(at) == types.NO_DEF { return none }
+    let s = f.types.subst_of(at)
+    for c in d.w.named(f.types.def(at), simple).to_vec() {
+        if world.member_kind(c) != world.METHODS { continue }
+        let o = d.w.method(world.member_index(c))
+        if o.count == m.count && o.arity == m.arity && d.w.same_params(mut f.types, m, o, s) { return find.Slot { method: world.member_index(c), ty: at } }
+    }
+    none
+}
+
+/// Overrides and explicit implementations repeat the constraints of what they stand for.
+priv fn code.Program.inherit_bounds(mut d: code.Program, mut f: find.Finder, index: u32) {
+    let m = d.w.method(index)
+    let slot = find.Slot { method: world.NONE, ty: 0 }
+    if m.marks & world.OVERRIDE != 0 { slot = d.w.overridden(mut f.types, index) } else if m.marks & world.EXPLICIT != 0 { slot = d.stood_for(mut f, m) }
+    if slot.method == world.NONE { return }
+    if slot.method >= d.source.method { d.inherit_bounds(mut f, slot.method) }
+    let o = d.w.method(slot.method)
+    let s = f.types.subst_of(slot.ty)
+    for i in 0..m.arity {
+        let g = d.w.type_params[(o.type_params + i).to_u64()]
+        for b in 0..g.bound_count {
+            let t = f.types.subst(f.types.lists[(g.bounds + b).to_u64()], s)
+            f.types.stack.push(t)
+        }
+        g.bounds = f.types.keep(g.bound_count)
+        g.name = d.w.type_params[(m.type_params + i).to_u64()].name
+        d.w.type_params[(m.type_params + i).to_u64()] = g
+    }
+}

@@ -1,0 +1,338 @@
+/// Which methods stand for which members of interfaces: explicit implementations get rows of their own,
+/// a method that does it by its name alone becomes virtual.
+namespace write
+
+/// What types implement, in the order of their rows; and by method, whether it becomes virtual, and whether an override takes a slot of its own.
+pub struct Implemented { pub impls: Vec<world.Impl>, pub from: Vec<u32>, pub virtual: Vec<bool>, pub slot: Vec<bool> }
+
+pub fn Implemented.of(x: Implemented, row: u32) -> [world.Impl] from { x } { x.impls[x.from[row.to_u64() - 1].to_u64()..x.from[row.to_u64()].to_u64()] }
+
+pub fn implemented(mut b: bound.Body, d: code.Program, m: Module) -> Implemented {
+    let r = Implemented { impls: [], from: [0], virtual: Vec.filled(m.methods.items.len(), false), slot: Vec.filled(m.methods.items.len(), false) }
+    // Explicit ones first: what they are is known from their declarations.
+    b.know_explicit(d)
+    for i in 0..m.types.len() {
+        let t = m.types[i]
+        let x = d.w.any_def(b.f.types, t)
+        for k in m.methods.of(i.to_u32() + 1) {
+            if k >= world.MADE { continue }
+            if t < world.MADE { for e in b.explicit[(t - d.first).to_u64()] { if e.method == k { r.impls.push(e) } } }
+            let y = d.w.method(k)
+            if x.kind == world.INTERFACE { continue }
+            if y.marks & world.COVARIANT != 0 {
+                let o = d.w.overridden(mut b.f.types, k)
+                if o.method == NONE { continue }
+                let ret = b.f.types.subst(d.w.method(o.method).ret, b.f.types.subst_of(o.ty))
+                if b.f.types.plain(ret) == b.f.types.plain(y.ret) { continue }
+                r.impls.push(world.Impl { method: k, ty: o.ty, target: o.method })
+                r.slot[m.method_rows.at(k).to_u64() - 1] = true
+            } else if d.units[y.file.to_u64()].kind(y.node) == node.DESTRUCTOR_DECLARATION {
+                let own = d.w.named(b.f.types.def(types.OBJECT), y.name)
+                if own.len() > 0 { r.impls.push(world.Impl { method: k, ty: types.OBJECT, target: world.member_index(own[0]) }) }
+            }
+        }
+        if t >= world.MADE { for e in b.f.types.made.impls { if b.f.types.made.methods[(e.method - world.MADE).to_u64()].owner == t { r.impls.push(e) } } }
+        else if x.kind == world.CLASS || x.kind == world.STRUCT {
+            b.implicit_ones(d, m, t, mut r)
+            for e in b.f.types.made.forwarders { if b.f.types.made.methods[(e.method - world.MADE).to_u64()].owner == t { r.impls.push(e) } }
+        }
+        r.from.push(r.impls.len().to_u32())
+    }
+    r
+}
+
+/// The interface written before the name of a member, or 0.
+priv fn bound.Body.written_interface(mut b: bound.Body, d: code.Program, def: u32, file: u32, id: u32) -> u32 {
+    let u = d.units[file.to_u64()]
+    let e = u.find(id, node.EXPLICIT_INTERFACE_SPECIFIER)
+    if e == NONE { return 0 }
+    let scope = NONE
+    for p in d.parts_of(def) { if p.file == file && u.node(p.node).first <= u.node(id).first && u.node(p.node).end >= u.node(id).end { scope = p.scope } }
+    b.f.ty(d, code.Context { file, scope, def, method: NONE }, u.kid(e, 0))
+}
+
+priv fn bound.Body.explicit_ones(mut b: bound.Body, d: code.Program, def: u32) -> Vec<world.Impl> {
+    let r: Vec<world.Impl> = []
+    let list = d.w.members_of(def).to_vec()
+    for x in list {
+        let i = world.member_index(x)
+        match world.member_kind(x) {
+            world.METHODS => {
+                let y = d.w.method(i)
+                if y.marks & world.EXPLICIT == 0 { continue }
+                let at = b.written_interface(d, def, y.file, y.node)
+                if at == 0 { continue }
+                let u = d.units[y.file.to_u64()]
+                let simple = if u.kind(y.node) == node.METHOD_DECLARATION { u.name(y.node) } else { last_part(d, y.name) }
+                let s = b.f.types.subst_of(at)
+                for c in d.w.named(b.f.types.def(at), simple).to_vec() {
+                    if world.member_kind(c) != world.METHODS { continue }
+                    let o = d.w.method(world.member_index(c))
+                    if o.count == y.count && o.arity == y.arity && d.w.same_params(mut b.f.types, y, o, s) { r.push(world.Impl { method: i, ty: at, target: world.member_index(c) }) }
+                }
+            }
+            world.PROPERTIES => {
+                let y = d.w.properties[i.to_u64()]
+                if y.marks & world.EXPLICIT == 0 { continue }
+                let at = b.written_interface(d, def, y.file, y.node)
+                if at == 0 { continue }
+                let s = b.f.types.subst_of(at)
+                let own = d.w.method(if y.getter == NONE { y.setter } else { y.getter })
+                for c in d.w.members_of(b.f.types.def(at)).to_vec() {
+                    if world.member_kind(c) != world.PROPERTIES { continue }
+                    let o = d.w.properties[world.member_index(c).to_u64()]
+                    if o.count != y.count || y.count == 0 && o.name != last_part(d, y.name) { continue }
+                    if y.count > 0 {
+                        let other = d.w.method(if o.getter == NONE { o.setter } else { o.getter })
+                        if !d.w.same_params(mut b.f.types, world.Method { count: y.count, ..own }, other, s) { continue }
+                    }
+                    if y.getter != NONE && o.getter != NONE { r.push(world.Impl { method: y.getter, ty: at, target: o.getter }) }
+                    if y.setter != NONE && o.setter != NONE { r.push(world.Impl { method: y.setter, ty: at, target: o.setter }) }
+                }
+            }
+            world.EVENTS => {
+                let y = d.w.events[i.to_u64()]
+                if y.marks & world.EXPLICIT == 0 { continue }
+                let at = b.written_interface(d, def, y.file, y.node)
+                if at == 0 { continue }
+                for c in d.w.named(b.f.types.def(at), last_part(d, y.name)).to_vec() {
+                    if world.member_kind(c) != world.EVENTS { continue }
+                    let o = d.w.events[world.member_index(c).to_u64()]
+                    r.push(world.Impl { method: y.adder, ty: at, target: o.adder })
+                    r.push(world.Impl { method: y.remover, ty: at, target: o.remover })
+                }
+            }
+            _ => ()
+        }
+    }
+    r
+}
+
+/// The name after the last dot.
+priv fn last_part(d: code.Program, name: u32) -> u32 {
+    let all = d.names.text(name)
+    let at = all.len()
+    while at > 0 && all[at - 1] != '.' { at -= 1 }
+    d.names.find(all[at..all.len()])
+}
+
+/// Marks the methods that implement by their name what the interfaces of a type ask for.
+priv fn bound.Body.implicit_ones(mut b: bound.Body, d: code.Program, m: Module, def: u32, mut r: Implemented) {
+    let x = d.w.def(def)
+    for i in 0..x.interface_count {
+        let at = b.f.types.lists[(x.interfaces + i).to_u64()]
+        for target in asked_for(d, b.f.types.def(at)) {
+            let found = b.implementing(d, def, at, target)
+            if found == NONE || b.must_forward(d, def, at, target, found) { continue }
+            // A static method is not virtual: which one it stands for is said for each.
+            if d.w.method(target).flags & world.STATIC == 0 { r.virtual[m.method_rows.at(found).to_u64() - 1] = true }
+            else if d.w.method(found).owner == def { r.impls.push(world.Impl { method: found, ty: at, target }) }
+        }
+    }
+}
+
+/// The methods that an interface asks for, in their order.
+priv fn asked_for(d: code.Program, interface: u32) -> Vec<u32> {
+    let r: Vec<u32> = []
+    for c in d.w.members_of(interface) {
+        let k = world.member_index(c)
+        let all: [u32; 2] = match world.member_kind(c) {
+            world.METHODS => [k, NONE]
+            world.PROPERTIES => [d.w.properties[k.to_u64()].getter, d.w.properties[k.to_u64()].setter]
+            world.EVENTS => [d.w.events[k.to_u64()].adder, d.w.events[k.to_u64()].remover]
+            _ => [NONE, NONE]
+        }
+        for t in all { if t != NONE && d.w.method(t).flags & (world.STATIC | world.VIRTUAL) != world.STATIC { r.push(t) } }
+    }
+    std.slice.sort_u32(mut r)
+    let kept: u64 = 0
+    for i in 0..r.len() { if i == 0 || r[i] != r[kept - 1] { r[kept] = r[i]; kept += 1 } }
+    r.truncate(kept)
+    r
+}
+
+/// Would the runtime not take `found` for `target` of the interface `at`, by its signature or where it stands?
+priv fn bound.Body.must_forward(mut b: bound.Body, d: code.Program, def: u32, at: u32, target: u32, found: u32) -> bool {
+    let x = d.w.method(found)
+    let is_static = x.flags & world.STATIC != 0
+    let differs = false
+    if x.flags & world.VIRTUAL == 0 { for i in 0..x.count { let q = d.w.param(x, i); if q.ref_kind == world.IN || q.ref_kind == world.REF_READONLY { differs = true } } }
+    if is_static && x.owner == def { return differs }
+    if x.owner < d.first && (is_static || x.flags & world.VIRTUAL == 0) { return true }
+    // A base that has the interface has found it already.
+    let plain = b.f.types.plain(at)
+    let cur = b.base_of(d, d.w.def(def).this)
+    if is_static {
+        while cur != 0 { if b.lists_interface(d, cur, plain) { return false }; cur = b.base_of(d, cur) }
+        return true
+    }
+    if differs { return true }
+    // The runtime does not look in a type that only has the interface from its base.
+    let m = found
+    while true {
+        let y = d.w.method(m)
+        let of = d.w.def(def).this
+        while of != 0 && b.f.types.def(of) != y.owner { of = b.base_of(d, of) }
+        if of == 0 || b.lists_interface(d, of, plain) { return false }
+        let up = b.base_of(d, of)
+        while up != 0 && !b.lists_interface(d, up, plain) { up = b.base_of(d, up) }
+        if up == 0 { return false }
+        if y.marks & world.OVERRIDE == 0 { return true }
+        m = d.w.overridden(mut b.f.types, m).method
+        if m == NONE { return true }
+    }
+    false
+}
+
+/// Does a type itself name this interface, or one that has it?
+priv fn bound.Body.lists_interface(mut b: bound.Body, d: code.Program, ty: u32, plain: u32) -> bool {
+    let x = d.w.def(b.f.types.def(ty))
+    let s = b.f.types.subst_of(ty)
+    for i in 0..x.interface_count { let t = b.f.types.subst(b.f.types.lists[(x.interfaces + i).to_u64()], s); if b.f.types.plain(t) == plain { return true } }
+    false
+}
+
+/// Makes the methods that stand for those of interfaces where the runtime would not find what C# finds: they call it.
+pub fn bound.Body.forwarders(mut b: bound.Body, d: code.Program, def: u32) {
+    let x = d.w.def(def)
+    if x.kind != world.CLASS && x.kind != world.STRUCT || x.interface_count == 0 && x.base == types.OBJECT { return }
+    b.know_explicit(d)
+    b.reset()
+    b.home = d.source.method
+    b.at = code.Context { file: 0, scope: NONE, def, method: NONE }
+    for i in 0..x.interface_count {
+        let at = b.f.types.lists[(x.interfaces + i).to_u64()]
+        for target in asked_for(d, b.f.types.def(at)) {
+            let found = b.implementing(d, def, at, target)
+            if found == NONE || !b.must_forward(d, def, at, target, found) { continue }
+            let o = d.w.method(target)
+            let name = std.bytes.Bytes.new()
+            b.full_name(d, at, def, mut name)
+            name.push_byte('.')
+            name.push_bytes(d.names.text(o.name))
+            let is_static = o.flags & world.STATIC != 0
+            let q = b.new_method(def, b.f.types.made.name(name), if is_static { 0x91 } else { 0x1E1 })
+            b.f.types.made.methods[(q - world.MADE).to_u64()].marks |= world.EXPLICIT
+            b.f.types.made.forwarders.push(world.Impl { method: q, ty: at, target })
+            let owner = x.this
+            while b.f.types.def(owner) != d.w.method(found).owner { owner = b.base_of(d, owner) }
+            let me = if is_static { NONE } else { b.add(bound.THIS, x.this, 0, 0, 0, NONE) }
+            b.passes_on(d, q, at, o, me, 0, bound.Method { method: found, owner }, NONE)
+        }
+    }
+    // A sealed property seals the accessor that it does not write too.
+    let own: Vec<u32> = []
+    for c in d.w.members_of(def) { if world.member_kind(c) == world.PROPERTIES { own.push(world.member_index(c)) } }
+    std.slice.sort_u32(mut own)
+    for i in own {
+        let p = d.w.properties[i.to_u64()]
+        if (p.getter == NONE) == (p.setter == NONE) { continue }
+        let from = if p.getter == NONE { p.setter } else { p.getter }
+        if d.w.method(from).marks & world.OVERRIDE == 0 || d.w.method(from).flags & world.FINAL == 0 { continue }
+        let up = b.other_accessor(d, from, p.getter == NONE)
+        if up.method == NONE { continue }
+        let o = d.w.method(up.method)
+        let access = if o.flags & 7 == 5 && up.method < d.source.method { 4 } else { o.flags & 7 }
+        let q = b.new_method(def, o.name, access | 0x8E0)
+        b.f.types.made.sealed.push(world.Impl { method: q, ty: up.owner, target: up.method })
+        b.f.types.made.seals.push(i)
+        let me = b.add(bound.BASE, b.base_of(d, x.this), 0, 0, 0, NONE)
+        b.passes_on(d, q, up.owner, o, me, bound.NOT_VIRTUAL, up, NONE)
+    }
+}
+
+/// The nearest getter or setter of the properties that the one of the accessor `from` overrides.
+priv fn bound.Body.other_accessor(mut b: bound.Body, d: code.Program, from: u32, getter: bool) -> bound.Method {
+    let m = from
+    let ty = d.w.def(d.w.method(from).owner).this
+    while true {
+        let up = d.w.overridden(mut b.f.types, m)
+        if up.method == NONE { break }
+        ty = b.f.types.subst(up.ty, b.f.types.subst_of(ty))
+        let p = d.w.property_of(up.method)
+        if p == NONE { break }
+        let y = d.w.properties[p.to_u64()]
+        let k = if getter { y.getter } else { y.setter }
+        if k != NONE { return bound.Method { method: k, owner: ty } }
+        m = up.method
+    }
+    bound.Method { method: NONE, owner: 0 }
+}
+
+/// Finds out what each type of the source implements explicitly, once.
+priv fn bound.Body.know_explicit(mut b: bound.Body, d: code.Program) {
+    if b.explicit.len() > 0 { return }
+    for t in d.first..d.w.defs.len().to_u32() {
+        let all = b.explicit_ones(d, t)
+        b.explicit.push(move all)
+    }
+}
+
+/// Does a method of the source that is not declared virtual become so, as it stands for one of an interface?
+pub fn bound.Body.becomes_virtual(mut b: bound.Body, d: code.Program, method: u32) -> bool {
+    if method >= world.MADE { return false }
+    let y = d.w.method(method)
+    if y.owner < d.first || y.owner >= world.MADE || y.flags & (7 | world.STATIC) != 6 || y.marks & world.EXPLICIT != 0 { return false }
+    for t in d.first..d.w.defs.len().to_u32() {
+        let x = d.w.def(t)
+        if x.interface_count == 0 || x.kind != world.CLASS && x.kind != world.STRUCT { continue }
+        let up = x.this
+        while up != 0 && b.f.types.def(up) != y.owner && b.f.types.def(up) >= d.first { up = d.w.base_of(mut b.f.types, up) }
+        if up == 0 || b.f.types.def(up) != y.owner { continue }
+        for i in 0..x.interface_count {
+            let at = b.f.types.lists[(x.interfaces + i).to_u64()]
+            for c in d.w.named(b.f.types.def(at), y.name).to_vec() {
+                let target = world.member_index(c)
+                if world.member_kind(c) != world.METHODS || d.w.method(target).flags & world.STATIC != 0 { continue }
+                b.know_explicit(d)
+                if b.implementing(d, t, at, target) == method && !b.must_forward(d, t, at, target, method) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// The method that implements an interface's `target` by its name; NONE if none does, it is explicit, or
+/// in a library where nothing is left to do.
+priv fn bound.Body.implementing(mut b: bound.Body, d: code.Program, def: u32, at: u32, target: u32) -> u32 {
+    let o = d.w.method(target)
+    let wants = 6 | o.flags & world.STATIC
+    let s = b.f.types.subst_of(at)
+    let cur = d.w.def(def).this
+    let plain = b.f.types.plain(at)
+    let seen = false
+    while cur != 0 {
+        let c = b.f.types.def(cur)
+        if c >= world.MADE { return NONE }
+        let mine = b.f.types.subst_of(cur)
+        if c < d.first {
+            if b.lists_interface(d, cur, plain) { return NONE }
+        } else { for j in 0..b.explicit[(c - d.first).to_u64()].len() { let e = b.explicit[(c - d.first).to_u64()][j]; if e.target == target && b.f.types.plain(b.f.types.subst(e.ty, mine)) == plain { return NONE } } }
+        let x = d.w.def(c)
+        for i in 0..x.interface_count { if b.f.types.plain(b.f.types.subst(b.f.types.lists[(x.interfaces + i).to_u64()], mine)) == plain { seen = true } }
+        if seen {
+            for k in d.w.methods_named(c, o) {
+                let y = d.w.method(k)
+                if y.flags & (7 | world.STATIC) != wants || y.count != o.count || y.arity != o.arity || y.marks & world.EXPLICIT != 0 { continue }
+                if b.same_shape(d, y, mine, o, s) { return if c < d.first && y.flags & world.VIRTUAL != 0 { NONE } else { k } }
+            }
+        }
+        cur = d.w.base_of(mut b.f.types, cur)
+    }
+    NONE
+}
+
+/// Do two methods take and give the same, each with the arguments of its own type?
+priv fn bound.Body.same_shape(mut b: bound.Body, d: code.Program, x: world.Method, sx: types.Subst, y: world.Method, sy: types.Subst) -> bool {
+    for i in 0..x.count {
+        let p = d.w.param(x, i)
+        let q = d.w.param(y, i)
+        if (p.ref_kind == 0) != (q.ref_kind == 0) { return false }
+        let one = b.f.types.subst(p.ty, sx)
+        let two = b.f.types.subst(q.ty, sy)
+        if b.f.types.plain(one) != b.f.types.plain(two) { return false }
+    }
+    let one = b.f.types.subst(x.ret, sx)
+    let two = b.f.types.subst(y.ret, sy)
+    (x.ret_ref == 0) == (y.ret_ref == 0) && b.f.types.plain(one) == b.f.types.plain(two)
+}

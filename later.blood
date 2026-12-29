@@ -1,0 +1,334 @@
+/// What async iterators need besides the parts of iterators and of async methods: Roslyn's `AsyncIteratorRewriter`.
+///
+/// The object is its own `IAsyncEnumerator<T>` and the source of the tasks it gives; `promise` does the work for that.
+/// To dispose of it is to run on from the last `yield return` with `disposes` set, which goes from one `finally` to the next.
+namespace closure
+
+/// The method `name` of a type with one parameter of type `ty`, or NONE.
+fn method_taking(d: code.Program, def: u32, name: u32, ty: u32) -> u32 {
+    if def == types.NO_DEF { return NONE }
+    for m in d.w.named(def, import.name_of(name)) {
+        if world.member_kind(m) != world.METHODS { continue }
+        let x = d.w.method(world.member_index(m))
+        if x.count == 1 && x.arity == 0 && d.w.params[x.params.to_u64()].ty == ty { return world.member_index(m) }
+    }
+    NONE
+}
+
+fn bound.Body.later_fields(mut b: bound.Body, d: code.Program, mut m: Machine, method: u32) {
+    m.waits = true
+    m.builder = b.new_field(d, m.def, b.made_name("<>t__builder"), b.def(d, d.w.known[import.ITERATOR_BUILDER.to_u64()]).this, 6)
+    let promise = b.f.types.of_one(d.w.known[import.PROMISE_T.to_u64()], types.BOOL)
+    m.promise = b.new_field(d, m.def, b.made_name("<>v__promiseOfValueOrEnd"), promise, 6)
+    m.current = b.new_field(d, m.def, b.made_name("<>2__current"), m.item, 1)
+    m.disposes = b.new_field(d, m.def, b.made_name("<>w__disposeMode"), types.BOOL, 1)
+    let row = b.method(d, method)
+    let cancels = false
+    for i in 0..row.count { if b.param(d, row, i).marks & world.CANCELS != 0 { cancels = true } }
+    if cancels && m.is_sequence { m.tokens = b.new_field(d, m.def, b.made_name("<>x__combinedTokens"), b.def(d, d.w.known[import.TOKEN_SOURCE.to_u64()]).this, 1) }
+}
+
+/// `me.name(items)`
+fn bound.Body.call_named(mut b: bound.Body, d: code.Program, me: u32, name: u32, items: [u32], id: u32) -> u32 {
+    let owner = b.ty(me)
+    let method = method_named(d, b.f.types.def(owner), name, items.len().to_u32(), 0)
+    if method == NONE { return b.give_up("async iterator without a method", id) }
+    let list = b.list(items)
+    b.call_target(d, bound.Method { method, owner }, me, list, id)
+}
+
+/// `this.promise.name(items)`
+fn bound.Body.on_promise(mut b: bound.Body, d: code.Program, m: Machine, name: u32, items: [u32]) -> u32 {
+    let me = b.on_this(d, m, m.promise)
+    b.call_named(d, me, name, items, m.syntax)
+}
+
+fn bound.Body.promise_version(mut b: bound.Body, d: code.Program, m: Machine) -> u32 {
+    let me = b.on_this(d, m, m.promise)
+    let get = b.getter(d, b.ty(me), import.name_of(import.VERSION))
+    if get.method == NONE { return b.give_up("async iterator without a method", m.syntax) }
+    b.call_target(d, get, me, b.list([]), m.syntax)
+}
+
+/// `this.builder = AsyncIteratorMethodBuilder.Create();`
+fn bound.Body.store_builder(mut b: bound.Body, d: code.Program, m: Machine) -> u32 {
+    let ty = b.field_row(d, m.builder).ty
+    let method = method_named(d, b.f.types.def(ty), import.CREATE, 0, 0)
+    if method == NONE { return b.give_up("builder without a method", m.syntax) }
+    let made = b.call_target(d, bound.Method { method, owner: ty }, NONE, b.list([]), m.syntax)
+    b.store_field(d, m, m.builder, made)
+}
+
+/// `if (disposes) goto disposal;`
+fn bound.Body.go_dispose(mut b: bound.Body, d: code.Program, m: Machine) -> u32 {
+    let to = b.jump(m.disposal, m.syntax)
+    b.either(b.on_this(d, m, m.disposes), to, NONE, m.syntax)
+}
+
+// ---- MoveNext ----
+
+fn bound.Body.begin_later(mut b: bound.Body, d: code.Program, mut m: Machine, mut w: Work, body: u32) -> u32 {
+    let id = m.syntax
+    m.disposal = m.done
+    m.yielded = b.label()
+    let on = b.label()
+    m.stops.push(Stop { label: on, states: [INITIAL] })
+    let inside = b.step(d, mut m, mut w, body)
+    if b.stop { return body }
+    b.block_of(NONE, [b.mark(on, id), b.go_dispose(d, m), b.set_both(d, m, RUNNING), inside], id)
+}
+
+fn bound.Body.step_later(mut b: bound.Body, d: code.Program, mut m: Machine, mut w: Work, id: u32) -> u32 {
+    let n = b.node(id)
+    let at = n.syntax
+    if n.op == bound.BLOCK {
+        let disposal = m.disposal
+        m.disposal = NONE
+        b.nodes[id.to_u64()].mode = 0
+        let r = b.step(d, mut m, mut w, id)
+        m.disposal = disposal
+        if disposal == NONE { return r }
+        return b.block_of(NONE, [r, b.go_dispose(d, m)], at)
+    }
+    if m.disposal == NONE { return b.wrong("yield in a finally", at) }
+    if n.a == NONE {
+        let r = b.block_of(NONE, [b.store_field(d, m, m.disposes, b.bool(true, at)), b.jump(m.disposal, at)], at)
+        b.nodes[r.to_u64()].value = n.value
+        return r
+    }
+    let state = m.turn
+    m.turn -= 1
+    let on = b.label()
+    m.stops.push(Stop { label: on, states: [state] })
+    let x = b.close_over(d, mut w, n.a)
+    if b.stop { return id }
+    let r = b.block_of(NONE, [
+        b.store_field(d, m, m.current, x), b.set_both(d, m, state), b.jump(m.yielded, at),
+        b.mark(on, at), b.idle(2, at), b.set_both(d, m, RUNNING), b.go_dispose(d, m), b.idle(2, at),
+    ], at)
+    b.nodes[r.to_u64()].value = n.value
+    r
+}
+
+/// `if (tokens != null) { tokens.Dispose(); tokens = null; } current = default; builder.Complete();`
+fn bound.Body.later_complete(mut b: bound.Body, d: code.Program, m: Machine, mut out: Vec<u32>) {
+    let id = m.syntax
+    if m.tokens != NONE {
+        let ty = b.field_row(d, m.tokens).ty
+        let end = b.call_named(d, b.on_this(d, m, m.tokens), import.DISPOSE, [], id)
+        if b.stop { return }
+        let then = b.block_of(NONE, [b.effect(end, id), b.store_field(d, m, m.tokens, b.null(ty, id))], id)
+        out.push(b.either(b.not_null(d, b.on_this(d, m, m.tokens), id), then, NONE, id))
+    }
+    let nothing = b.default_of(d, m.item, id)
+    out.push(b.store_field(d, m, m.current, nothing))
+    let me = b.machine_itself(m)
+    out.push(b.on_builder(d, m, me, import.COMPLETE, [], [], 0))
+}
+
+fn bound.Body.later_failed(mut b: bound.Body, d: code.Program, m: Machine, error: u32) -> u32 {
+    let all: Vec<u32> = []
+    b.later_complete(d, m, mut all)
+    let tell = b.on_promise(d, m, import.SET_EXCEPTION, [error])
+    if b.stop { return tell }
+    all.push(b.effect(tell, m.syntax))
+    b.block_of(NONE, all, m.syntax)
+}
+
+fn bound.Body.later_ended(mut b: bound.Body, d: code.Program, m: Machine) -> u32 {
+    let id = m.syntax
+    let all: Vec<u32> = []
+    b.later_complete(d, m, mut all)
+    let no = b.on_promise(d, m, import.SET_RESULT, [b.bool(false, id)])
+    let yes = b.on_promise(d, m, import.SET_RESULT, [b.bool(true, id)])
+    if b.stop { return no }
+    all.push(b.effect(no, id))
+    all.push(b.add(bound.RETURN, 0, NONE, 0, 0, id))
+    all.push(b.mark(m.yielded, id))
+    all.push(b.effect(yes, id))
+    b.block_of(NONE, all, id)
+}
+
+// ---- The other methods ----
+
+/// Sets the token parameter of a new enumerator from the one the method got and the one `GetAsyncEnumerator` gets.
+fn bound.Body.link_tokens(mut b: bound.Body, d: code.Program, m: Machine, v: u32, p: Kept, token: u32) -> u32 {
+    let id = m.syntax
+    let ty = b.vars[token.to_u64()].ty
+    let source = b.field_row(d, m.tokens).ty
+    let same = method_taking(d, b.f.types.def(ty), import.EQUALS, ty)
+    let link = method_named(d, b.f.types.def(source), import.CREATE_LINKED, 2, 0)
+    let get = b.getter(d, source, import.name_of(import.TOKEN))
+    if same == NONE || link == NONE || get.method == NONE { return b.give_up("cancellation token without a method", id) }
+    let is_same = bound.Method { method: same, owner: ty }
+    let nothing = b.list([b.add(bound.DEFAULT, ty, 0, 0, 0, id)])
+    let none = b.call_target(d, is_same, b.on_this(d, m, p.first), nothing, id)
+    let left = b.field_in(d, b.local(v, id), p.field, 0, id)
+    let theirs = b.effect(b.assign(left, b.add(bound.PARAM, ty, token, 0, 0, id), false, id), id)
+    let one = b.call_target(d, is_same, b.add(bound.PARAM, ty, token, 0, 0, id), b.list([b.on_this(d, m, p.first)]), id)
+    nothing = b.list([b.add(bound.DEFAULT, ty, 0, 0, 0, id)])
+    let two = b.call_target(d, is_same, b.add(bound.PARAM, ty, token, 0, 0, id), nothing, id)
+    let either = b.add_as(bound.BINARY, bound.OR_ELSE, 0, types.BOOL, one, two, types.BOOL, id)
+    let ours = b.copy_field(d, m, v, p.field, p.first)
+    let both = b.call_target(d, bound.Method { method: link, owner: source }, NONE, b.list([b.on_this(d, m, p.first), b.add(bound.PARAM, ty, token, 0, 0, id)]), id)
+    let linked = b.call_target(d, get, b.on_this(d, m, m.tokens), b.list([]), id)
+    left = b.field_in(d, b.local(v, id), p.field, 0, id)
+    let last = b.block_of(NONE, [b.store_field(d, m, m.tokens, both), b.effect(b.assign(left, linked, false, id), id)], id)
+    b.either(none, theirs, b.either(either, ours, last, id), id)
+}
+
+/// A method that does for an interface what the promise does, with the parameters that `like` has.
+fn bound.Body.forwarded(mut b: bound.Body, d: code.Program, m: Machine, prefix: std.bytes.Bytes, name: str, of: u32, like: u32, gives: bool) {
+    let id = m.syntax
+    let promise = b.field_row(d, m.promise).ty
+    let count: u32 = if like == import.ON_COMPLETED { 4 } else { 1 }
+    let target = method_named(d, b.f.types.def(promise), like, count, 0)
+    if target == NONE { let _ = b.give_up("async iterator without a method", id); return }
+    let row = b.method(d, target)
+    let types_of: Vec<u32> = []
+    for i in 0..count { types_of.push(b.f.types.subst(b.param(d, row, i).ty, b.f.types.subst_of(promise))) }
+    let items: Vec<u32> = []
+    let first = b.parameters(types_of, mut items, id)
+    let call = b.on_promise(d, m, like, items)
+    if b.stop { return }
+    let ret = if gives { b.ty(call) } else { types.VOID }
+    let body = if gives { b.block_of(NONE, [b.add(bound.RETURN, 0, call, 0, 0, id)], id) } else { b.block_of(NONE, [b.effect(call, id), b.add(bound.RETURN, 0, NONE, 0, 0, id)], id) }
+    let text = prefix.clone()
+    text.push_str(name)
+    let r = b.add_method(m, b.f.types.made.name(text), ret, body)
+    b.with_params(r, first, count)
+    b.implements(d, r, of, like)
+}
+
+/// Rows for the parameters of a method that is made next, and in `out` what they are in its body.
+fn bound.Body.parameters(mut b: bound.Body, all: [u32], mut out: Vec<u32>, id: u32) -> u32 {
+    let first = world.MADE + b.f.types.made.params.len().to_u32()
+    for i in 0..all.len() {
+        b.f.types.made.params.push(world.Param { name: 0, ty: all[i], ref_kind: 0, marks: 0, value: 0, takes: 0 })
+        let v = b.temp(all[i], 0, id)
+        b.vars[v.to_u64()].kind = bound.PARAMETER
+        b.vars[v.to_u64()].slot = i.to_u32() + 1
+        out.push(b.add(bound.PARAM, all[i], v, 0, 0, id))
+    }
+    first
+}
+
+fn bound.Body.with_params(mut b: bound.Body, method: u32, first: u32, count: u32) {
+    let row = (method - world.MADE).to_u64()
+    b.f.types.made.methods[row].params = first
+    b.f.types.made.methods[row].count = count
+}
+
+/// `promise.Reset(); v = this; builder.MoveNext(ref v);`
+fn bound.Body.run_later(mut b: bound.Body, d: code.Program, m: Machine, v: u32, mut out: Vec<u32>) {
+    let id = m.syntax
+    out.push(b.effect(b.on_promise(d, m, import.RESET, []), id))
+    out.push(b.set(v, b.machine_itself(m), id))
+    let me = b.machine_itself(m)
+    out.push(b.on_builder(d, m, me, import.MOVE_NEXT, [m.ty], [b.local(v, id)], world.REF))
+}
+
+/// `new ty(items)`, by the constructor with so many parameters; a single one has the type of the first type parameter.
+fn bound.Body.new_task(mut b: bound.Body, d: code.Program, ty: u32, items: [u32], id: u32) -> u32 {
+    let def = b.f.types.def(ty)
+    let ctor = if items.len() == 1 { method_taking(d, def, import.CTOR, b.f.types.wrap(types.VAR, 0)) } else { method_named(d, def, import.CTOR, items.len().to_u32(), 0) }
+    if ctor == NONE { return b.give_up("task without a constructor", id) }
+    b.targets.push(bound.Target { method: ctor, owner: ty, args: 0, ret: types.VOID, ret_ref: 0 })
+    let list = b.list(items)
+    b.add(bound.NEW, ty, NONE, b.targets.len().to_u32() - 1, list, id)
+}
+
+fn bound.Body.gives(mut b: bound.Body, x: u32, id: u32) -> u32 { b.add(bound.RETURN, 0, x, 0, 0, id) }
+
+fn bound.Body.state_is(mut b: bound.Body, d: code.Program, m: Machine, how: u8, state: i32) -> u32 {
+    b.add_as(bound.BINARY, how, 0, types.BOOL, b.on_this(d, m, m.state), b.int(state, m.syntax), types.INT, m.syntax)
+}
+
+fn bound.Body.later_methods(mut b: bound.Body, d: code.Program, m: Machine, params: Vec<Kept>, reused: bool) {
+    let id = m.syntax
+    let item = std.bytes.Bytes.new()
+    b.full_name(d, m.item, m.def, mut item)
+    let walker = b.f.types.of_one(d.w.known[import.ASYNC_ENUMERATOR_T.to_u64()], m.item)
+    let sequence = b.f.types.of_one(d.w.known[import.ASYNC_ENUMERABLE_T.to_u64()], m.item)
+    let source_t = b.f.types.of_one(d.w.known[import.TASK_SOURCE_T.to_u64()], types.BOOL)
+    let source_0 = b.def(d, d.w.known[import.TASK_SOURCE.to_u64()]).this
+    let disposable = b.def(d, d.w.known[import.ASYNC_DISPOSABLE.to_u64()]).this
+    let machine = b.def(d, d.w.known[import.STATE_MACHINE.to_u64()]).this
+    let all: Vec<u32> = [sequence, walker, source_t, source_0, disposable, machine]
+    b.has_interfaces(d, m.def, all[(if m.is_sequence { 0u64 } else { 1u64 })..6])
+    if m.is_sequence {
+        let ty = b.def(d, d.w.known[import.CANCELLATION_TOKEN.to_u64()]).this
+        let given: Vec<u32> = []
+        let first = b.parameters([ty], mut given, id)
+        let body = b.machine_enumerator(d, m, params, reused, b.node(given[0]).a)
+        if b.stop { return }
+        let text = std.bytes.Bytes.new()
+        text.push_str("System.Collections.Generic.IAsyncEnumerable<")
+        text.push_bytes(item)
+        text.push_str(">.GetAsyncEnumerator")
+        let r = b.add_method(m, b.f.types.made.name(text), walker, body)
+        b.with_params(r, first, 1)
+        b.implements(d, r, sequence, import.GET_ASYNC_ENUMERATOR)
+    }
+    let start = std.bytes.Bytes.new()
+    start.push_str("System.Collections.Generic.IAsyncEnumerator<")
+    start.push_bytes(item)
+    start.push_str(">.")
+    // `MoveNextAsync`: without a task if the next item is there at once.
+    let task = b.f.types.of_one(d.w.known[import.VALUE_TASK_T.to_u64()], types.BOOL)
+    let v = b.temp(m.ty, 0, id)
+    let version = b.temp(types.SHORT, 0, id)
+    let all: Vec<u32> = [b.either(b.state_is(d, m, bound.EQ, FINISHED), b.gives(b.add(bound.DEFAULT, task, 0, 0, 0, id), id), NONE, id)]
+    b.run_later(d, m, v, mut all)
+    all.push(b.set(version, b.promise_version(d, m), id))
+    let status = b.on_promise(d, m, import.GET_STATUS, [b.local(version, id)])
+    let ready = b.add_as(bound.BINARY, bound.EQ, 0, types.BOOL, status, b.int(1, id), types.INT, id)
+    let result = b.on_promise(d, m, import.GET_RESULT, [b.local(version, id)])
+    let quick = b.new_task(d, task, [result], id)
+    if b.stop { return }
+    all.push(b.either(ready, b.gives(quick, id), NONE, id))
+    let me = b.machine_itself(m)
+    let slow = b.new_task(d, task, [me, b.local(version, id)], id)
+    all.push(b.gives(slow, id))
+    let text = start.clone()
+    text.push_str("MoveNextAsync")
+    let next = b.add_method(m, b.f.types.made.name(text), task, b.block_of(b.list([v, version]), all, id))
+    b.implements(d, next, walker, import.MOVE_NEXT_ASYNC)
+    text = start.clone()
+    text.push_str("get_Current")
+    let get = b.add_method(m, b.f.types.made.name(text), m.item, b.block_of(NONE, [b.gives(b.on_this(d, m, m.current), id)], id))
+    b.implements(d, get, walker, import.CURRENT)
+    // What the tasks ask.
+    let source = std.bytes.Bytes.new()
+    source.push_str("System.Threading.Tasks.Sources.IValueTaskSource<")
+    b.full_name(d, types.BOOL, m.def, mut source)
+    source.push_str(">.")
+    b.forwarded(d, m, source, "GetResult", source_t, import.GET_RESULT, true)
+    b.forwarded(d, m, source, "GetStatus", source_t, import.GET_STATUS, true)
+    b.forwarded(d, m, source, "OnCompleted", source_t, import.ON_COMPLETED, false)
+    source = std.bytes.Bytes.new()
+    source.push_str("System.Threading.Tasks.Sources.IValueTaskSource.")
+    b.forwarded(d, m, source, "GetResult", source_0, import.GET_RESULT, false)
+    b.forwarded(d, m, source, "GetStatus", source_0, import.GET_STATUS, true)
+    b.forwarded(d, m, source, "OnCompleted", source_0, import.ON_COMPLETED, false)
+    if b.stop { return }
+    // `DisposeAsync`
+    let plain = b.def(d, d.w.known[import.VALUE_TASK.to_u64()]).this
+    v = b.temp(m.ty, 0, id)
+    let wrong = b.def(d, b.method(d, d.lib[lib.NOT_SUPPORTED]).owner).this
+    b.targets.push(bound.Target { method: d.lib[lib.NOT_SUPPORTED], owner: wrong, args: 0, ret: types.VOID, ret_ref: 0 })
+    let error = b.add(bound.NEW, wrong, NONE, b.targets.len().to_u32() - 1, b.list([]), id)
+    let end: Vec<u32> = [
+        b.either(b.state_is(d, m, bound.GE, RUNNING), b.add(bound.THROW, 0, error, 0, 0, id), NONE, id),
+        b.either(b.state_is(d, m, bound.EQ, FINISHED), b.gives(b.add(bound.DEFAULT, plain, 0, 0, 0, id), id), NONE, id),
+        b.store_field(d, m, m.disposes, b.bool(true, id)),
+    ]
+    b.run_later(d, m, v, mut end)
+    me = b.machine_itself(m)
+    let version_now = b.promise_version(d, m)
+    let last = b.new_task(d, plain, [me, version_now], id)
+    if b.stop { return }
+    end.push(b.gives(last, id))
+    let dispose = b.add_method(m, b.made_name("System.IAsyncDisposable.DisposeAsync"), plain, b.block_of(b.list([v]), end, id))
+    b.implements(d, dispose, disposable, import.DISPOSE_ASYNC)
+}

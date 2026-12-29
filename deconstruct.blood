@@ -1,0 +1,348 @@
+/// `(x, var y) = e` and `foreach (var (x, y) in e)`: binding, and lowering as Roslyn does.
+namespace deconstruct
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+/// How one value is taken apart. `target` is a `Deconstruct` method or NONE for a tuple. `parts` has two
+/// entries for each part: the number of a PLACEHOLDER and the tree that converts what it stands for, or
+/// NONE for both or for the tree if nothing converts; for a part that is taken apart itself NONE and a step.
+@derive(Copy)
+pub struct Step { pub target: u32, pub ty: u32, pub parts: u32 }
+
+// ---- Binding ----
+
+/// The variables on the left: a TUPLE of targets, a LOCAL of type ERROR if it is not known yet, …
+priv fn bound.Body.variables(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    if u.kind(id) == node.DECLARATION_EXPRESSION {
+        let ty = b.maybe_var(d, u.kid(id, 0))
+        return b.designated(d, u.kid(id, 1), ty)
+    }
+    if u.kind(id) == node.TUPLE_EXPRESSION {
+        let items: Vec<u32> = []
+        for k in u.kids(id) {
+            let inner = u.kids(k)
+            items.push(b.variables(d, inner[inner.len() - 1]))
+            if b.stop { return b.bad(id) }
+        }
+        let list = b.list(items)
+        return b.add(bound.TUPLE, types.ERROR, list, 0, 0, id)
+    }
+    b.expr(d, id)
+}
+
+priv fn bound.Body.designated(mut b: bound.Body, d: code.Program, id: u32, ty: u32) -> u32 {
+    let u = d.units[b.at.file.to_u64()]
+    match u.kind(id) {
+        node.DISCARD_DESIGNATION => b.add(bound.DISCARD, ty, 0, 0, 0, id)
+        node.SINGLE_VARIABLE_DESIGNATION => {
+            let v = b.declare(u.name(id), ty, id)
+            b.local(v, id)
+        }
+        _ => {
+            let items: Vec<u32> = []
+            for k in u.kids(id) { items.push(b.designated(d, k, ty)) }
+            let list = b.list(items)
+            b.add(bound.TUPLE, types.ERROR, list, 0, 0, id)
+        }
+    }
+}
+
+/// The type for a tuple literal on the right: the known types on the left, else its own.
+priv fn bound.Body.merged_type(mut b: bound.Body, d: code.Program, left: u32, right: u32) -> u32 {
+    let n = b.count(b.node(right).a)
+    let tys: Vec<u32> = []
+    for i in 0..n {
+        let e = b.item(b.node(right).a, i)
+        let ty = b.ty(e)
+        if i < b.count(b.node(left).a) {
+            let v = b.item(b.node(left).a, i)
+            if b.op(v) == bound.TUPLE { if b.op(e) == bound.TUPLE { ty = b.merged_type(d, v, e) } }
+            else if b.ty(v) != types.ERROR { ty = b.ty(v) }
+        }
+        if ty == types.ERROR || ty == types.NULL { return types.ERROR }
+        tys.push(ty)
+    }
+    b.f.tuple(d.w, tys, [])
+}
+
+/// `left = right`; `right` is bound here unless `value` is what it stands for.
+pub fn bound.Body.deconstruction(mut b: bound.Body, d: code.Program, left: u32, right: u32, value: u32, used: bool, id: u32) -> u32 {
+    let x = b.variables(d, left)
+    if b.stop { return b.bad(id) }
+    if b.op(x) != bound.TUPLE { return b.wrong("deconstruction into one variable", id) }
+    let y = if value != NONE { value } else { b.expr(d, right) }
+    if b.stop { return b.bad(id) }
+    if b.op(y) == bound.TUPLE {
+        let ty = b.merged_type(d, x, y)
+        if ty == types.ERROR { return b.wrong("deconstruction of a tuple without types", id) }
+        y = b.to(d, y, ty, b.node(y).syntax)
+    }
+    if b.stop { return b.bad(id) }
+    if b.ty(y) == types.ERROR { return b.wrong("deconstruction of something without a type", id) }
+    let step = b.taking_apart(d, b.ty(y), x, id)
+    if b.stop { return b.bad(id) }
+    b.add_as(bound.DECONSTRUCT, 0, if used { bound.EXPLICIT } else { 0 }, if used { b.whole_type(d, x) } else { types.VOID }, x, y, step, id)
+}
+
+priv fn bound.Body.whole_type(mut b: bound.Body, d: code.Program, x: u32) -> u32 {
+    if b.op(x) != bound.TUPLE { return b.ty(x) }
+    let tys: Vec<u32> = []
+    for e in b.items(b.node(x).a).to_vec() { tys.push(b.whole_type(d, e)) }
+    b.f.tuple(d.w, tys, [])
+}
+
+/// How a value of type `ty` goes to the variables, which get their types from it. Gives the number of a step.
+priv fn bound.Body.taking_apart(mut b: bound.Body, d: code.Program, ty: u32, vars: u32, id: u32) -> u32 {
+    let list = b.node(vars).a
+    let n = b.count(list)
+    let tys: Vec<u32> = []
+    let target = NONE
+    if b.is_tuple(d, ty) {
+        if n > 7 { return b.give_up("long tuple", id) }
+        if b.f.types.get(ty).count != n { return b.wrong("deconstruction into another count", id) }
+        for i in 0..n { tys.push(b.f.types.arg(ty, i)) }
+    } else {
+        target = b.deconstructor(d, ty, n, id)
+        if b.stop { return NONE }
+        tys = b.outs(d, target)
+    }
+    for i in 0..n {
+        let v = b.item(list, i)
+        if b.op(v) == bound.TUPLE || b.ty(v) != types.ERROR { continue }
+        b.nodes[v.to_u64()].ty = tys[i.to_u64()]
+        if b.op(v) == bound.LOCAL { b.vars[b.node(v).a.to_u64()].ty = tys[i.to_u64()] }
+    }
+    let parts: Vec<u32> = []
+    for i in 0..n {
+        let v = b.item(list, i)
+        let from = tys[i.to_u64()]
+        if b.op(v) == bound.TUPLE {
+            parts.push(NONE)
+            parts.push(b.taking_apart(d, from, v, id))
+            if b.stop { return NONE }
+            continue
+        }
+        let to = b.ty(v)
+        if b.f.types.plain(from) == b.f.types.plain(to) { parts.push(NONE); parts.push(NONE); continue }
+        let h = b.holder(from, id)
+        let tree = b.to(d, h, to, id)
+        if b.stop { return NONE }
+        parts.push(b.node(h).a)
+        parts.push(tree)
+    }
+    let all = b.list(parts)
+    b.steps.push(Step { target, ty, parts: all })
+    b.steps.len().to_u32() - 1
+}
+
+// ---- Lowering ----
+
+/// What happens, in groups that run one after another.
+struct Effects { temps: Vec<u32>, init: Vec<u32>, apart: Vec<u32>, convert: Vec<u32>, assign: Vec<u32> }
+
+/// Lowers the targets in place; what must run first goes to `stores`.
+priv fn bound.Body.lower_targets(mut b: bound.Body, d: code.Program, vars: u32, mut locals: Vec<u32>, mut stores: Vec<u32>) {
+    let list = b.node(vars).a
+    for i in 0..b.count(list) {
+        let v = b.item(list, i)
+        if b.op(v) == bound.DISCARD { continue }
+        if b.op(v) == bound.TUPLE { b.lower_targets(d, v, mut locals, mut stores); continue }
+        let x = b.kept_place(d, v, mut locals, mut stores)
+        if b.stop { return }
+        b.lists[(list + 1 + i).to_u64()] = x
+    }
+}
+
+/// The lowered value, or a temporary for it that `stores` sets.
+pub fn bound.Body.settled(mut b: bound.Body, d: code.Program, x: u32, mut temps: Vec<u32>, mut stores: Vec<u32>) -> u32 {
+    if b.stop || !b.can_change(d, x, true) && !(b.op(x) == bound.THIS && b.is_value(d, b.ty(x))) { return x }
+    let v = b.store(d, x, 0, mut stores)
+    temps.push(v)
+    b.local(v, b.node(x).syntax)
+}
+
+/// The parts of `right`. `raw` says whether they still have to be lowered.
+priv fn bound.Body.right_parts(mut b: bound.Body, d: code.Program, right: u32, mut raw: bool, s: Step, mut e: Effects, mut init: bool) -> Vec<u32> {
+    let syntax = b.node(right).syntax
+    let all: Vec<u32> = []
+    if s.target != NONE {
+        let x = if raw { b.lower(d, right, true) } else { right }
+        let me = if init { b.settled(d, x, mut e.temps, mut e.init) } else { b.settled(d, x, mut e.temps, mut e.apart) }
+        init = false
+        raw = false
+        if b.stop { return all }
+        let items: Vec<u32> = []
+        let refs: Vec<u8> = []
+        for ty in b.outs(d, s.target) {
+            let v = b.temp(ty, 0, syntax)
+            e.temps.push(v)
+            all.push(b.local(v, syntax))
+            items.push(b.local(v, syntax))
+            refs.push(world.OUT)
+        }
+        let list = b.arg_list(items, refs)
+        e.apart.push(b.add(bound.CALL, types.VOID, me, s.target, list, syntax))
+        return all
+    }
+    if raw && b.op(right) == bound.TUPLE { return b.items(b.node(right).a).to_vec() }
+    init = false
+    let x = if raw { b.lower(d, right, true) } else { right }
+    raw = false
+    if b.stop { return all }
+    if b.can_change(d, x, true) {
+        let v = b.store(d, x, 0, mut e.apart)
+        e.temps.push(v)
+        x = b.local(v, syntax)
+    }
+    for i in 0..b.f.types.get(s.ty).count {
+        if b.op(x) == bound.DEFAULT { let ty = b.f.types.arg(s.ty, i); all.push(b.default_of(d, ty, syntax)); continue }
+        let from = b.again(x)
+        all.push(b.item_field(d, from, s.ty, i, syntax))
+    }
+    all
+}
+
+/// Assigns the parts of `right` to the targets; gives the value of all if `used`.
+priv fn bound.Body.apart(mut b: bound.Body, d: code.Program, vars: u32, from: u32, was_raw: bool, step: u32, mut e: Effects, was_init: bool, used: bool) -> u32 {
+    let s = b.steps[step.to_u64()]
+    let init = was_init
+    let raw = was_raw
+    let right = if raw { b.bare_tuple(from) } else { from }
+    let syntax = b.node(right).syntax
+    let parts = b.right_parts(d, right, mut raw, s, mut e, mut init)
+    if b.stop { return NONE }
+    let results: Vec<u32> = []
+    let list = b.node(vars).a
+    for i in 0..b.count(list) {
+        let v = b.item(list, i)
+        let part = parts[i.to_u64()]
+        let number = b.item(s.parts, i * 2)
+        let tree = b.item(s.parts, i * 2 + 1)
+        if b.op(v) == bound.TUPLE {
+            let r = b.apart(d, v, part, raw, tree, mut e, init, used)
+            if b.stop { return NONE }
+            results.push(r)
+            continue
+        }
+        let still = raw
+        if init {
+            let x = if raw { b.lower(d, part, true) } else { part }
+            part = b.settled(d, x, mut e.temps, mut e.init)
+            still = false
+        }
+        if tree != NONE {
+            if still { part = b.lower(d, part, true) }
+            let x = b.filled(d, tree, number, part)
+            part = b.settled(d, x, mut e.temps, mut e.convert)
+            still = false
+        }
+        if b.stop { return NONE }
+        if still { return b.give_up("part of a tuple still to lower", syntax) }
+        if b.op(v) != bound.DISCARD {
+            let y = if used { b.again(part) } else { part }
+            e.assign.push(b.assign_to(d, v, y, false, false, b.node(part).syntax))
+        }
+        results.push(part)
+    }
+    if !used { return NONE }
+    let tys: Vec<u32> = []
+    for r in results { tys.push(b.ty(r)) }
+    let ty = b.f.tuple(d.w, tys, [])
+    b.tuple_new(d, ty, results, syntax)
+}
+
+/// Are the targets all different local variables, so that the order of assigning does not show?
+priv fn bound.Body.any_order(b: bound.Body, vars: u32, mut seen: Vec<u32>) -> bool {
+    for v in b.items(b.node(vars).a) {
+        let n = b.node(v)
+        match n.op {
+            bound.DISCARD => {}
+            bound.TUPLE => if !b.any_order(v, mut seen) { return false }
+            bound.LOCAL | bound.PARAM => {
+                if b.vars[n.a.to_u64()].ref_kind != 0 { return false }
+                for s in seen { if s == n.a { return false } }
+                seen.push(n.a)
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// A sequence even if there is nothing in it: the stack optimizer counts it.
+pub fn bound.Body.always(mut b: bound.Body, locals: [u32], stores: [u32], value: u32, syntax: u32) -> u32 {
+    let x = b.list(locals)
+    let y = b.list(stores)
+    b.add(bound.SEQUENCE, b.ty(value), x, y, value, syntax)
+}
+
+/// Lowers a DECONSTRUCT; NONE if nothing is left of it.
+pub fn bound.Body.lower_deconstruction(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+    let n = b.node(id)
+    let used = n.flags & bound.EXPLICIT != 0
+    let locals: Vec<u32> = []
+    let stores: Vec<u32> = []
+    b.lower_targets(d, n.a, mut locals, mut stores)
+    if b.stop { return id }
+    let r = b.applied(d, n.a, n.b, n.c, used)
+    if b.stop || r == NONE { return r }
+    b.always(locals, stores, r, n.syntax)
+}
+
+priv fn bound.Body.targets_again(mut b: bound.Body, vars: u32) -> u32 {
+    let n = b.node(vars)
+    if n.op == bound.DISCARD { return vars }
+    if n.op != bound.TUPLE { return b.again(vars) }
+    let items: Vec<u32> = []
+    for v in b.items(n.a).to_vec() { items.push(b.targets_again(v)) }
+    n.a = b.list(items)
+    b.push(n)
+}
+
+/// A tuple literal without a conversion that only changes names.
+priv fn bound.Body.bare_tuple(b: bound.Body, id: u32) -> u32 {
+    let n = b.node(id)
+    if n.op == bound.CONVERT && n.mode == bound.IDENTITY && b.op(n.a) == bound.TUPLE { n.a } else { id }
+}
+
+/// All that happens after the targets are ready.
+priv fn bound.Body.applied(mut b: bound.Body, d: code.Program, vars: u32, from: u32, step: u32, used: bool) -> u32 {
+    let right = b.bare_tuple(from)
+    let n = b.node(right)
+    if n.op == bound.CONDITIONAL {
+        let check = b.lower(d, n.a, true)
+        let others = b.targets_again(vars)
+        let x = b.applied(d, vars, n.b, step, true)
+        if b.stop { return x }
+        let y = b.applied(d, others, n.c, step, true)
+        if b.stop { return y }
+        return b.add(bound.CONDITIONAL, b.ty(x), check, x, y, n.syntax)
+    }
+    let literal = n.op == bound.TUPLE
+    let e = Effects { temps: [], init: [], apart: [], convert: [], assign: [] }
+    let r = b.apart(d, vars, right, true, step, mut e, true, used)
+    if b.stop { return r }
+    let seen: Vec<u32> = []
+    if literal && e.init.len() > 0 && b.any_order(vars, mut seen) {
+        let i: u64 = 0
+        let j = e.assign.len()
+        while i + 1 < j {
+            j -= 1
+            let x = e.assign[i]
+            e.assign[i] = e.assign[j]
+            e.assign[j] = x
+            i += 1
+        }
+    }
+    let all: Vec<u32> = e.init.clone()
+    for x in e.apart { all.push(x) }
+    for x in e.convert { all.push(x) }
+    for x in e.assign { all.push(x) }
+    if !used {
+        if all.len() == 0 { return NONE }
+        r = all[all.len() - 1]
+        all.truncate(all.len() - 1)
+    }
+    b.always(e.temps, all, r, n.syntax)
+}

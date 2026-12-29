@@ -1,0 +1,34 @@
+# Checking against Roslyn
+
+Working copies, oracles and the Roslyn checkout are in `~/.cache/blood-csc`.
+
+**Run `regress.sh` after every change.** It builds and checks that all 16 assemblies and every file in `try/`
+are still byte-identical. `crash` and `crash2` always differ: Roslyn itself crashes on them.
+
+The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` from the NuGet cache, run with
+`DOTNET_ROLL_FORWARD=LatestMajor`. Decimal constants depend on the .NET version it runs on.
+
+- `fast.sh`: check and build. `pe.sh [TABLE [N]]`: compile Roslyn's C# project and compare the files table by
+  table; `X=name` compiles `try/name.cs` instead, `NOBUILD=1` skips the build. `corpus.sh DIR DLL`: the same for another response file.
+- `whole.sh [names]`: every try file, whole assemblies.
+- `pe.py OURS THEIRS [TABLE [N]]`, `rows.py FILE TABLE_HEX`, `ca.py DLL`, `cadiff.sh`: look into a difference.
+- `probe/mk.sh NAME REPO PROJECT [TFM]`: get a real project and its response file. `probe/wave.sh NAMES`: one line
+  for each. `probe/cmp.sh`, `il.sh`, `ca.sh`: its file, its bodies, its attributes.
+
+- `gen_kinds.py ROSLYN OUTDIR`: writes `kinds.blood` (tokens, operator tables, token sets) and
+  `nodes.blood` (node kinds) from Roslyn's own sources.
+- `compare_tokens.py ORACLE MINE`: compares `csc dump` with Roslyn's tokens, file by file.
+- `compare_trees.py ORACLE MINE ERRORS NODES_BLOOD [SHOW]`: compares `csc trees` with Roslyn's trees.
+- `compare_snippets.py ORACLE_DIR MINE NODES_BLOOD [SHOW] [-a]`: compares `csc snippets` with Roslyn on
+  the C# found in the strings of Roslyn's own tests, valid and invalid. `-a` lists invalid code that
+  was accepted, by error id.
+- `gen_opcodes.py`: writes `opcodes.blood`.
+- `compare_symbols.py`: compares what `csc` reads from references with Roslyn's symbols.
+- `compare_source.py MINE GOLD [SHOW] [NAME]`: compares `csc declare` with the built assembly.
+- `compare_il.py MINE GOLD [--groups N --show N --only TEXT]`: compares `csc bodies` with `csc il`
+  of an assembly that Roslyn built. `run.sh` and `cmp.sh` do this for Roslyn's own C# project;
+  `try.sh FILE.cs` does it for one small file, such as those in `try/`.
+- `gate.sh` and `oracle/Gate`: the speed comparison. Bodies we give up on are first replaced by
+  `throw null`, so both sides compile the same source.
+- `render_design.py`: turns `DESIGN.md` into one self-contained HTML page.
+- `oracle/*.cs.txt`: the C# programs that write the oracles. `Tokens` also times each Roslyn phase.
