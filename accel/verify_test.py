@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Compares the stand-in's `dotnet test` with the real one.
 
-    accel/verify_test.py <folder with the stand-in> [SDK version ...] [--only vstest|mtp|pipe|terminal] [-v]
+    accel/verify_test.py <folder with the stand-in> [SDK version ...] [--only vstest|mtp|talk|pipe|terminal] [--no-terminal] [-v]
 
 Makes small solutions under ~/.cache/blood-verify-test, each twice, makes the same edits to both, and
 tests one with the real `dotnet` and the other with the stand-in: with VSTest and with
 Microsoft.Testing.Platform, on a pipe and on a terminal. Compared are what is printed (without times,
 and in no order, as projects are tested at the same time), the exit code, what a test sees of its
 arguments, folder and environment, and the files that are left.
-Says how often the stand-in did the build itself (`own`), or left it all to the real command (`real`).
+Says how often the stand-in did the build itself (`own`), or left it all to the real command (`real`),
+and how often it ran the tests itself as well (`played`). With Microsoft.Testing.Platform a program that
+says odd things on purpose (verify_talk.cs) is compared too.
 """
-import collections, concurrent.futures as cf, fcntl, hashlib, json, os, pty, re, shutil, struct, subprocess, sys, termios
+import collections, concurrent.futures as cf, fcntl, hashlib, json, os, pty, re, shlex, shutil, struct, subprocess, sys, termios
 
 args = [a for a in sys.argv[1:] if not a.startswith("-")]
 only = None
@@ -26,6 +28,78 @@ SEE = '''static class Seen { public static void Write(string who) { if (System.E
 FAIL = 'System.Environment.GetEnvironmentVariable("FAIL")'
 XUNIT = 'using Xunit; USING namespace T;\npublic class Tests(ITestOutputHelper o) { [Fact] public void Adds() { Seen.Write("a"); o.WriteLine("said"); Assert.Equal(3, new Lib.Calc().Add(1, 2)); }\n [Theory][InlineData(1)][InlineData(2)] public void Many(int x) => Assert.True(x > 0);\n [Fact(Skip = "not now")] public void Skipped() { }\n [Fact] public void MayFail() => Assert.Null(' + FAIL + '); }\n' + SEE
 MSTEST = 'using Microsoft.VisualStudio.TestTools.UnitTesting; namespace T;\n[TestClass] public class Tests { [TestMethod] public void Adds() { Seen.Write("b"); Assert.AreEqual(3, new Lib.Calc().Add(1, 2)); }\n [TestMethod] public void MayFail() => Assert.IsNull(' + FAIL + '); }\n' + SEE
+TALK = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify_talk.cs")).read()
+# what a test program can say, and with which arguments it is asked to
+SAYS = r"""hi start pass skip print fail fails end
+hi start pass end | --output Detailed
+hi start pass skip print fail fails end | --output Detailed
+hi start pass skip fail end | --output Minimal
+hi start pass end code=3
+hi start pass
+hi start pass code=2
+hi start start end
+hi end
+hi event=5
+hi start end
+hi start end code=8
+hi start pass end | --minimum-expected-tests 2
+hi start pass skip end | --minimum-expected-tests 3
+hi start skip end
+hi start pass file end
+hi start pass busy end
+hi devops tell start pass end
+hi tell unknown start pass end
+hi unknown help
+hi start found end | --list-tests
+hi start found end code=8 | --list-tests
+hi start end | --list-tests
+hi start pass found end
+out=a\nb err=c
+out=a\nb err=c code=5
+code=7
+
+out=early\n hi out=x\ny start pass err=z\n end out=late
+out=early\n hi out=x\ny start pass err=z\n end out=late code=2
+greet=4:1.0.0 out=x\n start pass end err=y
+greet=4:1.0.0 out=x\n\r\nq\rz start fail end err=y code=2
+hi start pass die
+hi start pass kill
+greet=4:9.9.9 code=0
+greet=4:9.9.9 pass
+greet=4:none
+greet=4:
+greet=7:none
+greet=1: out=x code=4
+greet=2:none
+greet=5:none
+greet=8:none
+greet=10:discover
+greet=10:help start pass end
+greet=10:none start pass end
+greet=5:TestHostController
+greet=5:TestHostController code=3
+greet=5:TestHostController,10:none hi start pass end
+greet=5:TestHostOrchestrator,11:RetryOrchestrator,8:none try=1 start failnamed=a pass end try=2 start passnamed=a end
+greet=5:TestHostOrchestrator,11:RetryOrchestrator,8:none try=1 start failnamed=a failnamed=b end try=2 start failnamed=a passnamed=b end code=2
+hi start failnamed=a failnamed=b end newtry=2 start passnamed=a failnamed=b end code=2
+greet=2:.NET_Framework_4.7.2 start pass end
+greet=2:.NET_Core_3.1.2,1:Arm64 start pass end
+greet=2:Mono_6 start pass end
+hi start pass execution=other end
+hi execution=other hi
+hi again
+hi state=0
+hi state=9
+hi nameless start end
+pass
+hi start many pass end
+hi start tests end
+hi start pass end child=2
+hi leave start
+hi start pass end | --results-directory out
+hi start pass fail end | --no-ansi --no-progress
+hi start pass end | -- --more "a b" c\\d
+hi start pass end | --max-parallel-test-modules 1""".split("\n")
 CALC = "namespace Lib; public class Calc { public int Add(int a, int b) => a + b; }\n"
 
 
@@ -64,18 +138,21 @@ def screen(b):
     return "\n".join(l.rstrip() for l in lines)
 
 
-def plain(s, root):
-    """Without what is never the same twice."""
+def plain(s, root, exact=False):
+    """Without what is never the same twice. `exact`: lines in their order, and blank ones too."""
     s = s.replace(root, "ROOT")
     s = re.sub(r"\d+(\.\d+)?m?s( \d+ms)?\b|< 1 ms|\d+ ms|\d+(\.\d+)? s\b|\d\d:\d\d:\d\d(\.\d+)?", "TIME", s)
     s = re.sub(r"\d{4}-\d\d-\d\d[T_ ]?[\d_.:+-]*", "DATE", s)
     s = re.sub(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", "NEW", s)
+    if exact: return [l for l in s.split("\n") if not l.startswith("MSBuild server unavailable")]
     # two projects at once
     s = s.replace("pattern.A total", "pattern.\nA total")
     out = []
     for l in s.split("\n"):
         # said by version 11 when the computer is busy, whoever asks
         if l.startswith("MSBuild server unavailable") or not l.strip(): continue
+        # where in the SDK it broke down, which is all that we leave out
+        if l.startswith(("   at Microsoft.DotNet.Cli.", "   at System.")): continue
         out.append(l.rstrip())
     return sorted(out)
 
@@ -94,13 +171,13 @@ def seen(path):
 
 
 class Pair:
-    def __init__(s, version, runner, terminal):
-        s.version, s.runner, s.terminal = version, runner, terminal; s.pool = cf.ThreadPoolExecutor(1)
-        s.root = f"{base}/{version}/{runner}-{'terminal' if terminal else 'pipe'}"; s.lines = []; s.bad = s.count = 0; s.ways = collections.Counter()
+    def __init__(s, version, runner, terminal, part=0):
+        s.version, s.runner, s.terminal, s.part = version, runner, terminal, part; s.pool = cf.ThreadPoolExecutor(1)
+        s.root = f"{base}/{version}/{runner}{part or ''}-{'terminal' if terminal else 'pipe'}"; s.lines = []; s.bad = s.count = 0; s.ways = collections.Counter()
         shutil.rmtree(s.root, ignore_errors=True)
         new = f"net{version.split('.')[0]}.0"; g = {"sdk": {"version": version, "rollForward": "disable"}}
         old = "net8.0;net10.0" if version.startswith("10") else "net10.0;net11.0"
-        if runner == "mtp": g["test"] = {"runner": "Microsoft.Testing.Platform"}
+        if runner != "vstest": g["test"] = {"runner": "Microsoft.Testing.Platform"}
         s.put("global.json", json.dumps(g)); s.put("lib/Lib.csproj", proj("netstandard2.0", [], "<LangVersion>latest</LangVersion><ImplicitUsings>disable</ImplicitUsings>")); s.put("lib/Calc.cs", CALC)
         if runner == "vstest":
             sdk = ("Microsoft.NET.Test.Sdk", "18.13.0")
@@ -109,6 +186,7 @@ class Pair:
         else:
             s.put("a/A.csproj", proj(new, [("xunit.v3", "4.0.4")], "<OutputType>Exe</OutputType>"))
             s.put("b/B.csproj", proj(old, [("MSTest", "4.5.3")], "<OutputType>Exe</OutputType><EnableMSTestRunner>true</EnableMSTestRunner>"))
+            s.put("d/D.csproj", proj(new, [], "<OutputType>Exe</OutputType><IsTestingPlatformApplication>true</IsTestingPlatformApplication>")); s.put("d/D.cs", TALK)
         s.xunit = XUNIT.replace("USING", "using Xunit.Abstractions;" if runner == "vstest" else "")
         s.put("a/T.cs", s.xunit); s.put("b/T.cs", MSTEST)
         s.put("All.slnx", '<Solution><Project Path="a/A.csproj" /><Project Path="b/B.csproj" /><Project Path="lib/Lib.csproj" /></Solution>')
@@ -144,29 +222,46 @@ class Pair:
                 if "/bin/" in d or "/obj/" in d:
                     if f.endswith((".cache", ".AssemblyReference.cache", ".trx")) or f.startswith("coverage"): files[os.path.join(d, f)[len(root):]] = ""
                     else: files[os.path.join(d, f)[len(root):]] = hashlib.sha1(open(os.path.join(d, f), "rb").read().replace(root.encode(), b"ROOT")).hexdigest()
-        return dict(code=code, out=plain(out, root), err=plain("\n".join(l for l in said if not l.startswith("accel: ")), root), files=files,
+        return dict(code=code, out=plain(out, root, s.runner == "talk"), err=plain("\n".join(l for l in said if not l.startswith("accel: ")), root), files=files,
                     seen={f[len(f"seen-{side}"):]: [l.replace(root, "ROOT") for l in seen(f"{s.root}/{f}")] for f in sorted(os.listdir(s.root)) if f.startswith(f"seen-{side}.")}), how
 
     def test(s, name, *given, want=None, **env):
         theirs = s.pool.submit(s.one, "real", given, env); b, how = s.one("ours", given, env); a, _ = theirs.result(); s.count += 1
-        own = any("handing over" in l for l in how); s.ways["own" if own else "real"] += 1
+        own = any("handing over" in l or "running the tests" in l or "looking on" in l for l in how); played = any("running the tests" in l for l in how); s.ways["own" if own else "real"] += 1; s.ways["played"] += played
+        if want == "played": want = "own"; expected = played
+        else: expected = True
         differ = []
+        # a file for each run
+        for x in (a, b): x["files"] = [f for f in x["files"] if "/TestResults/" not in f]
         # Compiled files hold their path, which differs here; accel/verify.py compares those at one path
         a["files"] = sorted(a["files"]); b["files"] = sorted(b["files"])
         for k in a:
             # projects tested at once break each other's lines
-            if k == "out" and sorted(" ".join(a[k]).split()) == sorted(" ".join(b[k]).split()): continue
+            if k == "out" and s.runner != "talk" and sorted(" ".join(a[k]).split()) == sorted(" ".join(b[k]).split()): continue
             if a[k] != b[k]:
                 if k == "seen": A, B = [f"{f} {l}" for f in a[k] for l in a[k][f]], [f"{f} {l}" for f in b[k] for l in b[k][f]]
                 elif k == "code": A, B = [str(a[k])], [str(b[k])]
                 else: A, B = a[k], b[k]
                 x, y = collections.Counter(A), collections.Counter(B)
-                differ.append(f"    {k}:" + "".join(f"\n      - {l[:220]}" for l in list((x - y).elements())[:6]) + "".join(f"\n      + {l[:220]}" for l in list((y - x).elements())[:6]))
+                differ.append(f"    {k}:" + (" in another order" if x == y else "") + "".join(f"\n      - {l[:220]}" for l in list((x - y).elements())[:6]) + "".join(f"\n      + {l[:220]}" for l in list((y - x).elements())[:6]))
         if want and want != ("own" if own else "real"): differ.append(f"    done by {'us' if own else 'the real one'}, not as expected")
+        if not expected: differ.append("    the tests were not run by us")
         s.bad += bool(differ)
         if differ or "-v" in sys.argv: s.lines.append(f"  {name}: {'DIFFERENT' if differ else 'same'}, exit {a['code']}; {' / '.join(l[7:] for l in how)[:300]}"); s.lines += differ
 
+    def talk(s):
+        """What programs can say. One part of it, for it goes on for long."""
+        D = ["--project", "d/D.csproj"]; s.test("talk", *D, SAY="hi start pass end"); s.test("talk again", *D, SAY="hi start pass end", want="played")
+        for x in SAYS[s.part - 1::PARTS]:
+            x, _, more = x.partition(" | "); more = shlex.split(more)
+            if more: s.test("first: " + " ".join(more), *D, *more, SAY="hi start pass end")
+            s.test(f"says {x!r} {' '.join(more)}", *D, *more, want="played", SAY=x)
+        x = ("GITHUB_ACTIONS", "TF_BUILD", "CLAUDECODE")[s.part % 3]
+        for y in SAYS[:3] + SAYS[17:18]: s.test(f"{x}, says {y!r}", *D, want="played", SAY=y.partition(" | ")[0], **{x: "true"})
+        return s
+
     def all(s):
+        if s.runner == "talk": return s.talk()
         solution = [] if s.runner == "vstest" else ["--solution"]; project = [] if s.runner == "vstest" else ["--project"]
         A = [*project, "a/A.csproj"]; S = [*solution, "All.slnx"]
         warns = 'real' if s.runner == "vstest" and s.terminal else "own"
@@ -191,16 +286,17 @@ class Pair:
             s.test("coverage", *A, "--collect", "XPlat Code Coverage", "--results-directory", "results", want="own")
         else:
             s.test("filter", *A, "--filter-method", "*Many", want="own"); s.test("arguments", *A, "--no-progress", "--", "--filter-method", "*Adds", want="own"); s.test("none", *A, "--filter-method", "none", want="own")
-            s.test("variable", *A, "-e", "FAIL=yes")
-            s.put("a/Properties/launchSettings.json", json.dumps({"profiles": {"x": {"commandName": "Project", "commandLineArgs": "--filter-method *Adds", "environmentVariables": {"FROM_PROFILE": "1"}}}})); s.test("launch settings", *A)
+            s.test("variable", *A, "-e", "FAIL=yes"); s.test("variable again", *A, "-e", "FAIL=yes", want="played"); s.test("another value", *A, "-e", "FAIL=no", want="played")
+            s.put("a/Properties/launchSettings.json", json.dumps({"profiles": {"x": {"commandName": "Project", "commandLineArgs": "--filter-method *Adds", "environmentVariables": {"FROM_PROFILE": "1"}}}})); s.test("launch settings", *A); s.test("launch settings again", *A, want="played"); s.test("no launch settings", *A, "--no-launch-profile"); s.test("no launch settings again", *A, "--no-launch-profile", want="played"); s.test("no arguments of launch settings", *A, "--no-launch-profile-arguments")
         return s
 
 
-jobs = [(v, r, t) for v in versions for r in ("vstest", "mtp") for t in (False, True) if only in (None, r, "terminal" if t else "pipe")]
+PARTS = 7
+jobs = [(v, r, t, p) for v in versions for r in ("vstest", "mtp", "talk") for t in (False, True) if not ("--no-terminal" in sys.argv and t) for p in (range(1, PARTS + 1) if r == "talk" else [0]) if only in (None, r, "terminal" if t else "pipe")]
 # another language, or a computer that builds for others, prints other things
-for v in ("CI", "TF_BUILD", "GITHUB_ACTIONS", "DOTNET_CLI_UI_LANGUAGE", "MSBUILDTERMINALLOGGER"): os.environ.pop(v, None)
+for v in ("CI", "TF_BUILD", "GITHUB_ACTIONS", "DOTNET_CLI_UI_LANGUAGE", "MSBUILDTERMINALLOGGER", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"): os.environ.pop(v, None)
 bad = count = 0; ways = collections.Counter()
-with cf.ThreadPoolExecutor(8) as pool:
+with cf.ThreadPoolExecutor(7) as pool:
     for f in cf.as_completed([pool.submit(lambda j: Pair(*j).all(), j) for j in jobs]):
         s = f.result(); print(f"== {s.root}: {s.count} runs, {s.bad} different, {dict(s.ways)}", *s.lines, sep="\n", flush=True); bad += s.bad; count += s.count; ways += s.ways
 print(f"{count} runs compared, {bad} different; built by: {dict(ways)}")
