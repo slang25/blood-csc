@@ -109,11 +109,18 @@ priv const US: str = "Microsoft.CodeAnalysis.CSharp"
 /// Loads every reference into `w`.
 priv fn load_references(mut w: world.World, paths: Vec<str>, us: str, mut names: intern.Names) -> Vec<import.Loaded> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let files: Vec<Vec<u8>> = []
+    for p in paths { files.push(std.sys.Fs.read(p)?) }
+    let bad: Vec<str> = []
+    let r = references_from(mut w, files, paths, us, mut names, mut bad)
+    for x in bad { std.sys.Stdio.eprintln(x) }
+    r
+}
+
+priv fn references_from(mut w: world.World, files: Vec<Vec<u8>>, paths: Vec<str>, us: str, mut names: intern.Names, mut bad: Vec<str>) -> Vec<import.Loaded> {
     let loaded: Vec<import.Loaded> = []
     let images: Vec<u32> = []
-    for p in paths { files.push(std.sys.Fs.read(p)?) }
     for i in 0..files.len() {
-        let l = import.open(mut w, files[i], mut names) catch { metadata.BadImage { why } => { std.sys.Stdio.eprintln("${paths[i]}: $why"); continue } }
+        let l = import.open(mut w, files[i], mut names) catch { metadata.BadImage { why } => { bad.push("${paths[i]}: $why"); continue } }
         images.push(l.name)
         loaded.push(move l)
     }
@@ -158,9 +165,9 @@ priv fn declared(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us:
     f = find.Finder.new(std.mem.replace(mut w.types, types.Types.new()))
     let d = declare.run(move w, move names, move units, mut f)
     let t1 = std.perf.now_ns()
-    for i in 0..f.errors.len() { if i < 40 { std.sys.Stdio.eprintln(f.errors[i]) } }
+    for i in 0..f.log.all.len() { if i < 40 { std.sys.Stdio.eprintln(line_of(d, f.log, i)) } }
     let first = d.source
-    std.sys.Stdio.write_out("${(t1 - t0) / 1000} us, ${f.errors.len()} errors: ${d.w.defs.len() - d.first.to_u64()} types, ${d.w.methods.len() - first.method.to_u64()} methods\n")?
+    std.sys.Stdio.write_out("${(t1 - t0) / 1000} us, ${f.log.all.len()} errors: ${d.w.defs.len() - d.first.to_u64()} types, ${d.w.methods.len() - first.method.to_u64()} methods\n")?
     d
 }
 
@@ -235,6 +242,7 @@ priv fn bodies(references: Vec<str>, list: str, defines: str, to: str, trace: bo
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
     if args[0].starts_with("/") || args[0].starts_with("@") || args[0].starts_with("-") { return provide { std.tasks.PoolTasks } { compile_to_file(args)? } }
+    if args[0] == "diagnose" { return diagnose(args[1], args[2], args[3], args[4])? }
     if args[0] == "snippets" { return snippets(args[1], args[2])? }
     let paths = std.sys.Fs.read_text(args[1])?.lines()
     if args[0] == "symbols" {

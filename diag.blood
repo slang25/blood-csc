@@ -1,0 +1,104 @@
+/// What is wrong with the program, or may be. While a body is compiled for the first time only errors stop
+/// it; it is then bound once more, slowly, to say all there is to say.
+namespace diag
+
+/// `start` and `end` are bytes of the file, or both 0 with `file` NONE. `code` 0: something the compiler cannot tell more about.
+@derive(Copy)
+pub struct Item { pub code: u16, pub file: u32, pub start: u32, pub end: u32, pub text: u32 }
+
+pub struct Log { pub all: Vec<Item>, pub texts: Vec<str> }
+
+pub fn Log.new() -> Log { Log { all: [], texts: [] } }
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// Where a code is in the tables of `errors.blood`.
+priv fn index_of(code: u16) -> u64 {
+    let lo: u64 = 0
+    let hi = err.COUNT
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if err.CODES[mid] <= code { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// 0 for an error, else the level of the warning.
+pub fn level(code: u16) -> u8 { if code == 0 { 0 } else { err.LEVELS[index_of(code)] } }
+
+/// The text for a code with its parts put in.
+pub fn message(code: u16, parts: [str]) -> str {
+    if code == 0 { return parts[0].clone() }
+    let text = std.bytes.of_str(err.TEXTS[index_of(code)])
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c == '{' && i + 2 < text.len() && text[i + 1] >= '0' && text[i + 1] <= '9' {
+            let n = (text[i + 1] - '0').to_u64()
+            // What follows a colon is a format, which only numbers in few texts have.
+            let end = i + 2
+            while end < text.len() && text[end] != '}' { end += 1 }
+            if n < parts.len() { out.push_str(parts[n]) }
+            i = end + 1
+            continue
+        }
+        if (c == '{' || c == '}') && i + 1 < text.len() && text[i + 1] == c { i += 1 }
+        out.push_byte(c)
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn Log.add(mut l: Log, code: u16, file: u32, start: u32, end: u32, parts: [str]) {
+    l.texts.push(message(code, parts))
+    l.all.push(Item { code, file, start, end, text: l.texts.len().to_u32() - 1 })
+}
+
+pub fn Log.has_errors(l: Log) -> bool {
+    for x in l.all { if level(x.code) == 0 { return true } }
+    false
+}
+
+/// Takes over what another log has.
+pub fn Log.join(mut l: Log, other: Log) {
+    for x in other.all {
+        l.texts.push(other.texts[x.text.to_u64()].clone())
+        l.all.push(Item { text: l.texts.len().to_u32() - 1, ..x })
+    }
+}
+
+/// Puts everything in the order of the files, and says things once.
+pub fn Log.sort(mut l: Log) {
+    let keys: Vec<(u64, u64)> = []
+    for i in 0..l.all.len() { let x = l.all[i]; keys.push((x.file.to_u64() << 32 | x.start.to_u64(), x.code.to_u64() << 32 | i)) }
+    std.slice.sort(mut keys)
+    let all: Vec<Item> = []
+    for k in keys {
+        let x = l.all[k.1 & 0xFFFFFFFF]
+        if all.len() > 0 {
+            let y = all[all.len() - 1]
+            if y.code == x.code && y.file == x.file && y.start == x.start && y.end == x.end && l.texts[y.text.to_u64()] == l.texts[x.text.to_u64()] { continue }
+        }
+        all.push(x)
+    }
+    l.all = move all
+}
+
+/// `CS0029`
+pub fn id_of(code: u16) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("CS")
+    if code < 1000 { out.push_byte('0') }
+    if code < 100 { out.push_byte('0') }
+    if code < 10 { out.push_byte('0') }
+    out.push_u64(code.to_u64())
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "messages" {
+    assert message(29, ["int", "string"]) == "Cannot implicitly convert type 'int' to 'string'"
+    assert level(29) == 0
+    assert level(168) == 3
+    assert id_of(29) == "CS0029"
+}

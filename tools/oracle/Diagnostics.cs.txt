@@ -1,0 +1,29 @@
+using System.Text;using Microsoft.CodeAnalysis;using Microsoft.CodeAnalysis.CSharp;using Microsoft.CodeAnalysis.CSharp.Syntax;
+// What csc says about each snippet of src.pack that is not top-level code. ARGS: src.pack refs.txt out.txt [nullable]
+// out.txt: for each a line `#index stage` (P syntax errors, D errors in declarations, B bodies were looked at, X Roslyn crashed or took over 5 s),
+// then `code severity level start end message` for each diagnostic, as UTF-8 byte offsets. csc stops after a stage with errors.
+var src=File.ReadAllBytes(args[0]);var all=new List<string>();for(int p=0;p<src.Length;){int n=BitConverter.ToInt32(src,p);all.Add(Encoding.UTF8.GetString(src,p+4,n));p+=4+n;}
+var refs=File.ReadAllLines(args[1]).Select(x=>(MetadataReference)MetadataReference.CreateFromFile(x)).ToArray();
+var po=new CSharpParseOptions(LanguageVersion.Preview);
+var b=CSharpCompilation.Create("a",null,refs,new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary,allowUnsafe:true,concurrentBuild:false,warningLevel:9999,optimizationLevel:OptimizationLevel.Release,nullableContextOptions:args.Length>3?NullableContextOptions.Enable:NullableContextOptions.Disable));
+var o=new string?[all.Count];int done=0;var busy=new System.Collections.Concurrent.ConcurrentDictionary<int,int>();
+// Some snippets keep Roslyn busy for minutes, so this ends when nothing was finished for five seconds.
+var work=Task.Run(()=>Parallel.For(0,all.Count,new ParallelOptions{MaxDegreeOfParallelism=8},k=>{
+ busy[k]=0;try{One(k);}finally{busy.TryRemove(k,out _);Interlocked.Increment(ref done);}}));
+for(int last=-1;!work.IsCompleted&&last!=done;){last=done;work.Wait(5000);}
+if(!work.IsCompleted)Console.WriteLine("not finished: "+string.Join(' ',busy.Keys.Order()));
+File.WriteAllText(args[2],string.Concat(o.Where(x=>x!=null)));Console.WriteLine($"{o.Count(x=>x!=null)} snippets");Environment.Exit(0);
+void One(int k){
+ var s=all[k];if(s.Length>40000)return;using var stop=new CancellationTokenSource(5000);var no=stop.Token;var tree=CSharpSyntaxTree.ParseText(s,po,"a.cs",Encoding.UTF8);var root=tree.GetCompilationUnitRoot();
+ var list=tree.GetDiagnostics().ToList();char stage='P';
+ if(!list.Any(d=>d.Severity==DiagnosticSeverity.Error)){
+  if(root.Members.Any(m=>m is GlobalStatementSyntax))return;
+  try{var c=b.AddSyntaxTrees(tree);list=c.GetParseDiagnostics(no).ToList();stage='D';list.AddRange(c.GetDeclarationDiagnostics(no));
+   if(!list.Any(d=>d.DefaultSeverity==DiagnosticSeverity.Error)){stage='B';list.AddRange(c.GetMethodBodyDiagnostics(no));}}
+  catch(Exception){stage='X';list.Clear();}}
+ var map=new int[s.Length+1];int at=0;for(int i=0;i<s.Length;i++){map[i]=at;char ch=s[i];at+=ch<0x80?1:ch<0x800?2:char.IsSurrogate(ch)?2:3;}map[s.Length]=at;
+ var t=new StringBuilder().Append('#').Append(k).Append(' ').Append(stage).Append('\n');
+ foreach(var d in list.Where(d=>d.Severity!=DiagnosticSeverity.Hidden).OrderBy(d=>d.Location.SourceSpan.Start).ThenBy(d=>d.Id,StringComparer.Ordinal)){
+  var l=d.Location.IsInSource?d.Location.SourceSpan:default;
+  t.Append(d.Id).Append(' ').Append(d.Severity.ToString()[0]).Append(' ').Append(d.WarningLevel).Append(' ').Append(map[l.Start]).Append(' ').Append(map[l.End]).Append(' ').Append(d.GetMessage(System.Globalization.CultureInfo.InvariantCulture).Replace("\\","\\\\").Replace("\n","\\n").Replace("\r","\\r")).Append('\n');}
+ o[k]=t.ToString();}

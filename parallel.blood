@@ -26,7 +26,7 @@ pub struct Tally { pub why: std.bytes.Bytes, pub given_up: u64, pub binding: u64
 pub fn Tally.new() -> Tally { Tally { why: std.bytes.Bytes.new(), given_up: 0, binding: 0, emitting: 0 } }
 
 /// What one worker did: `marks` has an entry for each of `units`, and one for the end.
-pub struct Part { b: bound.Body, kept: write.Bodies, units: Vec<u32>, marks: Vec<Marks>, tally: Tally }
+pub struct Part { pub b: bound.Body, kept: write.Bodies, units: Vec<u32>, marks: Vec<Marks>, tally: Tally }
 
 fn count(n: u64) -> u32 { n.to_u32() }
 
@@ -109,6 +109,8 @@ pub fn one(mut b: bound.Body, d: code.Program, fields: Fields, i: u32, mut pass:
         }
         if b.stop {
             t.given_up += 1
+            let where = d.span(b.at.file, if b.bail_node == NONE { m.node } else { b.bail_node })
+            b.f.log.add(0, b.at.file, where.start, where.end, [b.bail.clone()])
             t.why.push_str(b.bail)
             t.why.push_byte('\t')
             let at = if b.bail_node == NONE { m.node } else { b.bail_node }
@@ -170,6 +172,15 @@ priv fn work(d: code.Program, fields: Fields, plan: Plan, start: types.Types, ne
 }
 
 pub fn Plan.count(plan: Plan) -> u64 { plan.units.len() }
+
+/// Compiles everything on this thread.
+pub fn one_by_one(d: code.Program, start: types.Types) -> Vec<Part> {
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let all: Vec<Part> = []
+    let p = work(d, fields_of(d), Plan.new(d), start, next)
+    all.push(move p)
+    all
+}
 
 /// Compiles everything on `threads` threads.
 pub fn at_once(d: code.Program, fields: Fields, plan: Plan, start: types.Types, threads: u64) -> Vec<Part> needs { std.tasks.Tasks } {
