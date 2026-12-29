@@ -161,3 +161,56 @@ public sealed class Recorder : ILogger
         }
     }
 }
+
+/// <summary>
+/// Stand in for the tasks that start the tests, so that everything `dotnet test` does before them can be
+/// recorded without them. The parameters are those that `Microsoft.TestPlatform.targets` gives; with
+/// one that is not here the build fails, and the real `dotnet test` is used.
+/// </summary>
+namespace Microsoft.TestPlatform.Build.Tasks
+{
+    public abstract class NoTests : ITask
+    {
+        public IBuildEngine? BuildEngine { get; set; }
+        public ITaskHost? HostObject { get; set; }
+        public bool Execute() => true;
+
+        public ITaskItem? TestFileFullPath { get; set; }
+        public string? VSTestSetting { get; set; }
+        public ITaskItem[]? VSTestTestAdapterPath { get; set; }
+        public string? VSTestFramework { get; set; }
+        public string? VSTestPlatform { get; set; }
+        public string? VSTestTestCaseFilter { get; set; }
+        public string[]? VSTestLogger { get; set; }
+        public string? VSTestListTests { get; set; }
+        public string? VSTestDiag { get; set; }
+        public string[]? VSTestCLIRunSettings { get; set; }
+        public ITaskItem? VSTestConsolePath { get; set; }
+        public ITaskItem? VSTestResultsDirectory { get; set; }
+        public string? VSTestVerbosity { get; set; }
+        public string[]? VSTestCollect { get; set; }
+        public string? VSTestBlame { get; set; }
+        public string? VSTestBlameCrash { get; set; }
+        public string? VSTestBlameCrashDumpType { get; set; }
+        public string? VSTestBlameCrashCollectAlways { get; set; }
+        public string? VSTestBlameHang { get; set; }
+        public string? VSTestBlameHangDumpType { get; set; }
+        public string? VSTestBlameHangTimeout { get; set; }
+        public ITaskItem? VSTestTraceDataCollectorDirectoryPath { get; set; }
+        public string? VSTestArtifactsProcessingMode { get; set; }
+        public string? VSTestSessionCorrelationId { get; set; }
+        public string? VSTestNoLogo { get; set; }
+    }
+
+    public sealed class VSTestTask : NoTests { }
+    public sealed class VSTestTask2 : NoTests { }
+
+    public sealed class VSTestLogsTask : ITask
+    {
+        public IBuildEngine? BuildEngine { get; set; }
+        public ITaskHost? HostObject { get; set; }
+        public string? LogType { get; set; }
+        public string? ProjectFilePath { get; set; }
+        public bool Execute() => true;
+    }
+}

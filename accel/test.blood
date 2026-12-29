@@ -1,0 +1,335 @@
+/// `dotnet test`: the build by replay, then the real `dotnet test --no-build` for the tests.
+///
+/// What is printed while tests run, and what they mean for the exit code, stays with the SDK. The
+/// build has the targets that `dotnet test` gives MSBuild, so it is of the same projects. When it does
+/// not succeed, or would print what we cannot, nothing is printed and the real command does it all.
+namespace accel
+
+/// Who runs the tests: nobody, `vstest.console`, or the test programs themselves.
+@derive(Copy, Eq)
+priv enum Tests { None, VSTest, Platform }
+
+/// A `dotnet test` that we understand.
+priv struct AskedTest {
+    /// A project, a solution or a folder with one; or nothing for the one in this folder.
+    path: str
+    framework: str
+    /// For the build, as given.
+    options: Vec<str>
+    /// The same, as properties for MSBuild, but for the framework.
+    properties: Vec<str>
+    restores: bool
+    /// Whether variables were asked for with `-e`.
+    sets: bool
+    /// Arguments for the test programs that could be paths instead.
+    loose: Vec<str>
+}
+
+/// What the build cannot see, with and without a value: how to test, and what to say of it.
+priv const VSTEST_ALONE: [str; 8] = ["--list-tests", "-t", "--blame", "--blame-crash", "--blame-crash-collect-always", "--blame-hang", "--nologo", "-nologo"]
+priv const VSTEST_VALUED: [str; 14] = ["--filter", "--logger", "-l", "--settings", "-s", "--results-directory", "--collect", "--diag", "-d", "--test-adapter-path", "--blame-crash-dump-type", "--blame-hang-dump-type", "--blame-hang-timeout", "-e"]
+priv const PLATFORM_ALONE: [str; 8] = ["--no-ansi", "--no-progress", "--no-launch-profile", "--no-launch-profile-arguments", "--nologo", "--no-banner", "--list-tests", "--no-artifact-post-processing"]
+priv const PLATFORM_VALUED: [str; 9] = ["--results-directory", "--results-directory-layout", "--config-file", "--diagnostic-output-directory", "--max-parallel-test-modules", "--minimum-expected-tests", "--maximum-failed-tests", "--timeout", "--output"]
+/// Options of the SDK that change the build or skip it, which are not followed. For
+/// Microsoft.Testing.Platform any other option is one of the test program.
+priv const PLATFORM_OTHER: [str; 25] = ["--no-build", "--test-modules", "--root-directory", "--no-dependencies", "--device", "--list-devices", "--collect-test-map", "--affected-tests", "--artifacts-path", "-a", "--arch", "--os", "--use-current-runtime", "--ucr", "-v", "--verbosity", "--interactive", "--disable-build-servers", "-h", "-?", "--help", "-bl", "--binarylogger", "-noconsolelogger", "-mt"]
+
+priv fn is_in(w: str, all: [str]) -> bool { for a in all { if a == w { return true } }; false }
+
+/// Reads the arguments after `test`. Nothing if there is one that we do not know.
+priv fn asked_test(args: [str], by: Tests) -> Option<AskedTest> {
+    let a = AskedTest { path: "", framework: "", options: [], properties: [], restores: true, sets: false, loose: [] }
+    let i: u64 = 0
+    let first = true
+    while i < args.len() {
+        let w = args[i].clone()
+        i += 1
+        if w == "--" { return .Some(a) }
+        if w == "" || w.starts_with("@") || w.starts_with("/") && w.contains(":") { return .None }
+        if !w.starts_with("-") {
+            // only the first can be what to test
+            if first && a.path == "" { a.path = w } else if by == Tests.Platform { a.loose.push(w) } else { return .None }
+            first = false
+            continue
+        }
+        if w == "--no-restore" { a.restores = false; continue }
+        let end = w.len()
+        for k in 0..w.len() { if w.byte(k) == ':' || w.byte(k) == '=' { end = k; break } }
+        let name = w[0..end].clone()
+        let alone = if by == Tests.VSTest { is_in(name, VSTEST_ALONE) } else { is_in(name, PLATFORM_ALONE) }
+        if alone { if end < w.len() { return .None }; continue }
+        let valued = if by == Tests.VSTest { is_in(name, VSTEST_VALUED) } else { is_in(name, PLATFORM_VALUED) }
+        let builds = is_in(name, ["-c", "--configuration", "-r", "--runtime", "-f", "--framework", "-p", "--property", "-e", "--environment", "--project", "--solution"])
+        if !valued && !builds {
+            if by == Tests.VSTest || is_in(name.lower(), PLATFORM_OTHER) || !name.starts_with("--") { return .None }
+            first = false
+            continue
+        }
+        let value: str = if end < w.len() { w[end + 1..].clone() } else { "" }
+        if end == w.len() {
+            if i >= args.len() { return .None }
+            value = args[i].clone()
+            i += 1
+        }
+        if value == "" || value.starts_with("-") || value.starts_with("@") { return .None }
+        match name {
+            "--project" | "--solution" => {
+                if by == Tests.VSTest || a.path != "" { return .None }
+                if name == "--solution" && !ending(value).starts_with(".sln") { return .None }
+                a.path = value
+            }
+            // for VSTest these are for the build as well
+            "-e" | "--environment" => { if by == Tests.VSTest { return .None }; a.sets = true }
+            "-c" | "--configuration" | "-r" | "--runtime" => {
+                if a.options.contains(name) { return .None }
+                a.options.push(name.clone())
+                a.options.push(value.clone())
+                if name == "-r" || name == "--runtime" { a.properties.push("_CommandLineDefinedRuntimeIdentifier=true") }
+                a.properties.push("${if name == "-r" || name == "--runtime" { "RuntimeIdentifier" } else { "Configuration" }}=$value")
+            }
+            "-f" | "--framework" => { if a.framework != "" { return .None }; a.framework = value.clone(); a.options.push(name); a.options.push(value) }
+            "-p" | "--property" => {
+                let at = value.find("=") ?? { return .None }
+                for c in std.bytes.of_str(value) { if c == ';' || c == ',' || c == '"' || c == '%' { return .None } }
+                let key = value[0..at].trim().lower()
+                if key.starts_with("vstest") || is_in(key, ["device", "targetframework", "targetframeworks", "collectcoverage"]) { return .None }
+                a.options.push(name)
+                a.options.push(value.clone())
+                a.properties.push(value)
+            }
+            _ => {}
+        }
+    }
+    .Some(a)
+}
+
+/// What `dotnet test` has MSBuild do before the tests, as commands for the real `dotnet`.
+fn AskedTest.commands(a: AskedTest, path: str, by: Tests, log: str) -> (Vec<str>, Vec<str>) {
+    let loud = if by == Tests.VSTest { "-v:m" } else { "-v:q" }
+    let before: Vec<str> = []
+    let main: Vec<str> = ["msbuild", path.clone(), "-t:${if by == Tests.VSTest { "VSTest" } else { "_MTPBuild" }}", loud.clone(), "-nologo"].to_vec()
+    for p in a.properties { main.push("-p:$p") }
+    // tasks that start no tests
+    if by == Tests.VSTest { main.push("-p:VSTestTaskAssemblyFile=$log") }
+    if a.framework != "" {
+        main.push("-p:TargetFramework=${a.framework}")
+        if a.restores {
+            for x in ["restore", path.clone(), loud.clone(), "-nologo"] { before.push(x.clone()) }
+            for p in a.properties { before.push("-p:$p") }
+        }
+    } else if a.restores {
+        main.push("-restore")
+        for p in a.properties { main.push("-rp:$p") }
+        for p in ["EnableDefaultCompileItems", "EnableDefaultEmbeddedResourceItems", "EnableDefaultNoneItems"] { main.push("-rp:$p=false") }
+    }
+    (move before, move main)
+}
+
+/// Who runs the tests asked for in `here`. Nothing if that is not clear.
+priv fn runner(here: str) -> Option<Tests> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("DOTNET_TEST_RUNNER") is .Some(_) { return .None }
+    let d = here.clone()
+    while true {
+        let file = "${if d == "/" { "" } else { d.clone() }}/global.json"
+        if !look(file).is_gone() { return runner_in(std.sys.Fs.read(file) ?? { return .None }) }
+        if d == "/" { return .Some(.VSTest) }
+        d = std.path.parent(d) ?? "/"
+    }
+    .None
+}
+
+priv fn runner_in(bytes: [u8]) -> Option<Tests> {
+    let text = if bytes.len() >= 3 && bytes[0] == 0xEF { bytes[3..] } else { bytes }
+    try {
+        let how = std.json.Cursor.new(text).opt_field("test")? ?? { return .Some(.VSTest) }
+        match (how.opt_str("runner")? ?? "VSTest").lower() { "vstest" => .Some(.VSTest), "microsoft.testing.platform" => .Some(.Platform), _ => .None }
+    } catch { _ => .None }
+}
+
+/// The one project or solution that is asked for.
+priv fn target_of(asked: str, here: str) -> Option<str> needs { std.sys.Fs } {
+    if asked.contains("\\") || asked.contains("//") { return .None }
+    let at = if asked == "" { here.clone() } else { absolute(here, asked) }
+    let found = ""
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at)) {
+        .Err(_) => return .None
+        .Ok(s) => if s.kind != std.sys.FileKind.Dir { found = at.clone() } else {
+            for e in std.sys.Fs.list(at) ?? Vec.new<std.sys.DirEntry>() {
+                let kind = ending(e.name).lower()
+                if !kind.ends_with("proj") && !kind.starts_with(".sln") { continue }
+                if found != "" { return .None }
+                found = "${if at == "/" { "" } else { at.clone() }}/${e.name}"
+            }
+        }
+    }
+    let kind = ending(found).lower()
+    if kind == ".sln" || kind == ".slnx" || kind.ends_with("proj") { .Some(found) } else { .None }
+}
+
+priv fn give_up(explain: bool, why: str) needs { std.sys.Stdio } { if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet test, because $why") } }
+
+/// `dotnet test`, for which `given` is all the arguments. Nothing if the real one should do it.
+priv fn test_program(given: Vec<str>, dotnet: str, log: str, here: str, home: str, env_pairs: Vec<(str, str)>, explain: bool, t0: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    let .Some(by) = runner(here) else { give_up(explain, "it is not clear who runs the tests"); return .None }
+    let .Some(ask) = asked_test(given.view_of()[1..], by) else { give_up(explain, "it is not a test that we know how to follow"); return .None }
+    let .Some(path) = target_of(ask.path, here) else { give_up(explain, "there is not just one project or solution"); return .None }
+    for l in ask.loose { if !look(absolute(here, l)).is_gone() { give_up(explain, "$l may be a file to test"); return .None } }
+    if !speaks_english() { give_up(explain, "messages are to be in another language"); return .None }
+    for v in ["_MSBUILDTLENABLED", "MSBUILDENSURESTDOUTFORTASKPROCESSES"] { if std.sys.Env.var(v) is .Some(_) { give_up(explain, "$v is set"); return .None } }
+
+    let like: Vec<str> = ["test", if by == Tests.VSTest { "VSTest" } else { "Platform" }, path.clone()].to_vec()
+    for o in ask.options { like.push(o.clone()) }
+    if !ask.restores { like.push("--no-restore") }
+    let kept = kept_for(like, dotnet, here, home, log) ?? { return .None }
+    let guard = std.sys.Fs.lock_path("${kept.folder}/build") ?? { return .None }
+    let (before, main) = ask.commands(path, by, log)
+    let notice = Notice { settings: "", building: false, project: path.clone(), framework: ask.framework.clone(), sets: ask.sets, before: move before, question: [], tests: by }
+    // `quiet`: only warnings and errors
+    let code = build(kept, here, dotnet, home, env_pairs, Asked { quiet: by == Tests.Platform, restores: ask.restores && by == Tests.VSTest, apart: ask.framework != "", run: .Some(move notice) }, main, log, explain, t0)
+    let watch = kept.watch()
+    std.sys.Fs.Lock.release(move guard)
+    let .Some(c) = code else { return .None }
+    if c != 0 { std.sys.Stdio.eprintln("Build failed with exit code: $c."); return .Some(1) }
+
+    if explain { std.sys.Stdio.eprintln("accel: handing over to the real dotnet test --no-build after ${(std.perf.now_ns() - t0) / 1000} us") }
+    let argv: Vec<str> = ["dotnet", "test", "--no-build"].to_vec()
+    for a in given.view_of()[1..] { argv.push(a.clone()) }
+    let env = std.sys.Env.snapshot()
+    for v in left_for_tests(by, ask.restores, if watch is .Some(w) { w.sdk.clone() } else { "" }) { env = std.sys.EnvMap.set(move env, v.0, v.1) ?? { return .None } }
+    let _ = try std.sys.exec_replace(dotnet, argv, env)
+    std.sys.Stdio.eprintln("$dotnet could not be started")
+    .Some(127)
+}
+
+/// What a build leaves in the environment of the tests.
+priv fn left_for_tests(by: Tests, restores: bool, sdk: str) -> Vec<(str, str)> needs { std.sys.Stdio, std.sys.Env } {
+    if by == Tests.Platform { return left_by_build(sdk) }
+    if !restores { return [] }
+    let name = "DOTNET_NUGET_SIGNATURE_VERIFICATION"
+    [(name.clone(), if (std.sys.Env.var(name) ?? "").lower() == "false" { "False" } else { "True" })].to_vec()
+}
+
+/// Has the real `dotnet` do what `dotnet test` does before the tests, and records it. Nothing if the
+/// real `dotnet test` should do it again, for what it prints.
+priv fn record_tests(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, log: str, explain: bool, n: Notice, ask: Asked, t0: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let said = "${kept.folder}/said"
+    let _ = try std.sys.Fs.write_atomic(said, "")
+    let ended: Option<u8> = .Some(0)
+    if n.before.len() > 0 { ended = run_real_into(at.dotnet, n.before, said) }
+    if ended is .Some(0) { ended = record(kept, old, at, args, log, explain, said) }
+    let text = std.sys.Fs.read_text(said) ?? ""
+    let _ = try std.sys.Fs.remove(said)
+    if ended != .Some(0u8) { give_up(explain, "the build failed"); return .None }
+    let warns = text.contains(": warning ") || text.contains("warning ")
+    let terminal = prints_for_terminal()
+    let plan = kept.plan()
+    if n.tests == Tests.VSTest || terminal && text != "" {
+        let why = if plan is .Some(p) { if n.tests == Tests.VSTest { mention_of(p.mentions, "VSTest") } else { "" } } else { "there is no plan" }
+        if why == "" && terminal && warns { why = "there are warnings" }
+        if why != "" {
+            // what was compiled is compiled again, or the warnings would be lost
+            if warns && plan is .Some(p) { for x in p.steps { if text.contains("[${x.project}") { p.undo(x) } } }
+            give_up(explain, why)
+            return .None
+        }
+    }
+    if !terminal { let _ = try std.sys.Stdio.write_out(text) } else if n.tests == Tests.VSTest {
+        let .Some(w) = kept.watch() else { return .None }
+        let out = console(ask, at.folder, t0, w.sdk)
+        out.noop(w)
+    }
+    .Some(0)
+}
+
+/// Runs the real `dotnet`, and has what it prints added to the file `to`.
+priv fn run_real_into(dotnet: str, args: Vec<str>, to: str) -> Option<u8> needs { std.sys.Process } {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(dotnet))].to_vec()
+    for a in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Inherit, stdout: std.sys.Stream.File { path: to.clone(), append: true }, stderr: std.sys.Stream.MergeStdout, own_group: false, reset_sigpipe: true }
+    let exit = std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), options) ?? { return .None }
+    .Some(match exit { .Code { code } => code, _ => 1 })
+}
+
+/// Has MSBuild compile the project of `x` again, by taking away what the compiler made.
+pub fn Plan.undo(p: Plan, x: Step) needs { std.sys.Fs } { if x.writes.len() > 0 { let _ = try std.sys.Fs.remove(p.files[x.writes[0].to_u64()]) } }
+
+priv fn asked_for(a: Asked) -> str { if a.run is .Some(n) { if n.tests == Tests.None { "run" } else { "test" } } else { "build" } }
+
+/// Whether `dotnet test` would count what `out` warned of in its last line on a terminal, and
+/// `dotnet test --no-build` will not.
+priv fn is_miscounted(a: Asked, out: Console) -> bool { if a.run is .Some(n) { n.tests == Tests.VSTest && out.terminal && out.warnings.len() > 0 } else { false } }
+
+/// Whether errors do not end it: with VSTest the tests of other projects are run all the same.
+priv fn repeats_errors(a: Asked) -> bool { if a.run is .Some(n) { n.tests == Tests.VSTest } else { false } }
+
+/// Why the build with the plan `w` is not what `dotnet test` would do, or nothing if it is.
+priv fn cannot_test(n: Notice, w: Watch) -> str {
+    if n.tests == Tests.VSTest { return mention_of(w.mentions, "VSTest") }
+    let devices = mention_of(w.mentions, "ComputeAvailableDevices")
+    if devices == "" && n.sets { mention_of(w.mentions, "RuntimeEnvironmentVariableSupport") } else { devices }
+}
+
+/// The same before there is a plan. `sdk` becomes the version of the SDK.
+priv fn cannot_record_tests(n: Notice, dotnet: str, mut sdk: str) -> str needs { std.sys.Process } {
+    if n.sets { return "variables may be for the build too" }
+    let c = std.sys.command(dotnet)
+    std.sys.arg(mut c, "--version")
+    let all = std.sys.run_batch([c].to_vec(), 1) ?? { return "dotnet did not start" }
+    sdk = all[0].stdout.trim().clone()
+    if is_followed(sdk) { "" } else { "we have not studied version $sdk of the SDK" }
+}
+
+priv fn mention_of(all: Vec<(str, str)>, word: str) -> str {
+    for m in all { if m.0 == word { return "${m.1} mentions $word" } }
+    ""
+}
+
+/// Notes the words in the project file at `path` that can make testing with a build other than testing
+/// after one. `root`: the folder of `dotnet`.
+priv fn note_mentions(path: str, text: str, root: str, mut to: Vec<(str, str)>) {
+    if path.starts_with("$root/sdk/") { return }
+    for w in ["VSTest", "ComputeAvailableDevices", "RuntimeEnvironmentVariableSupport"] {
+        if w == "VSTest" && is_read(path) || mention_of(to, w) != "" { continue }
+        let i = next(text, w, 0)
+        while i < text.len() {
+            if (i == 0 || !is_word(text.byte(i - 1))) && !in_comment(text, i) { to.push((w.clone(), path.clone())); break }
+            i = next(text, w, i + w.len())
+        }
+    }
+}
+
+/// Project files of packages that mention VSTest, which we have read: it is the same to them whether
+/// `VSTest` builds.
+priv fn is_read(path: str) -> bool {
+    let name = leaf(path)
+    path.contains("/mstest.sdk/") || name.starts_with("Microsoft.Testing.Platform.MSBuild.") || name.ends_with(".TestLogger.props")
+        || is_in(name, ["coverlet.collector.targets", "coverlet.MTP.targets", "MSTest.TestAdapter.targets", "Shouldly.targets"])
+}
+
+/// Whether a task is one of the recorder's own.
+priv fn is_ours(k: Kind) -> bool { k.name.contains("VSTest") && leaf(k.assembly).starts_with("Recorder.") }
+
+test "tests that we follow" {
+    let .Some(a) = asked_test(["x.csproj", "-c", "Release", "--filter", "Name~X", "--logger:trx", "--no-restore", "--", "RunConfiguration.X=1"], .VSTest) else { assert false; return }
+    assert a.path == "x.csproj" && a.options == ["-c", "Release"].to_vec() && !a.restores
+    let .Some(b) = asked_test(["--project", "x", "--filter-method", "A.B", "--coverage", "-e", "A=1", "--list-tests"], .Platform) else { assert false; return }
+    assert b.path == "x" && b.loose == ["A.B"].to_vec() && b.sets
+    for no in [["-e", "A=1"], ["--no-build", "x"], ["x", "y"], ["--nope", "x"], ["-o", "x"], ["-v", "q"], ["-p", "VSTestLogger=x"], ["/p:A=1", "x"], ["-bl", "x"]] { assert asked_test(no, .VSTest) is .None }
+    for no in [["--no-build", "x"], ["--test-modules", "x"], ["--device", "x"], ["-a", "x64"], ["--binaryLogger:x", "x"], ["-mt", "x"], ["--project", ""], ["--solution", "x.csproj"]] { assert asked_test(no, .Platform) is .None }
+}
+
+test "who runs the tests" {
+    assert runner_in("{ \"sdk\": {} }") == .Some(Tests.VSTest)
+    assert runner_in("{ \"test\": { \"runner\": \"microsoft.testing.platform\" } }") == .Some(Tests.Platform)
+    assert runner_in("{ \"test\": { \"runner\": \"other\" } }") is .None
+}
+
+test "mentions" {
+    let to: Vec<(str, str)> = []
+    note_mentions("/d/sdk/11.0.101/x.targets", "<Target Name=\"VSTest\" />", "/d", mut to)
+    note_mentions("/n/coverlet.collector/1.0.0/build/coverlet.collector.targets", "<Target BeforeTargets=\"VSTest\" />", "/d", mut to)
+    note_mentions("/p/a.targets", "<!-- VSTest --><UseVSTest />", "/d", mut to)
+    assert to.len() == 0
+    note_mentions("/p/a.targets", "<Target AfterTargets=\"VSTest\" />", "/d", mut to)
+    assert mention_of(to, "VSTest") != ""
+}

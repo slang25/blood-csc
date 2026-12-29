@@ -23,6 +23,8 @@ pub struct Console {
     sdk: str
     /// What `keys_mode` said.
     keys: str
+    /// The projects that the compiler warned of now.
+    warned: Vec<Step>
 }
 
 priv const RED: str = "\u{1B}[31;1m"
@@ -33,7 +35,7 @@ priv const BOLD: str = "\u{1B}[1m"
 priv const PLAIN: str = "\u{1B}[m"
 
 pub fn Console.new(quiet: bool, restores: bool, terminal: bool, folder: str, started: u64) -> Console {
-    Console { quiet, restores, terminal, folder: folder.clone(), started, warnings: [], errors: [], pending: Map.new<str, Vec<str>>(), held: "", open: false, run: .None, sdk: "", keys: "" }
+    Console { quiet, restores, terminal, folder: folder.clone(), started, warnings: [], errors: [], pending: Map.new<str, Vec<str>>(), held: "", open: false, run: .None, sdk: "", keys: "", warned: [] }
 }
 
 /// Whether `dotnet build` would print for a terminal.
@@ -53,6 +55,8 @@ pub fn Console.line(mut c: Console, text: str) needs { std.sys.Stdio } {
 
 /// Writes what was held back, and from now on writes at once.
 pub fn Console.flush(mut c: Console) needs { std.sys.Stdio } {
+    // the real `dotnet test` may have to do it all again
+    if !c.open && c.for_tests() { return }
     if !c.open && c.run is .Some(n) { let _ = try std.sys.Stdio.write_out(c.keys); n.say(c.sdk) }
     c.open = true
     if c.held != "" { let _ = try std.sys.Stdio.write_out(c.held) }
@@ -130,6 +134,7 @@ pub fn Console.compiled(mut c: Console, text: str, x: Step) needs { std.sys.Stdi
         if c.terminal { mine.push(coloured(one)) } else { c.line(whole) }
         if warns { c.warnings.push(move whole); warnings += 1 } else { c.errors.push(move whole); errors += 1 }
     }
+    if warnings > 0 { c.warned.push(x.clone()) }
     if !c.terminal { return }
     if c.run is .Some(_) { for m in mine { c.line(m) }; return }
     if errors == 0 { if warnings > 0 { c.pending.insert(label(x), move mine) }; return }
@@ -163,7 +168,11 @@ priv fn Console.said_parts(mut c: Console, text: str, x: Option<(str, str)>) nee
     for m in mine { c.line("    $m") }
 }
 
+/// Whether it is for `dotnet test`, for which nothing is written before the end.
+fn Console.for_tests(c: Console) -> bool { if c.run is .Some(n) { n.tests != Tests.None } else { false } }
+
 pub fn Console.end(mut c: Console) needs { std.sys.Stdio } {
+    if c.for_tests() { c.open = true }
     c.flush()
     if c.run is .Some(_) { return }
     let warnings = c.warnings.len()
