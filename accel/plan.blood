@@ -420,6 +420,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         if role != INPUT && role != STILL || f.contains("/obj/") || f.contains("/bin/") || f.contains("/artifacts/") { continue }
         let s = look(f)
         if s.modified < started && s.changed < started { continue }
+        if is_unpacked(f, s, at.packages) { continue }
         // someone saved a file while it was built; if it keeps happening, the build does it itself
         if patient { return .Incomplete { why: "$f changed during the build" } }
         m.refuse("$f changes during the build")
@@ -440,6 +441,17 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     }
     let Making { plan: whole, .. } = move m
     .Done { plan: move whole }
+}
+
+/// Whether nothing has touched the file `f` of a package, seen as `s`, since NuGet unpacked it. NuGet writes the marker
+/// when all else that a build reads of a package is there, and nothing uses a package before that.
+priv fn is_unpacked(f: str, s: Seen, packages: str) -> bool needs { std.sys.Fs } {
+    if !f.starts_with("$packages/") { return false }
+    let id = next(f, "/", packages.len() + 1)
+    let version = next(f, "/", id + 1)
+    if version >= f.len() { return false }
+    let marker = look("${f[0..version]}/.nupkg.metadata")
+    !s.is_gone() && !marker.is_gone() && s.changed <= marker.changed
 }
 
 /// Of a plan that cannot be replayed, keeps what could change that: the first `n` files at most,

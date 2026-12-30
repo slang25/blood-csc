@@ -358,6 +358,8 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, emitt
             if look(f).changed >= started { return ([], [], "$f is of a kind that we do not know") }
         }
     }
+    // made for generators that then wrote nothing
+    for d in emitted.keys_view() { if d.starts_with(within) && look(d).changed >= started && (std.sys.Fs.list(d) ?? Vec.new<std.sys.DirEntry>()).len() == 0 && !empty.contains(d) { empty.push(d.clone()) } }
     let by_length = Map.new<u64, Vec<str>>()
     for i in 0..p.files.len() {
         if p.roles[i] != STILL && p.roles[i] != INPUT || names.contains(p.files[i]) { continue }
@@ -491,10 +493,38 @@ priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, start
     (.Some(Donor { versions: move versions, format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, unseen: move unseen, libraries: move used, restored: move restored, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }), "")
 }
 
+/// Stands for all of `b`. In pieces, because a build can be hundreds of megabytes.
+priv fn seal_of(b: [u8]) -> Digest needs { std.tasks.Tasks } {
+    let size: u64 = 1 << 20
+    let pieces: Vec<u64> = []
+    for i in 0..(b.len() + size - 1) / size { pieces.push(i) }
+    let parts = std.tasks.par_map(pieces) { i => let d = digest(b[i * size..std.num.min((i + 1) * size, b.len())]); "${d.a} ${d.b}" }
+    digest(std.bytes.of_str("${b.len()} ${std.text.join(parts, " ")}"))
+}
+
+priv fn bytes_of(d: Digest) -> Vec<u8> {
+    let all: Vec<u8> = Vec.with_capacity<u8>(16)
+    for x in [d.a, d.b] { for i in 0..8u64 { all.push((x >> i * 8 & 255).to_u8()) } }
+    all
+}
+
+/// Puts what stands for `b` at its end.
+priv fn seal(mut b: Vec<u8>) needs { std.tasks.Tasks } {
+    let d = bytes_of(seal_of(b))
+    append(mut b, d)
+}
+
+/// Whether `b` is as `seal` left it.
+priv fn is_sealed(b: [u8]) -> bool needs { std.tasks.Tasks } {
+    if b.len() < 16 { return false }
+    bytes_of(seal_of(b[0..b.len() - 16])) == b[b.len() - 16..].to_vec()
+}
+
 /// Puts a build on the shelf. Says why not, if it cannot be.
-priv fn put(shelf: Shelf, name: str, d: Donor) -> str needs { std.sys.Fs } {
+priv fn put(shelf: Shelf, name: str, d: Donor) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     let b: Vec<u8> = Vec.with_capacity<u8>(1 << 20)
     d.pack(mut b.items)
+    seal(mut b)
     if (try std.sys.Fs.make_dir_all(shelf.folder)) is .Err(_) || (try std.sys.Fs.write_atomic("${shelf.folder}/${shelf.commit}-$name", b)) is .Err(_) { return "it could not be written" }
     let all = on_shelf(shelf)
     for i in ON_SHELF..std.num.max(all.len(), ON_SHELF) { let _ = try std.sys.Fs.remove("${shelf.folder}/${all[i]}") }
@@ -1074,6 +1104,12 @@ priv fn take_over(kept: Kept, at: Where, ask: Asked, args: Vec<str>, t0: u64, ex
     for n in names {
         let path = "${shelf.folder}/$n"
         let b = std.sys.Fs.read(path) ?? { continue }
+        if !is_sealed(b) {
+            // half of it is there after a power cut, or the disk is failing
+            let _ = try std.sys.Fs.remove(path)
+            if refused == "" { refused = "$path was damaged, and is removed" }
+            continue
+        }
         let t = try {
             let r = bind.reader_with_limit(b, b.len())?
             let d: Donor = bind.Pack.unpack(b, mut r)?
@@ -1117,6 +1153,19 @@ priv fn take_over(kept: Kept, at: Where, ask: Asked, args: Vec<str>, t0: u64, ex
     }
     if refused != "" { why = "$why, and a build of another checkout cannot be taken over: $refused" }
     .None
+}
+
+test "a build that was damaged" {
+    provide { std.tasks.PoolTasks } {
+        let b: Vec<u8> = []
+        for i in 0..3_000_000u64 { b.push((i * 7 % 251).to_u8()) }
+        seal(mut b)
+        assert is_sealed(b)
+        b[2_500_000] = b[2_500_000] ^ 1
+        assert !is_sealed(b)
+        b[2_500_000] = b[2_500_000] ^ 1
+        assert is_sealed(b) && !is_sealed(b[0..b.len() - 1]) && !is_sealed([])
+    }
 }
 
 test "other versions" {
