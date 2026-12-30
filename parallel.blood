@@ -173,8 +173,9 @@ pub fn Part.compile(mut p: Part, d: code.Program, fields: Fields, i: u32, mut pa
 pub fn Part.end(mut p: Part) { p.marks.push(marks(p.b, p.kept, p.tally)) }
 
 /// Takes one type after the other until there is none left.
-priv fn work(d: code.Program, fields: Fields, plan: Plan, start: types.Types, next: std.sync.Atomic<u64>) -> Part {
+priv fn work(d: code.Program, fields: Fields, plan: Plan, start: types.Types, unhashed: u32, next: std.sync.Atomic<u64>) -> Part {
     let p = Part.new(start)
+    p.b.unhashed = unhashed
     let pass = optimize.Pass.new()
     while true {
         let i = next.fetch_add(1, std.sync.Ordering.Relaxed)
@@ -192,23 +193,35 @@ pub fn Plan.count(plan: Plan) -> u64 { plan.units.len() }
 pub fn one_by_one(d: code.Program, start: types.Types) -> Vec<Part> {
     let next = std.sync.Atomic.new<u64>(0u64)
     let all: Vec<Part> = []
-    let p = work(d, fields_of(d), Plan.new(d), start, next)
+    let p = work(d, fields_of(d), Plan.new(d), start, 0, next)
     all.push(move p)
     all
 }
 
 /// Compiles everything on `threads` threads.
 pub fn at_once(d: code.Program, fields: Fields, plan: Plan, start: types.Types, threads: u64) -> Vec<Part> needs { std.tasks.Tasks } {
+    let all = on_threads(d, fields, plan, start, threads, 0)
+    // Where Roslyn makes the helper that hashes one kind of span it looks whether there is that of the other kind. So
+    // there is only the first of them, and switches over the other kind go through all their cases.
+    let used: u32 = 0
+    let first = NONE
+    for p in all { used |= p.b.used; first = std.num.min(first, p.b.hashed) }
+    let both = 1u32 << (4 + generated.RSPAN_HASH) | 1u32 << (4 + generated.SPAN_HASH)
+    if used & both != both { return all }
+    on_threads(d, fields, plan, start, threads, if first % 4 == generated.SPAN_HASH { generated.RSPAN_HASH } else { generated.SPAN_HASH })
+}
+
+priv fn on_threads(d: code.Program, fields: Fields, plan: Plan, start: types.Types, threads: u64, unhashed: u32) -> Vec<Part> needs { std.tasks.Tasks } {
     let next = std.sync.Atomic.new<u64>(0u64)
     if threads < 2 {
         let all: Vec<Part> = []
-        let p = work(d, fields, plan, start, next)
+        let p = work(d, fields, plan, start, unhashed, next)
         all.push(move p)
         return all
     }
     let workers: Vec<u64> = []
     for i in 0..threads { workers.push(i) }
-    std.tasks.par_map_dynamic(workers, 1) { _ => work(d, fields, plan, start, next) }
+    std.tasks.par_map_dynamic(workers, 1) { _ => work(d, fields, plan, start, unhashed, next) }
 }
 
 // ---- Putting it together ----
@@ -409,9 +422,11 @@ priv fn take_told(mut b: bound.Body, mut k: debug.Book, p: Part, x: debug.Info, 
     }
     for i in x.shown..x.shown_to { k.shown.push(there.shown[i.to_u64()]) }
     for i in x.waits..x.waits_to { k.waits.push(there.waits[i.to_u64()]) }
+    let traces = k.traces.len().to_u32()
+    for i in x.traces..x.traces_to { k.traces.push(there.traces[i.to_u64()]) }
     k.all.push(debug.Info {
         told: bound.Told { kickoff: n.method(x.told.kickoff), ..x.told }, points, points_to: k.points.len().to_u32(), places, places_to: k.places.len().to_u32(),
-        shown, shown_to: k.shown.len().to_u32(), waits, waits_to: k.waits.len().to_u32(), ..x
+        shown, shown_to: k.shown.len().to_u32(), waits, waits_to: k.waits.len().to_u32(), traces, traces_to: k.traces.len().to_u32(), ..x
     })
 }
 

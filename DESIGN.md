@@ -1,6 +1,6 @@
 # A C# compiler designed for Blood
 
-Status: 29 December 2026. It compiles 16 real assemblies, Roslyn's own two among them, to files that are **byte for byte what Roslyn writes**, on all cores. It reports the everyday errors and warnings, **nullable warnings and ref safety errors included**, with Roslyn's codes, positions and texts, but it still accepts some wrong programs (see [Errors](#errors)). When it meets a feature it does not know, it says so. It writes libraries, with a portable PDB if asked, without resources.
+Status: 30 December 2026. It compiles 16 real assemblies, Roslyn's own two among them, to files that are **byte for byte what Roslyn writes**, on all cores, both in Release and in [Debug](#debug-builds). It reports the everyday errors and warnings, **nullable warnings and ref safety errors included**, with Roslyn's codes, positions and texts, but it still accepts some wrong programs (see [Errors](#errors)). When it meets a feature it does not know, it says so. It writes libraries, with a portable PDB if asked, without resources.
 
 ## The idea in one paragraph
 
@@ -61,7 +61,18 @@ With `/debug:portable` all 16 assemblies and their PDBs are byte for byte Roslyn
 - **The same instructions with and without.** `/debug` changes nothing in the assembly but the debug directory, and what hangs on the hash. Rows for types that only the PDB mentions go into the assembly's tables, as Roslyn's do, so the PDB is gathered (`write/pdb.blood`) before those are full.
 - **A PDB names its compiler.** Roslyn writes its own version and that of the .NET it runs on into it. Both are constants in `write/pdb.blood`, those of the reference compiler here; with another .NET under Roslyn the files differ in that string.
 - **Paths are full ones,** so two PDBs can only be the same if they were built from the same place.
-- **Forms:** `/debug`, `/debug:portable`, `full` and `pdbonly` (portable too, as Roslyn does outside Windows), `/debug-`, `/pdb:`. Refused: `/debug+`, for which Roslyn emits other instructions, and what is listed below.
+- **Forms:** `/debug`, `/debug:portable`, `full` and `pdbonly` (portable too, as Roslyn does outside Windows), `/debug+`, `/debug-`, `/pdb:`. What is refused is listed below.
+
+## Debug builds
+
+With `/debug+ /debug:portable /optimize-`, which is what the SDK passes for Debug, all 16 assemblies and their PDBs are byte for byte Roslyn's. So they are with `/debug+ /optimize+`, for which Roslyn has rules of its own (`d.debug` and `d.debug_plus` here).
+
+- **Mostly less is done.** The optimiser (`emit/optimize.blood`) and the merging of blocks and slots are left out, conditions and results go through locals, and each `{`, `}` and jump gets a `nop` or a point to stop at. Closures are not merged, lambdas are not turned into static ones, and the state machine of an async method is a class with a field for every local.
+- **Every long-lived local has a reason.** `Var.role` is Roslyn's `SynthesizedLocalKind`. It decides which temporaries get a slot of their own, in what order, and what the PDB says about them.
+- **Edit and continue needs a map from the old method to the new one.** The PDB has three rows for it: the slots, the lambdas with their closures, and the states of a state machine. Each names the place in the source that a thing comes from (`emit/trace.blood`). Which place that is for a temporary is not written down anywhere: often it is the syntax that Roslyn's factory was last set to, such as the last test of a pattern or the last `await` that was moved out of an expression. `Before.syntax` in `lower/spill.blood` and `trace.last` follow that.
+- **The assembly is only comparable at the same path**, as the PDB's path and hash are in it.
+
+**On code that we did not work from:** four samples of 325 correct snippets of Roslyn's own tests (at least 500 bytes each; 1,190 different ones) were compiled as Debug. 290 were refused and 12 had no reference. Of the 998 that we compiled, 897 were the same and 101 were not. Those 101 all differ in Release too, so none is only in Debug. See [What is not done](#what-is-not-done).
 
 ## Time and memory
 
@@ -109,7 +120,8 @@ Whole process, from start to written file. Ryzen 7 8845HS, 16 threads. Medians o
 
 - **Diagnostics:** a long tail of rarer codes. See [Errors](#errors).
 - **Three known differences in the output** for small test files, none of them in the 16 assemblies: the order of custom attributes on some fields (`ci`), five method rows (`cl`), and a lambda with default parameters (`co`), which is refused. An earlier note that all test files matched was wrong.
-- **Output:** executables, resources, real signing, `/debug+` and unoptimised code.
+- **Unusual code can come out different without a word.** About one in ten of the snippets of Roslyn's tests that we compile gives another file than Roslyn's (`tools/debug/snip.py`), in Release as in Debug. Of 88 such snippets, at least 56 have other instructions; the rest differ in rows, such as attributes, or in order. Some of them **behave differently**: a struct's constructor with `: this()` leaves out the field initializers (snippet 132640), `[CallerMemberName]` in an explicit implementation gives `I.Add` for `Add` (33469), and a constant NaN has the other sign (131926). They have not been sorted yet.
+- **Output:** executables, resources, real signing.
 - **PDB:** `/debug:embedded`, `/embed`, `/sourcelink`, `/pathmap`; `#line` with a span and `#pragma checksum`, which are refused only with `/debug`.
 - **Options:** `extern alias`, older language versions.
 - **Features refused:** calls with `dynamic` arguments (they gave wrong IL until 29 December), `dynamic` or 8-element tuple equality, user-defined `&&`, fixed buffers, some function pointer forms, extension operators, unions and closed classes, `with(...)` collection arguments, `with` on a type parameter, arguments out of order in expression trees, and a few rarer ones.
@@ -295,6 +307,6 @@ Phases have explicit inputs, so a body's IL can be cached by its tokens plus the
 | 6 | Compile Roslyn's C# project | **Done**: 0.76 s on one thread |
 | 7 | Bodies on all cores | **Done**: still byte-identical at any thread count, 0.42 s; gate was 0.5 s |
 | 8 | Flow analysis and diagnostics | **Partly done**: see Errors, Ref safety and Nullable analysis. Left: the long tail |
-| 9 | Executables, resources, PDB (**done** for optimised code); run in a real `dotnet build` | |
+| 9 | Executables, resources, PDB (**done**), unoptimised code (**done**); run in a real `dotnet build` | |
 
-The refused features and the long tail of errors are what is left of the language; executables, resources and unoptimised code are the largest left of the output.
+The refused features and the long tail of errors are what is left of the language; executables and resources are the largest left of the output.

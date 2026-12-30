@@ -361,3 +361,18 @@ test "texts share their ends" {
     assert at[b.to_u64()] == 5
     assert at[c.to_u64()] == 8
 }
+
+/// A signed number as in `push_number`, its sign at the end.
+pub fn push_signed(mut out: Vec<u8>, v: i64) {
+    // The sign goes to the end.
+    let sign: i64 = if v < 0 { 1 } else { 0 }
+    if v >= -0x40 && v < 0x40 { out.push(((v & 0x3F) << 1 | sign).to_u8()) }
+    else if v >= -0x2000 && v < 0x2000 { let x = (v & 0x1FFF) << 1 | sign | 0x8000; out.push((x >> 8).to_u8()); out.push((x & 0xFF).to_u8()) }
+    else { let x = (v & 0xFFFFFFF) << 1 | sign | 0xC0000000; for k in 0..4i64 { out.push((x >> (24 - k * 8) & 0xFF).to_u8()) } }
+}
+
+test "signed numbers" {
+    let s: Vec<u8> = []
+    for v in [3i64, -3, 64, -64, 8192, -8192, 268435455, -268435456] { tables.push_signed(mut s, v) }
+    assert s == [0x06u8, 0x7B, 0x80, 0x80, 0x01, 0xC0, 0x00, 0x40, 0x00, 0x80, 0x01, 0xDF, 0xFF, 0xFF, 0xFE, 0xC0, 0x00, 0x00, 0x01].to_vec()
+}

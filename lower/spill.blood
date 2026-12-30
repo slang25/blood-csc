@@ -5,19 +5,31 @@ namespace spill
 priv const NONE: u32 = 0xFFFFFFFF
 
 /// What has to run before an expression. `on` without content still makes a block.
-struct Before { on: bool, locals: Vec<u32>, statements: Vec<u32> }
+/// `syntax` is that of what made it
+/// necessary, which its temporaries are said to belong to, or NONE.
+struct Before { on: bool, locals: Vec<u32>, statements: Vec<u32>, syntax: u32 }
 
-priv fn nothing() -> Before { Before { on: false, locals: [], statements: [] } }
+priv fn nothing() -> Before { Before { on: false, locals: [], statements: [], syntax: NONE } }
 
 priv fn Before.include(mut w: Before, other: Before) {
     if !other.on { return }
+    if w.syntax == NONE { w.syntax = other.syntax }
     w.on = true
     for v in other.locals { w.locals.push(v) }
     for s in other.statements { w.statements.push(s) }
 }
 
+/// What `w` gets now is there because of `late`.
+priv fn Before.follow(mut w: Before, late: Before) { if late.on && w.syntax == NONE { w.syntax = late.syntax } }
+
 /// Rewrites the whole body in place.
-pub fn bound.Body.unspill(mut b: bound.Body, d: code.Program, body: u32) { let _ = b.spill_statement(d, body) }
+pub fn bound.Body.unspill(mut b: bound.Body, d: code.Program, body: u32) {
+    b.trace.spilling = b.outer
+    let _ = b.spill_statement(d, body)
+    if !d.debug && !d.debug_plus { return }
+    // Temporaries that statements share now last as long as others that do.
+    for i in 0..b.vars.len() { if b.vars[i].kind == bound.TEMP && b.vars[i].role == bound.FOR_SPILL { b.vars[i].kind = bound.LONG_TEMP } }
+}
 
 // ---- Statements ----
 
@@ -106,6 +118,15 @@ pub fn bound.Body.either(mut b: bound.Body, check: u32, then: u32, other: u32, i
 
 /// The expression without anything that needs statements; those go to `w`.
 priv fn bound.Body.spill_value(mut b: bound.Body, d: code.Program, id: u32, mut w: Before) -> u32 {
+    // What it needs belongs to what is in it, whatever the rest of `w` belongs to.
+    let syntax = w.syntax
+    w.syntax = NONE
+    let r = b.spill_parts_of(d, id, mut w)
+    if syntax != NONE { w.syntax = syntax }
+    r
+}
+
+priv fn bound.Body.spill_parts_of(mut b: bound.Body, d: code.Program, id: u32, mut w: Before) -> u32 {
     if id == NONE || b.stop { return id }
     let n = b.node(id)
     let i = id.to_u64()
@@ -116,7 +137,9 @@ priv fn bound.Body.spill_value(mut b: bound.Body, d: code.Program, id: u32, mut 
             b.nodes[i].a = x
         }
         bound.SPILL => {
+            if w.syntax == NONE { w.syntax = n.syntax }
             w.on = true
+            b.trace.spilling = n.syntax
             for k in 0..b.count(n.b) { w.statements.push(b.spill_statement(d, b.item(n.b, k))) }
             for v in b.items(n.a) { w.locals.push(v) }
             return b.spill_value(d, n.c, mut w)
@@ -127,20 +150,29 @@ priv fn bound.Body.spill_value(mut b: bound.Body, d: code.Program, id: u32, mut 
             let me = nothing()
             let effects = b.spill_list(d, n.b, mut me, late.on, true)
             if !me.on && !late.on { b.nodes[i].c = x; return id }
+            w.follow(me)
+            w.follow(late)
             w.on = true
             for s in me.statements { w.statements.push(s) }
             for v in me.locals { w.locals.push(v) }
             // Roslyn makes these long-lived; what counts is only that they are not our own temporaries.
-            for v in b.items(n.a) { w.locals.push(v) }
+            for v in b.items(n.a).to_vec() {
+                w.locals.push(v)
+                if b.vars[v.to_u64()].kind == bound.TEMP { b.vars[v.to_u64()].role = bound.FOR_SPILL; b.vars[v.to_u64()].syntax = b.trace.spilling }
+            }
             for e in b.items(effects).to_vec() { w.statements.push(b.effect(e, b.node(e).syntax)) }
             w.include(late)
-            return x
+            if n.point != bound.HIDDEN { return x }
+            let r = b.sequence([], [], x, n.syntax)
+            if r == x { r = b.add(bound.SEQUENCE, n.ty, NONE, b.list([]), x, n.syntax) }
+            b.nodes[r.to_u64()].point = n.point
+            return r
         }
         bound.ELEMENT => {
             let x = b.spill_value(d, n.a, mut w)
             let late = nothing()
             let l = b.spill_list(d, n.b, mut late, false, false)
-            if late.on { x = b.spill_out(d, x, 0, false, mut w); w.include(late) }
+            if late.on { w.follow(late); x = b.spill_out(d, x, 0, false, mut w); w.include(late) }
             b.nodes[i].a = x
             b.nodes[i].b = l
         }
@@ -168,6 +200,7 @@ priv fn bound.Body.spill_value(mut b: bound.Body, d: code.Program, id: u32, mut 
             let x = n.a
             if !late.on { x = b.spill_value(d, x, mut w) }
             else {
+                w.follow(late)
                 let l = b.node(x)
                 match l.op {
                     bound.LOCAL | bound.PARAM => {}
@@ -183,6 +216,7 @@ priv fn bound.Body.spill_value(mut b: bound.Body, d: code.Program, id: u32, mut 
         bound.BINARY => {
             let late = nothing()
             let y = b.spill_value(d, n.b, mut late)
+            w.follow(late)
             let x = b.spill_value(d, n.a, mut w)
             if late.on {
                 x = b.spill_out(d, x, 0, false, mut w)
@@ -211,7 +245,7 @@ priv fn bound.Body.spill_value(mut b: bound.Body, d: code.Program, id: u32, mut 
             let late = nothing()
             let l = b.spill_list(d, n.c, mut late, false, false)
             let x = b.spill_value(d, n.a, mut w)
-            if late.on { x = b.spill_out(d, x, 0, false, mut w); w.include(late) }
+            if late.on { w.follow(late); x = b.spill_out(d, x, 0, false, mut w); w.include(late) }
             b.nodes[i].a = x
             b.nodes[i].c = l
         }
@@ -219,6 +253,7 @@ priv fn bound.Body.spill_value(mut b: bound.Body, d: code.Program, id: u32, mut 
         bound.COALESCE => {
             let late = nothing()
             let y = b.spill_value(d, n.b, mut late)
+            w.follow(late)
             let x = b.spill_value(d, n.a, mut w)
             if late.on {
                 let from = b.ty(x)
@@ -265,6 +300,7 @@ priv fn bound.Body.spill_list(mut b: bound.Body, d: code.Program, list: u32, mut
         each.push(move me)
     }
     if last == NONE || b.stop { return list }
+    if !force && w.syntax == NONE { w.syntax = each[last.to_u64()].syntax }
     w.on = true
     let rest: Vec<u32> = []
     for i in 0..n {
@@ -285,6 +321,7 @@ priv fn bound.Body.spill_list(mut b: bound.Body, d: code.Program, list: u32, mut
 priv fn bound.Body.spill_temp(mut b: bound.Body, ty: u32, syntax: u32) -> u32 {
     let v = b.temp(ty, 0, syntax)
     b.vars[v.to_u64()].kind = bound.SPILL_TEMP
+    b.vars[v.to_u64()].syntax = b.trace.spilling
     v
 }
 
@@ -293,6 +330,7 @@ pub fn bound.Body.is_static_field(b: bound.Body, d: code.Program, n: bound.Node)
 /// Evaluates it now, in `w`, and gives something that can be used later instead; NONE if there is no value.
 priv fn bound.Body.spill_out(mut b: bound.Body, d: code.Program, id: u32, how: u8, effects: bool, mut w: Before) -> u32 {
     w.on = true
+    if w.syntax != NONE { b.trace.spilling = w.syntax }
     let at = id
     while !b.stop {
         let n = b.node(at)
@@ -360,6 +398,7 @@ priv fn bound.Body.spill_out(mut b: bound.Body, d: code.Program, id: u32, how: u
         let stores: Vec<u32> = []
         let v = b.store(d, at, how, mut stores)
         b.vars[v.to_u64()].kind = bound.SPILL_TEMP
+        b.vars[v.to_u64()].syntax = b.trace.spilling
         w.locals.push(v)
         for s in stores { w.statements.push(b.effect(s, n.syntax)) }
         return b.local(v, n.syntax)
@@ -469,6 +508,7 @@ priv fn bound.Body.spill_call(mut b: bound.Body, d: code.Program, id: u32, mut w
         b.nodes[i].a = x
         return id
     }
+    w.follow(late)
     let x = n.a
     let how = b.receiver_ref(d, x)
     if how == world.REF && b.op(x) == bound.ELEMENT && !b.is_invariant(d, b.ty(b.node(x).a)) {
@@ -512,6 +552,7 @@ priv fn bound.Body.spill_conditional(mut b: bound.Body, d: code.Program, id: u32
     b.nodes[i].b = x
     b.nodes[i].c = y
     if !one.on && !two.on { return id }
+    w.follow(if one.on { one } else { two })
     w.on = true
     if n.flags & bound.BY_REF != 0 {
         let v = b.spill_temp(b.ty(check), n.syntax)
@@ -564,6 +605,7 @@ priv fn bound.Body.spill_access(mut b: bound.Body, d: code.Program, id: u32, mut
     b.nodes[i].b = y
     b.accesses[n.c.to_u64()].when_null = z
     if !one.on && !two.on || b.stop { return id }
+    w.follow(if one.on { one } else { two })
     w.on = true
     one.on = true
     two.on = true

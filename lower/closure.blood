@@ -49,6 +49,8 @@ struct Env {
     through: u32
     parent_field: u32
     ctor: u32
+    /// The number that is in its name.
+    number: u32
 }
 
 struct Nested {
@@ -652,7 +654,7 @@ priv fn bound.Body.frame_constructor(mut b: bound.Body, d: code.Program, def: u3
     let m = b.new_method(def, import.name_of(import.CTOR), 0x1886)
     let call = b.object_ctor(d, def, syntax)
     let r = b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, syntax)
-    b.outputs.push(Output { method: m, body: b.block_of(NONE, [call, r], syntax), is_static: false, function: NONE, told: bound.UNTOLD })
+    b.outputs.push(Output { method: m, body: b.block_of(NONE, [call, r], syntax), is_static: false, function: NONE, told: bound.FROM_SOURCE })
     m
 }
 
@@ -713,7 +715,7 @@ priv fn Work.make_envs(mut w: Work, iterates: Vec<bool>) {
             if !more { break }
         }
         let e = w.envs.len().to_u32()
-        w.envs.push(Env { vars: w.scopes[s].shared.clone(), fields: [], is_struct, has_parent: false, scope: s.to_u32(), def: NONE, total: 0, var: NONE, through: NONE, parent_field: NONE, ctor: NONE })
+        w.envs.push(Env { vars: w.scopes[s].shared.clone(), fields: [], is_struct, has_parent: false, scope: s.to_u32(), def: NONE, total: 0, var: NONE, through: NONE, parent_field: NONE, ctor: NONE, number: 0 })
         w.scopes[s].env = e
         let this = has(w.scopes[s].shared, THIS)
         for k in inside {
@@ -826,6 +828,9 @@ priv fn Work.without_this(mut w: Work) {
     }
 }
 
+/// What the frame of a scope belongs to.
+priv fn Work.origin(w: Work, b: bound.Body, scope: u64) -> u32 { if scope == 0 && b.me.is_ctor { b.outer } else { w.scopes[scope].syntax } }
+
 priv fn bound.Body.make_frames(mut b: bound.Body, d: code.Program, mut w: Work) {
     let def = b.at.def
     let arity = b.def(d, def).arity
@@ -836,6 +841,8 @@ priv fn bound.Body.make_frames(mut b: bound.Body, d: code.Program, mut w: Work) 
         let fun = w.scopes[s].fun
         let total = w.total(b, d, fun)
         let name = "<>c__DisplayClass${w.ordinal}_${b.frames}"
+        w.envs[e].number = b.frames
+        b.trace_part(d, b.home, trace.FRAME, 0, w.file_of(b, s), w.origin(b, s), w.ordinal)
         b.frames += 1
         let made = b.nested_def(d, def, b.f.types.made.name(std.bytes.of_str(name)), total, w.params_of(b, d, fun), if w.envs[e].is_struct { world.STRUCT } else { world.CLASS }, 0x103)
         w.envs[e].def = made
@@ -865,6 +872,12 @@ priv fn bound.Body.make_frames(mut b: bound.Body, d: code.Program, mut w: Work) 
         if !w.envs[e].is_struct { w.envs[e].ctor = b.frame_constructor(d, made, w.scopes[s].syntax) }
         w.framed.push(w.nodes[s].to_u64() << 32 | i.to_u64())
     }
+}
+
+/// The file that the syntax of a scope with a frame is in: an initializer can be in another than the constructor.
+priv fn Work.file_of(w: Work, b: bound.Body, s: u64) -> u32 {
+    for v in w.envs[w.scopes[s].env.to_u64()].vars { if v != THIS && w.of_var[v.to_u64()] == s.to_u32() { return b.vars[v.to_u64()].file } }
+    b.at.file
 }
 
 /// Is it a pattern variable of a `case` or an arm? Those of one switch can have the same name.
@@ -942,6 +955,9 @@ priv fn bound.Body.make_methods(mut b: bound.Body, d: code.Program, mut w: Work)
             }
             let number = b.numbered
             b.numbered += 1
+            let part = if x.block != NONE { x.block } else { x.syntax }
+            if d.debug && d.units[x.file.to_u64()].kind(part) == node.ARROW_EXPRESSION_CLAUSE { part = d.units[x.file.to_u64()].kid(part, 0) }
+            b.trace_part(d, b.home, trace.LAMBDA, if kind == GENERAL { w.envs[w.nested[k].container.to_u64()].number.cast_signed() } else if kind == THIS_ONLY { trace.ONLY_THIS } else { trace.NO_FRAME }, x.file, part, w.ordinal)
             // An expression tree is no method, but has a number and a class to be in all the same.
             if w.nested[k].is_tree { continue }
             let text = std.bytes.Bytes.new()
@@ -974,7 +990,7 @@ priv fn bound.Body.make_methods(mut b: bound.Body, d: code.Program, mut w: Work)
                 if !w.envs[e.to_u64()].is_struct { continue }
                 let ty = b.frame_type(d, w.envs[e.to_u64()].def, w.envs[e.to_u64()].total, map)
                 b.vars.push(bound.Var {
-                    name: 0, ty, ref_kind: world.REF, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, held: 0, in_section: false,
+                    name: 0, ty, ref_kind: world.REF, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, held: 0, in_section: false, role: 0, file: b.at.file,
                     slot: base + params.len().to_u32(), uses: NONE, value: 0, syntax: x.syntax,
                 })
                 w.nested[k].extra.push(e)
@@ -1061,6 +1077,12 @@ pub fn bound.Body.relocal(mut b: bound.Body, w: Work, list: u32, mut out: Vec<u3
 /// What a scope with a frame does before and after its contents.
 struct Entry { env: u32, inner: u32, through: u32, prologue: Vec<u32>, locals: Vec<u32> }
 
+/// Is it for a primary constructor? The other constructor that it calls may run a lambda already, so that must have `this`.
+priv fn bound.Body.is_primary(b: bound.Body, d: code.Program) -> bool {
+    let m = d.w.method(b.home)
+    m.file != d.made.file && m.marks & world.IMPLICIT == 0 && d.units[m.file.to_u64()].kind(m.node) == node.PARAMETER_LIST
+}
+
 /// Enters the scope that a node opens: with a frame, makes it and puts parameters into it.
 priv fn bound.Body.enter_scope(mut b: bound.Body, d: code.Program, mut w: Work, id: u32, syntax: u32) -> Entry {
     let r = Entry { env: NONE, inner: w.inner, through: NONE, prologue: [], locals: [] }
@@ -1071,6 +1093,9 @@ priv fn bound.Body.enter_scope(mut b: bound.Body, d: code.Program, mut w: Work, 
     let ty = b.frame_type(d, w.envs[e].def, w.envs[e].total, w.map)
     let v = b.temp(ty, 0, syntax)
     b.vars[v.to_u64()].kind = bound.FRAME
+    let s = w.envs[e].scope.to_u64()
+    b.vars[v.to_u64()].syntax = w.origin(b, s)
+    b.vars[v.to_u64()].file = w.file_of(b, s)
     w.envs[e].var = v
     r.locals.push(v)
     if !w.envs[e].is_struct { r.prologue.push(b.assign(b.local(v, syntax), b.new_frame(ty, w.envs[e].ctor, syntax), false, syntax)) }
@@ -1101,7 +1126,7 @@ priv fn bound.Body.enter_scope(mut b: bound.Body, d: code.Program, mut w: Work, 
         let right = if x == THIS { b.this(syntax) } else { b.variable(x, syntax) }
         if x == THIS { b.nodes[right.to_u64()].mode = bound.FOR_FRAME }
         let set = b.assign(left, right, false, syntax)
-        if x == THIS && b.me.is_ctor && w.fun == 0 && !w.called { w.late = set } else { r.prologue.push(set) }
+        if x == THIS && b.me.is_ctor && w.fun == 0 && !w.called && !b.is_primary(d) { w.late = set } else { r.prologue.push(set) }
     }
     if !w.envs[e].is_struct { w.inner = i }
     r
@@ -1237,7 +1262,7 @@ pub fn bound.Body.close_over(mut b: bound.Body, d: code.Program, mut w: Work, id
         bound.FIELD_INFO => { let t = b.mapped(n.c, w.map); b.nodes[i].c = t }
         bound.FUNCTION_HERE => {
             b.close_function(d, mut w, w.of_function[n.a.to_u64()])
-            return b.idle(1, n.syntax)
+            return b.pause(bound.STEP, 0, n.syntax)
         }
         bound.ELEMENT => { let x = b.close_over(d, mut w, n.a); b.nodes[i].a = x; b.close_list(d, mut w, n.b) }
         bound.NEW_ARRAY => { b.close_list(d, mut w, n.a); let x = b.close_over(d, mut w, n.b); b.nodes[i].b = x }
@@ -1284,6 +1309,8 @@ pub fn bound.Body.close_over(mut b: bound.Body, d: code.Program, mut w: Work, id
             let all: Vec<u32> = []
             if r.prologue.len() > 0 { all.push(b.idle(2, n.syntax)) }
             for p in r.prologue { all.push(b.effect(p, n.syntax)) }
+            // They come before the `{`.
+            if n.mode == bound.BRACES && d.debug { b.nodes[i].ty = all.len().to_u32() }
             for k in 0..b.count(n.b) { all.push(b.close_over(d, mut w, b.item(n.b, k))) }
             let list = b.list(all)
             b.nodes[i].a = locals
@@ -1404,7 +1431,7 @@ pub fn bound.Body.passes_on(mut b: bound.Body, d: code.Program, q: u32, ty: u32,
         let p = b.param(d, m, i)
         let of = b.f.types.subst(p.ty, s)
         b.vars.push(bound.Var {
-            name: p.name, ty: of, ref_kind: p.ref_kind, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, held: 0, in_section: false,
+            name: p.name, ty: of, ref_kind: p.ref_kind, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, held: 0, in_section: false, role: 0, file: b.at.file,
             slot: i + from, uses: NONE, value: 0, syntax,
         })
         items.push(b.variable(b.vars.len().to_u32() - 1, syntax))
@@ -1486,7 +1513,7 @@ priv fn bound.Body.close_function(mut b: bound.Body, d: code.Program, mut w: Wor
     b.at.file = b.functions[x.function.to_u64()].file
     let end = b.end_of(d, b.functions[x.function.to_u64()].block)
     b.at.file = file
-    b.outputs.push(Output { method, body: if b.method(d, method).marks & world.HAS_BODY == 0 { NONE } else { r }, is_static: kind == STATIC, function: x.function, told: bound.Told { end, ..bound.FROM_SOURCE } })
+    b.outputs.push(Output { method, body: if b.method(d, method).marks & world.HAS_BODY == 0 { NONE } else { r }, is_static: kind == STATIC, function: x.function, told: bound.Told { end, body: b.functions[x.function.to_u64()].block, file: b.functions[x.function.to_u64()].file, ..bound.FROM_SOURCE } })
     w.fun = fun
     w.map = map
     w.inner = inner
@@ -1565,7 +1592,7 @@ pub fn bound.Body.close_all(mut b: bound.Body, d: code.Program, body: u32) {
     for f in b.functions { iterates.push(f.iterates || f.waits) }
     w.make_envs(iterates)
     w.contain()
-    w.merge()
+    if !d.debug { w.merge() }
     w.without_this()
     b.make_frames(d, mut w)
     b.make_methods(d, mut w)

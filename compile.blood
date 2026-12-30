@@ -484,7 +484,9 @@ pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 
     // Roslyn does not know the source of what an extension block becomes.
     let extends = false
     for p in u.path(m.node) { if u.kind(p) == node.EXTENSION_BLOCK_DECLARATION { extends = true } }
-    b.told = bound.Told { says: !starts, hides: m.marks & world.IMPLICIT != 0, written: has && !extends || primary, primary, end: if has && !starts && !extends { b.end_of(d, body) } else { bound.NO_POINT }, moves: 0, kickoff: NONE, starts, bare: false }
+    // Roslyn tells of the start of an iterator only if it is an accessor.
+    let accessor = m.marks & world.ACCESSOR != 0 && !b.functions[0].waits
+    b.told = bound.Told { says: !starts || accessor, hides: m.marks & world.IMPLICIT != 0 || extends, written: has && !extends || primary, primary, end: if has && (!starts || accessor) && !extends && m.file != d.made.file { b.end_of(d, body) } else { bound.NO_POINT }, body, file: m.file, moves: 0, kickoff: NONE, starts, bare: false }
     if b.stop { NONE } else { r }
 }
 
@@ -565,7 +567,7 @@ priv fn parameters(mut b: bound.Body, d: code.Program, m: world.Method, id: u32)
     for i in 0..m.count {
         let q = d.w.param(m, i)
         b.vars.push(bound.Var {
-            name: q.name, ty: q.ty, ref_kind: q.ref_kind, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, held: 0, in_section: false,
+            name: q.name, ty: q.ty, ref_kind: q.ref_kind, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, held: 0, in_section: false, role: 0, file: b.at.file,
             slot: if b.me.is_static { i } else { i + 1 }, uses: NONE, value: 0, syntax: id,
         })
         b.s.names.push(bind.Name { name: q.name, kind: bind.VARIABLE, index: b.vars.len().to_u32() - 1 })
@@ -630,7 +632,12 @@ priv fn bound.Body.finalize(mut b: bound.Body, d: code.Program, body: u32, id: u
             }
             let all = [b.effect(call, id), b.add_as(bound.RETURN, 0, bound.GENERATED, 0, NONE, 0, 0, id)]
             for s in all { b.nodes[s.to_u64()].point = end }
-            return b.block_of(NONE, [b.add(bound.TRY, 0, body, NONE, b.block_of(NONE, [all[0]], id), id), all[1]], id)
+            // The same braces are around this too.
+            let whole: Vec<u32> = []
+            if d.debug && b.node(body).mode == bound.BRACES { whole.push(b.stop_at(b.node(body).point, id)) }
+            whole.push(b.add(bound.TRY, 0, body, NONE, b.block_of(NONE, [all[0]], id), id))
+            whole.push(all[1])
+            return b.block_of(NONE, whole, id)
         }
         from = b.base_of(d, from)
     }
@@ -646,7 +653,7 @@ priv fn accessor_point(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
 
 /// The debug point of the initializer of a field or property.
 priv fn initializer_point(mut b: bound.Body, d: code.Program, id: u32, init: u32) -> u32 {
-    if !d.pdb { return bound.NO_POINT }
+    if !d.pdb && !d.debug { return bound.NO_POINT }
     let u = d.units[b.at.file.to_u64()]
     if u.kind(id) == node.PROPERTY_DECLARATION { return b.span(d, u.node(u.kid(init, 0)).first, u.node(init).end) }
     let path = u.path(id)
@@ -655,7 +662,10 @@ priv fn initializer_point(mut b: bound.Body, d: code.Program, id: u32, init: u32
     let which: u64 = 0
     let count: u64 = 0
     for k in u.kids(all) { if u.kind(k) == node.VARIABLE_DECLARATOR { if k == id { which = count }; count += 1 } }
-    b.span_declared(d, u.after_attributes(whole), u.node(whole).end, id, which, count)
+    let from = u.after_attributes(whole)
+    // `event` is not a modifier, so not in it if it comes first.
+    if u.token(from) == kind.EVENT_KW { from += 1 }
+    b.span_declared(d, from, u.node(whole).end, id, which, count)
 }
 
 /// `get;` and `set;`
@@ -670,7 +680,7 @@ priv fn automatic(mut b: bound.Body, d: code.Program, m: world.Method, id: u32) 
     if m.count == 0 { return b.wrong("a property of nothing", id) }
     let q = d.w.param(m, m.count - 1)
     b.vars.push(bound.Var {
-        name: q.name, ty: q.ty, ref_kind: 0, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, held: 0, in_section: false,
+        name: q.name, ty: q.ty, ref_kind: 0, kind: bound.PARAMETER, pinned: false, refers_temp: false, function: 0, captured: false, held: 0, in_section: false, role: 0, file: b.at.file,
         slot: if b.me.is_static { m.count - 1 } else { m.count }, uses: NONE, value: 0, syntax: id,
     })
     let set = b.effect(b.assign(f, b.variable(0, id), false, id), id)
@@ -692,6 +702,7 @@ priv fn fields(mut b: bound.Body, d: code.Program, all: Fields, m: world.Method,
         let u = d.units[f.file.to_u64()]
         if u.kind(f.node) == node.PARAMETER {
             // The property of a record's parameter.
+            b.trace_initial(d, f.file, f.node)
             for q in 0..m.count {
                 if d.w.param(m, q).name != u.tokens.names[u.node(f.node).main.to_u64()] { continue }
                 out.push(b.effect(b.assign(b.field(d, i, b.me.ty, f.node), b.variable(q, f.node), false, f.node), f.node))
@@ -701,6 +712,7 @@ priv fn fields(mut b: bound.Body, d: code.Program, all: Fields, m: world.Method,
         let init = u.find(f.node, node.EQUALS_VALUE_CLAUSE)
         if init == NONE { continue }
         if f.flags & world.LITERAL != 0 { continue }
+        b.trace_initial(d, f.file, init)
         b.at = code.Context { file: f.file, scope: d.scope_at(m.owner, f.file, f.node), def: m.owner, method: at.method }
         let e = u.kid(init, 0)
         // A bare `default` for a struct is a conversion, which Roslyn does not see through at first.
@@ -730,12 +742,12 @@ priv fn fields(mut b: bound.Body, d: code.Program, all: Fields, m: world.Method,
         b.s.extra.clear()
         let locals = b.close(s)
         // Static ones may only go if all of them do.
-        if b.is_default_value(y) { if !statics && d.w.def(m.owner).kind != world.STRUCT { continue } } else { real = true }
+        if b.is_default_value(y) && !d.debug { if !statics && d.w.def(m.owner).kind != world.STRUCT { continue } } else { real = true }
         let one = b.effect(b.assign(b.field(d, i, b.me.ty, e), y, false, e), e)
         b.nodes[one.to_u64()].point = initializer_point(mut b, d, f.node, init)
         out.push(if locals == NONE { one } else { b.block_of(locals, [one], e) })
     }
-    if statics && !(real && told) { out.clear() }
+    if statics && !(if d.debug { told || m.marks & world.IMPLICIT == 0 } else { real && told }) { out.clear() }
     b.at = at
     told
 }
@@ -760,7 +772,7 @@ pub fn imports_of(d: code.Program, all: Fields, index: u32) -> u32 {
 
 /// The debug point of the call of another constructor, `id` if it is written.
 priv fn call_point(mut b: bound.Body, d: code.Program, m: world.Method, id: u32) -> u32 {
-    if m.marks & world.IMPLICIT != 0 || !d.pdb { return bound.NO_POINT }
+    if m.marks & world.IMPLICIT != 0 || !d.pdb && !d.debug { return bound.NO_POINT }
     let u = d.units[m.file.to_u64()]
     if id != NONE {
         let first = u.node(id).first

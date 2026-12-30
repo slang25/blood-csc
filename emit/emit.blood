@@ -1,5 +1,5 @@
-/// Bound trees to instructions. A port of Roslyn's `CodeGenerator` for release builds, function by
-/// function, so that the same tree gives the same bytes. The tree must be lowered first.
+/// Bound trees to instructions. A port of Roslyn's `CodeGenerator`, function by function, so that the
+/// same tree gives the same bytes. The tree must be lowered first.
 namespace emit
 
 /// `Var.slot` of a local that lives on the evaluation stack.
@@ -50,10 +50,15 @@ pub struct State {
     /// 0 not needed, 1 needed, 2 emitted.
     indirect: u8
     body: u32
+    /// Nothing is optimized: statements without instructions get one, and what has a name keeps its slot.
+    plain: bool
+    apart: bool
+    /// Debug points to come back to, by number.
+    saved: Vec<(u32, u32)>
 }
 
 pub fn State.new() -> State {
-    State { slots: [], free: [], addressed: [], tracking: 0, deferred: [], deferring: false, temps: [], tries: 0, try_id: 0, try_count: 0, filters: 0, return_label: NONE, return_temp: NONE, indirect: 0, body: NONE }
+    State { slots: [], free: [], addressed: [], tracking: 0, deferred: [], deferring: false, temps: [], tries: 0, try_id: 0, try_count: 0, filters: 0, return_label: NONE, return_temp: NONE, indirect: 0, body: NONE, plain: false, apart: false, saved: [] }
 }
 
 priv fn State.reset(mut s: State) {
@@ -71,18 +76,31 @@ priv fn State.reset(mut s: State) {
     s.return_label = NONE
     s.return_temp = NONE
     s.indirect = 0
+    s.saved.clear()
+}
+
+/// Must a debugger find all of the current method where the source has it? Not if there is none.
+pub fn bound.Body.stays_plain(b: bound.Body, d: code.Program) -> bool { d.debug && b.stays_apart(d) }
+
+/// Does every local that is not only for one statement have a slot of its own in the method? `/debug+` is enough for that.
+pub fn bound.Body.stays_apart(b: bound.Body, d: code.Program) -> bool {
+    (d.debug || d.debug_plus) && b.told.says && (b.at.file != d.made.file || b.method(d, b.at.method).owner != d.made.types[generated.DETAILS])
 }
 
 /// Emits a whole body into `il`; `realize` it after that.
 pub fn bound.Body.emit(mut b: bound.Body, d: code.Program, body: u32) {
     b.e.reset()
     b.il.reset()
-    b.il.noting = d.pdb && b.told.says && b.at.file != d.made.file
+    b.trace.slots.clear()
+    b.il.noting = d.pdb && b.told.says && !b.told.starts && b.at.file != d.made.file
     if b.il.noting {
         if b.told.written || b.told.moves != 0 { b.il.starts_source() }
         if b.told.hides { b.il.starts_hidden() }
     }
     b.e.body = body
+    b.e.plain = b.stays_plain(d)
+    b.e.apart = b.stays_apart(d)
+    b.il.plain = d.debug
     // The tree's labels have the same numbers here.
     for _ in 0..b.labels { let _ = b.il.label() }
     b.e.return_label = b.il.label()
@@ -146,7 +164,7 @@ priv fn bound.Body.temp_address(mut b: bound.Body, slot: u32) {
 priv fn bound.Body.var_address(mut b: bound.Body, v: u32) {
     let x = b.vars[v.to_u64()]
     if x.ref_kind != 0 { b.il.load_local(x.slot) } else { b.il.local_address(x.slot) }
-    if b.e.tracking > 0 && x.kind != bound.USER_LOCAL && x.kind != bound.FRAME { b.e.addressed.push(x.slot) }
+    if b.e.tracking > 0 && (x.kind == bound.TEMP || !b.il.plain && x.kind != bound.USER_LOCAL && x.kind != bound.FRAME) { b.e.addressed.push(x.slot) }
 }
 
 /// Gives a local its slot, unless it stays on the stack.
@@ -165,15 +183,17 @@ priv fn bound.Body.define(mut b: bound.Body, d: code.Program, v: u32) {
             if ty == types.VOID { ty = types.NINT }
         }
     }
-    let slot = b.e.take(ty, how, x.kind != bound.USER_LOCAL && x.kind != bound.FRAME)
+    let slot = b.e.take(ty, how, x.kind == bound.TEMP || x.kind == bound.THIS_LOCAL || !b.e.apart && x.kind != bound.USER_LOCAL && x.kind != bound.FRAME)
     b.vars[v.to_u64()].slot = slot
-    b.e.slots[slot.to_u64()].inside = if x.kind == bound.TEMP { NONE } else { b.e.try_id }
-    if (x.kind == bound.USER_LOCAL && !x.in_section) || x.kind == bound.FRAME { b.il.name(debug.VARIABLE, slot, v) }
+    if b.e.plain { b.trace_slot(d, slot, v) }
+    let named = x.kind == bound.USER_LOCAL && !x.in_section || x.kind == bound.FRAME
+    b.e.slots[slot.to_u64()].inside = if named { b.e.try_id } else { NONE }
+    if named { b.il.name(debug.VARIABLE, slot, v) }
 }
 
 priv fn bound.Body.undefine(mut b: bound.Body, v: u32) {
     let x = b.vars[v.to_u64()]
-    if (x.kind == bound.TEMP || x.kind == bound.LONG_TEMP || x.kind == bound.SPILL_TEMP) && x.slot != ON_STACK { b.e.release(x.slot) }
+    if (x.kind == bound.TEMP || (x.kind == bound.LONG_TEMP || x.kind == bound.SPILL_TEMP) && !b.e.apart) && x.slot != ON_STACK { b.e.release(x.slot) }
 }
 
 @inline
@@ -387,6 +407,7 @@ priv fn bound.Body.expression(mut b: bound.Body, d: code.Program, id: u32, used:
         bound.SEQUENCE => {
             b.define_all(d, n.a)
             b.effects(d, n.b)
+            if n.point == bound.HIDDEN { b.il.point(n.point) }
             if n.c != NONE { b.expression(d, n.c, used) }
             b.undefine_all(n.a)
         }
@@ -750,6 +771,8 @@ priv fn returns_void(b: bound.Body, t: bound.Target) -> bool { t.ret == types.VO
 
 priv fn bound.Body.after_call(mut b: bound.Body, d: code.Program, t: bound.Target, use: u8) {
     if !returns_void(b, t) && use == UNUSED { b.il.op(op.POP) }
+    // So that a debugger that is stopped in there finds the statement of the call.
+    if b.e.plain && returns_void(b, t) { b.il.op(op.NOP) }
     if use == VALUE && t.ret_ref != 0 { b.load_indirect(d, t.ret) }
 }
 
@@ -1072,6 +1095,7 @@ priv fn bound.Body.call_pointer(mut b: bound.Body, d: code.Program, id: u32, use
     let s = b.symbol(bound.S_SIGNATURE, b.f.types.plain(ty), 0, 0)
     b.il.call(op.CALLI, s, (if ret == types.VOID { -1i32 } else { 0i32 }) - count.to_i32())
     if ret != types.VOID && use == UNUSED { b.il.op(op.POP) }
+    if ret == types.VOID && b.e.plain { b.il.op(op.NOP) }
     if use == VALUE && b.f.types.kind(ret) == types.BYREF { b.load_indirect(d, n.ty) }
 }
 
@@ -1934,7 +1958,7 @@ priv fn bound.Body.zero_or_one(b: bound.Body, id: u32) -> u8 {
 
 priv fn bound.Body.emit_conditional(mut b: bound.Body, d: code.Program, id: u32, used: bool) {
     let n = b.node(id)
-    if used && n.ty >= types.BOOL && n.ty <= types.DOUBLE {
+    if used && !b.e.plain && n.ty >= types.BOOL && n.ty <= types.DOUBLE {
         let x = b.zero_or_one(n.b)
         let y = b.zero_or_one(n.c)
         if x != 2 && y != 2 && x != y && b.try_comparison(d, n.a, x == 1) {
@@ -2180,6 +2204,7 @@ priv fn bound.Body.branch_if(mut b: bound.Body, d: code.Program, id: u32, label:
             bound.SEQUENCE => {
                 b.define_all(d, n.a)
                 b.effects(d, n.b)
+                if n.point == bound.HIDDEN { b.il.point(n.point) }
                 to = b.branch_if(d, n.c, to, yes)
                 b.undefine_all(n.a)
                 return to
@@ -2225,6 +2250,7 @@ priv fn bound.Body.passes_to_branch(b: bound.Body, d: code.Program, ty: u32) -> 
 pub fn bound.Body.statement(mut b: bound.Body, d: code.Program, id: u32) {
     if id == NONE { return }
     let n = b.node(id)
+    let before = b.il.count
     if n.point != bound.NO_POINT && n.op != bound.BLOCK { b.il.point(n.point) }
     match n.op {
         bound.BLOCK => b.block(d, id)
@@ -2250,13 +2276,40 @@ pub fn bound.Body.statement(mut b: bound.Body, d: code.Program, id: u32) {
             if n.a != NONE { b.expression(d, n.a, true) }
             let helper = b.helper(d, if n.a != NONE { generated.THROW_SWITCH_1 } else { generated.THROW_SWITCH_0 })
             b.il.call(op.CALL, helper, if n.a != NONE { -1 } else { 0 })
+            if b.e.plain { b.il.op(op.NOP) }
         }
         bound.TRY => b.try_(d, n, false)
         bound.SWITCH => b.switch(d, n)
-        bound.NOTHING => {}
+        bound.NOTHING => if n.mode == bound.STEP { if b.e.plain { b.il.op(op.NOP) } } else if n.mode != 0 && b.il.noting { b.step_point(n) }
         _ => { let _ = b.give_up("statement not lowered", n.syntax) }
     }
+    if n.mode != bound.BRACES || n.op != bound.BLOCK { b.hold(n.point, before) }
     b.free_temps()
+}
+
+/// Debug points that nothing stops at but that count when stepping goes on.
+priv fn bound.Body.step_point(mut b: bound.Body, n: bound.Node) {
+    if n.mode == bound.SAVE_POINT {
+        let last = b.il.last_point()
+        if last != bound.NO_POINT { b.e.saved.push((n.b, last)) }
+        return
+    }
+    let p = bound.NO_POINT
+    if n.mode == bound.STEP_THROUGH { p = n.b } else { for x in b.e.saved { if x.0 == n.b { p = x.1 } } }
+    if p == bound.NO_POINT { return }
+    // Nothing would be left of it if it were plain that this is always jumped over.
+    let past = b.il.label()
+    b.il.constant(1)
+    b.il.branch(op.BRTRUE, past)
+    b.il.point(p)
+    b.il.op(op.NOP)
+    b.il.mark(past)
+    b.il.point(bound.HIDDEN)
+}
+
+/// A debug point needs an instruction of its own: there were `before` when it was made.
+priv fn bound.Body.hold(mut b: bound.Body, point: u32, before: u32) {
+    if b.e.plain && b.il.count == before && point > bound.HIDDEN && b.points[point.to_u64()].to != 0 { b.il.op(op.NOP) }
 }
 
 priv fn bound.Body.block(mut b: bound.Body, d: code.Program, id: u32) {
@@ -2277,9 +2330,11 @@ priv fn bound.Body.plain_block(mut b: bound.Body, d: code.Program, id: u32) {
         for i in 0..locals { b.define(d, b.item(n.a, i)) }
     }
     let count = b.count(n.b)
-    if n.mode == bound.BRACES { b.il.point(n.point) }
-    for i in 0..count { b.statement(d, b.item(n.b, i)) }
-    if n.mode == bound.BRACES && b.points[n.point.to_u64() + 1].to != 0 { b.il.point(n.point + 1) }
+    let first: u32 = if n.mode == bound.BRACES { n.ty } else { 0 }
+    for i in 0..first { b.statement(d, b.item(n.b, i)) }
+    if n.mode == bound.BRACES { b.il.point(n.point); b.hold(n.point, b.il.count) }
+    for i in first..count { b.statement(d, b.item(n.b, i)) }
+    if n.mode == bound.BRACES && b.points[n.point.to_u64() + 1].to != 0 { b.il.point(n.point + 1); b.hold(n.point + 1, b.il.count) }
     if b.e.indirect == 1 {
         let body = b.node(b.e.body)
         // The point of a `}` comes after the last statement then.
@@ -2310,8 +2365,12 @@ priv fn bound.Body.handle_return(mut b: bound.Body, d: code.Program) {
     b.e.indirect = 2
 }
 
-priv fn bound.Body.store_result(mut b: bound.Body) {
-    if b.e.return_temp == NONE { b.e.return_temp = b.e.take(b.me.ret, if b.me.ret_ref != 0 { 1 } else { 0 }, true) }
+priv fn bound.Body.store_result(mut b: bound.Body, d: code.Program) {
+    if b.e.return_temp == NONE {
+        let fleeting = !b.e.plain || !b.told.written && b.told.end == bound.NO_POINT
+        b.e.return_temp = b.e.take(b.me.ret, if b.me.ret_ref != 0 { 1 } else { 0 }, fleeting)
+        if !fleeting { b.trace_slot(d, b.e.return_temp, NONE) }
+    }
     b.il.store_local(b.e.return_temp)
 }
 
@@ -2322,12 +2381,14 @@ priv fn bound.Body.return_(mut b: bound.Body, d: code.Program, n: bound.Node) {
     }
     let inside = b.il.in_handler()
     let last = n.flags & bound.GENERATED != 0 && !inside
-    if inside {
-        if n.a != NONE { b.store_result() }
+    // The `}` of a body has a debug point, for which nothing may be on the stack.
+    if inside || b.e.plain && b.told.end != bound.NO_POINT {
+        if n.a != NONE { b.store_result(d) }
+        if last && b.e.indirect != 2 { return b.handle_return(d) }
         b.il.branch(op.BR, b.e.return_label)
         if b.e.indirect == 0 { b.e.indirect = 1 }
     } else if b.e.indirect == 1 && last {
-        if n.a != NONE { b.store_result() }
+        if n.a != NONE { b.store_result(d) }
         b.handle_return(d)
     } else { b.il.ret(n.a == NONE) }
 }
@@ -2401,6 +2462,7 @@ priv fn bound.Body.catch_(mut b: bound.Body, d: code.Program, n: bound.Node) {
         }
         if to.op == bound.LOCAL { if !b.on_stack(to.a) { b.il.store_local(b.vars[to.a.to_u64()].slot) } }
         else {
+            if x.slot != NONE { b.il.name(debug.HOISTED, x.slot, NONE) }
             let t = b.new_temp(to.ty)
             b.il.store_local(t)
             let _ = b.emit_receiver(d, to.a, WRITE, true)
@@ -2896,15 +2958,23 @@ priv fn bound.Body.helper(mut b: bound.Body, d: code.Program, which: u32) -> u32
     b.symbol(bound.S_METHOD, method, b.def(d, d.w.method(method).owner).this, 0)
 }
 
+/// Compares with one after the other.
+priv fn bound.Body.string_cases(mut b: bound.Body, d: code.Program, s: bound.Node, key: Key) {
+    for i in 0..b.count(s.b) / 2 { b.string_case(d, key, b.values[b.item(s.b, i * 2).to_u64()], b.item(s.b, i * 2 + 1)) }
+    b.il.branch(op.BR, s.c)
+}
+
 priv fn bound.Body.string_switch(mut b: bound.Body, d: code.Program, s: bound.Node, key: Key) {
     let n = b.count(s.b) / 2
-    if n < 7 {
-        for i in 0..n { b.string_case(d, key, b.values[b.item(s.b, i * 2).to_u64()], b.item(s.b, i * 2 + 1)) }
-        return b.il.branch(op.BR, s.c)
-    }
+    if n < 7 { return b.string_cases(d, s, key) }
     if b.length_switch(d, s, key) { return }
+    let which = if key.ty == types.STRING { generated.STRING_HASH } else if b.f.types.def(key.ty) == d.w.known[import.READONLY_SPAN.to_u64()] { generated.RSPAN_HASH } else { generated.SPAN_HASH }
+    if which != generated.STRING_HASH {
+        if which == b.unhashed { return b.string_cases(d, s, key) }
+        b.hashed = std.num.min(b.hashed, b.at.method * 4 + which)
+    }
     b.load_key(key)
-    let helper = b.helper(d, if key.ty == types.STRING { generated.STRING_HASH } else if b.f.types.def(key.ty) == d.w.known[import.READONLY_SPAN.to_u64()] { generated.RSPAN_HASH } else { generated.SPAN_HASH })
+    let helper = b.helper(d, which)
     b.il.call(op.CALL, helper, 0)
     let hash = b.new_temp(types.UINT)
     b.il.store_local(hash)
@@ -2938,6 +3008,7 @@ priv fn bound.Body.string_buckets(mut b: bound.Body, d: code.Program, s: bound.N
 /// Goes by length, then by the character that tells the cases of that length apart best. Not if more
 /// than five would still be left to compare.
 priv fn bound.Body.length_switch(mut b: bound.Body, d: code.Program, s: bound.Node, key: Key) -> bool {
+    if d.debug { return false }
     let null_label = s.c
     let texts: Vec<world.Const> = []
     let goals: Vec<u32> = []
