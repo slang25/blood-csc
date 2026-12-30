@@ -29,6 +29,7 @@ pub struct Donor {
     commit: str
     plan: Plan
     state: State
+    sources: Sources
     goods: Vec<Good>
     /// When each was written, and its permissions.
     times: Vec<i64>
@@ -480,7 +481,7 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, emitt
 }
 
 /// What others need to take over the build that was just recorded, or why they cannot.
-priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, started: i64) -> (Option<Donor>, str) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Zlib } {
+priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, started: i64, sources: Sources) -> (Option<Donor>, str) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Zlib } {
     if p.refused != "" { return (.None, "it cannot be replayed") }
     if !is_plain_path(shelf.root) { return (.None, "the path of the checkout has unusual letters in it") }
     let root = shelf.root.clone()
@@ -584,7 +585,7 @@ priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, start
             if bound == "" && (has_part(g.data, v.said) || g.path.contains(v.said)) { bound = "${leaf(g.path)} has a part of the version in it" }
         }
     }
-    (.Some(Donor { versions: move versions, format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, unseen: move unseen, libraries: move used, restored: move restored, once: move once, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }), "")
+    (.Some(Donor { versions: move versions, format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), sources: sources.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, unseen: move unseen, libraries: move used, restored: move restored, once: move once, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }), "")
 }
 
 /// Stands for all of `b`. In pieces, because a build can be hundreds of megabytes.
@@ -898,6 +899,7 @@ fn Hand.wave(mut h: Hand, mut w: Work, p: Plan, mut s: State, mut changed: Vec<b
 priv struct Taken {
     plan: Plan
     state: State
+    sources: Sources
     hand: Hand
     missing: Set<u64>
     written: Vec<str>
@@ -917,7 +919,8 @@ priv struct Unfit { why: str }
 
 /// The plan of `d` for the checkout `shelf` is for, and what is to be written there. Nothing is written yet. `old`: the
 /// plan of what was built here before, if anything was.
-priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32, notes: str, old: Option<Plan>) -> Taken needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { Unfit, Stuck } {
+priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, old: Option<Plan>) -> Taken needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { Unfit, Stuck } {
+    let d = saved
     let other = d.plan.commit != "" && d.plan.commit != shelf.commit
     let stays = d.root == shelf.root
     let way = Way { from: d.root.clone(), to: shelf.root.clone(), old: if other { d.plan.commit.clone() } else { "" }, new: if other { shelf.commit.clone() } else { "" } }
@@ -934,6 +937,28 @@ priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32, notes: str, old: 
         if small == "" || way.from.lower().contains(small) != way.to.lower().contains(small) { fail Unfit { why: "a project file looks for \"$l\" in a path" } }
     }
     if above_of(shelf.root, d.looks_up) != d.above { fail Unfit { why: "there are other files above this checkout" } }
+
+    // sources that only one of the two has
+    let place = (d.root.clone(), shelf.root.clone())
+    let to_come = Map.new<str, Vec<str>>()
+    for i in 0..d.plan.files.len() { if d.plan.roles[i] == OURS { let f = d.plan.files[i].clone(); let at = std.path.parent(f) ?? "/"; let all = to_come.remove(at) ?? Vec.new<str>(); all.push(leaf(f)); to_come.insert(at, move all) } }
+    for g in d.goods { let at = std.path.parent(g.path) ?? "/"; let all = to_come.remove(at) ?? Vec.new<str>(); all.push(leaf(g.path)); to_come.insert(at, move all) }
+    let everywhere: Vec<u64> = []
+    for k in 0..d.plan.folders.len() { everywhere.push(k) }
+    let drift = drift_of(d.plan, d.state.folder_digests, everywhere, place, to_come)?
+    if drift.fresh.len() > 0 || drift.gone.len() > 0 {
+        for x in grow(mut d.plan, mut d.state, mut d.sources, drift, place)? {
+            d.fixed[x.step.to_u64()] = "it has other sources"
+            let found = false
+            for g in mut d.goods {
+                if g.path != x.cache || g.kind != HASH || g.from.len() != 2 || g.from[0] != x.old { continue }
+                g.data = std.bytes.of_str("${hash_of(x.new, g.from[1] != "")}\n")
+                g.from[0] = x.new.clone()
+                found = true
+            }
+            if !found { fail Unfit { why: "${x.cache} is made in another way" } }
+        }
+    }
 
     // the plan, for here
     let common = "${shelf.common}/"
@@ -957,6 +982,7 @@ priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32, notes: str, old: 
     for f in mut p.filter.homes { f = way.text(f)? }
     for f in mut p.said { f = way.text(f)? }
     for f in mut p.warnings { f = way.text(f)? }
+    let sources = d.sources.moved(d.root, shelf.root, made)
     if other { p.commit = shelf.commit.clone() }
     if p.checkout != "" { p.checkout = (repository(shelf.root)).0 }
     // the order of files in a command line comes from sorting their paths, mostly
@@ -1159,7 +1185,7 @@ priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32, notes: str, old: 
             if fixed[i] == "" && look("$notes/${g.1}.same").is_gone() { fixed[i] = "we have not yet seen what ${g.0} makes in two checkouts"; learn.push(i.to_u32()) }
         }
     }
-    Taken { plan: move whole, state: move s, hand: Hand { donor: .Some(move d), fixed: move fixed, learn: move learn, way, ids: Moved.new(), same: move same, good: move good, source: move source, moved: 0 }, missing: move missing, written: move written, newest, over: old is .Some(_), stale: move stale, leave: move leave, restores }
+    Taken { plan: move whole, state: move s, sources: move sources, hand: Hand { donor: .Some(move d), fixed: move fixed, learn: move learn, way, ids: Moved.new(), same: move same, good: move good, source: move source, moved: 0 }, missing: move missing, written: move written, newest, over: old is .Some(_), stale: move stale, leave: move leave, restores }
 }
 
 /// What MSBuild will see of the assembly `d` when it has been compiled at the other commit.
@@ -1342,7 +1368,7 @@ priv fn take_over(kept: Kept, old: Option<Plan>, at: Where, ask: Asked, args: Ve
         if lost != "" { undo(marker); refused = lost.clone(); break }
         let t2 = std.perf.now_ns()
         let _ = try std.sys.Fs.set_times(path, .Now, .Now)
-        let Taken { plan, state, hand, over, restores, .. } = move t
+        let Taken { plan, state, sources, hand, over, restores, .. } = move t
         let out = Console.new(ask.quiet, ask.restores, prints_for_terminal(), at.folder, t0)
         if restores && hand.donor is .Some(d) { for p in d.restored { out.restored.push(p.replace(hand.way.from, hand.way.to)) } }
         out.begin(plan)
@@ -1354,6 +1380,7 @@ priv fn take_over(kept: Kept, old: Option<Plan>, at: Where, ask: Asked, args: Ve
         let w = watch_of(plan)
         state.dir_modified = Vec.filled(w.dirs.len(), 0i64)
         state.dir_changed = Vec.filled(w.dirs.len(), 0i64)
+        kept.keep_sources(sources)
         kept.keep(plan, w, state)
         let _ = try std.sys.Fs.remove(marker)
         out.end()
