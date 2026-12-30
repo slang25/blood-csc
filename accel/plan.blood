@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 15
+priv const FORMAT: u64 = 16
 
 /// Not a step, not a file.
 priv const NONE: u32 = 0xFFFFFFFF
@@ -53,6 +53,8 @@ pub struct Plan {
     /// In the order in which they are to be done.
     moves: Vec<Move>
     folders: Vec<str>
+    /// The last of `folders` is watched for its own files only: nobody has looked at the folders in it.
+    flat: bool
     filter: Filter
     /// Hashes of names of environment variables that the project files mention, in order.
     variables: Vec<u64>
@@ -103,6 +105,7 @@ pub struct Watch {
     name_ends: Vec<u32>
     file_count: u32
     folders: Vec<str>
+    flat: bool
     filter: Filter
     variables: Vec<u64>
     environment: Vec<str>
@@ -244,7 +247,7 @@ priv enum Made {
 /// everything was made to run.
 priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool, whole: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks } {
     let filter = Filter { endings: [], names: [], every: false, web: false, homes: [] }
-    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], targets: [] }
+    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], targets: [] }
     let m = Making { plan: move plan, index: Map.new<str, u32>() }
 
     // the project files, which matter even if the rest cannot be replayed
@@ -393,7 +396,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     for h in m.plan.filter.homes.clone() { folders_below(h, m.plan.filter, mut m.plan.folders, mut digests) }
     let (mine, common) = repository(at.folder)
     if scan.wide { folders_below(checkout_root(at.folder), m.plan.filter, mut m.plan.folders, mut digests) }
-    if !m.plan.folders.contains(at.folder) { m.plan.folders.push(at.folder.clone()) }
+    if !m.plan.folders.contains(at.folder) { m.plan.folders.push(at.folder.clone()); m.plan.flat = true }
 
     // the commit
     let id = commit(mine, common)
@@ -486,6 +489,7 @@ pub fn Plan.keep_only_projects(mut p: Plan, n: u64) {
     p.steps.clear()
     p.moves.clear()
     p.folders.clear()
+    p.flat = false
     p.commit = ""
     p.said.clear()
     p.said_after.clear()
@@ -761,7 +765,7 @@ priv fn watch_of(p: Plan) -> Watch {
     Watch {
         format: p.format, made: p.made, refused: p.refused.clone(), dirs: move dirs, dir_present: move dir_present, dir_has_absent: move dir_has_absent, names: std.bytes.Bytes.into_str_lossy(move names),
         dir_from: move dir_from, entry_file: move entry_file, entry_role: move entry_role, name_ends: move name_ends, file_count: p.files.len().to_u32(),
-        folders: p.folders.clone(), filter: p.filter.clone(), variables: p.variables.clone(), environment: p.environment.clone(),
+        folders: p.folders.clone(), flat: p.flat, filter: p.filter.clone(), variables: p.variables.clone(), environment: p.environment.clone(),
         checkout: p.checkout.clone(), shared: p.shared.clone(), commit: p.commit.clone(), year: p.year,
         said: p.said.clone(), said_after: p.said_after.clone(), warnings: p.warnings.clone(), warned_by: p.warned_by.clone(),
         step_projects: move step_projects, step_frameworks: move step_frameworks,
@@ -997,6 +1001,7 @@ priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year:
             let below: Vec<str> = []
             if listing(w.folders[i], w.filter, mut below) != s.folder_digests[i] { return "files were added or removed in ${w.folders[i]}" }
             let settled = true
+            if w.flat && i + 1 == w.folders.len() { below.clear() }
             for b in below {
                 if w.folders.contains(b) { continue }
                 settled = false
