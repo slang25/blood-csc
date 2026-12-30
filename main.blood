@@ -182,8 +182,25 @@ priv fn parse_worker(sources: [str], symbols: Vec<str>, next: std.sync.Atomic<u6
     ParseWorker { names: move names, items: move items, error: move error }
 }
 
+/// A source, lexed and parsed.
+priv fn unit_of(path: str, move text: Vec<u8>, symbols: Vec<str>, mut names: intern.Names) -> code.Unit {
+    let len = text.len()
+    for _ in 0..lex.PADDING { text.push(0) }
+    let t = lex.Tokens.new(len / 6 + 16)
+    lex.lex(text, len, symbols, mut names, mut t)
+    let tree = parse.parse(t)
+    code.Unit { path: path.clone(), text: move text, tokens: move t, tree: move tree }
+}
+
+/// What references and sources say, before anything is made of it.
+priv struct Read { w: world.World, names: intern.Names, units: Vec<code.Unit> }
+
 /// Declares the sources of the assembly called `us`.
 priv fn declared(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us: str, times: bool, parallel: bool, mut f: find.Finder) -> code.Program needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    declare_all(read_all(references, sources, symbols, us, times, parallel)?, symbols, times, mut f)?
+}
+
+priv fn read_all(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us: str, times: bool, parallel: bool) -> Read needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let tr0 = std.perf.now_ns()
     let names = intern.Names.new()
     let w = world.World.new()
@@ -263,6 +280,11 @@ priv fn declared(references: Vec<str>, sources: Vec<str>, symbols: Vec<str>, us:
     }
     let tp1 = std.perf.now_ns()
     if times { std.sys.Stdio.write_out("refs+parse ${(tp1 - tr0) / 1000} us\n")? }
+    Read { w: move w, names: move names, units: move units }
+}
+
+priv fn declare_all(move r: Read, symbols: Vec<str>, times: bool, mut f: find.Finder) -> code.Program needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let Read { w, names, units } = move r
     let slips: Vec<(u32, broken.Broken, str)> = []
     for i in 0..units.len() {
         let words = std.bytes.Bytes.new()
@@ -359,9 +381,16 @@ priv fn bodies(references: Vec<str>, list: str, defines: str, to: str, trace: bo
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
-    if args[0].starts_with("/") || args[0].starts_with("@") || args[0].starts_with("-") { return provide { std.tasks.PoolTasks, std.os.Libc } { compile_to_file(args)? } }
+    if args[0].starts_with("/") || args[0].starts_with("@") || args[0].starts_with("-") {
+        return provide { std.Unsafe } { provide { std.tasks.PoolTasks, std.os.Libc, Native, Managed, std.mem.Arena } {
+            try { compile_to_file(args)? } catch {
+                NoHost { why } => { std.sys.Stdio.eprintln("error: analyzers and source generators cannot be run: $why"); 1u8 }
+                _ => ?
+            }
+        } }
+    }
     if args[0] == "diagnose" { return diagnose(args[1], args[2], args[3], args[4])? }
     if args[0] == "snippets" { return snippets(args[1], args[2])? }
     let paths = std.sys.Fs.read_text(args[1])?.lines()

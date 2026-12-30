@@ -39,6 +39,18 @@ The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` fro
 - `render_design.py`: turns `DESIGN.md` into one self-contained HTML page.
 - `oracle/*.cs.txt`: the C# programs that write the oracles. `Tokens` also times each Roslyn phase.
 
+## Analyzers and generators
+
+`FOLDER` is what `host/build.sh FOLDER` made. Results are kept in it, Roslyn's too, so that they are only made once.
+
+- `host/cases/run.sh FOLDER [CASE…]`: 36 small sources with awkward analyzers and generators: that throw, suppress, report errors, read
+  other files, are not there. Exit code, messages, assembly and PDB have to be Roslyn's, in this process and through the server. **Run it
+  after every change in `host/` or to how messages are printed.** `ROSLYN=folder` for another Roslyn.
+- `host/all.sh FOLDER [OPTION…]`: the 14 real projects with their own analyzers and generators. `OURS=/shared` for the server. Run it with
+  `job run NAME --mem 10G`, as Humanizer's analyzers take 5 GB. `host/one.sh NAME FOLDER`: one of them.
+- **Serilog, Brighter and Humanizer always differ**: their generators write something else in each run, with Roslyn too. For
+  those, Roslyn compiles the files that ours generated, and `host/alike.py` compares all but the ids.
+
 ## Errors and warnings
 
 - `said.sh`: after `regress.sh`, our messages for the 14 projects against Roslyn's. `missed {'': 1}` is CS2023 and expected.

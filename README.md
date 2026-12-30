@@ -11,9 +11,11 @@ own two among them, it writes the same file byte for byte, and with `/debug:port
 
 ```bash
 blood check && blood test
-blood build -o csc
-./csc @project.rsp /out:Some.dll      # the options and response files of csc
+host/build.sh out                       # the compiler, and beside it what runs analyzers and generators
+out/csc @project.rsp /out:Some.dll      # the options and response files of csc
 ```
+
+`blood build -o csc` is enough for projects without analyzers and generators. With them, a .NET SDK of 9.0.200 or later has to be there.
 
 | Folder | What is in it |
 |---|---|
@@ -26,6 +28,7 @@ blood build -o csc
 | `emit/` | instructions, their layout, and debug points |
 | `write/` | the assembly and the PDB as bytes: rows, attributes, signatures |
 | `report/` | error codes, and how messages are worded and shown |
+| `host/` | running analyzers and source generators: .NET inside this process, or a server |
 | `accel/` | the stand-in for `dotnet`, a program of its own |
 | `tools/` | how it is all checked against Roslyn, and the generators |
 

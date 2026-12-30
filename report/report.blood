@@ -2,17 +2,21 @@
 namespace csc
 
 /// `path(line,column): error CS0029: text`
-priv fn line_of(d: code.Program, l: diag.Log, i: u64, is_error: bool) -> str {
+/// `from`: the folder that we were started in, or "" for paths as they were given; `whole`: paths in it are whole too.
+priv fn line_of(d: code.Program, l: diag.Log, i: u64, is_error: bool, from: str, whole: bool) -> str {
     let x = l.all[i]
     let how = if is_error { "error" } else { "warning" }
     let what = if x.code == 0 { "" } else { " ${l.name_of(x)}" }
     if x.file.to_u64() >= d.units.len() { return "$how$what: ${l.texts[x.text.to_u64()]}" }
     let u = d.units[x.file.to_u64()]
-    let (line, from) = u.line_at(x.start)
-    // Columns count UTF-16 units.
+    let path = if from == "" { u.path.clone() } else { write.full_path(from, u.path) }
+    if from != "" && !whole && path.starts_with("$from/") { path = path[from.len() + 1..].clone() }
+    let (line, start) = u.line_at(x.start)
+    // Columns count UTF-16 units, and what says that it is UTF-8 is not in one.
+    if start == 0 && u.text.len() >= 3 && u.text[0] == 0xEF && u.text[1] == 0xBB && u.text[2] == 0xBF { start = 3 }
     let column: u64 = 1
-    for k in from..x.start.to_u64() { let c = u.text[k]; if c < 0x80 || c >= 0xC0 { column += if c >= 0xF0 { 2 } else { 1 } } }
-    "${u.path}($line,$column): $how$what: ${l.texts[x.text.to_u64()]}"
+    for k in start..x.start.to_u64() { let c = u.text[k]; if c < 0x80 || c >= 0xC0 { column += if c >= 0xF0 { 2 } else { 1 } } }
+    "${path}($line,$column): $how$what: ${l.texts[x.text.to_u64()]}"
 }
 
 /// Compiles sources of a pack (u32 length, then bytes, each) as a library each; `which` lists the ones to take, one a line. For each `#index stage`

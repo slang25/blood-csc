@@ -10,9 +10,15 @@ pub struct Debug {
     pub folder: str
     /// The preprocessor symbols of the command line.
     pub symbols: Vec<str>
+    /// What generators wrote comes after `own` other sources, and is kept in the PDB.
+    pub own: u64
+    pub written: Vec<Embedded>
 }
 
-pub fn Debug.new() -> Debug { Debug { path: [], folder: "/", symbols: [] } }
+/// A text as a PDB keeps it: its length and then the text, packed; and its hash, SHA-1 if that is 20 bytes.
+pub struct Embedded { pub packed: Vec<u8>, pub hash: Vec<u8> }
+
+pub fn Debug.new() -> Debug { Debug { path: [], folder: "/", symbols: [], own: 0, written: [] } }
 
 /// The compiler whose work this is byte for byte, and the .NET that it runs on: a PDB names both.
 priv const COMPILER: str = "5.16.0-1.26618.5+73470d978c7389401c92365a7161ebe6efef58ba"
@@ -55,9 +61,11 @@ priv const WIDTH: [u64; 8] = [4, 2, 6, 3, 2, 2, 2, 3]
 priv const FOR_METHOD: u32 = 0
 priv const FOR_TYPE: u32 = 3
 priv const FOR_MODULE: u32 = 7
+priv const FOR_DOCUMENT: u32 = 22
 priv const FOR_VARIABLE: u32 = 24
 priv const FOR_CONSTANT: u32 = 25
 
+priv const SHA_1: [u8; 16] = [0xEC, 0x16, 0x18, 0xFF, 0x5E, 0xAA, 0x10, 0x4D, 0x87, 0xF7, 0x6F, 0x49, 0x63, 0x83, 0x34, 0x60]
 priv const SHA_256: [u8; 16] = [0x0F, 0xD0, 0x29, 0x88, 0xB8, 0x11, 0x13, 0x42, 0x87, 0x8B, 0x77, 0x0E, 0x85, 0x97, 0xAC, 0x16]
 priv const C_SHARP: [u8; 16] = [0xF8, 0x62, 0x51, 0x3F, 0xC6, 0x07, 0xD3, 0x11, 0x90, 0x53, 0x00, 0xC0, 0x4F, 0xA3, 0x02, 0xA1]
 priv const STEPPING: [u8; 16] = [0xC5, 0x2A, 0xFD, 0x54, 0x25, 0xE9, 0x1A, 0x40, 0x9C, 0x2A, 0xF9, 0x4F, 0x17, 0x10, 0x72, 0xF8]
@@ -67,6 +75,7 @@ priv const TUPLE_LOCALS: [u8; 16] = [0x71, 0xDF, 0x9F, 0xED, 0x79, 0x88, 0x47, 0
 priv const REFERENCES: [u8; 16] = [0x08, 0x47, 0x4D, 0x7E, 0x6E, 0x09, 0x5C, 0x4C, 0xAE, 0xDA, 0xCB, 0x10, 0xBA, 0x6A, 0x74, 0x0D]
 priv const OPTIONS: [u8; 16] = [0x05, 0xEC, 0xFE, 0xB5, 0xD0, 0x8C, 0x83, 0x4A, 0x96, 0xDA, 0x46, 0x62, 0x84, 0xBB, 0x4B, 0xD8]
 priv const TYPE_DOCUMENTS: [u8; 16] = [0xBC, 0x74, 0x2E, 0x93, 0xA9, 0xDB, 0x78, 0x44, 0x8D, 0x46, 0x0F, 0x32, 0xA7, 0xBA, 0xB3, 0xD3]
+priv const EMBEDDED_SOURCE: [u8; 16] = [0x1B, 0x57, 0x8A, 0x0E, 0x26, 0x69, 0x6E, 0x46, 0xB4, 0xAD, 0x8A, 0xB0, 0x46, 0x11, 0xF5, 0xFE]
 priv const PRIMARY: [u8; 16] = [0xE1, 0xAC, 0x40, 0x9D, 0x03, 0xC7, 0x0E, 0x4D, 0xBF, 0x41, 0x72, 0x43, 0x06, 0x0A, 0x8F, 0xB5]
 
 pub struct Pdb {
@@ -198,15 +207,15 @@ priv fn Pdb.shifts(mut p: Pdb, d: code.Program, file: u64) -> Vec<Shift> {
     r
 }
 
-/// The row of a document; `text` is what is in it, if it is a source rather than one that only `#line` mentions.
-priv fn Pdb.document(mut p: Pdb, path: str, text: [u8], is_source: bool) -> u32 {
+/// The row of a document; one that only `#line` mentions has no hash.
+priv fn Pdb.document(mut p: Pdb, path: str, sum: [u8]) -> u32 {
     if p.documents.contains(path) { return p.documents.get(path) catch { _ => 0 } }
     let name: Vec<u8> = ['/']
     for part in path.split("/") { let at = p.place(std.bytes.of_str(part)); tables.push_number(mut name, at) }
     let blob = p.blobs.add(name)
     let how: u32 = 0
     let hash: u32 = 0
-    if is_source { how = p.guid(SHA_256); hash = p.blobs.add(std.crypto.sha256(text)) }
+    if sum.len() > 0 { how = p.guid(if sum.len() == 20 { SHA_1 } else { SHA_256 }); hash = p.blobs.add(sum) }
     let language = p.guid(C_SHARP)
     let row = p.add(DOCUMENT, [blob, how, hash, language])
     p.documents.insert(path.clone(), row)
@@ -241,7 +250,7 @@ priv fn Pdb.seen(mut p: Pdb, d: code.Program, points: [debug.Spot], make: bool, 
             if s.hidden { out.push(Seen { at: x.at, document: 0, line: 0, column: 0, end_line: 0, end_column: 0 }); continue }
             y.line = (s.to + (a.line - s.line).to_i64() + 1).to_u32()
             y.end_line = (s.to + (z.line - s.line).to_i64() + 1).to_u32()
-            if s.mapped != 0 { y.document = if make { let path = p.mapped[s.mapped.to_u64() - 1].clone(); p.document(path, [], false) } else { 0 } }
+            if s.mapped != 0 { y.document = if make { let path = p.mapped[s.mapped.to_u64() - 1].clone(); p.document(path, []) } else { 0 } }
         }
         if y.column > LAST_COLUMN { y.column = if y.line == y.end_line { LAST_COLUMN - 1 } else { LAST_COLUMN } }
         if y.end_column > LAST_COLUMN { y.end_column = LAST_COLUMN }
@@ -484,7 +493,13 @@ fn Refs.pdb(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, kept: Bo
     for i in 0..d.units.len() - 1 {
         let u = d.units[i]
         let path = full_path(o.debug.folder, u.path)
-        let document = p.document(path, u.text[0..u.text.len() - lex.PADDING], true)
+        let kept: u64 = if i < o.debug.own { o.debug.written.len() } else { i - o.debug.own }
+        let document: u32 = 0
+        if kept < o.debug.written.len() {
+            let x = o.debug.written[kept]
+            document = p.document(path, x.hash)
+            if document == p.count(DOCUMENT) { p.inform(document << 5 | FOR_DOCUMENT, EMBEDDED_SOURCE, x.packed) }
+        } else { document = p.document(path, std.crypto.sha256(u.text[0..u.text.len() - lex.PADDING])) }
         p.paths.push(path)
         p.files.push(Lined { done: false, starts: [], shifts: [], document })
     }
