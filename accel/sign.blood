@@ -1,0 +1,120 @@
+/// The strong name of an assembly: RSA with the private key in an `.snk` file, over a SHA-1 hash. Not
+/// written to keep the key secret from someone who measures it; such keys are mostly in the repository.
+namespace accel
+
+/// Numbers as digits of 32 bits, the lowest first.
+priv struct Modulus { n: Vec<u32>, inverse: u32 }
+
+priv fn digits(b: [u8]) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for i in 0..b.len() / 4 { all.push(std.bytes.load_u32_le(b, i * 4)) }
+    all
+}
+
+priv fn is_below(a: [u32], b: [u32]) -> bool {
+    let i = a.len()
+    while i > 0 { i -= 1; if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+
+/// Takes `b` from `a`, and gives what it had to borrow.
+priv fn take_from(mut a: Vec<u32>, b: [u32]) -> u64 {
+    let borrow: u64 = 0
+    for i in 0..b.len() {
+        let x = a[i].to_u64() + (1 << 32) - b[i].to_u64() - borrow
+        a[i] = (x & 0xFFFFFFFF).to_u32()
+        borrow = 1 - (x >> 32)
+    }
+    borrow
+}
+
+/// `a * b / 2^(32 * digits)`, modulo `m`: Montgomery's product.
+priv fn Modulus.product(m: Modulus, a: [u32], b: [u32]) -> Vec<u32> {
+    let k = m.n.len()
+    let n = m.n.view_of()
+    let t: Vec<u32> = Vec.filled(k + 2, 0)
+    let inverse = m.inverse.to_u64()
+    for i in 0..k {
+        let x = a[i].to_u64()
+        let carry: u64 = 0
+        for j in 0..k { let s = t[j].to_u64() + x * b[j].to_u64() + carry; t[j] = (s & 0xFFFFFFFF).to_u32(); carry = s >> 32 }
+        let s = t[k].to_u64() + carry
+        t[k] = (s & 0xFFFFFFFF).to_u32()
+        t[k + 1] = (s >> 32).to_u32()
+        let y = (t[0].to_u64() * inverse) & 0xFFFFFFFF
+        carry = (t[0].to_u64() + y * n[0].to_u64()) >> 32
+        for j in 1..k { let s = t[j].to_u64() + y * n[j].to_u64() + carry; t[j - 1] = (s & 0xFFFFFFFF).to_u32(); carry = s >> 32 }
+        s = t[k].to_u64() + carry
+        t[k - 1] = (s & 0xFFFFFFFF).to_u32()
+        t[k] = (t[k + 1].to_u64() + (s >> 32)).to_u32()
+    }
+    let over = t[k]
+    t.truncate(k)
+    if over != 0 || !is_below(t, n) { let _ = take_from(mut t, n) }
+    t
+}
+
+@overflow(wrap)
+priv fn modulus(n: Vec<u32>) -> Modulus {
+    // Newton: each step doubles the bits that are right
+    let x: u32 = 1
+    for _ in 0..5u64 { x = x * (2 - n[0] * x) }
+    Modulus { n: n.clone(), inverse: 0 - x }
+}
+
+/// `base ^ exponent`, modulo `n`.
+priv fn power(base: Vec<u32>, exponent: [u32], n: Vec<u32>) -> Vec<u32> {
+    let m = modulus(n)
+    let k = n.len()
+    // 2^(64 * k), by doubling
+    let square: Vec<u32> = Vec.filled(k, 0)
+    square[0] = 1
+    for _ in 0..64 * k {
+        let carry: u32 = 0
+        for i in 0..k { let x = square[i]; square[i] = (x & 0x7FFFFFFF) << 1 | carry; carry = x >> 31 }
+        if carry != 0 || !is_below(square, n) { let _ = take_from(mut square, n) }
+    }
+    let one: Vec<u32> = Vec.filled(k, 0)
+    one[0] = 1
+    let r = m.product(one, square)
+    // four bits of the exponent at a time
+    let b = m.product(base, square)
+    let powers: Vec<Vec<u32>> = [r.clone()].to_vec()
+    for i in 1..16u64 { let p = m.product(powers[i - 1], b); powers.push(move p) }
+    let i = exponent.len() * 8
+    while i > 0 {
+        i -= 1
+        for _ in 0..4u64 { r = m.product(r, r) }
+        r = m.product(r, powers[(exponent[i / 8] >> (i % 8 * 4).to_u32() & 15).to_u64()])
+    }
+    m.product(r, one)
+}
+
+/// The signature of `len` bytes over `hash`, by the key pair in `key`.
+priv fn signature(key: [u8], hash: [u8], len: u64) -> Vec<u8> fails { Stuck } {
+    // a header, "RSA2", the number of bits, the public exponent, then the numbers
+    if key.len() < 20 || !std.slice.eq(key[8..12], b"RSA2") { fail Stuck { why: "the key file is not a pair of keys" } }
+    let n = n32(key, 12)? / 8
+    if n != len || n % 4 != 0 || n < 64 || key.len() < 20 + n * 9 / 2 { fail Stuck { why: "the key file is for another signature" } }
+    let modulo = digits(part(key, 20, n)?)
+    let secret = digits(part(key, 20 + n + n / 2 * 5, n)?)
+    if modulo[0] & 1 == 0 { fail Stuck { why: "the key file is damaged" } }
+    let prefix: [u8; 15] = [0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2B, 0x0E, 0x03, 0x02, 0x1A, 0x05, 0x00, 0x04, 0x14]
+    let message: Vec<u8> = [0u8, 1].to_vec()
+    for _ in 0..n - 38 { message.push(0xFF) }
+    message.push(0)
+    append(mut message, prefix)
+    append(mut message, hash)
+    message.reverse()
+    let out: Vec<u8> = []
+    for x in power(digits(message), secret, modulo) { out.push_u32_le(x) }
+    out
+}
+
+test "powers" {
+    assert power([7u32].to_vec(), [5], [101u32].to_vec()) == [41u32].to_vec()
+    // 3^(2^32 + 1) modulo 2^64 - 59
+    let n: Vec<u32> = [0xFFFFFFC5u32, 0xFFFFFFFF].to_vec()
+    let r = power([3u32, 0].to_vec(), [1, 1], n)
+    assert r == [0x7F0EA55Fu32, 0xCA432DF3].to_vec()
+}
