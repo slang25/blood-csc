@@ -18,6 +18,11 @@ The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` fro
   `ci` and `cl`, whose assemblies differ without a PDB too, and `co`, which is refused.
 - `pdb/d.sh try|real NAME [N]`: the methods whose debug points, scopes or names differ, with the source of each point.
   `pdb.py FILE.pdb`: all that is in a PDB. `pdb.py OURS THEIRS [N]`: where two differ.
+- `debug/all.sh [debug|plus]`: the same check for what `dotnet build` passes in Debug (`debug`), and for `/debug+ /optimize+` (`plus`). Run it after every
+  change to the lowering or the emitter. Its files are in `~/.cache/blood-csc-debug`. `ci` and `cl` differ and `co` is refused, as in Release; `crash` and `crash2` have no reference.
+  `debug/one.sh debug|plus KIND NAME`: one of them. `debug/d.sh debug|plus KIND NAME`: the bodies and the methods of its PDB that differ.
+- `debug/snip.py [COUNT] [SEED]`: random snippets of Roslyn's tests through both compilers, whole files. It finds what no try file has: with a new
+  SEED, expect differences. `MODE=release` for Release.
 - `probe/mk.sh NAME REPO PROJECT [TFM]`: get a real project and its response file. `probe/wave.sh NAMES`: one line
   for each. `probe/cmp.sh`, `il.sh`, `ca.sh`: its file, its bodies, its attributes.
 

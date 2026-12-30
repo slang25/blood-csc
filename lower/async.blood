@@ -114,12 +114,15 @@ fn bound.Body.step_await(mut b: bound.Body, d: code.Program, mut m: Machine, mut
     let result = b.close_target(w, x.result)
     let ty = b.ty(from)
     let v = b.temp(ty, 0, at)
+    if d.debug || d.debug_plus { b.vars[v.to_u64()].kind = bound.LONG_TEMP; b.vars[v.to_u64()].role = bound.FOR_AWAITER }
     let before: Vec<u32> = []
     if m.promise != NONE { b.clear_field(d, m, m.current, mut before) }
     let state: i32 = m.resume.len().to_i32()
     let on = b.label()
     m.resume.push(on)
     m.stops.push(Stop { label: on, states: [state] })
+    let which: u32 = if n.c & bound.SECOND != 0 { 1 } else { 0 }
+    b.trace_part(d, m.kickoff, trace.STATE, state, b.at.file, at, which)
     // The field for the awaiter, one for each type.
     let shape = if b.is_reference(d, ty) && !b.is_type_param(ty) { types.OBJECT } else { ty }
     let field = NONE
@@ -156,10 +159,18 @@ fn bound.Body.step_await(mut b: bound.Body, d: code.Program, mut m: Machine, mut
     b.nodes[stop.to_u64()].mode = bound.STOPS
     let resume = b.set(v, back, at)
     b.nodes[resume.to_u64()].mode = bound.RESUMES
-    let later = b.block_of(NONE, [
-        b.set_both(d, m, state), stop, call, b.jump(m.exit, at),
-        b.mark(on, at), resume, b.store_field(d, m, field, nothing), b.set_both(d, m, RUNNING),
-    ], at)
+    // The next state is spoken for, in case the program is changed while it runs.
+    let spare = NONE
+    if d.debug && n.c & bound.SPARE != 0 {
+        spare = b.label()
+        m.resume.push(spare)
+        m.stops.push(Stop { label: spare, states: [state + 1] })
+        b.trace_part(d, m.kickoff, trace.STATE, state + 1, b.at.file, at, which + 1)
+    }
+    let turn: Vec<u32> = [b.set_both(d, m, state), stop, call, b.jump(m.exit, at)]
+    if spare != NONE { turn.push(b.mark(spare, at)) }
+    for s in [b.mark(on, at), resume, b.store_field(d, m, field, nothing), b.set_both(d, m, RUNNING)] { turn.push(s) }
+    let later = b.block_of(NONE, turn, at)
     let none = b.list([])
     let is_done = b.add(bound.CALL, types.BOOL, b.local(v, at), completed, none, at)
     let check = b.add_as(bound.UNARY, bound.NOT, 0, types.BOOL, is_done, 0, 0, at)
@@ -287,7 +298,7 @@ fn bound.Body.part_of(mut b: bound.Body, d: code.Program, mut m: Machine, v: u32
         _ => {}
     }
     if how != 0 && n.op != bound.CALL && n.op != bound.CONDITIONAL { return b.give_up("reference to op ${n.op} across an await", n.syntax) }
-    let f = b.field_for(d, mut m, NONE, n.ty)
+    let f = if d.debug { b.lasting_field(d, mut m, NONE, v, n.ty) } else { b.field_for(d, mut m, NONE, n.ty) }
     m.parts.push(Part { var: v, field: f })
     stores.push(b.assign(b.on_this(d, m, f), x, false, n.syntax))
     b.on_this(d, m, f)
@@ -305,9 +316,12 @@ fn bound.Body.wait_all(mut b: bound.Body, d: code.Program, method: u32, function
     let s = flow_of(b, d, body, true)
     let is_struct = !is_static && outer.kind == world.STRUCT
     if is_struct { s.keep_this() }
+    let first = if function == 0 { 0 } else { b.functions[function.to_u64()].first }
+    s.keep_shown(b, d, first, row.count, is_static)
     let total = row.arity
+    // Fields cannot be added to a struct while the program runs, so in a debug build it is a class.
     let own = if function == 0 { b.own_builder(d, row.node) } else { b.own_builder(d, b.functions[function.to_u64()].syntax) }
-    let def = b.nested_def(d, owner, b.machine_name(d, row, function), total, row.type_params, world.STRUCT, 0x103)
+    let def = b.nested_def(d, owner, b.machine_name(d, row, function), total, row.type_params, if d.debug { world.CLASS } else { world.STRUCT }, 0x103)
     b.f.types.made.machines.push(world.Machine { method, def, how: world.AN_ASYNC })
     let map = b.new_map(total, total, outer.arity)
     let ty = b.def(d, def).this
@@ -316,12 +330,12 @@ fn bound.Body.wait_all(mut b: bound.Body, d: code.Program, method: u32, function
     let item = b.mapped(b.awaited_type(d, row.ret), map)
     let m = machine_of(method, def, ty, item, id, s.kept.clone(), b.vars.len())
     m.waits = true
+    if d.debug { m.ctor = b.new_method(def, import.name_of(import.CTOR), 0x1886) }
     m.state = b.new_field(d, def, b.made_name("<>1__state"), types.INT, 6)
     m.builder = b.new_field(d, def, b.made_name("<>t__builder"), maker, 6)
     if row.ret != types.VOID { let said = b.said_of_builder(d, function, maker); b.says(m.builder, said) }
     let w = work_of(function, map, b.vars.len())
-    w.envs.push(Env { vars: [], fields: [], is_struct: false, has_parent: false, scope: 0, def, total, var: NONE, through: NONE, parent_field: NONE, ctor: NONE })
-    let first = if function == 0 { 0 } else { b.functions[function.to_u64()].first }
+    w.envs.push(Env { vars: [], fields: [], is_struct: false, has_parent: false, scope: 0, def, total, var: NONE, through: NONE, parent_field: NONE, ctor: NONE, number: 0 })
     let params = b.keep_all(d, mut m, mut w, s.order, first, row)
     if b.stop { return body }
     // What was bound for the method now belongs to the type.
@@ -332,12 +346,20 @@ fn bound.Body.wait_all(mut b: bound.Body, d: code.Program, method: u32, function
     b.go_on(d, mut m, mut w, body)
     if b.stop { return body }
     b.set_machine(d, m)
+    if m.ctor != NONE {
+        let all = b.block_of(NONE, [b.object_ctor_of(d, m), b.add(bound.RETURN, 0, NONE, 0, 0, id)], id)
+        b.outputs.push(Output { method: m.ctor, body: all, is_static: false, function: NONE, told: bound.FROM_SOURCE })
+    }
     b.at = at
     b.me = me
     // What is left of the method.
     let made = b.frame_type(d, def, total, 0)
     let v = b.temp(made, 0, id)
     let all: Vec<u32> = []
+    if m.ctor != NONE {
+        b.targets.push(bound.Target { method: m.ctor, owner: made, args: 0, ret: types.VOID, ret_ref: 0 })
+        all.push(b.set(v, b.add(bound.NEW, made, NONE, b.targets.len().to_u32() - 1, b.list([]), id), id))
+    }
     let place = b.field_in(d, b.local(v, id), m.builder, 0, id)
     let make = b.ty(place)
     let create = method_named(d, b.f.types.def(make), import.CREATE, 0, 0)
@@ -374,11 +396,13 @@ fn bound.Body.go_on(mut b: bound.Body, d: code.Program, mut m: Machine, mut w: W
     m.frames.push(frame_of(NONE, RUNNING, NONE, []))
     m.entered = b.temp(types.INT, 0, id)
     b.vars[m.entered.to_u64()].kind = bound.LONG_TEMP
+    b.vars[m.entered.to_u64()].role = bound.FOR_STATE
     m.done = b.label()
     m.exit = b.label()
-    if m.item != types.VOID {
+    if m.item != types.VOID && m.promise == NONE {
         m.result = b.temp(m.item, 0, id)
         b.vars[m.result.to_u64()].kind = bound.LONG_TEMP
+        b.vars[m.result.to_u64()].role = bound.FOR_ASYNC_RESULT
     }
     let later = m.promise != NONE
     let inside = if later { b.begin_later(d, mut m, mut w, body) } else { b.step(d, mut m, mut w, body) }
@@ -398,7 +422,7 @@ fn bound.Body.go_on(mut b: bound.Body, d: code.Program, mut m: Machine, mut w: W
     let failed = b.block_of(NONE, [
         b.set_state(d, m, FINISHED), b.block_of(NONE, clean, id), fail, b.jump(m.exit, id),
     ], id)
-    b.catches.push(bound.Catch { ty: types.EXCEPTION, prologue: NONE, filter: NONE, body: failed, point: bound.NO_POINT })
+    b.catches.push(bound.Catch { ty: types.EXCEPTION, prologue: NONE, filter: NONE, body: failed, point: bound.NO_POINT, slot: NONE })
     let caught = b.add(bound.CATCH, 0, b.list([error]), b.local(error, id), b.catches.len().to_u32() - 1, id)
     b.nodes[caught.to_u64()].mode = bound.CATCH_ALL
     let start = b.dispatch_stops(m, m.stops, id)
@@ -432,7 +456,10 @@ fn bound.Body.go_on(mut b: bound.Body, d: code.Program, mut m: Machine, mut w: W
     if m.promise == NONE { b.has_interfaces(d, m.def, [on]) }
 }
 
-/// `SetStateMachine`, which only tells the builder.
+/// `base();`
+fn bound.Body.object_ctor_of(mut b: bound.Body, d: code.Program, m: Machine) -> u32 { b.effect(b.known_method(d, lib.OBJECT_NEW, b.machine_itself(m), m.syntax), m.syntax) }
+
+/// `SetStateMachine`, which only tells the builder, and nothing if this is a class.
 fn bound.Body.set_machine(mut b: bound.Body, d: code.Program, m: Machine) {
     let id = m.syntax
     let ty = b.def(d, d.w.known[import.STATE_MACHINE.to_u64()]).this
@@ -440,7 +467,7 @@ fn bound.Body.set_machine(mut b: bound.Body, d: code.Program, m: Machine) {
     b.vars[v.to_u64()].kind = bound.PARAMETER
     b.vars[v.to_u64()].slot = 1
     let me = b.machine_itself(m)
-    let all: Vec<u32> = [if m.promise != NONE { b.idle(1, id) } else { b.on_builder(d, m, me, import.SET_STATE_MACHINE, [], [b.add(bound.PARAM, ty, v, 0, 0, id)], 0) }, b.add(bound.RETURN, 0, NONE, 0, 0, id)]
+    let all: Vec<u32> = [if m.promise != NONE || m.ctor != NONE { b.idle(1, id) } else { b.on_builder(d, m, me, import.SET_STATE_MACHINE, [], [b.add(bound.PARAM, ty, v, 0, 0, id)], 0) }, b.add(bound.RETURN, 0, NONE, 0, 0, id)]
     if b.stop { return }
     let r = b.add_method(m, import.name_of(import.SET_STATE_MACHINE), types.VOID, b.block_of(NONE, all, id))
     let row = (r - world.MADE).to_u64()

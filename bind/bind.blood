@@ -242,9 +242,10 @@ pub fn bound.Body.reopen(mut b: bound.Body, list: u32) -> Scope {
 }
 
 /// A local that lives across statements but has no name.
-pub fn bound.Body.long_temp(mut b: bound.Body, ty: u32, id: u32) -> u32 {
+pub fn bound.Body.long_temp(mut b: bound.Body, ty: u32, role: u8, id: u32) -> u32 {
     let v = b.temp(ty, 0, id)
     b.vars[v.to_u64()].kind = bound.LONG_TEMP
+    b.vars[v.to_u64()].role = role
     v
 }
 
@@ -282,6 +283,21 @@ pub fn bound.Body.idle(mut b: bound.Body, count: u32, id: u32) -> u32 {
     let s = b.add(bound.NOTHING, 0, count - 1, 0, 0, id)
     if count > 1 { b.nodes[s.to_u64()].point = bound.HIDDEN }
     s
+}
+
+/// A statement of one of the modes of NOTHING.
+pub fn bound.Body.pause(mut b: bound.Body, mode: u8, what: u32, id: u32) -> u32 { b.add_as(bound.NOTHING, mode, 0, 0, 0, what, 0, id) }
+
+/// In a debug build a condition is kept before it is used, with a hidden debug point in between: that is where
+/// execution goes on if the code of the method changes while the condition is evaluated.
+pub fn bound.Body.held_back(mut b: bound.Body, d: code.Program, e: u32, id: u32) -> u32 {
+    if !d.debug || b.at.file == d.made.file || b.stop || b.s.quiet || e == NONE { return e }
+    let v = b.long_temp(b.ty(e), bound.FOR_CONDITION, id)
+    let fixed = b.op(e) == bound.LITERAL
+    let set = b.assign(b.local(v, id), e, false, id)
+    let r = b.sequence([v], [set], if fixed { b.again(e) } else { b.local(v, id) }, id)
+    if !fixed { b.nodes[r.to_u64()].point = bound.HIDDEN }
+    r
 }
 
 /// A debug point without a statement.
@@ -425,6 +441,7 @@ priv fn bound.Body.block_at(mut b: bound.Body, d: code.Program, id: u32) -> u32 
 
 /// Gives a BLOCK the debug points of the braces of `id`, that of `}` only if it `ends` with one.
 priv fn bound.Body.braces(mut b: bound.Body, d: code.Program, r: u32, id: u32, ends: bool) {
+    if b.at.file == d.made.file { return }
     let n = d.units[b.at.file.to_u64()].node(id)
     b.nodes[r.to_u64()].mode = bound.BRACES
     b.nodes[r.to_u64()].point = b.span(d, n.first, n.first + 1)
@@ -791,11 +808,18 @@ pub const GOING_OUT: u32 = 2
 
 // ---- Conditions and loops ----
 
-/// A condition, lowered.
-pub fn bound.Body.check(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
+/// The condition that `held_back` made this of, or what it is itself.
+pub fn bound.Body.held(b: bound.Body, e: u32) -> u32 {
+    let n = b.node(e)
+    if n.op == bound.SEQUENCE && b.count(n.a) == 1 && b.vars[b.item(n.a, 0).to_u64()].role == bound.FOR_CONDITION { n.c } else { e }
+}
+
+/// The condition `id` of the statement `of`, lowered.
+pub fn bound.Body.check(mut b: bound.Body, d: code.Program, id: u32, of: u32) -> u32 {
     let e = b.condition(d, id)
     b.cue(past.WHOLE, id, e, 0)
-    b.lower(d, e, true)
+    let x = b.lower(d, e, true)
+    b.held_back(d, x, of)
 }
 
 /// Does an expression declare variables?
@@ -815,7 +839,7 @@ priv fn bound.Body.if_(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec
     while true {
         let u = d.units[b.at.file.to_u64()]
         let kids = u.kids(at)
-        let check = b.check(d, kids[0])
+        let check = b.check(d, kids[0], at)
         if b.over() { return }
         let after = b.label()
         let go = b.branch(check, false, after, at)
@@ -880,7 +904,7 @@ priv fn bound.Body.while_(mut b: bound.Body, d: code.Program, id: u32, mut out: 
     let on_break = b.label()
     let on_continue = b.label()
     let s = b.open()
-    let check = b.check(d, kids[0])
+    let check = b.check(d, kids[0], id)
     let body: Vec<u32> = []
     b.looped(d, kids[1], on_break, on_continue, mut body)
     let locals = b.close(s)
@@ -897,7 +921,7 @@ priv fn bound.Body.do_(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec
     let all: Vec<u32> = []
     b.looped(d, kids[0], on_break, on_continue, mut all)
     let s = b.open()
-    let check = b.check(d, kids[1])
+    let check = b.check(d, kids[1], id)
     let locals = b.close(s)
     all.push(b.mark(on_continue, id))
     let go = b.branch(check, true, start, id)
@@ -910,7 +934,7 @@ priv fn bound.Body.do_(mut b: bound.Body, d: code.Program, id: u32, mut out: Vec
 
 /// A `for` around once its parts are there. `inner` are the locals of the check, NONE for `check` is `true`; `p`
 /// is the debug point of the check.
-priv fn bound.Body.for_loop(mut b: bound.Body, outer: u32, start_with: [u32], inner: u32, check: u32, p: u32, step: [u32], body: [u32], on_break: u32, on_continue: u32, id: u32, mut out: Vec<u32>) {
+priv fn bound.Body.for_loop(mut b: bound.Body, d: code.Program, outer: u32, start_with: [u32], inner: u32, check: u32, p: u32, step: [u32], body: [u32], on_break: u32, on_continue: u32, id: u32, mut out: Vec<u32>) {
     let all: Vec<u32> = start_with.to_vec()
     let start = b.label()
     if inner != NONE {
@@ -925,7 +949,7 @@ priv fn bound.Body.for_loop(mut b: bound.Body, outer: u32, start_with: [u32], in
         all.push(b.block_of(inner, within, id))
     } else {
         let end = b.label()
-        if check != NONE { let go = b.jump(end, id); all.push(b.point(go)) } else { all.push(b.idle(4, id)) }
+        if check != NONE || d.debug { let go = b.jump(end, id); all.push(b.point(go)) } else { all.push(b.idle(4, id)) }
         all.push(b.mark(start, id))
         for s in body { all.push(s) }
         all.push(b.mark(on_continue, id))
@@ -964,7 +988,7 @@ priv fn bound.Body.for_(mut b: bound.Body, d: code.Program, id: u32, mut out: Ve
     let p = bound.HIDDEN
     if parts & parse.FOR_CONDITION != 0 {
         p = b.span_in(d, kids[at])
-        check = b.check(d, kids[at])
+        check = b.check(d, kids[at], id)
         at += 1
     }
     let step: Vec<u32> = []
@@ -982,7 +1006,7 @@ priv fn bound.Body.for_(mut b: bound.Body, d: code.Program, id: u32, mut out: Ve
     let inner_locals = b.close(inner)
     let outer_locals = b.close(outer)
     if b.over() { return }
-    b.for_loop(outer_locals, first, inner_locals, check, p, step, body, on_break, on_continue, id, mut out)
+    b.for_loop(d, outer_locals, first, inner_locals, check, p, step, body, on_break, on_continue, id, mut out)
 }
 
 // ---- foreach ----
@@ -1126,6 +1150,8 @@ pub struct Walk {
     pub ends: u32, pub places: u32, pub v: u32, pub position: u32, pub first: u32, pub item: u32, pub size: u32,
     /// Is there another item?
     pub check: u32, pub waits: bool
+    /// The AWAIT for that, or NONE.
+    pub wait: u32
 }
 
 priv fn bound.Body.said(mut b: bound.Body, s: u32, p: u32) -> u32 { if b.s.quiet { s } else { b.point_at(s, p) } }
@@ -1134,11 +1160,11 @@ priv fn bound.Body.said(mut b: bound.Body, s: u32, p: u32) -> u32 { if b.s.quiet
 pub fn bound.Body.walk(mut b: bound.Body, d: code.Program, x: u32, plainly: bool, id: u32) -> Walk {
     let from = b.ty(x)
     let t = b.f.types.get(from)
-    let r = Walk { ends: NONE, places: NONE, v: NONE, position: NONE, first: NONE, item: NONE, size: NONE, check: NONE, waits: false }
+    let r = Walk { ends: NONE, places: NONE, v: NONE, position: NONE, first: NONE, item: NONE, size: NONE, check: NONE, waits: false, wait: NONE }
     let is_span = t.kind == types.NAMED && (t.of == d.w.known[import.SPAN.to_u64()] || t.of == d.w.known[import.READONLY_SPAN.to_u64()])
     if t.kind == types.SZ_ARRAY || !plainly && (from == types.STRING || is_span) {
-        r.v = b.long_temp(from, id)
-        r.position = b.long_temp(types.INT, id)
+        r.v = b.long_temp(from, bound.FOR_ARRAY, id)
+        r.position = b.long_temp(types.INT, bound.FOR_ARRAY_INDEX, id)
         b.cue(past.WALKED, id, x, 0)
         let whole = b.lower(d, x, true)
         if b.stop { return r }
@@ -1164,15 +1190,15 @@ pub fn bound.Body.walk(mut b: bound.Body, d: code.Program, x: u32, plainly: bool
         return r
     }
     if t.kind == types.MD_ARRAY {
-        r.v = b.long_temp(from, id)
+        r.v = b.long_temp(from, bound.FOR_ARRAY, id)
         b.cue(past.WALKED, id, x, 0)
         let whole = b.lower(d, x, true)
         if b.stop { return r }
         r.first = b.set(r.v, whole, id)
         let ends: Vec<u32> = []
         let places: Vec<u32> = []
-        for _ in 0..t.rank { ends.push(b.long_temp(types.INT, id)) }
-        for _ in 0..t.rank { places.push(b.long_temp(types.INT, id)) }
+        for _ in 0..t.rank { ends.push(b.long_temp(types.INT, bound.FOR_ARRAY_LIMIT, id)) }
+        for _ in 0..t.rank { places.push(b.long_temp(types.INT, bound.FOR_ARRAY_INDEX, id)) }
         let at: Vec<u32> = []
         for p in places { at.push(b.local(p, id)) }
         r.ends = b.list(ends)
@@ -1197,7 +1223,7 @@ pub fn bound.Body.walk(mut b: bound.Body, d: code.Program, x: u32, plainly: bool
             let next = b.simple_method(d, ty, import.name_of(import.MOVE_NEXT))
             let current = b.getter(d, ty, import.name_of(import.CURRENT))
             if next.method == NONE || current.method == NONE { let _ = b.give_up("foreach by an odd extension method", id); return r }
-            r.v = b.long_temp(ty, id)
+            r.v = b.long_temp(ty, bound.FOR_ENUMERATOR, id)
             r.first = b.set(r.v, start, id)
             r.item = b.call_target(d, current, b.local(r.v, id), NONE, id)
             r.check = b.call_target(d, next, b.local(r.v, id), NONE, id)
@@ -1219,7 +1245,7 @@ pub fn bound.Body.walk(mut b: bound.Body, d: code.Program, x: u32, plainly: bool
     let receiver = b.lower(d, me, true)
     let start = b.call_target(d, e.get, receiver, NONE, id)
     b.cue(past.STARTED, id, start, 0)
-    r.v = b.long_temp(b.ty(start), id)
+    r.v = b.long_temp(b.ty(start), bound.FOR_ENUMERATOR, id)
     r.first = b.set(r.v, start, id)
     r.item = b.call_target(d, e.current, b.local(r.v, id), NONE, id)
     r.check = b.call_target(d, e.next, b.local(r.v, id), NONE, id)
@@ -1280,7 +1306,7 @@ priv fn bound.Body.no_foreach(mut b: bound.Body, d: code.Program, x: u32, waits:
 
 /// Starts an `await foreach` over `x`.
 priv fn bound.Body.walk_later(mut b: bound.Body, d: code.Program, x: u32, id: u32) -> Walk {
-    let r = Walk { ends: NONE, places: NONE, v: NONE, position: NONE, first: NONE, item: NONE, size: NONE, check: NONE, waits: true }
+    let r = Walk { ends: NONE, places: NONE, v: NONE, position: NONE, first: NONE, item: NONE, size: NONE, check: NONE, waits: true, wait: NONE }
     let name = import.name_of(import.GET_ASYNC_ENUMERATOR)
     let start = b.own_call(d, x, name, id)
     if b.stop { return r }
@@ -1304,7 +1330,7 @@ priv fn bound.Body.walk_later(mut b: bound.Body, d: code.Program, x: u32, id: u3
     let made = b.lower(d, start, true)
     if b.stop { return r }
     let ty = b.ty(made)
-    r.v = b.long_temp(ty, id)
+    r.v = b.long_temp(ty, bound.FOR_ENUMERATOR, id)
     r.first = b.set(r.v, made, id)
     let current = b.getter(d, ty, import.name_of(import.CURRENT))
     let next = b.own_call(d, b.local(r.v, id), import.name_of(import.MOVE_NEXT_ASYNC), id)
@@ -1313,6 +1339,7 @@ priv fn bound.Body.walk_later(mut b: bound.Body, d: code.Program, x: u32, id: u3
     r.item = b.call_target(d, current, b.local(r.v, id), NONE, id)
     let check = b.await_on(d, next, id)
     b.cue(past.NEXT, id, check, 0)
+    r.wait = check
     r.check = b.lower(d, check, true)
     r
 }
@@ -1350,7 +1377,7 @@ pub fn bound.Body.walked(mut b: bound.Body, d: code.Program, w: Walk, over: u32,
         b.nodes[next.to_u64()].mode = bound.ADD
         let step = b.set(w.position, next, id)
         b.nodes[step.to_u64()].point = bound.HIDDEN
-        b.for_loop(b.list([w.v, w.position]), first, NONE, check, back, [step], [block], on_break, on_continue, id, mut out)
+        b.for_loop(d, b.list([w.v, w.position]), first, NONE, check, back, [step], [block], on_break, on_continue, id, mut out)
         return
     }
     if w.ends != NONE {
@@ -1379,7 +1406,7 @@ pub fn bound.Body.walked(mut b: bound.Body, d: code.Program, w: Walk, over: u32,
             let out_of = if i == 0 { on_break } else { b.label() }
             let on = if i + 1 == rank { on_continue } else { b.label() }
             let made: Vec<u32> = []
-            b.for_loop(b.list([p]), [start], NONE, check, back, [step], [within], out_of, on, id, mut made)
+            b.for_loop(d, b.list([p]), [start], NONE, check, back, [step], [within], out_of, on, id, mut made)
             within = made[0]
         }
         first.push(within)
@@ -1391,6 +1418,7 @@ pub fn bound.Body.walked(mut b: bound.Body, d: code.Program, w: Walk, over: u32,
     let all: Vec<u32> = [load]
     let end: Vec<u32> = []
     b.dispose_enumerator(d, w.v, w.waits, id, mut end)
+    if end.len() == 0 && w.waits && !b.stop { b.nodes[w.wait.to_u64()].c = bound.SPARE }
     if end.len() > 0 { all.push(b.try_finally(around, end, id)) } else { for l in around { all.push(l) } }
     out.push(b.block_of(b.list([w.v]), all, id))
 }
@@ -1475,6 +1503,7 @@ priv fn bound.Body.dispose_enumerator(mut b: bound.Body, d: code.Program, v: u32
     let own = b.own_dispose(d, v, waits, id)
     if b.stop { return }
     if own != NONE {
+        if waits { b.nodes[b.node(own).a.to_u64()].c = bound.SECOND }
         if b.is_reference(d, ty) { b.guarded(b.not_null(d, b.local(v, id), id), own, id, mut out) } else { out.push(own) }
         return
     }
@@ -1482,6 +1511,7 @@ priv fn bound.Body.dispose_enumerator(mut b: bound.Body, d: code.Program, v: u32
     let can = b.has_interface(d, ty, by)
     if can {
         let s = b.dispose_of(d, b.local(v, id), waits, id)
+        if waits && !b.stop { b.nodes[b.node(s).a.to_u64()].c = bound.SECOND }
         if b.is_value(d, ty) { out.push(s) } else { b.guarded(b.not_null(d, b.local(v, id), id), s, id, mut out) }
         return
     }
@@ -1528,7 +1558,7 @@ priv fn bound.Body.used(mut b: bound.Body, d: code.Program, made: Vec<Made>, bod
         b.nodes[m.start.to_u64()].flags |= bound.LATE
         let next: Vec<u32> = [m.start]
         if value.op == bound.LITERAL { next.push(b.block_of(NONE, all, id)) }
-        else { next.push(b.disposing(d, m.var, all, waits, id)) }
+        else { next.push(b.disposing(d, m.var, all, waits, b.vars[m.var.to_u64()].syntax)) }
         all = [b.block_of(NONE, next, id)]
     }
     all
@@ -1594,7 +1624,7 @@ priv fn bound.Body.using(mut b: bound.Body, d: code.Program, id: u32, mut out: V
     let locals = b.close(s)
     if b.over() || b.failed { return }
     if b.op(x) == bound.LITERAL { b.put(locals, body, id, mut out); return }
-    let v = b.long_temp(b.ty(x), id)
+    let v = b.long_temp(b.ty(x), bound.FOR_USING, id)
     let start = b.set(v, x, id)
     start = b.point_at(start, b.span_to(d, id, kids[0]))
     b.nodes[start.to_u64()].flags |= bound.LATE
@@ -1620,15 +1650,15 @@ priv fn bound.Body.lock(mut b: bound.Body, d: code.Program, id: u32, mut out: Ve
         let own = b.simple_method(d, b.ty(x), d.names.find("EnterScope"))
         if own.method == NONE { let _ = b.wrong("Lock without EnterScope", id); return }
         let call = b.call_target(d, own, x, NONE, id)
-        let v = b.long_temp(b.ty(call), id)
+        let v = b.long_temp(b.ty(call), bound.FOR_USING, id)
         let start = b.set(v, call, id)
         start = b.point_at(start, bound.NO_POINT)
         let rest = b.disposing(d, v, body, false, id)
         out.push(b.block_of(b.list([v]), [start, rest], id))
         return
     }
-    let object = b.long_temp(b.ty(x), id)
-    let taken = b.long_temp(types.BOOL, id)
+    let object = b.long_temp(b.ty(x), bound.FOR_LOCK, id)
+    let taken = b.long_temp(types.BOOL, bound.FOR_LOCK_TAKEN, id)
     let enter = b.known_target(d, lib.ENTER_2, NONE, b.arg_list([b.local(object, id), b.local(taken, id)], [0, world.REF]), id)
     let within: Vec<u32> = [b.effect(enter, id)]
     for s in body { within.push(s) }
@@ -1665,8 +1695,9 @@ priv fn bound.Body.try_at(mut b: bound.Body, d: code.Program, id: u32, mut out: 
         if c != NONE { catches.push(c) }
     }
     if b.over() || b.failed { return }
-    if !b.acts(body) { catches.clear() }
-    if end != NONE && !b.acts(end) { end = NONE }
+    // A debugger shows them even if they do nothing.
+    if !d.debug && !b.acts(body) { catches.clear() }
+    if !d.debug && end != NONE && !b.acts(end) { end = NONE }
     if catches.len() == 0 && end == NONE { out.push(body); return }
     out.push(b.add(bound.TRY, 0, body, if catches.len() == 0 { NONE } else { b.list(catches) }, end, id))
 }
@@ -1702,13 +1733,28 @@ priv fn bound.Body.catch_at(mut b: bound.Body, d: code.Program, id: u32) -> u32 
     }
     let when = u.find(id, node.CATCH_FILTER_CLAUSE)
     let filter = NONE
-    if when != NONE { filter = b.check(d, u.kid(when, 0)) }
+    if when != NONE { filter = b.check(d, u.kid(when, 0), when) }
     if b.over() { return NONE }
     let body = b.block_at(d, u.find(id, node.BLOCK))
     let locals = b.close(s)
-    if b.over() || b.failed || filter != NONE && b.op(filter) == bound.LITERAL && b.constant_of(filter).bits == 0 { return NONE }
+    if b.over() || b.failed || filter != NONE && b.op(b.held(filter)) == bound.LITERAL && b.constant_of(b.held(filter)).bits == 0 { return NONE }
+    // One that always holds is looked up all the same.
+    if filter != NONE && b.held(filter) != filter && b.op(b.held(filter)) == bound.LITERAL {
+        let v = b.item(b.node(filter).a, 0)
+        let e = b.local(v, when)
+        b.nodes[filter.to_u64()].c = e
+        b.nodes[filter.to_u64()].point = bound.HIDDEN
+    }
     let point = if when != NONE { b.span_of(d, when) } else { bound.NO_POINT }
-    b.catches.push(bound.Catch { ty, prologue: NONE, filter, body, point })
+    if filter != NONE && b.held(filter) != filter {
+        // It is evaluated where it is stored then.
+        let set = b.node(b.item(b.node(filter).b, 0)).a
+        if b.op(set) != bound.ASSIGN { set = b.item(b.node(filter).b, 0) }
+        b.nodes[set.to_u64()].flags |= bound.POINT
+        b.nodes[set.to_u64()].point = point
+        point = bound.NO_POINT
+    }
+    b.catches.push(bound.Catch { ty, prologue: NONE, filter, body, point, slot: NONE })
     let r = b.add(bound.CATCH, 0, locals, to, b.catches.len().to_u32() - 1, id)
     let first = u.node(id).first
     b.nodes[r.to_u64()].point = b.span(d, first, if what != NONE { u.node(what).end } else { first + 1 })
@@ -1767,13 +1813,13 @@ pub fn bound.Body.whole(mut b: bound.Body, d: code.Program, id: u32, before: [u3
         locals = b.close(s)
         if nested && locals != NONE {
             // The locals are there until the method returns.
-            if b.me.ret == types.VOID && !b.stop && !returned && !b.functions[b.s.function.to_u64()].waits { here.push(b.last_return(d, id)); returned = true }
+            if b.me.ret == types.VOID && !b.stop && !returned && !b.functions[b.s.function.to_u64()].waits && b.may_finish(b.block_of(NONE, here, id)) { here.push(b.last_return(d, id)); returned = true }
             let r = b.block_of(locals, here, id)
             if u.kind(id) == node.BLOCK { b.braces(d, r, id, ends) }
             all.push(r)
             locals = b.list(extra)
         } else {
-            if nested && u.kind(id) == node.BLOCK && d.pdb {
+            if nested && u.kind(id) == node.BLOCK && (d.pdb || d.debug) {
                 let r = b.block_of(NONE, [], id)
                 b.braces(d, r, id, ends)
                 b.nodes[r.to_u64()].flags = bound.UNCOUNTED
@@ -1790,7 +1836,7 @@ pub fn bound.Body.whole(mut b: bound.Body, d: code.Program, id: u32, before: [u3
         if b.me.ret == types.VOID && !b.stop && !returned && !b.functions[b.s.function.to_u64()].waits { all.push(b.last_return(d, id)); returned = true }
         // What the call of the other constructor declares is there for the whole body.
         let k = before.len() - 1
-        let one = b.block_of(b.list(b.s.locals), all[k..all.len()], id)
+        let one = b.block_of(b.list(b.s.locals), all[k..all.len()], if b.s.function == 0 { b.outer } else { id })
         all.truncate(k)
         all.push(one)
     }

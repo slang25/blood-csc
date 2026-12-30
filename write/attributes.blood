@@ -189,6 +189,32 @@ fn Refs.own_text(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, on:
     r.own(mut b, d, m, on, where_, which, v)
 }
 
+/// How a debugger shows an anonymous type: `{ A = 1, B = 2 }`, up to ten of its properties.
+priv fn Refs.shown_as(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, on: u64, def: u32) {
+    let ctor = r.a.ctors[DISPLAY]
+    if ctor == NONE { return }
+    let text = std.bytes.Bytes.new()
+    text.push_str("\\{ ")
+    let names = d.member_names(def)
+    for i in 0..std.num.min(names.len(), 10) {
+        if i > 0 { text.push_str(", ") }
+        text.push_bytes(d.names.text(names[i]))
+        text.push_str(" = {")
+        text.push_bytes(d.names.text(names[i]))
+        text.push_byte('}')
+    }
+    if names.len() > 10 { text.push_str(" ...") }
+    if names.len() > 0 { text.push_byte(' ') }
+    text.push_byte('}')
+    let v: Vec<u8> = []
+    put_string(mut v, text.view_of())
+    // One named argument: a property that is a string.
+    for x in [1u8, 0, 0x54, 0x0E] { v.push(x) }
+    put_string(mut v, std.bytes.of_str("Type"))
+    put_string(mut v, std.bytes.of_str("<Anonymous Type>"))
+    r.attribute(mut b, d, m, ON_TYPE, on, ctor, d.w.def(d.w.method(ctor).owner).this, v)
+}
+
 /// What notes for a type say, unless what is around it says so already.
 fn Refs.nullable(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, on: u64, where_: u64, all: [u8], context: u8) {
     let c = notes.common(all)
@@ -308,6 +334,7 @@ fn Refs.on_type(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, said
         }
         let up = x.outer
         if up == NONE || !is_made(d, up) { r.own(mut b, d, m, ON_TYPE, on, COMPILER_GENERATED, []) }
+        if d.debug && d.is_anonymous(def) { r.shown_as(mut b, d, m, on, def) }
         for y in b.f.types.made.machines.clone() {
             // A state machine takes some from the type around its method.
             if y.def != def { continue }
@@ -391,7 +418,10 @@ fn Refs.on_field(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, sai
     r.names(mut b, d, m, ON_FIELD, on, ty)
     r.nullable(mut b, d, m, ON_FIELD, on, said.of_field(row), said.around(d, b.f.types, m, x.owner))
     if d.is_anonymous(x.owner) { return r.own(mut b, d, m, ON_FIELD, on, BROWSABLE, [0, 0, 0, 0]) }
-    if id < world.MADE && !is_made(d, x.owner) && (x.marks & world.IMPLICIT != 0 || starts_with(d.names.text(x.name), "<")) { r.own(mut b, d, m, ON_FIELD, on, COMPILER_GENERATED, []) }
+    if id < world.MADE && !is_made(d, x.owner) && (x.marks & world.IMPLICIT != 0 || starts_with(d.names.text(x.name), "<")) {
+        r.own(mut b, d, m, ON_FIELD, on, COMPILER_GENERATED, [])
+        if d.debug { r.own(mut b, d, m, ON_FIELD, on, BROWSABLE, [0, 0, 0, 0]) }
+    }
     if is_made(d, x.owner) && x.owner < world.MADE && !generated.is_nameless(d, x.owner) { r.own(mut b, d, m, ON_FIELD, on, COMPILER_GENERATED, []) }
     if id >= world.MADE {
         for h in b.f.types.made.holders.clone() { if h.method == id { let from = own_row(b, d, m, h.ty); if from != 0 { r.param_source(mut b, d, m, ON_FIELD, on, said, from, h.target, ["preserved"]) } } }
@@ -409,7 +439,9 @@ fn Refs.on_method(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, sa
     let owner = d.w.any_def(b.f.types, x.owner)
     if d.is_anonymous(x.owner) { if x.marks & world.ACCESSOR == 0 { r.own(mut b, d, m, ON_METHOD, on, HIDDEN, []) }; return }
     if id >= world.MADE && owner.kind != world.ENUM && r.machine_member(d, b.f.types, x) {
-        if x.name != import.name_of(import.MOVE_NEXT) && !is_finally(d, b.f.types, x) { r.own(mut b, d, m, ON_METHOD, on, HIDDEN, []) }
+        // Nor is the constructor of what waits, if it has one.
+        let bare = x.name == import.name_of(import.CTOR) && x.count == 0
+        if x.name != import.name_of(import.MOVE_NEXT) && !bare && !is_finally(d, b.f.types, x) { r.own(mut b, d, m, ON_METHOD, on, HIDDEN, []) }
         if x.name == import.name_of(import.MOVE_NEXT) { for y in b.f.types.made.machines.clone() { if y.def == x.owner { r.method_source(mut b, d, m, ON_METHOD, on, y.method, "method", STEPS) } } }
         return
     }
@@ -428,7 +460,8 @@ fn Refs.on_method(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, sa
         reflection_name(d, b.f.types, y.def, mut name)
         put_string(mut v, name.view_of())
         r.own(mut b, d, m, ON_METHOD, on, if y.how == world.AN_ITERATOR { ITERATOR } else if y.how == world.AN_ASYNC { ASYNC } else { ASYNC_ITERATOR }, v)
-        // Without optimization an async one would also be marked for debuggers to step through.
+        // It runs what the user wrote, so a debugger that steps should go on into that.
+        if d.debug && y.how == world.AN_ASYNC { r.own(mut b, d, m, ON_METHOD, on, STEP_THROUGH, []) }
         break
     }
     let is_ctor = x.name == import.name_of(import.CTOR) || x.name == import.name_of(import.CCTOR)

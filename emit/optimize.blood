@@ -40,9 +40,11 @@ pub struct Pass {
     target: u32
     /// The second pass: for each counter value, does a span start there, and does one also end?
     starts: Vec<u8>
+    /// Only what lowering made for a single statement may stay on the stack.
+    plain: bool
 }
 
-pub fn Pass.new() -> Pass { Pass { spans: [], infos: [], stack: [], labels: [], counter: 0, how: NOTHING, target: NONE, starts: [] } }
+pub fn Pass.new() -> Pass { Pass { spans: [], infos: [], stack: [], labels: [], counter: 0, how: NOTHING, target: NONE, starts: [], plain: false } }
 
 /// Rewrites the tree in place and marks the locals that need no slot.
 pub fn bound.Body.optimize(mut b: bound.Body, d: code.Program, body: u32, mut p: Pass) {
@@ -57,6 +59,7 @@ pub fn bound.Body.optimize(mut b: bound.Body, d: code.Program, body: u32, mut p:
     p.counter = 0
     p.how = NOTHING
     p.target = NONE
+    p.plain = b.stays_apart(d)
     for i in 0..b.vars.len() { b.vars[i].uses = NONE }
     let _ = p.dummy()
     p.walk(mut b, d, body)
@@ -94,7 +97,7 @@ priv fn Pass.empty(mut p: Pass) { p.read_span(0) }
 
 priv fn Pass.declare(mut p: Pass, mut b: bound.Body, v: u32, depth: u64) {
     let x = b.vars[v.to_u64()]
-    if x.kind == bound.PARAMETER || x.kind == bound.CONST_LOCAL || x.pinned { return }
+    if x.kind == bound.PARAMETER || x.kind == bound.CONST_LOCAL || x.pinned || p.plain && x.kind != bound.TEMP && x.kind != bound.THIS_LOCAL { return }
     if x.uses != NONE {
         if p.infos[x.uses.to_u64()].stack != depth.to_u32() { p.infos[x.uses.to_u64()].refuse = true }
         return
@@ -345,11 +348,11 @@ priv fn Pass.visit(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32, n: 
         bound.STACK_ALLOC => {
             p.empty()
             p.value(mut b, d, n.a)
-            if n.b != NONE { p.value(mut b, d, n.b) } else { p.counter += 1 }
+            if n.b != NONE { p.value(mut b, d, n.b) } else { p.nothing() }
         }
         bound.NEW_ARRAY => {
             p.list(mut b, d, n.a)
-            if n.b != NONE { p.value(mut b, d, n.b) } else { p.counter += 1 }
+            if n.b != NONE { p.value(mut b, d, n.b) } else { p.nothing() }
         }
         bound.ARRAY_INIT => {
             p.empty()
@@ -370,9 +373,16 @@ priv fn Pass.visit(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32, n: 
     }
 }
 
+/// Counts what Roslyn visits without there being anything: to it that is a statement.
+priv fn Pass.nothing(mut p: Pass) {
+    if p.plain { p.empty() }
+    p.counter += 1
+}
+
 /// Counts the node Roslyn has where this tree only has a type.
 priv fn Pass.type_node(mut p: Pass) {
-    p.counter += 2
+    p.nothing()
+    p.counter += 1
     p.stack.push(Entry { node: NONE, how: VALUE })
 }
 
@@ -567,6 +577,7 @@ priv fn Pass.walk(mut p: Pass, mut b: bound.Body, d: code.Program, id: u32) {
         }
         _ => {}
     }
+    if p.plain { p.empty() }
     p.how = before
     p.stack.truncate(depth)
     p.counter += 1 + n.value

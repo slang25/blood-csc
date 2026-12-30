@@ -8,6 +8,8 @@ priv const NONE: u32 = 0xFFFFFFFF
 
 /// What is known while one graph is lowered.
 pub struct Plan {
+    /// The whole `switch` or `is`.
+    syntax: u32
     g: dag.Dag
     /// The variable or expression that holds the temp with a canonical id, or NONE.
     homes: Vec<u32>
@@ -27,6 +29,8 @@ pub struct Plan {
     from_node: u32
     /// Are there debug points?
     points: bool
+    /// What the last step belongs to.
+    last: u32
 }
 
 priv const D_LEAF: u8 = 0
@@ -41,7 +45,7 @@ priv struct Dispatch { kind: u8, mode: u8, label: u32, list: u32, value: u32, le
 priv fn bound.Body.plan(mut b: bound.Body, ty: u32, id: u32, long: bool) -> Plan {
     let g = b.dags.pop() catch { _ => dag.Dag.new() }
     g.start(b, ty, id)
-    Plan { g: move g, homes: [], locals: [], labels: [], label_section: [], first_label: [], done: [], sections: [], dispatches: [], long, from_node: NONE, points: false }
+    Plan { syntax: id, g: move g, homes: [], locals: [], labels: [], label_section: [], first_label: [], done: [], sections: [], dispatches: [], long, from_node: NONE, points: false, last: id }
 }
 
 priv fn Plan.home_of(p: Plan, temp: u32) -> u32 {
@@ -64,7 +68,7 @@ priv fn Plan.get(mut p: Plan, mut b: bound.Body, temp: u32) -> u32 {
     if e == NONE {
         let t = p.g.temps[temp.to_u64()]
         let v = b.temp(t.ty, 0, t.syntax)
-        if p.long { b.vars[v.to_u64()].kind = bound.LONG_TEMP }
+        if p.long { b.vars[v.to_u64()].syntax = p.syntax; b.vars[v.to_u64()].kind = bound.LONG_TEMP; b.vars[v.to_u64()].role = bound.FOR_PATTERN }
         p.locals.push(v)
         e = b.local(v, t.syntax)
         let _ = p.settle(temp, e)
@@ -304,6 +308,7 @@ priv fn Plan.is_straight(p: Plan, yes: u32, no: u32) -> bool {
 /// Lowers an IS_PATTERN.
 pub fn bound.Body.decide_is(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     let n = b.node(id)
+    b.trace.last = n.syntax
     let input = b.lower(d, n.a, true)
     if b.stop { return id }
     let pat = n.b
@@ -419,7 +424,8 @@ priv fn Plan.winding(mut p: Plan, mut b: bound.Body, d: code.Program, input: u32
     out.push(b.set(result, b.bool(false, id), id))
     out.push(b.mark(after, id))
     p.locals.push(result)
-    b.spill(p.locals, out, b.local(result, id), id)
+    b.trace.last = p.last
+    b.spill(p.locals, out, b.local(result, id), p.last)
 }
 
 /// A value that needs statements before it.
@@ -500,6 +506,7 @@ priv fn Plan.steps(mut p: Plan, mut b: bound.Body, d: code.Program, mut out: Vec
         if !was && p.dispatched(mut b, d, at, mut out) { continue }
         let next = if i + 1 < todo.len() && !p.done[todo[i + 1].to_u64()] { todo[i + 1] } else { NONE }
         if n.kind == dag.ACT {
+            p.last = n.syntax
             out.push(b.effect(p.act(mut b, d, n.probe), n.syntax))
             if p.points { out.push(b.idle(2, n.syntax)) }
             if n.yes != next {
@@ -522,6 +529,8 @@ priv fn Plan.steps(mut p: Plan, mut b: bound.Body, d: code.Program, mut out: Vec
         }
         let check = p.probe(mut b, d, n.probe)
         if b.stop { return }
+        // For `is true` that is the value itself.
+        p.last = b.node(check).syntax
         p.fork(mut b, check, n.yes, n.no, next, n.syntax, mut out)
     }
 }
@@ -566,7 +575,6 @@ priv fn Plan.matches(mut p: Plan, mut b: bound.Body, d: code.Program) {
             }
             if p.from_node == NONE {
                 p.from_node = b.temp(types.INT, 0, n.syntax)
-                if p.long { b.vars[p.from_node.to_u64()].kind = bound.LONG_TEMP }
             }
             let number: i32 = 0
             for o in all {
@@ -936,7 +944,8 @@ priv fn Plan.lead(mut p: Plan, label: u32, section: u32) {
 /// matches, `end` where `break` goes; `inner` are the locals that its statements declare.
 pub fn bound.Body.decide_switch(mut b: bound.Body, d: code.Program, value: u32, ty: u32, cases: Vec<pattern.Case>, sections: Vec<pattern.Section>, otherwise: u32, end: u32, inner: Vec<u32>, id: u32, mut out: Vec<u32>) {
     if b.op(value) == bound.LITERAL || ty == types.DYNAMIC { let _ = b.give_up("switch on a constant", id); return }
-    let p = b.plan(ty, id, d.debug)
+    let value = b.held_back(d, value, id)
+    let p = b.plan(ty, id, d.debug || d.debug_plus)
     let any_when = false
     let changes = false
     for c in cases {
@@ -967,6 +976,8 @@ pub fn bound.Body.decide_switch(mut b: bound.Body, d: code.Program, value: u32, 
     if b.stop { return }
     let all: Vec<u32> = []
     for e in first { all.push(b.effect(e, id)) }
+    // Something for the debug point before it to be about.
+    if d.debug && all.len() == 0 { all.push(b.pause(bound.STEP, 0, id)) }
     all.push(b.idle(if all.len() == 0 { 3 } else { 2 }, id))
     let steps: Vec<u32> = []
     p.steps(mut b, d, mut steps)
@@ -1020,10 +1031,12 @@ pub fn bound.Body.decide_value(mut b: bound.Body, d: code.Program, id: u32) -> u
     if n.ty == types.ERROR { return b.wrong("switch expression without a type", n.syntax) }
     if n.flags & bound.EXPLICIT == 0 { let _ = b.switch_to(d, id, n.ty, n.syntax) }
     if b.stop { return id }
+    b.trace.last = n.syntax
     let value = b.lower(d, n.a, true)
+    let from = b.trace.last
     if b.stop { return id }
     if b.op(value) == bound.LITERAL || b.ty(value) == types.DYNAMIC { return b.give_up("switch on a constant", n.syntax) }
-    let p = b.plan(b.ty(value), n.syntax, false)
+    let p = b.plan(b.ty(value), n.syntax, d.debug || d.debug_plus)
     p.points = true
     let any_when = false
     let changes = false
@@ -1080,10 +1093,19 @@ pub fn bound.Body.decide_value(mut b: bound.Body, d: code.Program, id: u32) -> u
     } else { whole = p.share(mut b, d, value, any_when, mut first) }
     if b.stop { return id }
     let all: Vec<u32> = []
-    for e in first { all.push(b.effect(e, n.syntax)) }
+    for e in first { all.push(b.effect(e, from)) }
     let steps: Vec<u32> = []
     p.steps(mut b, d, mut steps)
     if b.stop { return id }
+    let around = n.syntax * 2
+    if d.debug {
+        // While it is decided, `switch { .. }` is what is shown.
+        let u = d.units[b.at.file.to_u64()]
+        let body = b.span(d, u.node(u.kid(n.syntax, 0)).end, u.node(n.syntax).end)
+        all.push(b.pause(bound.SAVE_POINT, around, n.syntax))
+        all.push(b.pause(bound.STEP_THROUGH, body, n.syntax))
+        all.push(b.pause(bound.SAVE_POINT, around + 1, n.syntax))
+    }
     all.push(b.block_of(NONE, steps, n.syntax))
     let result = b.temp(n.ty, 0, n.syntax)
     let after = b.label()
@@ -1096,10 +1118,11 @@ pub fn bound.Body.decide_value(mut b: bound.Body, d: code.Program, id: u32) -> u
         let value = b.item(n.b, at + 2)
         let point = b.node(value).point
         b.nodes[value.to_u64()].point = bound.NO_POINT
+        b.trace.last = b.arm_of(d, b.node(value).syntax, n.syntax)
         let v = b.lower(d, value, true)
         if b.stop { return id }
         // The value has a debug point of its own.
-        let store = b.set(result, v, n.syntax)
+        let store = b.set(result, v, b.trace.last)
         let set = b.node(store).a
         b.nodes[set.to_u64()].flags |= bound.POINT
         b.nodes[set.to_u64()].point = point
@@ -1111,11 +1134,12 @@ pub fn bound.Body.decide_value(mut b: bound.Body, d: code.Program, id: u32) -> u
         else {
             for v in b.items(own).to_vec() { locals.push(v); b.vars[v.to_u64()].in_section = true }
             let y = b.list(here)
-            all.push(b.add(bound.SCOPE, 0, own, y, 0, n.syntax))
+            all.push(b.add_as(bound.SCOPE, bound.ARM, 0, 0, own, y, 0, n.syntax))
         }
     }
     if misses {
         all.push(b.mark(otherwise, n.syntax))
+        if d.debug { all.push(b.pause(bound.BACK_TO, around + 1, n.syntax)) }
         let k = b.implicit(d, b.ty(whole), types.OBJECT)
         let e = if k == bound.NO_CONVERSION { NONE } else { b.conversion(d, whole, k, 0, types.OBJECT, n.syntax) }
         let s = b.add(bound.THROW_SWITCH, 0, e, 0, 0, n.syntax)
@@ -1123,8 +1147,19 @@ pub fn bound.Body.decide_value(mut b: bound.Body, d: code.Program, id: u32) -> u
     }
     all.push(b.idle(2, n.syntax))
     all.push(b.mark(after, n.syntax))
+    if d.debug { all.push(b.pause(bound.BACK_TO, around, n.syntax)) }
     locals.push(result)
     for v in p.locals { locals.push(v) }
     b.dags.push(p.g)
+    b.trace.last = n.syntax
     b.spill(locals, all, b.local(result, n.syntax), n.syntax)
+}
+
+/// The arm of the switch expression `whole` that `id` is in, if somebody wants to know.
+priv fn bound.Body.arm_of(b: bound.Body, d: code.Program, id: u32, whole: u32) -> u32 {
+    if !d.debug { return whole }
+    let u = d.units[b.at.file.to_u64()]
+    let r = whole
+    for x in u.path(id) { if u.kind(x) == node.SWITCH_EXPRESSION_ARM { r = x } }
+    r
 }

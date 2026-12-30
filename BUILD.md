@@ -327,7 +327,7 @@ The 71 compiles in the three builds, all Debug:
 
 | Needed | Compiles |
 |---|---|
-| Unoptimised code, PDB | 71 |
+| Unoptimised code, PDB (**done**) | 71 |
 | Embedded sources in the PDB (**done** for generated files) | 61 |
 | Reference assembly (`/refout`) | 46 |
 | Documentation file | 34 |
@@ -335,7 +335,7 @@ The 71 compiles in the three builds, all Debug:
 | Executable | 17 |
 | A generator that produces something | 14 |
 
-- **Debug builds come first,** in milestone 6. `csc` now writes portable PDBs that are byte for byte Roslyn's, but only for optimised code, so it can still take none of these 71. Left on that point are unoptimised code (`/debug+`, `/optimize-`), `/embed`, `/sourcelink` and `/pathmap`. That puts milestone 9 of [DESIGN.md](DESIGN.md) ahead of the rest for this purpose.
+- **Debug builds are done.** `csc` writes unoptimised code and its PDB byte for byte as Roslyn does, with what edit and continue needs: see [DESIGN.md](DESIGN.md#debug-builds). Next are the other options that these compiles pass: `/embed`, `/sourcelink` and `/pathmap`, then reference assemblies.
 - **Generators matter less than feared.** All 71 compiles pass analyzers to the compiler, but in 57 no generator wrote anything. `csc` now knows that in advance for the generators of the .NET SDK, and runs the others: see [DESIGN.md](DESIGN.md#analyzers-and-source-generators).
 - **Missing diagnostics are the real obstacle.** `csc` accepts wrong code, so it cannot be the only compiler in a build yet. Nullable analysis and ref safety are done, but it still accepts 1,283 of the 8,958 snippets of Roslyn's tests with errors in bodies. Until that is closed, it could write the output at once while Roslyn checks the same code behind it, and the build only succeeds when both do.
 
@@ -357,7 +357,7 @@ The 71 compiles in the three builds, all Debug:
 | 3 | `dotnet run` and `dotnet test` | same output and exit codes; 50 ms or less on top of the program |
 | 4 | Do not compile dependents whose references changed only inside | FusionCache's body edit at least 2x faster, trees identical |
 | 5 | Several plans; new files, project edits that change no step, commits; refuse projects rather than builds | recording only for real project and package changes; 18 of 23 repositories taken on |
-| 6 | `csc`: unoptimised code, sources and Source Link in the PDB, reference assemblies, executables; then in the driver, with Roslyn checking behind it | byte-identical to Roslyn on the compiles above; body edits at least 2x faster than milestone 4 |
+| 6 | `csc`: sources and Source Link in the PDB, reference assemblies, executables (unoptimised code and portable PDBs: **done**); then in the driver, with Roslyn checking behind it | byte-identical to Roslyn on the compiles above; body edits at least 2x faster than milestone 4 |
 | 7 | Native evaluation for `Microsoft.NET.Sdk` and `.Web` | whole evaluations identical on the corpus; anything else refused |
 | 8 | Restore from a lock file; plans that work on another machine | a clean CI build at least 2x faster |
 
