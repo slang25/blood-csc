@@ -114,7 +114,7 @@ def tree(w):
     for d, ds, fs in os.walk(w):
         if ".git" in ds: ds.remove(".git")
         for f in fs:
-            if not f.endswith(LEFT_OUT): p = f"{d}/{f}"; r[p[len(w) + 1:]] = hashlib.sha1(DATES.sub(b"", open(p, "rb").read()) if "staticwebassets" in f else open(p, "rb").read()).hexdigest()
+            if not f.endswith(LEFT_OUT): p = f"{d}/{f}"; r[p[len(w) + 1:]] = hashlib.sha1(DATES.sub(b"", open(p, "rb").read()) if "staticwebassets" in f else open(p, "rb").read()).hexdigest() + oct(os.stat(p).st_mode)
     return r
 
 
