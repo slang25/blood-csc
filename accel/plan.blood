@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 14
+priv const FORMAT: u64 = 15
 
 /// Not a step, not a file.
 priv const NONE: u32 = 0xFFFFFFFF
@@ -534,6 +534,41 @@ pub fn Making.forget(mut m: Making, x: u32) {
     m.plan.files[x.to_u64()] = "/"
 }
 
+/// The files of the package EmptyFiles, in the version that `project` has; nothing if it cannot be told.
+priv fn empty_files_of(r: Recording, project: str) -> str needs { std.sys.Fs } {
+    let found = Set.new<str>()
+    let mine = Set.new<str>()
+    for f in r.imports {
+        // what NuGet wrote for the project names the packages that it imports
+        if leaf(f) == "${leaf(project)}.nuget.g.targets" && (std.sys.Fs.read_text("${std.path.parent(f) ?? "/"}/project.assets.json") ?? "").contains("\"projectPath\": \"$project\"") { mine.insert(std.sys.Fs.read_text(f) ?? "") }
+    }
+    for f in r.imports {
+        if leaf(f) != "EmptyFiles.targets" { continue }
+        let package = std.path.parent(std.path.parent(f) ?? "/") ?? "/"
+        let version = leaf(package)
+        for text in mine.items_view() { if text.contains("/emptyfiles/$version/") || text.contains(")emptyfiles/$version/") { found.insert("$package/files") } }
+    }
+    if found.len() == 1 { found.items_view()[0].clone() } else { "" }
+}
+
+/// What the package EmptyFiles copied from its folder `from` in an earlier build, from and to. Its target is left out
+/// when that was done once, and nothing else tells of these files. `into`: folders that hold what was built.
+priv fn empty_files(from: str, into: Set<str>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let all: Vec<(str, str)> = []
+    let folders = [from.clone()].to_vec()
+    let k: u64 = 0
+    while k < folders.len() {
+        let d = folders[k].clone()
+        k += 1
+        for e in std.sys.Fs.list(d) ?? Vec.new<std.sys.DirEntry>() {
+            let f = "$d/${e.name}"
+            if e.kind == std.sys.FileKind.Dir { folders.push(f); continue }
+            for to in into.items_view() { if !look("$to/EmptyFiles").is_gone() { all.push((f.clone(), "$to/EmptyFiles${f[from.len()..]}")) } }
+        }
+    }
+    all
+}
+
 /// The copies, those of compiled files after the step that makes them.
 pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut owner: Map<u32, u32>) needs { std.sys.Fs } {
     let all: Vec<(str, str)> = []
@@ -556,6 +591,21 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
             let _ = m.file(from, STILL)
             let _ = m.file(to, THERE)
         } else { all.push((from.clone(), to.clone())) }
+    }
+    for k in r.skipped {
+        if k.target != "CopyEmptyFilesIncremental" { continue }
+        let of = r.projects.get(k.project) ?? Project { file: "", framework: "" }
+        let into = Set.new<str>()
+        for x in m.plan.steps {
+            if x.project != of.file || x.framework != of.framework { continue }
+            for c in all.clone() { if c.0 == m.plan.files[x.writes[0].to_u64()] && !c.1.contains("/obj/") { into.insert(std.path.parent(c.1) ?? "/") } }
+        }
+        let from = empty_files_of(r, of.file)
+        if from == "" || into.len() == 0 { m.refuse("we cannot tell which files the package EmptyFiles copied for ${of.file}"); continue }
+        for x in empty_files(from, into) {
+            if read_digest(x.0) != read_digest(x.1) { m.refuse("${x.1} is not as the package has it") }
+            all.push((x.0.clone(), x.1.clone()))
+        }
     }
     // a copy of a copy comes after it
     let source = Map.new<str, str>()
