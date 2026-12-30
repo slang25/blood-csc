@@ -93,7 +93,9 @@ public sealed class Recorder : ILogger
                 Say("project", id, pf, framework, c.EvaluationId.ToString());
                 break;
             case ProjectEvaluationFinishedEventArgs v:
-                if (v.Properties == null || c == null) break;
+                if (v.Properties == null) break;
+                Program(v);
+                if (c == null) break;
                 foreach (var o in v.Properties)
                 {
                     var (name, value) = Property(o);
@@ -140,6 +142,43 @@ public sealed class Recorder : ILogger
 
     static PropertyInfo? nameOf, valueOf;
 
+    /// <summary>What `dotnet run` would start.</summary>
+    void Program(ProjectEvaluationFinishedEventArgs e)
+    {
+        var program = Value(e.Properties, "RunCommand");
+        if (program != "") SayOnce("program", e.ProjectFile ?? "", Value(e.GlobalProperties, "TargetFramework"), program);
+
+        // what `dotnet test` would start; not for a project with several frameworks as a whole, nor
+        // before its packages are there
+        bool Is(string name) => Value(e.Properties, name).Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
+        bool Not(string name) => Value(e.Properties, name).Trim().Equals("false", StringComparison.OrdinalIgnoreCase);
+        if (!Is("IsTestProject") && !Is("IsTestingPlatformApplication") || Value(e.GlobalProperties, "MSBuildIsRestoring") != "") return;
+        string framework = Value(e.Properties, "TargetFramework"), frameworks = Value(e.Properties, "TargetFrameworks");
+        if (framework == "" && frameworks != "") return;
+        var serial = Not("TestTfmsInParallel") || !Is("TestTfmsInParallel") && Not("BuildInParallel");
+        SayOnce("suite", e.ProjectFile ?? "", framework, (Is("IsTestingPlatformApplication") ? "platform " : "") + (serial ? "serial " : "") + (Is("UseArtifactsOutput") ? "artifacts " : ""),
+            Value(e.Properties, "TargetPath"), program, Value(e.Properties, "RunArguments"), frameworks);
+    }
+
+    /// <summary>
+    /// MSBuild gives properties as pairs, or from its own process as a type of an assembly that we do not refer to.
+    /// </summary>
+    static string Value(IEnumerable? properties, string name)
+    {
+        PropertyInfo? key = null, value = null;
+        foreach (var o in properties ?? Array.Empty<object>())
+        {
+            if (o == null) continue;
+            if (key?.DeclaringType != o.GetType())
+            {
+                key = o.GetType().GetProperty("Key") ?? o.GetType().GetProperty("Name");
+                value = o.GetType().GetProperty("Value") ?? o.GetType().GetProperty("EvaluatedValue");
+            }
+            if (string.Equals(key?.GetValue(o) as string, name, StringComparison.OrdinalIgnoreCase)) return value?.GetValue(o) as string ?? "";
+        }
+        return "";
+    }
+
     /// <summary>The items of a parameter, each followed by U+2028; each with its version and whether it is published, after U+2029.</summary>
     static string Joined(TaskParameterEventArgs p, bool whole)
     {
@@ -184,5 +223,58 @@ public sealed class Recorder : ILogger
             if (!there) continue;
             SayOnce("given", task, p.ParameterName ?? p.ItemType ?? "", path, later ? "copied" : "");
         }
+    }
+}
+
+/// <summary>
+/// Stand in for the tasks that start the tests, so that everything `dotnet test` does before them can be
+/// recorded without them. The parameters are those that `Microsoft.TestPlatform.targets` gives; with
+/// one that is not here the build fails, and the real `dotnet test` is used.
+/// </summary>
+namespace Microsoft.TestPlatform.Build.Tasks
+{
+    public abstract class NoTests : ITask
+    {
+        public IBuildEngine? BuildEngine { get; set; }
+        public ITaskHost? HostObject { get; set; }
+        public bool Execute() => true;
+
+        public ITaskItem? TestFileFullPath { get; set; }
+        public string? VSTestSetting { get; set; }
+        public ITaskItem[]? VSTestTestAdapterPath { get; set; }
+        public string? VSTestFramework { get; set; }
+        public string? VSTestPlatform { get; set; }
+        public string? VSTestTestCaseFilter { get; set; }
+        public string[]? VSTestLogger { get; set; }
+        public string? VSTestListTests { get; set; }
+        public string? VSTestDiag { get; set; }
+        public string[]? VSTestCLIRunSettings { get; set; }
+        public ITaskItem? VSTestConsolePath { get; set; }
+        public ITaskItem? VSTestResultsDirectory { get; set; }
+        public string? VSTestVerbosity { get; set; }
+        public string[]? VSTestCollect { get; set; }
+        public string? VSTestBlame { get; set; }
+        public string? VSTestBlameCrash { get; set; }
+        public string? VSTestBlameCrashDumpType { get; set; }
+        public string? VSTestBlameCrashCollectAlways { get; set; }
+        public string? VSTestBlameHang { get; set; }
+        public string? VSTestBlameHangDumpType { get; set; }
+        public string? VSTestBlameHangTimeout { get; set; }
+        public ITaskItem? VSTestTraceDataCollectorDirectoryPath { get; set; }
+        public string? VSTestArtifactsProcessingMode { get; set; }
+        public string? VSTestSessionCorrelationId { get; set; }
+        public string? VSTestNoLogo { get; set; }
+    }
+
+    public sealed class VSTestTask : NoTests { }
+    public sealed class VSTestTask2 : NoTests { }
+
+    public sealed class VSTestLogsTask : ITask
+    {
+        public IBuildEngine? BuildEngine { get; set; }
+        public ITaskHost? HostObject { get; set; }
+        public string? LogType { get; set; }
+        public string? ProjectFilePath { get; set; }
+        public bool Execute() => true;
     }
 }

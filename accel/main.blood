@@ -1,17 +1,23 @@
 /// Stands in for `dotnet`. Everything goes to the real one as it is, except a `build` that we have
-/// seen before and can do ourselves.
+/// seen before and can do ourselves, also as the first part of `run` and `test`.
 ///
 /// `BLOOD_DOTNET=off` passes everything on, and `BLOOD_DOTNET=explain` says what is decided and why.
 namespace accel
 
 /// A `dotnet build` that we understand.
-@derive(Copy)
-priv struct Asked { quiet: bool, restores: bool }
+priv struct Asked {
+    quiet: bool
+    restores: bool
+    /// With one framework of several MSBuild restores in a command of its own, which on a terminal says nothing.
+    apart: bool
+    /// It is for `dotnet run`, which says this first.
+    run: Option<Notice>
+}
 
 /// Reads the arguments after `build`. Nothing if there is one that we do not know, or that asks for
 /// something other than an ordinary build.
 priv fn asked(args: [str]) -> Option<Asked> {
-    let a = Asked { quiet: false, restores: true }
+    let a = Asked { quiet: false, restores: true, apart: false, run: .None }
     let i: u64 = 0
     let target = false
     while i < args.len() {
@@ -38,6 +44,7 @@ priv fn asked(args: [str]) -> Option<Asked> {
             value = args[i].clone()
             i += 1
         }
+        if name == "-f" || name == "-framework" || (name == "-p" || name == "-property") && value.lower().contains("targetframework=") { a.apart = true }
         if name == "-v" || name == "-verbosity" {
             match value { "q" | "quiet" => a.quiet = true, "m" | "minimal" => a.quiet = false, _ => return .None }
         }
@@ -75,7 +82,7 @@ priv fn pass_on(dotnet: str, args: Vec<str>) -> u8 needs { std.sys.ProcSys, std.
 /// What the tool keeps about one build: a folder of its own.
 pub struct Kept { folder: str }
 
-fn Kept.watch(k: Kept) -> Option<Watch> needs { std.sys.Fs } {
+pub fn Kept.watch(k: Kept) -> Option<Watch> needs { std.sys.Fs } {
     let b = std.sys.Fs.read("${k.folder}/watch") ?? { return .None }
     try {
         let r = bind.reader_with_limit(b, b.len())?
@@ -84,7 +91,7 @@ fn Kept.watch(k: Kept) -> Option<Watch> needs { std.sys.Fs } {
     } catch { _ => .None }
 }
 
-fn Kept.plan(k: Kept) -> Option<Plan> needs { std.sys.Fs } {
+pub fn Kept.plan(k: Kept) -> Option<Plan> needs { std.sys.Fs } {
     let b = std.sys.Fs.read("${k.folder}/plan") ?? { return .None }
     try {
         let r = bind.reader_with_limit(b, b.len())?
@@ -93,7 +100,7 @@ fn Kept.plan(k: Kept) -> Option<Plan> needs { std.sys.Fs } {
     } catch { _ => .None }
 }
 
-fn Kept.state(k: Kept) -> Option<State> needs { std.sys.Fs } {
+pub fn Kept.state(k: Kept) -> Option<State> needs { std.sys.Fs } {
     let b = std.sys.Fs.read("${k.folder}/state") ?? { return .None }
     try {
         let r = bind.reader_with_limit(b, b.len())?
@@ -102,7 +109,7 @@ fn Kept.state(k: Kept) -> Option<State> needs { std.sys.Fs } {
     } catch { _ => .None }
 }
 
-fn Kept.keep_state(k: Kept, s: State) needs { std.sys.Fs } {
+pub fn Kept.keep_state(k: Kept, s: State) needs { std.sys.Fs } {
     let b: Vec<u8> = Vec.with_capacity<u8>(s.seen.len() * 24 + 1024)
     s.pack(mut b.items)
     let _ = try std.sys.Fs.write_atomic("${k.folder}/state", b)
@@ -163,10 +170,29 @@ priv fn tidy(cache: str) needs { std.sys.Fs, std.sys.Clock } {
         for n in names { let s = look("$cache/${e.name}/$n"); if !s.is_gone() && s.modified > used { used = s.modified } }
         if used > old { continue }
         for n in names { if n != "build" { let _ = try std.sys.Fs.remove("$cache/${e.name}/$n") } }
+        for x in std.sys.Fs.list("$cache/${e.name}") ?? Vec.new<std.sys.DirEntry>() { if x.name.starts_with("launch-") || x.name.starts_with("tests-") || x.name.starts_with("job-") { let _ = try std.sys.Fs.remove("$cache/${e.name}/${x.name}") } }
     }
 }
 
-fn Kept.forget(k: Kept) needs { std.sys.Fs } {
+/// Why the project files are not those of the plan, or nothing if they are. Leaves everything as it is.
+pub fn Kept.holds(k: Kept, env_pairs: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    let .Some(w) = k.watch() else { return "there is no plan" }
+    let .Some(s) = k.state() else { return "there is no plan" }
+    if s.plan != w.made { return "there is no plan" }
+    let changed: Vec<bool> = []
+    let any_changed = false
+    let dirty = false
+    let moved: Vec<u64> = []
+    still_holds_watch(w, mut s, env_pairs, year(), mut changed, mut any_changed, mut dirty, mut moved)
+}
+
+/// One folder for each build that is asked for, and for each version of this program.
+priv fn kept_for(args: Vec<str>, dotnet: str, here: str, home: str, log: str) -> Option<Kept> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let kept = kept_of(dotnet, here, log, home, args)
+    if (try std.sys.Fs.make_dir_all(kept.folder)) is .Err(_) { .None } else { .Some(kept) }
+}
+
+pub fn Kept.forget(k: Kept) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove("${k.folder}/watch")
     let _ = try std.sys.Fs.remove("${k.folder}/plan")
 }
@@ -180,36 +206,49 @@ priv fn recorder() -> str needs { std.sys.Fs, std.sys.Process } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc, Zlib } { run() }
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks, std.os.Libc, Zlib, Calls } { run() }
 }
 
-priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Zlib } {
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.tasks.Tasks, std.os.Libc, Zlib, Calls } {
     let t0 = std.perf.now_ns()
     let args = std.os.args()
+    let me = std.text.from_utf8_lossy((std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new()).view_of())
+    if me == STARTER { return starter(args) }
+    if me == PLAYER { return player(args) }
+    if me.ends_with("/witness") { return witness(me, args) }
     let dotnet = real_dotnet()
     if dotnet == "" { std.sys.Stdio.eprintln("dotnet: there is no other dotnet on the PATH to pass this on to"); return 127 }
     let mode = std.sys.Env.var("BLOOD_DOTNET") ?? ""
     let explain = mode == "explain"
     if args.len() > 4 && args[0] == SHELVE { return shelve(args, dotnet, explain) }
-    if args.len() == 0 || args[0] != "build" || mode == "off" { return pass_on(dotnet, args) }
+    if args.len() == 0 || args[0] != "build" && args[0] != "run" && args[0] != "test" || mode == "off" { return pass_on(dotnet, args) }
+    let log = recorder()
+    if log == "" { if explain { std.sys.Stdio.eprintln("accel: there is no recorder beside this program") }; return pass_on(dotnet, args) }
+    let here = std.sys.Fs.resolve(".") ?? "/"
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let env_pairs = std.sys.Env.vars()
+    if args[0] == "run" { return run_program(args, dotnet, log, here, home, env_pairs, explain, t0) ?? pass_on(dotnet, args) }
+    if args[0] == "test" { return test_program(args, dotnet, log, here, home, env_pairs, explain, t0) ?? pass_on(dotnet, args) }
     let .Some(ask) = asked(args.view_of()[1..]) else {
         if explain { std.sys.Stdio.eprintln("accel: not a build that we know how to follow") }
         return pass_on(dotnet, args)
     }
-    let log = recorder()
-    if log == "" { if explain { std.sys.Stdio.eprintln("accel: there is no recorder beside this program") }; return pass_on(dotnet, args) }
 
-    let here = std.sys.Fs.resolve(".") ?? "/"
-    let home = std.sys.Env.var("HOME") ?? "/"
-    let env_pairs = std.sys.Env.vars()
-
-    let kept = kept_of(dotnet, here, log, home, args)
-    if (try std.sys.Fs.make_dir_all(kept.folder)) is .Err(_) { return pass_on(dotnet, args) }
+    let kept = kept_for(args, dotnet, here, home, log) ?? { return pass_on(dotnet, args) }
     // the same build may be running already: wait for it, and have less to do
     let guard = std.sys.Fs.lock_path("${kept.folder}/build") ?? { return pass_on(dotnet, args) }
     let code = build(kept, here, dotnet, home, env_pairs, ask, args, log, explain, t0)
     std.sys.Fs.Lock.release(move guard)
     match code { .Some(c) => c, .None => pass_on(dotnet, args) }
+}
+
+/// What prints the build that was asked for. `sdk`: its version.
+priv fn console(ask: Asked, here: str, t0: u64, sdk: str) -> Console needs { std.sys.Stdio, std.sys.Env } {
+    let out = Console.new(ask.quiet, ask.restores && !(ask.apart && prints_for_terminal()), prints_for_terminal(), here, t0)
+    out.run = ask.run.clone()
+    out.sdk = sdk.clone()
+    out.keys = keys_mode()
+    out
 }
 
 /// Does the build, by replay if we can and otherwise by recording it. Nothing if the real `dotnet`
@@ -246,10 +285,13 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
         }
         if why == "" {
             if w.refused != "" { if explain { std.sys.Stdio.eprintln("accel: left to MSBuild, because ${w.refused}") }; return .None }
+            let not_run = if ask.run is .Some(n) { cannot_run(n, w) } else { "" }
+            if not_run != "" { if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet ${asked_for(ask)}, because $not_run") }; return .None }
             if state.clean && !any_changed {
                 if state_dirty { kept.keep_state(state) }
-                let out = Console.new(ask.quiet, ask.restores, prints_for_terminal(), here, t0)
+                let out = console(ask, here, t0, w.sdk)
                 out.noop(w)
+                if is_miscounted(ask, out) { if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet test, because there are warnings") }; return .None }
                 if explain { std.sys.Stdio.eprintln("accel: replayed in ${(std.perf.now_ns() - t0) / 1000} us, of which checking ${(t1 - t0) / 1000} us") }
                 return .Some(0)
             }
@@ -257,7 +299,7 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
             have_plan = true
             if loaded_plan is .Some(p) && p.made == w.made {
                 if changed.len() == 0 { changed = Vec.filled(p.files.len(), false) }
-                let out = Console.new(ask.quiet, ask.restores, prints_for_terminal(), here, t0)
+                let out = console(ask, here, t0, w.sdk)
                 out.begin(p)
                 let ended = try { let own = Hand.none(); replay(p, mut state, mut changed, mut out, mut own)? } catch { e => Ended.Lost { why: "${e.path}: ${e.kind.message()}" } }
                 match ended {
@@ -265,6 +307,11 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
                     .Built => {
                         state.clean = true
                         kept.keep_state(state)
+                        if is_miscounted(ask, out) {
+                            if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet test, because there are warnings") }
+                            for x in out.warned { p.undo(x) }
+                            return .None
+                        }
                         out.end()
                         if explain { std.sys.Stdio.eprintln("accel: replayed$grown in ${(std.perf.now_ns() - t0) / 1000} us, of which checking ${(t1 - t0) / 1000} us") }
                         return .Some(0)
@@ -272,6 +319,7 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
                     .Failed => {
                         state.clean = false
                         kept.keep_state(state)
+                        if repeats_errors(ask) { if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet test, because there are errors") }; return .None }
                         out.end()
                         if explain { std.sys.Stdio.eprintln("accel: replayed$grown until the errors in ${(std.perf.now_ns() - t0) / 1000} us, of which checking ${(t1 - t0) / 1000} us") }
                         return .Some(1)
@@ -282,9 +330,13 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
             }
         }
     }
-    let is_new = why == "this build is new"
     let at = where_of(kept, here, dotnet, home, log, env_pairs)
-    if is_new { if take_over(kept, .None, at, ask, args, t0, explain, mut why) is .Some(code) { return .Some(code) } }
+    let first = ""
+    if ask.run is .Some(n) {
+        // the shelf is for `dotnet build` only so far
+        let not_run = cannot_record(n, dotnet, mut first)
+        if not_run != "" { if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet ${asked_for(ask)}, because $not_run") }; return .None }
+    } else if why == "this build is new" { if take_over(kept, .None, at, ask, args, t0, explain, mut why) is .Some(code) { return .Some(code) } }
     else if why == OTHER_COMMIT && look("${kept.folder}/failed").is_gone() {
         // `dotnet` compiles then too, which is why all warnings are told again
         let before = kept.plan()
@@ -293,7 +345,22 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
     if explain { std.sys.Stdio.eprintln("accel: recording, because $why") }
     let old = if have_plan { move loaded_plan } else { kept.plan() }
     tidy(std.path.parent(kept.folder) ?? "")
-    record(kept, old, at, args, log, explain)
+    if ask.run is .Some(n) {
+        let out = console(ask, here, t0, first)
+        out.flush()
+        if n.tests != Tests.None { return record_tests(kept, old, at, args, log, explain, n, ask, t0) }
+        if n.before.len() > 0 { let c = run_real(dotnet, n.before) ?? { return .None }; if c != 0 { return .Some(c) } }
+    }
+    record(kept, old, at, args, log, explain, "")
+}
+
+/// Runs the real `dotnet` and waits for it.
+priv fn run_real(dotnet: str, args: Vec<str>) -> Option<u8> needs { std.sys.Process } {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(dotnet))].to_vec()
+    for a in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Inherit, stdout: std.sys.Stream.Inherit, stderr: std.sys.Stream.Inherit, own_group: false, reset_sigpipe: true }
+    let exit = std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), options) ?? { return .None }
+    .Some(match exit { .Code { code } => code, .Signal { number } => 128 + number, .Unknown => 1 })
 }
 
 /// Writes into the file that is there, and leaves nothing else behind if this is killed.
@@ -366,7 +433,8 @@ priv fn told_of(p: Plan, r: Recording, old: Option<Plan>, before: Option<State>)
 }
 
 /// Has the real `dotnet` do the build, with the recorder in it, and makes a plan of what it did.
-priv fn record(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, log: str, explain: bool) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, Zlib } {
+/// `said`: a file for what it prints, or nothing to have it printed.
+priv fn record(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, log: str, explain: bool, said: str) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, Zlib } {
     let facts = "${kept.folder}/recording"
     let failed = "${kept.folder}/failed"
     let unsettled = "${kept.folder}/unsettled"
@@ -385,7 +453,7 @@ priv fn record(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, log: st
     for x in extra { env = std.sys.EnvMap.set(move env, x.0, x.1) ?? { return .None } }
     c.env = .Some(move env)
     let started = std.sys.Clock.wall().ns
-    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Inherit, stdout: std.sys.Stream.Inherit, stderr: std.sys.Stream.Inherit, own_group: false, reset_sigpipe: true }
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Inherit, stdout: if said == "" { std.sys.Stream.Inherit } else { std.sys.Stream.File { path: said.clone(), append: true } }, stderr: if said == "" { std.sys.Stream.Inherit } else { std.sys.Stream.MergeStdout }, own_group: false, reset_sigpipe: true }
     let exit = std.sys.run_raw_inherit(c, options) ?? { return .None }
     let ended = std.sys.Clock.wall().ns
     let code: u8 = match exit { .Code { code } => code, .Signal { number } => 128 + number, .Unknown => 1 }
@@ -414,7 +482,8 @@ priv fn record(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, log: st
                 let what = if plan.refused != "" { "cannot be replayed, because ${plan.refused}" } else { "${plan.steps.len()} compilations, ${plan.moves.len()} copies, ${plan.files.len()} files and ${plan.folders.len()} folders to watch" }
                 std.sys.Stdio.eprintln("accel: plan made in ${(std.perf.now_ns() - t0) / 1_000_000} ms: $what")
             }
-            if plan.refused == "" && (try std.sys.Fs.rename(facts, "${kept.folder}/shelving")) is .Ok(_) {
+            // what `run` and `test` build is not looked for there
+            if args[0] == "build" && plan.refused == "" && (try std.sys.Fs.rename(facts, "${kept.folder}/shelving")) is .Ok(_) {
                 match try start_shelving(args, plan.made, started, ended, explain) {
                     .Ok(_) => {}
                     .Err(e) => if explain { std.sys.Stdio.eprintln("accel: other checkouts cannot take this over, because saving it could not be started: ${e.kind.message()}") }
@@ -493,7 +562,9 @@ priv fn save(kept: Kept, args: Vec<str>, at: Where, r: Recording, env_pairs: Vec
 test "builds that we follow" {
     assert asked(["-c", "Release", "x.csproj", "--no-restore"]) is .Some(_)
     assert asked(["-p:A=1", "--property:B=2", "-v:q"]) is .Some(_)
-    assert (asked(["-v", "quiet", "--no-restore"]) ?? Asked { quiet: false, restores: true }).quiet
+    assert (asked(["-v", "quiet", "--no-restore"]) ?? Asked { quiet: false, restores: true, apart: false, run: .None }).quiet
+    let .Some(one) = asked(["-f", "net8.0"]) else { assert false; return }
+    assert one.apart
     assert asked(["-t:Clean"]) is .None
     assert asked(["-v:diag"]) is .None
     assert asked(["app.cs"]) is .None
