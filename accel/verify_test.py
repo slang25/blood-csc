@@ -292,6 +292,11 @@ class Pair:
         for y in SAYS[:3] + SAYS[17:18]: s.test(f"{x}, says {y!r}", *D, want="played", SAY=y.partition(" | ")[0], **{x: "true"})
         for i, (x, y) in enumerate((a, b) for a in ("int", "int int", "term", "quit", "deaf int", "deaf quit", "deaf term") for b in ("hi start pass ready wait=2500 end", "stubborn hi start pass ready wait=2500 end", "stubborn hi start pass ready wait=2500 fail end code=2")):
             if i % PARTS == s.part - 1: s.test(f"{x}, says {y!r}", *D, want="played", signals=x, SAY=y)
+        # what SIGQUIT does depends on who built: MSBuild's server or not
+        for i, v in enumerate(("DOTNET_CLI_USE_MSBUILD_SERVER=0", "MSBUILDUSESERVER=0", "MSBUILDDISABLENODEREUSE=1", "DOTNET_CLI_USE_MSBUILD_SERVER=1")):
+            if i % PARTS != s.part - 1: continue
+            s.test(v, *D, want="own", SAY="hi start pass end", **dict([v.split("=")]))
+            s.test(f"quit, {v}", *D, want="played", signals="quit", SAY="stubborn hi start pass ready wait=2500 fail end code=2", **dict([v.split("=")]))
         return s
 
     def all(s):
