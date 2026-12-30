@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Checks that a checkout which takes over the build of another ends up as `dotnet build` would leave it.
+
+    accel/verify_adopt.py FOLDER CLONE WORK [build arguments]
+
+FOLDER holds the stand-in (accel/build.sh). WORK is made if need be, and holds two worktrees of CLONE,
+`one` and `other`, and a cache of their own. `one` is built with the stand-in, which puts the build on the
+shelf. `other` is built with the real `dotnet`, cleaned, and built with the stand-in at the same path. Then every file, the
+text printed and the exit code are compared, and the real `dotnet` builds `other` once more: it should find
+nothing to compile, and change nothing. If there were generators that had not been seen in two checkouts, the
+same is done in a third, where what they made is moved. Set KEEP_TRUTH=1 to use the real build of `other` of an
+earlier run, and OTHER=path to have it somewhere else. With EDIT=file, `other`
+is one commit further than `one`, and that commit adds a line to the file, or changes nothing if the
+file is `-`. An assembly of a project that says
+`<Deterministic>false` is another every time, and is left out.
+"""
+import glob, hashlib, json, os, re, subprocess, sys, time
+
+# they hold the times of files; MSBuild makes them again when it next runs
+LEFT_OUT = (".AssemblyReference.cache", ".dswa.cache.json", ".GenerateResource.cache")
+
+tool, clone, work, *args = sys.argv[1:]
+tool, clone, work = map(os.path.abspath, (tool, clone, work))
+a, b = work + "/one", os.environ.get("OTHER", work + "/other")
+os.makedirs(work, exist_ok=True)
+env = dict(os.environ, PATH=tool + ":" + os.environ["PATH"], XDG_CACHE_HOME=work + "/cache", BLOOD_DOTNET="explain")
+env.setdefault("NuGetAudit", "false")
+recorder = next(tool + "/" + f for f in os.listdir(tool) if f.startswith("Recorder"))
+
+
+def git(at, *what):
+    # the same commit every time
+    dated = dict(os.environ, GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
+    subprocess.run(["git", "-C", at, *what], check=True, stdout=subprocess.DEVNULL, env=dated)
+
+
+def build(at, mode, *more):
+    t = time.time()
+    r = subprocess.run(["dotnet", "build", *args, *more], cwd=at, env=dict(env, BLOOD_DOTNET=mode), text=True, capture_output=True)
+    notes = [l for l in r.stderr.splitlines() if l.startswith("accel: ")]
+    return r.returncode, r.stdout, notes, time.time() - t
+
+
+def tree(at):
+    """Every file that git does not know, and every empty folder."""
+    files = {}
+    known = set(subprocess.run(["git", "-C", at, "ls-files", "-z"], capture_output=True, text=True).stdout.split("\0"))
+    for d, ds, fs in os.walk(at):
+        if d == at and ".git" in ds:
+            ds.remove(".git")
+        if not ds and not fs:
+            files[os.path.relpath(d, at) + "/"] = "folder"
+        for f in fs:
+            p = os.path.relpath(d + "/" + f, at)
+            if p in known or p == ".git":
+                continue
+            files[p] = hashlib.sha256(open(at + "/" + p, "rb").read()).hexdigest() + oct(os.stat(at + "/" + p).st_mode)
+    return files
+
+
+def lines(text):
+    text = re.sub(r"\(in [\d.]+ (ms|sec|min)\)", "(in N ms)", re.sub(r"Time Elapsed .*", "", text))
+    return sorted(l for l in text.splitlines() if l.strip())
+
+
+def differ(x, y, what):
+    bad = []
+    random = set()
+    for f in glob.glob(work + "/cache/blood-dotnet/*/shelving"):
+        for l in open(f, encoding="utf-8"):
+            if l.startswith("command\t") and "/deterministic- " in l:
+                random.add(os.path.basename(re.search(r" /out:(\S+)", l)[1])[:-4])
+    for p in sorted(x.keys() | y.keys()):
+        if x.get(p) != y.get(p) and not p.endswith(LEFT_OUT) and os.path.splitext(os.path.basename(p))[0] not in random:
+            bad.append(("only in the first: " if p not in y else "only in the second: " if p not in x else "different: ") + p)
+    print(f"  {what}: {len(x)} and {len(y)} files, {len(bad)} differences")
+    for l in bad[:12]:
+        print("    " + l)
+    return len(bad)
+
+
+def checkout(w):
+    if not os.path.exists(w):
+        subprocess.run(["git", "-C", clone, "worktree", "prune"])
+        git(clone, "worktree", "add", "--detach", w, "HEAD")
+    # not another version than the donor's
+    git(w, "checkout", "-q", "--detach", subprocess.run(["git", "-C", clone, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip())
+
+
+def check(b):
+    """Compares taking over in `b` with a real build there. How much is wrong, and what was said."""
+    checkout(b)
+    if edit := os.environ.get("EDIT"):
+        if edit != "-":
+            with open(b + "/" + edit, "a") as f:
+                f.write("// one more line\n")
+        git(b, "-c", "user.name=Someone", "-c", "user.email=someone@example.com", "commit", "-q", "--allow-empty", "-am", "One more line")
+    print(f"  in {b}:")
+    wrong = 0
+    saved = work + "/truth-" + (b + (edit or "")).replace("/", "_") + ".json"
+    if os.environ.get("KEEP_TRUTH") and os.path.exists(saved):
+        code, text, t_real, truth = json.load(open(saved))
+    else:
+        git(b, "clean", "-xdfq")
+        code, text, _, t_real = build(b, "off")
+        truth = tree(b)
+        json.dump([code, text, t_real, truth], open(saved, "w"))
+    print(f"  dotnet: exit {code}, {t_real:.2f} s")
+
+    git(b, "clean", "-xdfq")
+    c, said, notes, t = build(b, "explain")
+    print(f"  adopted: exit {c}, {t:.2f} s, {t_real / t:.1f} times as fast", *notes, sep="\n    ")
+    if not any("took over" in n for n in notes):
+        print("  WRONG: nothing was taken over")
+        return 1, notes
+    mine = tree(b)
+    wrong += differ(truth, mine, "after dotnet, and after taking over")
+    if c != code:
+        wrong += 1
+        print("  exit codes differ")
+    if lines(said) != lines(text):
+        wrong += 1
+        x, y = lines(text), lines(said)
+        print("  text differs:", *[l for l in x if l not in y][:5], "--", *[l for l in y if l not in x][:5], sep="\n    ")
+
+    facts = work + "/after"
+    c, _, _, t = build(b, "off", f"-logger:Recorder,{recorder};{facts}")
+    compiled = [l for l in open(facts, encoding="utf-8") if l.startswith("command\t") and l.split("\t")[2] == "Csc"]
+    print(f"  dotnet again: exit {c}, {t:.2f} s, {len(compiled)} compilations")
+    wrong += len(compiled) + (c != 0)
+    wrong += differ(mine, tree(b), "before and after dotnet again")
+    print("  RIGHT" if wrong == 0 else f"  WRONG: {wrong}")
+    return wrong, notes
+
+
+if not os.environ.get("KEEP_DONOR"):
+    subprocess.run(["rm", "-rf", work + "/cache"])
+    checkout(a)
+    git(a, "clean", "-xdfq")
+    c, said, notes, t = build(a, "explain")
+    print(f"  donor: exit {c}, {t:.2f} s", *notes, *([l for l in said.splitlines() if "error" in l][:5] if c else []), sep="\n    ")
+wrong, notes = check(b)
+if any("not yet seen" in n for n in notes):
+    # now they have been
+    more, _ = check(work + "/further/third.place")
+    wrong += more
+sys.exit(wrong != 0)

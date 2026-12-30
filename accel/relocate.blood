@@ -1,0 +1,1154 @@
+/// Moves a compiled assembly and its debug file from one checkout to another, without compiling: byte for
+/// byte what Roslyn would have written there, or the reason why that cannot be done.
+///
+/// The path is in the debug file, in the names of the source files and in Source Link. The debug file's id
+/// is a hash of it, and stands in the assembly, whose own id is again a hash, and which may be signed.
+/// The debug file also names every assembly that was referred to, by id: so when one assembly moves, the
+/// debug files of those that use it change too, and they have to be moved in that order.
+namespace accel
+
+/// Why something cannot be moved.
+pub struct Stuck { why: str }
+
+/// From one checkout to another: absolute paths without a slash at the end. And from one commit to another,
+/// in full, where the commit is written into what is built; nothing if it stays the same. With the commit,
+/// versions that are made from it can change.
+pub struct Way { from: str, to: str, old: str = "", new: str = "", versions: Vec<(str, str)> = Vec.new<(str, str)>() }
+
+/// The other way round.
+pub fn Way.back(w: Way) -> Way {
+    let versions: Vec<(str, str)> = []
+    for v in w.versions { versions.push((v.1.clone(), v.0.clone())) }
+    Way { from: w.to.clone(), to: w.from.clone(), old: w.new.clone(), new: w.old.clone(), versions }
+}
+
+/// Only the change of commit.
+pub fn Way.only_commit(w: Way) -> Way { Way { from: w.from.clone(), to: w.from.clone(), old: w.old.clone(), new: w.new.clone(), versions: w.versions.clone() } }
+
+/// `d` with the other commit in it, in UTF-8 or UTF-16, and with the other versions. A commit is as long as the
+/// old one, so nothing moves. A version of another length is only put into text.
+pub fn Way.recommitted(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } {
+    let out = d.to_vec()
+    if w.old != "" && w.old != w.new {
+        for (old, new) in [(std.bytes.of_str(w.old), std.bytes.of_str(w.new)), (wide(w.old), wide(w.new))] {
+            let i = std.bytes.find(d, 0, d.len(), old)
+            while i < d.len() {
+                for k in 0..new.len() { out[i + k] = new[k] }
+                i = std.bytes.find(d, i + old.len(), d.len(), old)
+            }
+        }
+    }
+    if w.versions.len() == 0 { return out }
+    w.renumbered(w.renumbered(out, 1)?, 2)?
+}
+
+/// Where the first of the old versions is in `d`, from `at` on, and which: the longest, if one starts with another.
+priv fn next_version(d: [u8], at: u64, all: Vec<Vec<u8>>) -> (u64, u64) {
+    let first = d.len()
+    let which: u64 = 0
+    for k in 0..all.len() {
+        let i = std.bytes.find(d, at, d.len(), all[k])
+        if i < first || i == first && i < d.len() && all[k].len() > all[which].len() { first = i; which = k }
+    }
+    (first, which)
+}
+
+/// `d` with the other versions in it. `unit`: the bytes of a character. Refuses where it cannot be told whether
+/// it is the whole version that stands there.
+priv fn Way.renumbered(w: Way, d: [u8], unit: u64) -> Vec<u8> fails { Stuck } {
+    let olds: Vec<Vec<u8>> = []
+    let news: Vec<Vec<u8>> = []
+    for v in w.versions { olds.push(if unit == 1 { std.bytes.of_str(v.0) } else { wide(v.0) }); news.push(if unit == 1 { std.bytes.of_str(v.1) } else { wide(v.1) }) }
+    let (i, which) = next_version(d, 0, olds)
+    if i == d.len() { return d.to_vec() }
+    let is_text = std.bytes.find_byte(d, 0, d.len(), 0) == d.len()
+    let out = std.bytes.Bytes.with_capacity(d.len() + 64)
+    let at: u64 = 0
+    while i < d.len() {
+        let end = i + olds[which].len()
+        if i > 0 {
+            let c = d[i - 1]
+            // in an assembly the length of the text comes first, and that can look like a digit
+            let is_length = !is_text && unit == 1 && c.to_u64() >= olds[which].len() && c < 0x80 && i + c.to_u64() < d.len() && d[i + c.to_u64()] == 0
+            if unit == 2 { c = if i > 1 && d[i - 1] == 0 { d[i - 2] } else { 0 } }
+            if !is_length && (c >= '0' && c <= '9' || c == '.') { fail Stuck { why: "its version is part of a longer one" } }
+        }
+        if end < d.len() && (is_name(d[end]) && d[end] < 0x80 || d[end] == '.' && end + unit < d.len() && is_name(d[end + unit])) { fail Stuck { why: "its version is part of a longer one" } }
+        if !is_text && news[which].len() != olds[which].len() { fail Stuck { why: "its version is of another length" } }
+        out.push_bytes(d[at..i])
+        out.push_bytes(news[which])
+        at = end
+        let n = next_version(d, at, olds)
+        i = n.0
+        which = n.1
+    }
+    out.push_bytes(d[at..])
+    out.into_vec()
+}
+
+/// The version that Windows shows, `d`, with the other commit and versions in it. Every part starts with its own
+/// length, so a longer text changes the length of all that it is in.
+pub fn Way.version_info(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } {
+    let out: Vec<u8> = []
+    if d.len() > 0 { let _ = w.version_part(d, 0, mut out)? }
+    out
+}
+
+/// The part at `at`, and all in it: a length, the length of its value, whether that is text, a name, and the value.
+priv fn Way.version_part(w: Way, d: [u8], at: u64, mut out: Vec<u8>) -> u64 fails { Stuck } {
+    let start = out.len()
+    let end = at + n16(d, at)?
+    let count = n16(d, at + 2)?
+    let is_text = n16(d, at + 4)? == 1
+    let i = at + 6
+    while n16(d, i)? != 0 { i += 2 }
+    i = aligned(i + 2, 4)
+    append(mut out, part(d, at, i - at)?)
+    if count > 0 && is_text {
+        let old = part(d, i, count * 2)?
+        let text: Vec<u8> = []
+        let is_plain = true
+        for k in 0..count { if old[2 * k + 1] != 0 || old[2 * k] >= 0x80 { is_plain = false }; text.push(old[2 * k]) }
+        let new = if is_plain { wide(std.text.from_utf8_lossy(w.recommitted(text.view_of()[..count - 1])?)) } else { w.recommitted(old[..old.len() - 2])? }
+        append(mut out, new)
+        out.push(0)
+        out.push(0)
+        put16(mut out, start + 2, new.len() / 2 + 1)?
+        i += count * 2
+    } else {
+        append(mut out, part(d, i, count)?)
+        i += count
+    }
+    while aligned(i, 4) < end {
+        i = aligned(i, 4)
+        let whole = aligned(out.len(), 4)
+        fill(mut out, whole)?
+        i = w.version_part(d, i, mut out)?
+    }
+    put16(mut out, start, out.len() - start)?
+    end
+}
+
+/// Whether the old commit or an old version is in the text `d`.
+pub fn Way.is_dated(w: Way, d: [u8]) -> bool {
+    if w.old == "" { return false }
+    if std.bytes.find(d, 0, d.len(), std.bytes.of_str(w.old)) < d.len() { return true }
+    for v in w.versions { if std.bytes.find(d, 0, d.len(), std.bytes.of_str(v.0)) < d.len() { return true } }
+    false
+}
+
+/// Whether the start of the commit stands somewhere without the rest of it, as in a short version.
+priv fn has_short(d: [u8], commit: str) -> bool {
+    if commit.len() != 40 { return false }
+    for whole in [std.bytes.of_str(commit), wide(commit)] {
+        let some = whole.len() / 40 * 7
+        let i = std.bytes.find(d, 0, d.len(), whole.view_of()[0..some])
+        while i < d.len() {
+            if d.len() - i < whole.len() || !std.slice.eq(d[i..i + whole.len()], whole) { return true }
+            i = std.bytes.find(d, i + whole.len(), d.len(), whole.view_of()[0..some])
+        }
+    }
+    false
+}
+
+priv fn is_name(c: u8) -> bool { is_word(c) || c == '-' || c >= 0x80 }
+
+/// Whether U+2028 or U+2029 is at `at`, with which the recorder keeps things apart.
+priv fn is_mark(d: [u8], at: u64) -> bool { at + 3 <= d.len() && d[at] == 0xE2 && d[at + 1] == 0x80 && (d[at + 2] == 0xA8 || d[at + 2] == 0xA9) }
+
+/// Where the folder `w.from` is next named in `d`, from `at` on, or the length of `d`. `unit`: the bytes
+/// of a character, 2 in UTF-16.
+pub fn Way.next(w: Way, d: [u8], at: u64, needle: [u8], unit: u64) -> u64 fails { Stuck } {
+    let i = std.bytes.find(d, at, d.len(), needle)
+    while i < d.len() {
+        let end = i + needle.len()
+        // "/a/b" is not in "/a/bc", nor in "/a/b.c", but it is in "in /a/b."
+        let longer = end < d.len() && !is_mark(d, end) && (is_name(d[end]) || d[end] == '.' && end + unit < d.len() && is_name(d[end + unit]))
+        if !longer {
+            // names and values can stand right after each other where they are put together to make a hash;
+            // but in "/b/a/c" there is no "/a/c"
+            let k = i
+            while k >= unit && !(k >= 3 && is_mark(d, k - 3)) && !(k == 2 && unit == 2 && d[0] == 0xFF && d[1] == 0xFE) && (is_name(d[k - unit]) || d[k - unit] == '.') { k -= unit }
+            if k < i && k >= unit && d[k - unit] == '/' { fail Stuck { why: "the path is part of a longer one" } }
+            return i
+        }
+        i = std.bytes.find(d, end, d.len(), needle)
+    }
+    d.len()
+}
+
+/// `s` in UTF-16, without a mark in front.
+@overflow(wrap)
+priv fn wide(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let _ = push_text(mut b, s)
+    b.into_vec()
+}
+
+/// `d` with every mention of the one folder made one of the other.
+pub fn Way.bytes(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } { w.recommitted(w.replaced(d, std.bytes.of_str(w.from), std.bytes.of_str(w.to), 1)?)? }
+
+priv fn Way.replaced(w: Way, d: [u8], from: [u8], to: [u8], unit: u64) -> Vec<u8> fails { Stuck } {
+    let i = w.next(d, 0, from, unit)?
+    if i == d.len() { return d.to_vec() }
+    let out = std.bytes.Bytes.with_capacity(d.len() + 1024)
+    let at: u64 = 0
+    while i < d.len() {
+        out.push_bytes(d[at..i])
+        out.push_bytes(to)
+        at = i + from.len()
+        i = w.next(d, at, from, unit)?
+    }
+    out.push_bytes(d[at..])
+    out.into_vec()
+}
+
+/// The same for UTF-16.
+pub fn Way.wide_bytes(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } { w.replaced(d, wide(w.from), wide(w.to), 2)? }
+
+/// Whether the folder that something was moved from is still named in `d`. It can be the start of the new one,
+/// if that is inside the other checkout.
+pub fn Way.is_left(w: Way, d: [u8]) -> bool {
+    if w.from == w.to { return false }
+    let rest: str = if w.to.starts_with("${w.from}/") { w.to[w.from.len()..].clone() } else { "" }
+    for (from, more) in [(std.bytes.of_str(w.from), std.bytes.of_str(rest)), (wide(w.from), wide(rest))] {
+        let i = std.bytes.find(d, 0, d.len(), from)
+        while i < d.len() {
+            let end = i + from.len()
+            if more.len() == 0 || d.len() - end < more.len() || !std.slice.eq(d[end..end + more.len()], more) { return true }
+            i = std.bytes.find(d, end, d.len(), from)
+        }
+    }
+    false
+}
+
+pub fn Way.text(w: Way, s: str) -> str fails { Stuck } {
+    if !s.contains(w.from) && !w.is_dated(std.bytes.of_str(s)) { return s.clone() }
+    std.text.from_utf8_lossy(w.bytes(std.bytes.of_str(s))?)
+}
+
+/// Whether the folder is named in `d`, in UTF-8 or in UTF-16.
+pub fn Way.is_in(w: Way, d: [u8]) -> bool {
+    std.bytes.find(d, 0, d.len(), std.bytes.of_str(w.from)) < d.len() || std.bytes.find(d, 0, d.len(), wide(w.from)) < d.len()
+}
+
+// Reading and writing numbers in files that may not be what we take them for.
+priv fn n32(d: [u8], at: u64) -> u64 fails { Stuck } {
+    if at > d.len() || d.len() - at < 4 { fail Stuck { why: "a file that ends too soon" } }
+    std.bytes.load_u32_le(d, at).to_u64()
+}
+
+priv fn n16(d: [u8], at: u64) -> u64 fails { Stuck } {
+    if at > d.len() || d.len() - at < 2 { fail Stuck { why: "a file that ends too soon" } }
+    std.bytes.load_u16_le(d, at).to_u64()
+}
+
+priv fn part(d: [u8], from: u64, len: u64) -> [u8] fails { Stuck } {
+    if from > d.len() || len > d.len() - from { fail Stuck { why: "a file that ends too soon" } }
+    d[from..from + len]
+}
+
+priv fn less(a: u64, b: u64) -> u64 fails { Stuck } {
+    if b > a { fail Stuck { why: "a file laid out in another way" } }
+    a - b
+}
+
+priv fn put32(mut d: Vec<u8>, at: u64, x: u64) fails { Stuck } {
+    if at > d.len() || d.len() - at < 4 || x > 0xFFFFFFFF { fail Stuck { why: "a file laid out in another way" } }
+    d.put_u32_le(at, x.to_u32())
+}
+
+priv fn put16(mut d: Vec<u8>, at: u64, x: u64) fails { Stuck } {
+    if at > d.len() || d.len() - at < 2 || x > 0xFFFF { fail Stuck { why: "a file laid out in another way" } }
+    d.put_u16_le(at, x.to_u16())
+}
+
+priv fn put_all(mut d: Vec<u8>, at: u64, x: [u8]) fails { Stuck } {
+    if at > d.len() || d.len() - at < x.len() { fail Stuck { why: "a file laid out in another way" } }
+    for i in 0..x.len() { d[at + i] = x[i] }
+}
+
+priv fn aligned(x: u64, n: u64) -> u64 { (x + n - 1) / n * n }
+
+/// Zeros until `d` is `len` long.
+priv fn fill(mut d: Vec<u8>, len: u64) fails { Stuck } {
+    let n = less(len, d.len())?
+    if n > 1 << 20 { fail Stuck { why: "a file laid out in another way" } }
+    for _ in 0..n { d.push(0) }
+}
+
+priv fn append(mut d: Vec<u8>, x: [u8]) { d.push_bytes(x) }
+
+/// A number in one to four bytes, as metadata has them.
+priv fn packed(d: [u8], mut at: u64) -> u64 fails { Stuck } {
+    let c = (part(d, at, 1)?)[0].to_u64()
+    if c < 0x80 { at += 1; return c }
+    if c < 0xC0 { let r = (c & 0x3F) << 8 | (part(d, at, 2)?)[1].to_u64(); at += 2; return r }
+    let p = part(d, at, 4)?
+    let r = (c & 0x1F) << 24 | p[1].to_u64() << 16 | p[2].to_u64() << 8 | p[3].to_u64()
+    at += 4
+    r
+}
+
+priv fn push_packed(mut d: Vec<u8>, x: u64) {
+    if x < 0x80 { d.push(x.to_u8()) } else if x < 0x4000 {
+        d.push((x >> 8 | 0x80).to_u8())
+        d.push((x & 0xFF).to_u8())
+    } else {
+        d.push((x >> 24 | 0xC0).to_u8())
+        d.push((x >> 16 & 0xFF).to_u8())
+        d.push((x >> 8 & 0xFF).to_u8())
+        d.push((x & 0xFF).to_u8())
+    }
+}
+
+/// The id that Roslyn makes of a hash: a GUID, then a time.
+priv fn id_of(hash: [u8]) -> [u8; 20] {
+    let r: [u8; 20] = [0; 20]
+    for i in 0..20u64 { r[i] = hash[i] }
+    r[7] = r[7] & 15 | 0x40
+    r[8] = r[8] & 0x3F | 0x80
+    r[19] = r[19] | 0x80
+    r
+}
+
+/// `header`: where its place and length are written.
+priv struct Stream { name: str, header: u64, at: u64, len: u64 }
+
+/// The streams of the metadata at `at`.
+priv fn streams(d: [u8], at: u64) -> Vec<Stream> fails { Stuck } {
+    if n32(d, at)? != 0x424A5342 { fail Stuck { why: "no metadata where it should be" } }
+    let p = at + 16 + n32(d, at + 12)?
+    let n = n16(d, p + 2)?
+    p += 4
+    let all: Vec<Stream> = []
+    for _ in 0..n {
+        let from = p + 8
+        let end = from
+        while (part(d, end, 1)?)[0] != 0 { end += 1 }
+        all.push(Stream { name: std.text.from_utf8_lossy(d[from..end]), header: p, at: at + n32(d, p)?, len: n32(d, p + 4)? })
+        p = at + aligned(end + 1 - at, 4)
+    }
+    all
+}
+
+priv fn stream(all: Vec<Stream>, name: str) -> Stream fails { Stuck } {
+    for s in all { if s.name == name { return s.clone() } }
+    fail Stuck { why: "no $name in the metadata" }
+}
+
+/// The columns of the tables from 0x30 on: `2` and `4` bytes, `s`tring, `g`uid, `b`lob, `m`ethod, `p`arent,
+/// or a row of `D`ocument, `I`mportScope, local `V`ariable or `C`onstant.
+priv const COLUMNS: [str; 8] = ["bgbg", "Db", "mIVC44", "22s", "sb", "Ib", "mm", "pgb"]
+
+/// The tables whose rows can have information of its own.
+priv const PARENTS: [u8; 27] = [0, 1, 2, 4, 6, 8, 9, 10, 14, 17, 20, 23, 26, 27, 32, 35, 38, 39, 40, 42, 43, 44, 0x30, 0x32, 0x33, 0x34, 0x35]
+
+/// How the tables of a debug file are laid out.
+priv struct Tables {
+    streams: Vec<Stream>
+    rows: [u64; 64]
+    sizes: u8
+    /// The tables, and the file's offset of the first row.
+    valid: u64
+    first: u64
+    parents: u64
+}
+
+priv fn tables_of(d: [u8]) -> Tables fails { Stuck } {
+    let s = streams(d, 0)?
+    let id = (stream(s, "#Pdb")?).at
+    let t = (stream(s, "#~")?).at
+    let x = Tables { streams: move s, rows: [0; 64], sizes: (part(d, t + 6, 1)?)[0], valid: n32(d, t + 8)? | n32(d, t + 12)? << 32, first: 0, parents: 0 }
+    let used = n32(d, id + 24)? | n32(d, id + 28)? << 32
+    let q = id + 32
+    for i in 0..64u64 { if used >> i & 1 == 1 { x.rows[i] = n32(d, q)?; q += 4 } }
+    q = t + 24
+    for i in 0..64u64 { if x.valid >> i & 1 == 1 { x.rows[i] = n32(d, q)?; q += 4 } }
+    x.first = q
+    for i in PARENTS { if x.rows[i.to_u64()] > x.parents { x.parents = x.rows[i.to_u64()] } }
+    x
+}
+
+priv fn Tables.width(t: Tables, c: u8, wide_blobs: bool) -> u64 {
+    let big = match c {
+        '2' | 'g' => false
+        '4' => true
+        's' => t.sizes & 1 != 0
+        'b' => wide_blobs
+        'm' => t.rows[6] > 0xFFFF
+        'p' => t.parents >= 0x800
+        'D' => t.rows[0x30] > 0xFFFF
+        'I' => t.rows[0x35] > 0xFFFF
+        'V' => t.rows[0x33] > 0xFFFF
+        _ => t.rows[0x34] > 0xFFFF
+    }
+    if big { 4 } else { 2 }
+}
+
+/// Blobs, each once, in the order in which they were first added.
+priv struct Heap { known: Map<Vec<u8>, u32>, out: Vec<u8> }
+
+fn Heap.add(mut h: Heap, x: [u8]) -> u32 {
+    if x.len() == 0 { return 0 }
+    let key = x.to_vec()
+    if h.known.lookup(key) is .Some(at) { return at }
+    let at = h.out.len().to_u32()
+    push_packed(mut h.out, x.len())
+    append(mut h.out, x)
+    h.known.insert(move key, at)
+    at
+}
+
+/// What is told about a compilation, by the GUIDs that say so.
+priv const REFERENCES: [u8; 16] = [0x08, 0x47, 0x4D, 0x7E, 0x6E, 0x09, 0x5C, 0x4C, 0xAE, 0xDA, 0xCB, 0x10, 0xBA, 0x6A, 0x74, 0x0D]
+priv const SOURCE_LINK: [u8; 16] = [0x56, 0x05, 0x11, 0xCC, 0x91, 0xA0, 0x38, 0x4D, 0x9F, 0xEC, 0x25, 0xAB, 0x9A, 0x35, 0x1A, 0x6A]
+priv const SOURCE: [u8; 16] = [0x1B, 0x57, 0x8A, 0x0E, 0x26, 0x69, 0x6E, 0x46, 0xB4, 0xAD, 0x8A, 0xB0, 0x46, 0x11, 0xF5, 0xFE]
+
+priv const NOT_YET: u32 = 0xFFFFFFFF
+
+/// How a debug file names an assembly: its time, size and id. Those that moved have others.
+pub struct Moved { ids: Map<Vec<u8>, Vec<u8>> }
+
+pub fn Moved.new() -> Moved { Moved { ids: Map.new<Vec<u8>, Vec<u8>>() } }
+
+/// The sources that were written anew because of the path or the commit: what is in them now and what was
+/// before, by the SHA-256 before.
+pub struct Edits { texts: Map<Vec<u8>, Vec<u8>>, before: Map<Vec<u8>, Vec<u8>> }
+
+pub fn Edits.none() -> Edits { Edits { texts: Map.new<Vec<u8>, Vec<u8>>(), before: Map.new<Vec<u8>, Vec<u8>>() } }
+
+pub fn Edits.add(mut e: Edits, before: [u8], after: [u8]) {
+    if before == after { return }
+    let id = std.crypto.sha256(before).to_vec()
+    e.texts.insert(id.clone(), after.to_vec())
+    e.before.insert(move id, before.to_vec())
+}
+
+/// See `accel_deflate`.
+priv const FLUSH: u32 = 0xFFFFFFFF
+
+/// Where the pieces end in which the compiler hands over a text that a generator made: a mark of three bytes
+/// if it has one, then 1024 characters at a time, and a flush.
+priv fn text_pieces(text: [u8]) -> Vec<u32> fails { Stuck } {
+    let cuts: Vec<u32> = []
+    let i: u64 = 0
+    if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { i = 3; cuts.push(3) }
+    let n: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        i += if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        n += if c < 0xF0 { 1 } else { 2 }
+        if n > 1024 { fail Stuck { why: "a source with a character that is cut in two" } }
+        if n == 1024 { cuts.push(i.to_u32()); n = 0 }
+    }
+    if n > 0 { cuts.push(text.len().to_u32()) }
+    cuts.push(FLUSH)
+    cuts
+}
+
+/// The source `new`, compressed like `text` was to become `was`: the compiler writes a file that it has read
+/// in one piece.
+priv fn packed_source(library: str, text: [u8], was: [u8], new: [u8]) -> Vec<u8> needs { Zlib } fails { Stuck } {
+    // it was not compressed, but is now
+    if was.len() == text.len() { fail Stuck { why: "a source that is only now long enough to be compressed" } }
+    if deflated(library, text, [text.len().to_u32()])? == was { return deflated(library, new, [new.len().to_u32()])? }
+    if deflated(library, text, text_pieces(text)?)? == was { return deflated(library, new, text_pieces(new)?)? }
+    fail Stuck { why: "a source that was compressed in another way" }
+}
+
+/// The sources that generators made with the path in them, and what they would be in the other place.
+pub fn generated_edits(debug: [u8], way: Way, library: str) -> Edits needs { Zlib } fails { Stuck } {
+    let e = Edits.none()
+    if debug.len() == 0 { return e }
+    let x = debug_of(debug)?
+    let heap = stream(x.t.streams, "#Blob")?
+    let blobs = part(debug, heap.at, heap.len)?
+    for at in x.sources.items_view() {
+        let b = blob_at(blobs, at.to_u64())?
+        let len = n32(b, 0)?
+        let text = if len == 0 { b[4..].to_vec() } else { inflated(library, b[4..], len)? }
+        if way.is_in(text) { e.add(text, way.bytes(text)?) }
+    }
+    e
+}
+
+/// One debug file, taken apart as far as moving it needs.
+priv struct Debug {
+    t: Tables
+    /// For each row its table, then its columns, one after another.
+    cells: Vec<u32>
+    names: Set<u32>
+    parts: Set<u32>
+    imports: Set<u32>
+    links: Set<u32>
+    references: Set<u32>
+    sources: Set<u32>
+}
+
+priv fn blob_at(blobs: [u8], at: u64) -> [u8] fails { Stuck } {
+    let i = at
+    let n = packed(blobs, mut i)?
+    part(blobs, i, n)?
+}
+
+priv fn debug_of(d: [u8]) -> Debug fails { Stuck } {
+    let t = tables_of(d)?
+    let guids = (stream(t.streams, "#GUID")?).at
+    let x = Debug { t: move t, cells: [], names: Set.new<u32>(), parts: Set.new<u32>(), imports: Set.new<u32>(), links: Set.new<u32>(), references: Set.new<u32>(), sources: Set.new<u32>() }
+    let q = x.t.first
+    for k in 0..8u64 {
+        let columns = std.bytes.of_str(COLUMNS[k])
+        for _ in 0..x.t.rows[0x30 + k] {
+            let from = x.cells.len()
+            for c in columns {
+                let w = x.t.width(c, x.t.sizes & 4 != 0)
+                x.cells.push((if w == 4 { n32(d, q)? } else { n16(d, q)? }).to_u32())
+                q += w
+            }
+            if k == 0 { x.names.insert(x.cells[from]) }
+            if k == 5 { x.imports.insert(x.cells[from + 1]) }
+            if k == 7 {
+                let g = part(d, guids + less(x.cells[from + 1].to_u64(), 1)? * 16, 16)?
+                let value = x.cells[from + 2]
+                if std.slice.eq(g, REFERENCES) { x.references.insert(value) } else if std.slice.eq(g, SOURCE_LINK) { x.links.insert(value) } else if std.slice.eq(g, SOURCE) { x.sources.insert(value) }
+            }
+        }
+    }
+    let heap = stream(x.t.streams, "#Blob")?
+    let blobs = part(d, heap.at, heap.len)?
+    for n in x.names.items_view().to_vec() {
+        let name = blob_at(blobs, n.to_u64())?
+        let i: u64 = 1
+        while i < name.len() { x.parts.insert((packed(name, mut i)?).to_u32()) }
+    }
+    x
+}
+
+/// The name of a source file: a character that stands between its parts, and the parts.
+priv fn document(blobs: [u8], name: [u8]) -> Vec<u8> fails { Stuck } {
+    let out: Vec<u8> = []
+    let i: u64 = 1
+    while i < name.len() {
+        if i > 1 { out.push(name[0]) }
+        append(mut out, blob_at(blobs, packed(name, mut i)?)?)
+    }
+    out
+}
+
+/// The debug file `d`, moved. `known` says which assemblies have other ids by now, and `edits` which sources
+/// have other contents.
+pub fn moved_debug(d: [u8], way: Way, known: Moved, edits: Edits, library: str) -> Vec<u8> needs { Zlib } fails { Stuck } {
+    let edited: u64 = 0
+    let x = debug_of(d)?
+    let heap = stream(x.t.streams, "#Blob")?
+    let blobs = part(d, heap.at, heap.len)?
+    let points = points_of(x, d, blobs, way, edits)?
+    let h = Heap { known: Map.new<Vec<u8>, u32>(), out: [0u8].to_vec() }
+    let now = Map.new<u32, u32>()
+    now.insert(0, 0)
+    let i: u64 = 1
+    while i < blobs.len() {
+        let at = i.to_u32()
+        let n = packed(blobs, mut i)?
+        let old = part(blobs, i, n)?
+        i += n
+        // padding
+        if n == 0 { continue }
+        let new: Vec<u8> = []
+        if x.names.contains(at) {
+            let path = way.bytes(document(blobs, old)?)?
+            new.push(old[0])
+            let from: u64 = 0
+            for k in 0..path.len() + 1 {
+                if k < path.len() && path[k] != old[0] { continue }
+                push_packed(mut new, h.add(path[from..k]).to_u64())
+                from = k + 1
+            }
+        } else if points.lookup(at) is .Some(other) {
+            new = other
+        } else if x.imports.contains(at) {
+            let k: u64 = 0
+            while k < old.len() {
+                let kind = packed(old, mut k)?
+                push_packed(mut new, kind)
+                // blobs, and numbers that stay as they are
+                let shape = match kind { 1 | 5 => "b", 2 => "nb", 3 => "n", 4 | 7 => "bb", 6 => "bn", 8 => "bnb", 9 => "bn", _ => fail Stuck { why: "an import of a kind we do not know" } }
+                for c in std.bytes.of_str(shape) {
+                    let v = packed(old, mut k)?
+                    if c == 'n' { push_packed(mut new, v); continue }
+                    let to = now.lookup(v.to_u32()) ?? NOT_YET
+                    if to == NOT_YET { to = h.add(blob_at(blobs, v)?) }
+                    push_packed(mut new, to.to_u64())
+                }
+            }
+        } else if x.links.contains(at) {
+            new = way.bytes(old)?
+        } else if x.references.contains(at) {
+            new = old.to_vec()
+            let k: u64 = 0
+            while k < old.len() {
+                // the file's name, then its aliases, then what kind of reference it is
+                for _ in 0..2u64 { k = std.bytes.find_byte(old, k, old.len(), 0) + 1; if k > old.len() { fail Stuck { why: "references written in another way" } } }
+                k += 1
+                let key = (part(old, k, 24)?).to_vec()
+                if known.ids.get_view(key) is .Some(other) { put_all(mut new, k, other.view_of())? }
+                k += 24
+            }
+        } else if x.parts.contains(at) && !now.contains(at) {
+            // added again by the first name that needs it
+            now.insert(at, NOT_YET)
+            continue
+        } else if n == 32 && edits.texts.get_view(old.to_vec()) is .Some(other) {
+            new = std.crypto.sha256(other.view_of()).to_vec()
+            edited += 1
+        } else if x.sources.contains(at) && n > 4 && (way.old != "" || edits.texts.len() > 0) {
+            let len = n32(old, 0)?
+            let text = if len == 0 { old[4..].to_vec() } else { inflated(library, old[4..], len)? }
+            // the build's own, whose hash is changed as well; not one from a generator
+            if edits.texts.lookup(std.crypto.sha256(text).to_vec()) is .Some(other) {
+                // short ones are not compressed
+                let small = other.len() < 200
+                if small != (len == 0) { fail Stuck { why: "a source that is just long enough to be compressed" } }
+                new.push_u32_le(if small { 0 } else { other.len().to_u32() })
+                append(mut new, if small { other } else { packed_source(library, text, old[4..], other)? })
+            } else if way.is_dated(text) { fail Stuck { why: "a source that was generated has the commit in it, or the version" } }
+            else { new = old.to_vec() }
+        } else { new = old.to_vec() }
+        now.insert(at, h.add(new))
+    }
+    for p in x.parts.items_view() { if (now.lookup(p) ?? NOT_YET) == NOT_YET { if h.known.lookup((blob_at(blobs, p.to_u64())?).to_vec()) is .Some(to) { now.insert(p, to) } } }
+
+    if edited != edits.texts.len() { fail Stuck { why: "a source with the path or the commit in it is not in its debug information" } }
+
+    let wide_blobs = h.out.len() > 0xFFFF
+    let was = stream(x.t.streams, "#~")?
+    let tables = (part(d, was.at, x.t.first - was.at)?).to_vec()
+    tables[6] = tables[6] & 0xFB | if wide_blobs { 4 } else { 0 }
+    let c: u64 = 0
+    for k in 0..8u64 {
+        let columns = std.bytes.of_str(COLUMNS[k])
+        for _ in 0..x.t.rows[0x30 + k] {
+            for kind in columns {
+                let v = x.cells[c]
+                c += 1
+                if kind == 'b' { v = now.lookup(v) ?? NOT_YET; if v == NOT_YET { fail Stuck { why: "its debug information has a folder's name in another place too" } } }
+                if x.t.width(kind, wide_blobs) == 4 { tables.push_u32_le(v) } else { tables.push_u16_le(v.to_u16()) }
+            }
+        }
+    }
+    tables.push(0)
+    let whole = aligned(tables.len(), 4)
+    fill(mut tables, whole)?
+    whole = aligned(h.out.len(), 4)
+    fill(mut h.out, whole)?
+
+    let first = d.len()
+    for s in x.t.streams { if s.at < first { first = s.at } }
+    let out = d[..first].to_vec()
+    let p = 16 + n32(d, 12)? + 4
+    for s in x.t.streams {
+        let body: [u8] = if s.name == "#~" { tables } else if s.name == "#Blob" { h.out } else { part(d, s.at, s.len)? }
+        let at = out.len()
+        put32(mut out, p, at)?
+        put32(mut out, p + 4, body.len())?
+        p = aligned(p + 8 + s.name.len() + 1, 4)
+        append(mut out, body)
+    }
+    let id = (stream(x.t.streams, "#Pdb")?).at
+    put_all(mut out, id, [0u8; 20])?
+    let made = id_of(std.crypto.sha256(out))
+    put_all(mut out, id, made)?
+    out
+}
+
+/// Where the pieces end in which Roslyn's writer hands a debug file to the compressor.
+priv fn pieces(d: [u8]) -> Vec<u32> fails { Stuck } {
+    let t = tables_of(d)?
+    let from = (stream(t.streams, "#~")?).at
+    let ends: Vec<u64> = []
+    let q: u64 = 4
+    while q <= from { ends.push(q); q += 4 }
+    for k in [4u64, 5, 6, 7, 8, 16, 24] { ends.push(from + k) }
+    q = from + 24
+    for i in 0..64u64 { if t.valid >> i & 1 == 1 { q += 4; ends.push(q) } }
+    for k in 0..8u64 {
+        let columns = std.bytes.of_str(COLUMNS[k])
+        for _ in 0..t.rows[0x30 + k] { for c in columns { q += t.width(c, t.sizes & 4 != 0); ends.push(q) } }
+    }
+    let strings = (stream(t.streams, "#Strings")?).at
+    ends.push(strings)
+    // its buffers are of 1024 bytes, and a number is never cut in two
+    let all: Vec<u64> = []
+    let at: u64 = 0
+    let last: u64 = 0
+    for e in ends {
+        if e < last { continue }
+        if e - at > 1024 { all.push(last); at = last }
+        last = e
+    }
+    all.push(strings)
+    all.push((stream(t.streams, "#US")?).at)
+    let guids = stream(t.streams, "#GUID")?
+    let g = guids.at
+    while g < guids.at + guids.len { all.push(g); g += 16 }
+    all.push((stream(t.streams, "#Blob")?).at)
+    all.push(d.len())
+    all.sort()
+    let once: Vec<u32> = []
+    let before: u64 = 0
+    for x in all { if x != before { once.push(x.to_u32()); before = x } }
+    once
+}
+
+/// Where the parts of an assembly are.
+pub struct Layout {
+    /// The PE header, the optional header, the directories in it, and the sections.
+    pe: u64
+    optional: u64
+    directories: u64
+    sections: u64
+    section_count: u64
+    /// 32-bit files start with a few instructions for old versions of Windows.
+    has_stub: bool
+    /// The first section: its size, address, size in the file, and place in it.
+    text_len: u64
+    text_va: u64
+    text_raw: u64
+    text_at: u64
+    /// The directory of debug information, and its size.
+    debug: u64
+    debug_len: u64
+    metadata: u64
+    signature: u64
+    signature_len: u64
+}
+
+priv fn layout_of(d: [u8]) -> Layout fails { Stuck } {
+    let pe = n32(d, 0x3C)?
+    let o = pe + 24
+    let magic = n16(d, o)?
+    if magic != 0x10B && magic != 0x20B { fail Stuck { why: "a file laid out in another way" } }
+    let directories = o + if magic == 0x10B { 96 } else { 112 }
+    let first = o + n16(d, pe + 20)?
+    // a reference assembly has another section in front
+    let sections = first + if part(d, first, 5)? == std.bytes.of_str(".mvid").view_of() { 40 } else { 0 }
+    let cor = n32(d, directories + 112)?
+    let l = Layout {
+        pe, optional: o, directories, sections, section_count: n16(d, pe + 6)? - (sections - first) / 40, has_stub: n32(d, directories + 8)? != 0,
+        text_len: n32(d, sections + 8)?, text_va: n32(d, sections + 12)?, text_raw: n32(d, sections + 16)?, text_at: n32(d, sections + 20)?,
+        debug: n32(d, directories + 48)?, debug_len: n32(d, directories + 52)?, metadata: 0, signature: 0, signature_len: 0,
+    }
+    let c = l.at(cor)?
+    l.metadata = l.at(n32(d, c + 8)?)?
+    l.signature_len = n32(d, c + 36)?
+    if l.signature_len > 0 { l.signature = l.at(n32(d, c + 32)?)? }
+    if l.debug == 0 { fail Stuck { why: "no debug information" } }
+    l
+}
+
+/// The place in the file of an address in the first section.
+pub fn Layout.at(l: Layout, address: u64) -> u64 fails { Stuck } {
+    if address < l.text_va || address - l.text_va >= std.num.max(l.text_len, l.text_raw) { fail Stuck { why: "a file laid out in another way" } }
+    address - l.text_va + l.text_at
+}
+
+/// The layout as far as every assembly has it. A reference assembly has a section `.mvid` before the others.
+priv fn outer_layout(d: [u8]) -> Layout fails { Stuck } {
+    let pe = n32(d, 0x3C)?
+    let o = pe + 24
+    let first = o + n16(d, pe + 20)?
+    let sections = first + if part(d, first, 5)? == std.bytes.of_str(".mvid").view_of() { 40 } else { 0 }
+    let l = Layout { pe, optional: o, directories: o + if n16(d, o)? == 0x10B { 96 } else { 112 }, sections, section_count: 0, has_stub: false, text_len: n32(d, sections + 8)?, text_va: n32(d, sections + 12)?, text_raw: n32(d, sections + 16)?, text_at: n32(d, sections + 20)?, debug: 0, debug_len: 0, metadata: 0, signature: 0, signature_len: 0 }
+    l.metadata = l.at(n32(d, l.at(n32(d, l.directories + 112)?)? + 8)?)?
+    l
+}
+
+/// How a debug file names the assembly `d`.
+pub fn identity(d: [u8]) -> Vec<u8> fails { Stuck } {
+    let l = outer_layout(d)?
+    let r = (part(d, l.pe + 8, 4)?).to_vec()
+    append(mut r, part(d, l.optional + 56, 4)?)
+    append(mut r, part(d, (stream(streams(d, l.metadata)?, "#GUID")?).at, 16)?)
+    r
+}
+
+/// The assembly `d` without its id, its signature, the place of its debug file, and the hashes in the names
+/// of types that are local to a file. When two are the same in this, compiling against the one is the same as
+/// compiling against the other.
+priv fn shape(d: [u8]) -> Vec<u8> fails { Stuck } {
+    let l = outer_layout(d)?
+    let r = d.to_vec()
+    put32(mut r, l.pe + 8, 0)?
+    put32(mut r, l.optional + 64, 0)?
+    put_all(mut r, (stream(streams(d, l.metadata)?, "#GUID")?).at, [0u8; 16])?
+    let first = l.optional + n16(d, l.pe + 20)?
+    if first != l.sections { blank_out(mut r, n32(d, first + 20)?, n32(d, first + 16)?)? }
+    let cor = l.at(n32(d, l.directories + 112)?)?
+    let signed = n32(d, cor + 36)?
+    if signed > 0 { blank_out(mut r, l.at(n32(d, cor + 32)?)?, signed)? }
+    let debug = n32(d, l.directories + 48)?
+    if debug != 0 {
+        let from = l.at(debug)?
+        for k in 0..n32(d, l.directories + 52)? / 28 {
+            put32(mut r, from + 28 * k + 4, 0)?
+            let len = n32(d, from + 28 * k + 16)?
+            if len > 0 { blank_out(mut r, n32(d, from + 28 * k + 24)?, len)? }
+        }
+    }
+    let i = std.bytes.find(d, 0, d.len(), b">F")
+    while i < d.len() {
+        let k = i + 2
+        while k < d.len() && k < i + 66 && is_digit_of_hash(d[k]) { k += 1 }
+        if k == i + 66 { blank_out(mut r, i + 2, 64)? }
+        i = std.bytes.find(d, i + 1, d.len(), b">F")
+    }
+    r
+}
+
+priv fn blank_out(mut d: Vec<u8>, from: u64, len: u64) fails { Stuck } {
+    let _ = part(d, from, len)?
+    for i in from..from + len { d[i] = 0 }
+}
+
+priv fn is_digit_of_hash(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'A' && c <= 'F' }
+
+/// The debug file inside the assembly `d`, if that is where it is. Its place, and its length.
+priv fn inner_debug(d: [u8], l: Layout) -> (u64, u64) fails { Stuck } {
+    let from = l.at(l.debug)?
+    for k in 0..l.debug_len / 28 {
+        if n32(d, from + 28 * k + 12)? == 17 { return (n32(d, from + 28 * k + 24)?, n32(d, from + 28 * k + 16)?) }
+    }
+    (0, 0)
+}
+
+/// The debug file inside the assembly `d`, or nothing.
+pub fn embedded(d: [u8], library: str) -> Vec<u8> needs { Zlib } fails { Stuck } {
+    let (at, len) = inner_debug(d, layout_of(d)?)?
+    if len == 0 { return [] }
+    let p = part(d, at, len)?
+    if len < 8 || !std.slice.eq(p[0..4], b"MPDB") { fail Stuck { why: "debug information of a kind we do not know" } }
+    inflated(library, p[8..], n32(p, 4)?)?
+}
+
+/// What moving an assembly needs beside the file.
+pub struct Tools {
+    way: Way
+    /// .NET's own compressor.
+    library: str
+    /// The contents of the key file that signs it, or nothing.
+    key: Vec<u8>
+    /// What it says of its path beside the path itself.
+    renames: Renames
+}
+
+/// The assembly `d`, moved, given its moved debug file, also if that is inside it.
+pub fn moved_assembly(d: [u8], debug: [u8], x: Tools) -> Vec<u8> needs { Zlib } fails { Stuck } {
+    let l = layout_of(d)?
+    let base = x.way.recommitted(d)?
+    let signed = false
+    if l.signature_len > 0 {
+        for c in part(d, l.signature, l.signature_len)? { if c != 0 { signed = true; break } }
+        for i in l.signature..l.signature + l.signature_len { base[i] = 0 }
+    }
+    if signed && x.key.len() == 0 { fail Stuck { why: "it is signed, and there is no key" } }
+    put32(mut base, l.optional + 64, 0)?
+    let first = l.optional + n16(d, l.pe + 20)?
+    if first != l.sections { blank_out(mut base, n32(d, first + 20)?, 16)? }
+
+    // the entries in the directory of debug information, and what each holds
+    let entries = l.at(l.debug)?
+    let front = moved_front(base, entries, l, x.way, x.renames)?
+    let hash: [u8; 32] = [0; 32]
+    let id: [u8; 20] = [0; 20]
+    if debug.len() > 0 {
+        let blank = debug.to_vec()
+        put_all(mut blank, (stream(streams(debug, 0)?, "#Pdb")?).at, [0u8; 20])?
+        hash = std.crypto.sha256(blank)
+        id = id_of(hash)
+    }
+    let count = l.debug_len / 28
+    let end = front.shifted(l.debug) + l.debug_len
+    let head: Vec<u8> = []
+    let body: Vec<u8> = []
+    for k in 0..count {
+        let e = (part(base, entries + 28 * k, 28)?).to_vec()
+        let kind = n32(e, 12)?
+        let len = n32(e, 16)?
+        let data = (part(base, if len == 0 { 0 } else { n32(e, 24)? }, len)?).to_vec()
+        if (kind == 2 || kind == 17 || kind == 19) && debug.len() == 0 { fail Stuck { why: "its debug file is missing" } }
+        if kind == 2 {
+            // where the debug file is
+            put_all(mut e, 4, id[16..20])?
+            let path = x.way.bytes(part(data, 24, less(data.len(), 25)?)?)?
+            let new: Vec<u8> = b"RSDS".to_vec()
+            append(mut new, id[0..16])
+            append(mut new, part(data, 20, 4)?)
+            append(mut new, path)
+            new.push(0)
+            data = move new
+        } else if kind == 19 {
+            data = b"SHA256".to_vec()
+            data.push(0)
+            append(mut data, hash)
+        } else if kind == 17 {
+            data = b"MPDB".to_vec()
+            data.push_u32_le(debug.len().to_u32())
+            append(mut data, deflated(x.library, debug, pieces(debug)?)?)
+        } else if kind != 16 { fail Stuck { why: "debug information of a kind we do not know" } }
+        let to = end + body.len()
+        put32(mut e, 16, data.len())?
+        put32(mut e, 20, if data.len() == 0 { 0 } else { to })?
+        put32(mut e, 24, if data.len() == 0 { 0 } else { to - l.text_va + l.text_at })?
+        append(mut head, e)
+        append(mut body, data)
+    }
+    let out = front.data.clone()
+    put32(mut out, l.directories + 48, front.shifted(l.debug))?
+    append(mut out, head)
+    append(mut out, body)
+    let new_end = end + body.len()
+
+    // what comes after it: the import table and the entry point of 32-bit files, and the data of fields
+    let text_end = l.text_at + l.text_len
+    let old_rest: u64 = 0
+    let new_rest: u64 = 0
+    let new_entry: u64 = 0
+    if l.has_stub {
+        let imports = n32(base, l.directories + 8)?
+        let shift = new_end + 0x10000000 - imports
+        let old_entry = aligned(less(imports, l.text_va)? + 0x50, 4) + 2
+        new_entry = aligned(new_end - l.text_va + 0x50, 4) + 2
+        let table = (part(base, l.at(imports)?, 0x4F)?).to_vec()
+        for k in [0u64, 12, 16, 40] { let v = n32(table, k)?; if v >= imports { put32(mut table, k, v + shift - 0x10000000)? } }
+        append(mut out, table)
+        fill(mut out, l.text_at + new_entry)?
+        append(mut out, part(base, l.text_at + old_entry, 6)?)
+        old_rest = aligned(old_entry + 6, 8)
+        new_rest = aligned(new_entry + 6, 8)
+    } else {
+        let was = l.debug
+        for k in 0..count { let v = n32(base, entries + 28 * k + 20)? + n32(base, entries + 28 * k + 16)?; if v > was { was = v } }
+        old_rest = aligned(std.num.max(was, l.debug + l.debug_len) - l.text_va, 8)
+        new_rest = aligned(new_end - l.text_va, 8)
+    }
+    if l.text_len > old_rest {
+        fill(mut out, l.text_at + new_rest)?
+        let rest = part(base, l.text_at + old_rest, l.text_len - old_rest)?
+        if x.way.from != x.way.to && x.way.is_in(rest) { fail Stuck { why: "its data has the path in it" } }
+        append(mut out, rest)
+        if old_rest != new_rest {
+            // the addresses of the fields' data
+            let im = try { metadata.Image.open(d)? } catch { metadata.BadImage { why } => fail Stuck { why: why.clone() } }
+            let t = metadata.FIELD_RVA.to_u64()
+            for r in 0..im.rows[t].to_u64() {
+                let at = front.fields + r * im.size[t]
+                let v = n32(out, at)?
+                put32(mut out, at, less(v + new_rest, old_rest)?)?
+            }
+        }
+    }
+
+    // the sections after it move along, in the file and in memory
+    let new_len = less(out.len(), l.text_at)?
+    let new_raw = aligned(new_len, 512)
+    let before = aligned(l.text_va + l.text_len, 0x2000)
+    let after = aligned(l.text_va + new_len, 0x2000)
+    fill(mut out, l.text_at + new_raw)?
+    append(mut out, part(base, l.text_at + l.text_raw, less(base.len(), l.text_at + l.text_raw)?)?)
+    put32(mut out, l.sections + 8, new_len)?
+    put32(mut out, l.sections + 16, new_raw)?
+    put32(mut out, l.optional + 4, new_raw)?
+    for k in 1..l.section_count {
+        let s = l.sections + 40 * k
+        let at = less(n32(out, s + 20)? + new_raw, l.text_raw)?
+        put32(mut out, s + 20, at)?
+        put32(mut out, s + 12, less(n32(out, s + 12)? + after, before)?)?
+        if std.slice.eq(part(out, s, 5)?, b".rsrc") && before != after { move_resources(mut out, at, 0, before, after, 0)? }
+    }
+    if before != after {
+        for q in [l.directories + 16, l.directories + 40] { let v = n32(out, q)?; if v != 0 { put32(mut out, q, less(v + after, before)?)? } }
+        put32(mut out, l.optional + 56, less(n32(out, l.optional + 56)? + after, before)?)?
+        // 32-bit files say where their data starts too; in a reference assembly that is before the code
+        if n16(out, l.optional)? == 0x10B { let v = n32(out, l.optional + 24)?; if v >= before { put32(mut out, l.optional + 24, less(v + after, before)?)? } }
+    }
+    if l.has_stub {
+        put32(mut out, l.optional + 16, l.text_va + new_entry)?
+        put32(mut out, l.directories + 8, new_end)?
+        put32(mut out, l.at(n32(base, l.directories + 96)?)?, new_end + 52)?
+        // the relocations, of which there is one: the address in the entry point
+        let r = n32(out, l.sections + 40 * (l.section_count - 1) + 20)?
+        let target = l.text_va + new_entry + 2
+        put32(mut out, r, target / 4096 * 4096)?
+        put16(mut out, r + 8, 0x3000 | target % 4096)?
+    }
+
+    let done = outer_layout(out)?
+    done.section_count = l.section_count + (l.sections - first) / 40
+    done.signature = front.shifted(l.signature)
+    done.signature_len = if signed { l.signature_len } else { 0 }
+    give_id(mut out, done, x.key)?
+    out
+}
+
+/// Gives `out` its id, which is a hash of all of it, and then its signature if it has one: where they go
+/// there has to be room, and nothing else than zeros yet.
+priv fn give_id(mut out: Vec<u8>, l: Layout, key: [u8]) fails { Stuck } {
+    let g = (stream(streams(out, l.metadata)?, "#GUID")?).at
+    put_all(mut out, g, [0u8; 16])?
+    put32(mut out, l.pe + 8, 0)?
+    let made = id_of(std.crypto.sha256(out))
+    put_all(mut out, g, made[0..16])?
+    put_all(mut out, l.pe + 8, made[16..20])?
+    let first = l.optional + n16(out, l.pe + 20)?
+    // a reference assembly has its id a second time, in front, where it is quick to read
+    if first != l.sections { put_all(mut out, n32(out, first + 20)?, made[0..16])? }
+    if l.signature_len > 0 {
+        let headers = first + 40 * l.section_count
+        let h = std.crypto.Sha1.new()
+        h.update(part(out, 0, headers)?)
+        let from = aligned(headers, 512)
+        h.update(part(out, from, less(l.signature, from)?)?)
+        let rest = l.signature + l.signature_len
+        h.update(part(out, rest, less(out.len(), rest)?)?)
+        put_all(mut out, l.signature, signature(key, h.finish(), l.signature_len)?)?
+        put32(mut out, l.optional + 64, checksum(out))?
+    }
+}
+
+/// The reference assembly `d`, moved. Most do not know where they were made.
+pub fn moved_reference(d: [u8], x: Tools) -> Vec<u8> needs { Zlib } fails { Stuck } {
+    if x.way.is_in(d) || has_file_local(d) { return moved_assembly(d, [], x)? }
+    for n in x.renames.names.keys_view() { if std.bytes.find(d, 0, d.len(), n) < d.len() { return moved_assembly(d, [], x)? } }
+    if x.way.old == "" { return d.to_vec() }
+    let l = outer_layout(d)?
+    let out = x.way.recommitted(d)?
+    let first = l.optional + n16(d, l.pe + 20)?
+    l.section_count = n16(d, l.pe + 6)?
+    if first != l.sections { blank_out(mut out, n32(d, first + 20)?, 16)? }
+    put32(mut out, l.optional + 64, 0)?
+    let cor = l.at(n32(d, l.directories + 112)?)?
+    let len = n32(d, cor + 36)?
+    if len > 0 {
+        let at = l.at(n32(d, cor + 32)?)?
+        let signed = false
+        for c in part(d, at, len)? { if c != 0 { signed = true; break } }
+        if signed { blank_out(mut out, at, len)?; l.signature = at; l.signature_len = len }
+        if signed && x.key.len() == 0 { fail Stuck { why: "it is signed, and there is no key" } }
+    }
+    give_id(mut out, l, x.key)?
+    out
+}
+
+/// The sum in the header of a signed file, whose own place holds zeros.
+priv fn checksum(d: [u8]) -> u64 {
+    let s: u64 = 0
+    let i: u64 = 0
+    while i + 1 < d.len() { s += std.bytes.load_u16_le(d, i).to_u64(); i += 2 }
+    if i < d.len() { s += d[i].to_u64() }
+    while s >> 16 != 0 { s = (s & 0xFFFF) + (s >> 16) }
+    s + d.len()
+}
+
+/// Moves the addresses in the tree of resources at `at`.
+priv fn move_resources(mut d: Vec<u8>, at: u64, node: u64, before: u64, after: u64, depth: u64) fails { Stuck } {
+    if depth > 4 { fail Stuck { why: "resources laid out in another way" } }
+    let n = n16(d, at + node + 12)? + n16(d, at + node + 14)?
+    for i in 0..n {
+        let v = n32(d, at + node + 16 + 8 * i + 4)?
+        if v >> 31 == 1 { move_resources(mut d, at, v & 0x7FFFFFFF, before, after, depth + 1)? }
+        else { put32(mut d, at + v, less(n32(d, at + v)? + after, before)?)? }
+    }
+}
+
+/// Why the debug file `debug` depends on where it was made, in a way that cannot be moved, or nothing.
+pub fn rooted(debug: [u8], way: Way, edits: Edits, library: str) -> str needs { Zlib } fails { Stuck } {
+    if debug.len() == 0 { return "" }
+    let x = debug_of(debug)?
+    let heap = stream(x.t.streams, "#Blob")?
+    let blobs = part(debug, heap.at, heap.len)?
+    let i: u64 = 1
+    while i < blobs.len() {
+        let at = i.to_u32()
+        let n = packed(blobs, mut i)?
+        let b = part(blobs, i, n)?
+        i += n
+        if x.links.contains(at) || x.names.contains(at) || x.parts.contains(at) { continue }
+        if way.is_in(b) { return "its debug information knows its path" }
+        if !x.sources.contains(at) || n < 4 { continue }
+        let len = n32(b, 0)?
+        // written by the build or by a generator, as nobody else's sources are embedded
+        let text = if len == 0 { b[4..].to_vec() } else { inflated(library, b[4..], len)? }
+        if way.is_in(text) && !edits.texts.contains(std.crypto.sha256(text).to_vec()) { return "a source that was generated knows its path" }
+    }
+    for s in x.t.streams { if s.name != "#Blob" && way.is_in(part(debug, s.at, s.len)?) { return "its debug information knows its path" } }
+    ""
+}
+
+/// Whether the assembly `d` knows where it was compiled, beside where its debug file is.
+pub fn knows_place(d: [u8], way: Way) -> bool {
+    let l = outer_layout(d) ?? { return true }
+    let end = l.at(n32(d, l.directories + 48) ?? 0) ?? { return true }
+    way.is_in(d[..std.num.min(end, d.len())])
+}
+
+/// Whether there is a name like `<File>F{64 digits}__Type`: the digits are a hash of the path.
+priv fn has_file_local(d: [u8]) -> bool {
+    let i = std.bytes.find(d, 0, d.len(), b">F")
+    while i < d.len() {
+        let k = i + 2
+        while k < d.len() && k < i + 66 && is_digit_of_hash(d[k]) { k += 1 }
+        if k == i + 66 { return true }
+        i = std.bytes.find(d, i + 1, d.len(), b">F")
+    }
+    false
+}
+
+/// The names of the source files in a debug file.
+pub fn documents(debug: [u8]) -> Vec<str> fails { Stuck } {
+    let x = debug_of(debug)?
+    let heap = stream(x.t.streams, "#Blob")?
+    let blobs = part(debug, heap.at, heap.len)?
+    let all: Vec<str> = []
+    for n in x.names.items_view() { all.push(std.text.from_utf8_lossy(document(blobs, blob_at(blobs, n.to_u64())?)?)) }
+    all
+}
+
+test "the version that Windows shows" {
+    // a part that holds two texts, of which the second is made longer
+    let one = version_text("C", "\u{a9} me")
+    let whole = version_node("V", [one.clone(), version_text("P", "1.2.3-alpha.0.9+0123456789")])?
+    let none = Way { from: "", to: "" }
+    assert none.version_info(whole)? == whole
+    let way = Way { from: "/a", to: "/a", old: "0123456789", new: "9876543210", versions: [("1.2.3-alpha.0.9", "1.2.3-alpha.0.10")].to_vec() }
+    assert way.version_info(whole)? == version_node("V", [one, version_text("P", "1.2.3-alpha.0.10+9876543210")])?
+}
+
+/// A part of such a version, as a compiler writes it, for the test.
+priv fn version_text(name: str, value: str) -> Vec<u8> {
+    let v = wide(value)
+    let d: Vec<u8> = [0u8, 0, 0, 0, 1, 0].to_vec()
+    append(mut d, wide(name))
+    d.push(0)
+    d.push(0)
+    while d.len() % 4 != 0 { d.push(0) }
+    append(mut d, v)
+    d.push(0)
+    d.push(0)
+    d[0] = d.len().to_u8()
+    d[2] = (v.len() / 2 + 1).to_u8()
+    d
+}
+
+priv fn version_node(name: str, parts: [Vec<u8>]) -> Vec<u8> fails { Stuck } {
+    let d: Vec<u8> = [0u8, 0, 0, 0, 1, 0].to_vec()
+    append(mut d, wide(name))
+    d.push(0)
+    d.push(0)
+    for p in parts {
+        while d.len() % 4 != 0 { d.push(0) }
+        append(mut d, p)
+    }
+    put16(mut d, 0, d.len())?
+    d
+}

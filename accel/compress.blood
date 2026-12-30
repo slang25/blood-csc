@@ -1,0 +1,64 @@
+/// Compression as .NET does it, by .NET's own library.
+namespace accel
+
+pub shareable extern service Zlib {
+    fn deflate(library: [u8], d: [u8], cuts: [u32], mut to: [u8]) -> i64 = "accel_deflate";
+    fn inflate(library: [u8], d: [u8], mut to: [u8]) -> i64 = "accel_inflate";
+}
+
+/// `d`, which the compiler wrote in the pieces that end at `cuts`, compressed.
+priv fn deflated(library: str, d: [u8], cuts: [u32]) -> Vec<u8> needs { Zlib } fails { Stuck } {
+    let to: Vec<u8> = Vec.filled(d.len() + d.len() / 8 + 32768, 0)
+    let n = Zlib.deflate(std.bytes.of_str(library), d, cuts, mut to.view_of_mut())
+    if n < 0 { fail Stuck { why: "$library does not compress" } }
+    to.truncate(n.to_u64())
+    to
+}
+
+/// `d`, which is `len` bytes when it is not compressed.
+priv fn inflated(library: str, d: [u8], len: u64) -> Vec<u8> needs { Zlib } fails { Stuck } {
+    if len > 1 << 30 { fail Stuck { why: "compressed data that is too long" } }
+    let to: Vec<u8> = Vec.filled(len, 0)
+    if Zlib.inflate(std.bytes.of_str(library), d, mut to.view_of_mut()) < 0 { fail Stuck { why: "compressed data that is damaged" } }
+    to
+}
+
+/// .NET's compression libraries under `root`, those of the major version of the SDK that `csc` is in
+/// first, and of those the newest.
+pub fn libraries(root: str, csc: str) -> Vec<str> needs { std.sys.Fs } {
+    let sdk: str = if csc.starts_with("$root/sdk/") { csc[root.len() + 5..].clone() } else { "" }
+    let wanted = version_of(sdk)[0]
+    let all: Vec<([u64; 3], str)> = []
+    for e in std.sys.Fs.list("$root/shared/Microsoft.NETCore.App") ?? Vec.new<std.sys.DirEntry>() { all.push((version_of(e.name), e.name.clone())) }
+    all.sort_by { (a: ([u64; 3], str), b: ([u64; 3], str)) -> Ordering =>
+        let x = a.0
+        let y = b.0
+        if (x[0] == wanted) != (y[0] == wanted) { return if x[0] == wanted { .Less } else { .Greater } }
+        for i in 0..3u64 { if x[i] != y[i] { return y[i].cmp(x[i]) } }
+        // a release before its previews
+        a.1.len().cmp(b.1.len())
+    }
+    let paths: Vec<str> = []
+    for x in all {
+        let p = "$root/shared/Microsoft.NETCore.App/${x.1}/libSystem.IO.Compression.Native.so"
+        if !look(p).is_gone() { paths.push(move p) }
+    }
+    paths
+}
+
+/// The first three numbers in `text`, up to a slash.
+priv fn version_of(text: str) -> [u64; 3] {
+    let v: [u64; 3] = [0; 3]
+    let i: u64 = 0
+    for c in std.bytes.of_str(text) {
+        if c == '.' { i += 1; if i == 3 { break }; continue }
+        if c < '0' || c > '9' { break }
+        if v[i] < 1_000_000 { v[i] = v[i] * 10 + (c - '0').to_u64() }
+    }
+    v
+}
+
+test "versions" {
+    assert version_of("10.0.405/Roslyn") == [10, 0, 405]
+    assert version_of("11.0.0-rc.1.26451") == [11, 0, 0]
+}

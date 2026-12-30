@@ -1,0 +1,1275 @@
+/// Takes over what another checkout of the same repository has built, such as another worktree.
+///
+/// After a build has been recorded, what it made is put on a shelf: the plan, and every file that came out,
+/// except copies. In a checkout that was never built, the newest of those is taken from the shelf, moved to
+/// the new place, and replayed. Most assemblies are then moved by `relocate.blood`, and the compiler only does
+/// those that cannot be, and those whose sources are different here.
+///
+/// Two rules keep it honest. Before something goes on the shelf, everything in it has been made again from
+/// what we think it is made of, and came out the same; a file that did not, or of a kind we do not know, keeps
+/// the whole build off the shelf. And whatever the build read has to be the same in the new place, or to be
+/// something that only a compiler reads.
+namespace accel
+
+/// Builds of one kind that are kept on the shelf, whatever their size. More are, up to `MOST_ON_SHELF`, while all of
+/// them together are no more than `SHELF_SIZE`: every worktree that goes its own way adds one, and the one that the
+/// next worktree needs should not have to go for them.
+priv const ON_SHELF: u64 = 4
+priv const MOST_ON_SHELF: u64 = 16
+priv const SHELF_SIZE: u64 = 1 << 30
+
+/// One build of one checkout.
+@derive(bind.Pack)
+pub struct Donor {
+    format: u64
+    /// The checkout it was made in.
+    root: str
+    commit: str
+    plan: Plan
+    state: State
+    goods: Vec<Good>
+    /// When each was written, and its permissions.
+    times: Vec<i64>
+    modes: Vec<u16>
+    /// Why each step can only be compiled, or nothing if its output can be moved.
+    fixed: Vec<str>
+    /// The generators of each step that we know nothing about, with what stands for each in our notes.
+    unseen: Vec<Vec<(str, str)>>
+    /// The compressor that each step's compiler used.
+    libraries: Vec<str>
+    /// What was said about restoring the projects, for a checkout where nothing was restored before.
+    restored: Vec<str>
+    /// Folders with nothing in them, and those that were made for generators.
+    empty: Vec<str>
+    /// The files in the folders above the checkout that can have mattered.
+    above: Vec<str>
+    /// The project files look for files above the checkout by themselves.
+    looks_up: bool
+    /// Why it is of no use at another commit, or nothing.
+    bound: str
+    /// Texts that the project files look for in paths.
+    literals: Vec<str>
+    /// The versions that were made from the commit and the tags before it.
+    versions: Vec<Version>
+}
+
+/// What MinVer said: the command, and the version that came out.
+@derive(bind.Pack)
+priv struct Version { line: str, said: str }
+
+/// Where the builds are that a checkout could take over.
+priv struct Shelf { folder: str, root: str, common: str, commit: str }
+
+/// `args`: what was asked for. `tool`: which version of this program this is.
+priv fn shelf_of(cache: str, at: Where, args: Vec<str>, tool: str) -> Option<Shelf> needs { std.sys.Fs } {
+    let (mine, common) = repository(at.folder)
+    if common == "" { return .None }
+    let root = checkout_root(at.folder)
+    let below: str = if at.folder == root { "" } else { at.folder[root.len()..].clone() }
+    let what = "${at.dotnet}\n$common\n$below\n$tool\n${std.text.join(args, "\n").replace(root, "<root>")}"
+    let id = digest(std.bytes.of_str(what))
+    .Some(Shelf { folder: "$cache/shelf/${id.a}-${id.b}", root, common: common.clone(), commit: commit(mine, common) })
+}
+
+priv fn commit_of(s: Shelf) -> str needs { std.sys.Fs } { let (mine, common) = repository(s.root); commit(mine, common) }
+
+/// Paths are looked for in files and command lines, so one that could be written in several ways there is no good.
+priv fn is_plain_path(p: str) -> bool {
+    for c in std.bytes.of_str(p) { if !is_word(c) && c != '/' && c != '.' && c != '+' && c != '-' && c != '~' && c != '=' { return false } }
+    p.len() > 1
+}
+
+/// A place that is not there, to try moving things to. Its length and its letters are unlike those of any real one.
+/// `commit`: the one that is written into what is built, if it is.
+priv fn nowhere(root: str, commit: str, versions: Vec<Version>) -> Way {
+    let all: Vec<(str, str)> = []
+    for v in versions { all.push((v.said.clone(), unreal(v.said))) }
+    Way { versions: move all, from: root.clone(), to: "/Blood/no.such-place/${leaf(root).len()}/a+b", old: commit.clone(), new: if commit == "" { "" } else { hex(std.crypto.sha1(std.bytes.of_str(commit))) } }
+}
+
+/// A version like `v`, with other numbers after the first hyphen.
+@overflow(wrap)
+priv fn unreal(v: str) -> str {
+    let b = std.bytes.of_str(v)
+    let k = next(v, "-", 0)
+    while k < b.len() { if b[k] >= '0' && b[k] <= '9' { b[k] = '0' + (b[k] - '0' + 5) % 10 }; k += 1 }
+    std.text.from_utf8_lossy(b)
+}
+
+/// Whether `path` and the checkout are in the same folder of the home folder: then a project could have come
+/// to it by `../..`, and would mean another file elsewhere.
+priv fn is_near(path: str, root: str, home: str) -> bool {
+    let base = if root.starts_with("$home/") { home.clone() } else { "" }
+    if !path.starts_with("$base/") { return false }
+    let top = root[base.len() + 1..next(root, "/", base.len() + 1)].clone()
+    // of a checkout right in the home folder, everything there but the settings of programs
+    let beside = (std.path.parent(root) ?? "") == home && !path.starts_with("$home/.")
+    beside || path == "$base/$top" || path.starts_with("$base/$top/")
+}
+
+/// The files in folders above `root` that can matter to a build in it.
+priv fn above_of(root: str, looks_up: bool) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    let d = std.path.parent(root) ?? "/"
+    let own = (std.sys.Fs.read_text("$root/.editorconfig") ?? "").lower().replace(" ", "").replace("\r", "")
+    let stops = own.starts_with("root=true\n") || own.contains("\nroot=true\n") || own.starts_with("\u{FEFF}root=true\n")
+    while true {
+        for n in LOOKED_FOR {
+            let f = if d == "/" { "/$n" } else { "$d/$n" }
+            let counts = match n {
+                // the repository is found in the checkout itself
+                ".git" | ".gitignore" => false
+                ".editorconfig" => !stops
+                // only the nearest is used
+                "Directory.Build.props" | "Directory.Build.targets" | "Directory.Build.rsp" | "Directory.Packages.props" | "Directory.Solution.props" | "Directory.Solution.targets" | "global.json" => looks_up || look("$root/$n").is_gone()
+                _ => true
+            }
+            if counts && !look(f).is_gone() { all.push(f) }
+        }
+        if d == "/" { break }
+        d = std.path.parent(d) ?? "/"
+    }
+    all
+}
+
+/// Notes the texts that a project file looks for in paths: where one is in the path of only one of two
+/// checkouts, a condition can come out differently. An empty one stands for something that always can.
+priv fn note_literals(text: str, mut to: Vec<str>) {
+    for call in [".Contains(", ".StartsWith(", ".EndsWith(", ".IndexOf(", ".LastIndexOf(", ".Replace(", ".Split(", ".Substring(", "IsMatch("] {
+        let i = next(text, call, 0)
+        while i < text.len() {
+            let from = i
+            while from > 0 && is_word(text.byte(from - 1)) { from -= 1 }
+            let of = text[from..i].lower()
+            let is_path = of == ""
+            for w in ["dir", "path", "root", "folder", "file"] { if of.contains(w) { is_path = true } }
+            if is_path {
+                let a = argument(text, i + call.len())
+                let one = a.split(",")[0].trim()
+                let is_number = one != ""
+                for c in std.bytes.of_str(one) { if c < '0' || c > '9' { is_number = false } }
+                if call == ".Substring(" { if is_number && one != "0" { to.push("") } }
+                // the same slash either way
+                else if !one.contains("$$(") && one != "\\" && one != "/" { to.push(one.replace("\\", "/")) }
+                else if one == "/" && (call == ".Split(" || call == ".IndexOf(") { to.push("") }
+            }
+            i = next(text, call, i + call.len())
+        }
+    }
+}
+
+/// Generators whose sources we have compared between checkouts. Others could make something of the path that
+/// does not show, such as a hash: they are only trusted once what they made in two checkouts was the same.
+priv const GENERATORS: [str; 6] = ["PolySharp.SourceGenerators", "CsvHelper.Generators", "Microsoft.Extensions.Logging.Generators", "MemoryPack.Generator", "InterfaceStubGeneratorV2", "Microsoft.AspNetCore.App.SourceGenerators"]
+
+/// The generator that made the source `name` in a debug file, if one did and we do not know it. `into`: where
+/// the project has its generators write files, or nothing.
+priv fn unstudied(name: str, root: str, into: str) -> str needs { std.sys.Fs } {
+    let path = if name.starts_with("/_/") { "$root/${name[3..]}" } else { name.clone() }
+    if (into == "" || !path.starts_with("$into/")) && !look(path).is_gone() { return "" }
+    let parts = path.split("/")
+    if parts.len() < 3 { return name.clone() }
+    let g = parts[parts.len() - 3].clone()
+    for k in GENERATORS { if k == g { return "" } }
+    g
+}
+
+/// The generators of step `x` that we do not know, each with a name for our notes: which generator it is, in
+/// which version, for which project. Fails if it cannot be told where one comes from.
+priv fn unseen_by(x: Step, debug: [u8], way: Way) -> Vec<(str, str)> needs { std.sys.Fs } fails { Stuck } {
+    let all: Vec<(str, str)> = []
+    if debug.len() == 0 { return all }
+    let once = Set.new<str>()
+    let blank_versions: Vec<(str, str)> = []
+    for v in way.versions { let k = next(v.0, "-", 0); blank_versions.push((v.0.clone(), "${v.0[0..k]}${"-".repeat(v.0.len() - k)}")) }
+    let blank = Way { from: way.from.clone(), to: way.from.clone(), old: way.old.clone(), new: "0".repeat(way.old.len()), versions: blank_versions }
+    let into = option_of(x.args, "/generatedfilesout:")
+    if into != "" { into = absolute(std.path.parent(x.project) ?? "/", into) }
+    for n in documents(debug)? {
+        let g = unstudied(n, way.from, into)
+        if g == "" || once.contains(g) { continue }
+        once.insert(g.clone())
+        let from = ""
+        for a in x.args { if a.lower().starts_with("/analyzer:") && a.replace("\"", "").ends_with("/$g.dll") { from = a["/analyzer:".len()..].clone().replace("\"", "") } }
+        let d = std.sys.Fs.read(absolute(std.path.parent(x.project) ?? "/", from)) ?? { fail Stuck { why: "it has sources from $g, and it cannot be told what that is" } }
+        // without its id, which is another in every checkout if it was built there
+        let what = digest(shape(blank.recommitted(d)?)?)
+        let id = digest(std.bytes.of_str("$FORMAT\n${x.csc}\n${label(x).replace(way.from, "")}\n$g\n${what.a} ${what.b}"))
+        all.push((move g, "${id.a}-${id.b}"))
+    }
+    all
+}
+
+/// What is known of one step's output.
+priv struct Tried { fixed: str, unseen: Vec<(str, str)>, library: str, goods: Vec<Good>, why: str }
+
+/// The value of the option `name` in a compiler's arguments.
+priv fn option_of(args: Vec<str>, name: str) -> str {
+    for a in args { if a.lower().starts_with(name) { return a[name.len()..].clone().replace("\"", "") } }
+    ""
+}
+
+/// What moving changes in the sources of a step beside their place.
+priv struct Changes { edits: Edits, renames: Renames }
+
+/// `sources`: those that the build wrote itself. `debug`: the debug file of the step.
+priv fn changes_of(sources: Vec<Good>, debug: [u8], way: Way, library: str) -> Changes needs { Zlib } fails { Stuck } {
+    let c = Changes { edits: generated_edits(debug, way, library)?, renames: renames_of(debug)? }
+    for g in sources {
+        c.edits.add(g.data, g.moved(way)?)
+        if g.kind != ENTRY || g.from.len() != 1 { continue }
+        let (old, new) = (entry_name(g.from[0]), entry_name(way.text(g.from[0])?))
+        let name = "Xunit.AutoGenerated._$old"
+        if std.bytes.find(g.data, 0, g.data.len(), std.bytes.of_str("namespace $name\n")) < g.data.len() { c.renames.names.insert(std.bytes.of_str(name), std.bytes.of_str("Xunit.AutoGenerated._$new")) }
+    }
+    c
+}
+
+/// Whether one of the sources of step `x` that were written by hand names the checkout, its commit or its version.
+/// What is compiled then has something in it that stays as it is.
+priv fn is_named_by_hand(x: Step, p: Plan, index: Map<str, u64>, way: Way) -> bool needs { std.sys.Fs } {
+    for r in x.reads {
+        let f = p.files[r.to_u64()]
+        if f.ends_with(".dll") || index.contains(f) { continue }
+        let text = std.sys.Fs.read(f) ?? { return true }
+        if way.is_in(text) || way.is_dated(text) { return true }
+    }
+    false
+}
+
+/// Reads what step `x` made, and tries to move it away and back.
+priv fn try_step(x: Step, p: Plan, way: Way, found: Vec<str>, written: Map<str, u64>, made: Vec<Good>) -> Tried needs { std.sys.Fs, Zlib } {
+    let goods: Vec<Good> = []
+    for w in x.writes {
+        let f = p.files[w.to_u64()].clone()
+        let data = std.sys.Fs.read(f) ?? { return Tried { fixed: "", unseen: [], library: "", goods: [], why: "$f could not be read" } }
+        goods.push(Good { path: f, kind: COMPILED, data, from: [] })
+    }
+    let fixed = ""
+    let library: str = if found.len() > 0 { found[0].clone() } else { "" }
+    let pdb: Vec<u8> = []
+    let knows = false
+    for g in goods {
+        if g.path.ends_with(".pdb") { pdb = g.data.clone() }
+        else if g.path == goods[0].path || g.path.ends_with(".dll") { if knows_place(g.data, way) { knows = true } }
+        else if way.is_in(g.data) || has_file_local(g.data) { fixed = "${leaf(g.path)} knows its path" }
+    }
+    if (knows || way.versions.len() > 0) && is_named_by_hand(x, p, written, way) { fixed = "one of its sources has the path or the version of the checkout in it" }
+    let sources: Vec<Good> = []
+    for r in x.reads { let f = p.files[r.to_u64()]; if f.ends_with(".cs") { if written.lookup(f) is .Some(g) { sources.push(made[g].clone()) } } }
+    for a in x.args { if a.lower() == "/deterministic-" { fixed = "it is made another every time" } }
+    let unseen: Vec<(str, str)> = []
+    let key = option_of(x.args, "/keyfile:")
+    let key_data: Vec<u8> = if key == "" { [] } else { std.sys.Fs.read(absolute(std.path.parent(x.project) ?? "/", key)) ?? Vec.new<u8>() }
+    if fixed == "" {
+        fixed = "there is no compressor for it"
+        let d: [u8] = goods[0].data
+        for k in 0..found.len() {
+            let l = found[k].clone()
+            let why = try {
+                let inside = embedded(d, l)?
+                let debug: [u8] = if inside.len() > 0 { inside } else { pdb }
+                let there_is = changes_of(sources, debug, way, l)?
+                let no = rooted(debug, way, there_is.edits, l)?
+                if no == "" { unseen = unseen_by(x, debug, way)? }
+                if no == "" {
+                    let none = Moved.new()
+                    let after: Vec<Good> = []
+                    for g in sources { after.push(g.gone(way)?) }
+                    let undone = changes_of(after, moved_debug(debug, way, none, there_is.edits, l)?, way.back(), l)?
+                    let there = Tools { way: way.clone(), library: l.clone(), key: key_data.clone(), renames: there_is.renames }
+                    let back = Tools { way: way.back(), library: l.clone(), key: key_data.clone(), renames: undone.renames }
+                    let debug_there: Vec<u8> = if debug.len() > 0 { moved_debug(debug, way, none, there_is.edits, l)? } else { [] }
+                    let debug_back: Vec<u8> = if debug.len() > 0 { moved_debug(debug_there, way.back(), none, undone.edits, l)? } else { [] }
+                    let again = moved_assembly(moved_assembly(d, debug_there, there)?, debug_back, back)?
+                    let ref_again = true
+                    for g in goods.view_of()[1..] { if g.path.ends_with(".dll") && moved_reference(moved_reference(g.data, there)?, back)? != g.data { ref_again = false } }
+                    if !ref_again || again != goods[0].data || pdb.len() > 0 && debug_back != pdb { "it does not come out the same" } else { "" }
+                } else { no }
+            } catch { Stuck { why } => why.clone() }
+            // the first is the likeliest, so what is wrong with that one tells the most
+            if k == 0 || why == "" { fixed = why.clone(); library = l.clone() }
+            if why == "" { break }
+        }
+    }
+    Tried { fixed, unseen: move unseen, library, goods: move goods, why: "" }
+}
+
+/// The files that the generators of the plan's steps wrote. They can be part of the repository.
+priv fn emitted_of(p: Plan, started: i64) -> Map<str, Vec<Good>> needs { std.sys.Fs } {
+    let all = Map.new<str, Vec<Good>>()
+    for x in p.steps {
+        let to = option_of(x.args, "/generatedfilesout:")
+        if to == "" { continue }
+        let top = absolute(std.path.parent(x.project) ?? "/", to)
+        if all.contains(top) { continue }
+        let found: Vec<Good> = []
+        let folders = [top.clone()].to_vec()
+        let k: u64 = 0
+        while k < folders.len() {
+            let d = folders[k].clone()
+            k += 1
+            for e in std.sys.Fs.list(d) ?? Vec.new<std.sys.DirEntry>() {
+                let f = "$d/${e.name}"
+                if e.kind == std.sys.FileKind.Dir { folders.push(f); continue }
+                if look(f).changed >= started { found.push(Good { path: f.clone(), kind: EMITTED, data: std.sys.Fs.read(f) ?? Vec.new<u8>(), from: [] }) }
+            }
+        }
+        all.insert(top, move found)
+    }
+    all
+}
+
+/// Whose version a `*.deps.json` has in it, and what that can be now.
+priv struct Named { name: str, minver: str, others: Vec<str> }
+
+/// The text with the version of this build. MSBuild only writes the file again when a project file or a package
+/// is newer, so a version made from the commit is that of an earlier build. Nothing if it cannot be told.
+priv fn Named.current(n: Named, text: str) -> Option<str> {
+    let start = next(text, "\"${n.name}/", 0) + n.name.len() + 2
+    if start >= text.len() { return .None }
+    let was = text[start..next(text, "\"", start)].clone()
+    if n.minver == "" { return if n.others.contains(was) { .Some(text.clone()) } else { .None } }
+    if was == n.minver { return .Some(text.clone()) }
+    let old = "\"${n.name}/$was\": {"
+    if text.split(old).len() != 3 { return .None }
+    .Some(text.replace(old, "\"${n.name}/${n.minver}\": {"))
+}
+
+/// The `*.deps.json` that were not written in this recording, by name.
+priv fn kept_versions(p: Plan, r: Recording, versions: Vec<Version>) -> Map<str, Named> needs { std.sys.Fs } {
+    let all = Map.new<str, Named>()
+    for k in r.skipped {
+        if k.target != "GenerateBuildDependencyFile" { continue }
+        let of = r.projects.get(k.project) ?? { continue }
+        for x in p.steps {
+            if x.project != of.file || x.framework != of.framework { continue }
+            let made = p.files[x.writes[0].to_u64()].clone()
+            let name = leaf(made)[0..leaf(made).len() - ending(made).len()].clone()
+            let project = leaf(x.project)
+            let info = std.sys.Fs.read_text("${std.path.parent(made) ?? "/"}/${project[0..project.len() - ending(project).len()]}.AssemblyInfo.cs") ?? ""
+            let mark = "AssemblyInformationalVersionAttribute(\""
+            let start = next(info, mark, 0) + mark.len()
+            let others: Vec<str> = []
+            let minver = ""
+            if start < info.len() {
+                let whole = info[start..next(info, "\"", start)].clone()
+                let said = whole[0..next(whole, "+", 0)].clone()
+                for v in versions { if v.said == said { minver = said.clone() } }
+                others.push(move said)
+            }
+            // a project can call itself something else there; NuGet has its version too
+            for f in p.files {
+                if minver != "" || leaf(f) != "project.assets.json" { continue }
+                let text = std.sys.Fs.read_text(f) ?? ""
+                if !text.contains("\"projectPath\": \"${x.project}\"") { continue }
+                let from = next(text, "\"version\": \"", next(text, "\n  \"project\": {", 0)) + 12
+                if from < text.len() { others.push(text[from..next(text, "\"", from)].clone()) }
+            }
+            let file = "$name.deps.json"
+            // built for several frameworks, and not the same in all
+            if all.lookup(file) is .Some(y) && y.minver != minver { minver = ""; others = [] }
+            all.insert(file, Named { name, minver, others })
+        }
+    }
+    all
+}
+
+test "the version of an earlier build" {
+    let text = "{ \"A/1.0.0-alpha.0.9\": { \"B\": \"1.0.0-alpha.0.9\" }, \"A/1.0.0-alpha.0.9\": { } }"
+    let made = Named { name: "A", minver: "1.0.0-alpha.0.10", others: [] }
+    assert made.current(text) == .Some("{ \"A/1.0.0-alpha.0.10\": { \"B\": \"1.0.0-alpha.0.9\" }, \"A/1.0.0-alpha.0.10\": { } }")
+    assert (Named { name: "A", minver: "", others: ["1.0.0-alpha.0.9"].to_vec() }).current(text) == .Some(text.clone())
+    assert (Named { name: "A", minver: "", others: ["1.0.0"].to_vec() }).current(text) is .None
+    assert (Named { name: "C", minver: "1.0.0", others: [] }).current(text) is .None
+}
+
+/// The files that a build made beside those of the plan's steps and copies, not yet looked into; or why
+/// they cannot all be told.
+priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, emitted: Map<str, Vec<Good>>, versions: Vec<Version>, kept: Map<str, Named>) -> (Vec<Good>, Vec<str>, str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let ours = Set.new<str>()
+    for i in 0..p.files.len() { if p.roles[i] == OURS { ours.insert(p.files[i].clone()) } }
+    let project_of = Map.new<str, str>()
+    // where to look: the folders that MSBuild made for each project
+    let made = Set.new<str>()
+    let names = Set.new<str>()
+    let within = "$root/"
+    for x in p.steps {
+        let d = std.path.parent(p.files[x.writes[0].to_u64()]) ?? "/"
+        if !d.starts_with(within) { return ([], [], "it builds in $d, which is outside the checkout") }
+        made.insert(d.clone())
+        project_of.insert(d.clone(), x.project.clone())
+        for f in (std.sys.Fs.read_text("$d/${leaf(x.project)}.FileListAbsolute.txt") ?? "").lines() {
+            let g = std.path.normalize(f)
+            if !g.starts_with(within) { return ([], [], "it makes $g, which is outside the checkout") }
+            if !look(g).is_gone() { names.insert(g) }
+        }
+    }
+    for f in p.files { if f.starts_with(within) && (f.ends_with(".nuget.g.props") || leaf(f) == "project.assets.json") { made.insert(std.path.parent(f) ?? "/") } }
+    let folders = made.items_view().to_vec()
+    for o in ours.items_view() { let d = std.path.parent(o) ?? "/"; if !d.starts_with(within) { return ([], [], "it makes $o, which is outside the checkout") }; if !made.contains(d) { made.insert(d.clone()); folders.push(d) } }
+    let empty: Vec<str> = []
+    let k: u64 = 0
+    while k < folders.len() {
+        let d = folders[k].clone()
+        k += 1
+        let inside = std.sys.Fs.list(d) ?? Vec.new<std.sys.DirEntry>()
+        if inside.len() == 0 { empty.push(d.clone()) }
+        for e in inside {
+            let f = "$d/${e.name}"
+            if e.kind == std.sys.FileKind.Dir {
+                if made.contains(f) || emitted.contains(f) { continue }
+                if look(f).changed >= started { made.insert(f.clone()); folders.push(f) }
+                // made by an earlier build, and by a first one too
+                else if project_of.contains(d) && (std.sys.Fs.list(f) ?? Vec.new<std.sys.DirEntry>()).len() == 0 && !look(f).is_gone() { empty.push(f) }
+                continue
+            }
+            if ours.contains(f) || names.contains(f) { continue }
+            if kind_of(f) is .Some(kind) { if kind != SAME || look(f).changed >= started || project_of.contains(d) { names.insert(f) }; continue }
+            if look(f).changed >= started { return ([], [], "$f is of a kind that we do not know") }
+        }
+    }
+    // MSBuild makes these before it compiles, and the generators may write nothing
+    for d in emitted.keys_view() { if d.starts_with(within) && !look(d).is_gone() && !empty.contains(d) { empty.push(d.clone()) } }
+    let by_length = Map.new<u64, Vec<str>>()
+    for i in 0..p.files.len() {
+        if p.roles[i] != STILL && p.roles[i] != INPUT || names.contains(p.files[i]) { continue }
+        let n = s.seen[i].len
+        let same = by_length.remove(n) ?? Vec.new<str>()
+        same.push(p.files[i].clone())
+        by_length.insert(n, move same)
+    }
+    for n in names.items_view() { if (kind_of(n) ?? COPIED) == SAME { let k = look(n).len; let same = by_length.remove(k) ?? Vec.new<str>(); same.push(n.clone()); by_length.insert(k, move same) } }
+    let all: Vec<Good> = []
+    for n in names.items_view() {
+        if ours.contains(n) { continue }
+        let kind = kind_of(n) ?? COPIED
+        if kind == LEFT_OUT { continue }
+        let g = Good { path: n.clone(), kind, data: std.sys.Fs.read(n) ?? { return ([], [], "$n could not be read") }, from: [] }
+        if n.ends_with(".deps.json") && kept.lookup(leaf(n)) is .Some(x) {
+            let .Some(now) = x.current(std.text.from_utf8_lossy(g.data)) else { return ([], [], "$n is from an earlier build, and may have the version of that") }
+            g.data = std.bytes.of_str(now)
+        }
+        if kind == COPIED {
+            let mine = digest(g.data)
+            // any of those that are the same may be what it is a copy of
+            for f in by_length.lookup(g.data.len()) ?? Vec.new<str>() { if f != n && read_digest(f) == mine { g.from.push(f.clone()) } }
+            if g.from.len() == 0 { return ([], [], "$n is of a kind that we do not know") }
+        }
+        all.push(move g)
+    }
+    // what the hashes are of
+    let hashes = by_hash(r.hashed)
+    let assets = by_cache(r.assets)
+    let specs = Map.new<str, str>()
+    for g in all { if g.path.ends_with(".nuget.dgspec.json") { let d = std.path.parent(g.path) ?? "/"; specs.insert(d.clone(), if specs.contains(d) { "" } else { std.text.from_utf8_lossy(g.data) }) } }
+    let way = nowhere(root, p.commit, versions)
+    let done = std.tasks.par_map_dynamic(all, 8) { g =>
+        let x = g.clone()
+        let d = std.path.parent(x.path) ?? "/"
+        let why = try { x.studied(way, hashes, assets, specs.lookup(d) ?? "", project_of.lookup(d) ?? "")?; "" } catch { Stuck { why } => "${x.path}: $why" }
+        (move x, move why)
+    }
+    let good: Vec<Good> = []
+    for x in done { if x.1 != "" { return ([], [], x.1.clone()) }; good.push(x.0.clone()) }
+    (move good, move empty, "")
+}
+
+/// What others need to take over the build that was just recorded, or why they cannot.
+priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, started: i64) -> (Option<Donor>, str) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, Zlib } {
+    if p.refused != "" { return (.None, "it cannot be replayed") }
+    if !is_plain_path(shelf.root) { return (.None, "the path of the checkout has unusual letters in it") }
+    let root = shelf.root.clone()
+    let within = "$root/"
+    let literals: Vec<str> = []
+    let looks_up = false
+    for i in 0..p.files.len() {
+        let f = p.files[i].clone()
+        if f.starts_with(within) {
+            if p.roles[i] == STILL && (is_project(f) || f.ends_with(".props") || f.ends_with(".targets")) {
+                let text = std.sys.Fs.read_text(f) ?? ""
+                note_literals(text, mut literals)
+                if text.contains("FileAbove(") { looks_up = true }
+            }
+            continue
+        }
+        if f == "/" || at.is_foreign(f) || f.starts_with("${shelf.common}/") || !is_near(f, root, at.home) { continue }
+        let known = false
+        for n in LOOKED_FOR { if leaf(f) == n { known = true } }
+        if !known { return (.None, "it looks at $f, which is outside the checkout") }
+    }
+    let emitted = emitted_of(p, started)
+    let bound = ""
+    let versions = try { versions_of(p, r, at)? } catch { Unfit { why } => { bound = why.clone(); Vec.new<Version>() } }
+    let kept = kept_versions(p, r, versions)
+    let (goods, empty, why) = goods_of(p, s, r, root, started, emitted, versions, kept)
+    if why != "" && versions.len() > 0 {
+        // it may still do for the same commit
+        bound = why.clone()
+        versions = []
+        let again = goods_of(p, s, r, root, started, emitted, versions, kept)
+        goods = again.0.clone()
+        empty = again.1.clone()
+        why = again.2.clone()
+    }
+    if why != "" { return (.None, why) }
+    let times: Vec<i64> = []
+    let modes: Vec<u16> = []
+    let restored: Vec<str> = []
+    for g in goods {
+        let st = std.sys.Fs.stat(g.path) ?? { return (.None, "${g.path} is gone") }
+        times.push(st.modified.ns)
+        modes.push(st.mode & 0o777)
+        if g.kind == RESTORED {
+            let text = std.text.from_utf8_lossy(g.data)
+            let i = next(text, "\"projectFilePath\": \"", 0) + 20
+            if i < text.len() { restored.push("Restored ${text[i..next(text, "\"", i)]} (in 1 ms).") }
+        }
+    }
+    restored.sort()
+    // as it was said, unless some of it had been restored before
+    let said: Vec<str> = []
+    for x in r.said { if x.task == "RestoreTask" { said.push(x.text.clone()) } }
+    let restores: u64 = 0
+    for x in said { if x.starts_with("Restored ") { restores += 1 } }
+    if restores == restored.len() { restored = move said }
+    let way = nowhere(root, p.commit, versions)
+    let found = Map.new<str, Vec<str>>()
+    for x in p.steps { if !found.contains(x.csc) { found.insert(x.csc.clone(), libraries(at.root, x.csc)) } }
+    let written = Map.new<str, u64>()
+    for g in 0..goods.len() { written.insert(goods[g].path.clone(), g) }
+    let made = goods.clone()
+    let tried = std.tasks.par_map_dynamic(p.steps, 1) { x => try_step(x, p, way, found.lookup(x.csc) ?? Vec.new<str>(), written, made) }
+    let unseen: Vec<Vec<(str, str)>> = []
+    let fixed: Vec<str> = []
+    let used: Vec<str> = []
+    for t in tried {
+        if t.why != "" { return (.None, t.why.clone()) }
+        fixed.push(t.fixed.clone())
+        unseen.push(t.unseen.clone())
+        used.push(t.library.clone())
+        for g in t.goods { goods.push(g.clone()); times.push(0); modes.push((std.sys.Fs.stat(g.path) ?? { return (.None, "${g.path} is gone") }).mode & 0o777) }
+    }
+    for i in 0..p.steps.len() {
+        let to = option_of(p.steps[i].args, "/generatedfilesout:")
+        if to == "" || fixed[i] != "" { continue }
+        // files of an earlier build may lie beside those of the last one
+        if look(p.files[p.steps[i].writes[0].to_u64()]).changed < started { fixed[i] = "it was not compiled in the build that was recorded, so we cannot tell which files its generators wrote"; continue }
+        for g in emitted.lookup(absolute(std.path.parent(p.steps[i].project) ?? "/", to)) ?? Vec.new<Good>() {
+            if !g.path.starts_with(within) { return (.None, "it makes ${g.path}, which is outside the checkout") }
+            if way.is_in(g.data) || has_file_local(g.data) || way.is_dated(g.data) { fixed[i] = "its generators write files that know their place" }
+        }
+    }
+    for e in emitted.values_view() { for g in e { if !g.path.starts_with(within) { continue }; goods.push(g.clone()); times.push(0); modes.push((std.sys.Fs.stat(g.path) ?? { return (.None, "${g.path} is gone") }).mode & 0o777) } }
+    if p.commit != "" && bound == "" { for g in goods { if has_short(g.data, p.commit) { bound = "${leaf(g.path)} has a short form of the commit in it" } } }
+    // a part of the version alone could be anything
+    for v in versions {
+        for g in goods {
+            if bound == "" && (has_part(g.data, v.said) || g.path.contains(v.said)) { bound = "${leaf(g.path)} has a part of the version in it" }
+        }
+    }
+    (.Some(Donor { versions: move versions, format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, unseen: move unseen, libraries: move used, restored: move restored, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }), "")
+}
+
+/// Stands for all of `b`. In pieces, because a build can be hundreds of megabytes.
+priv fn seal_of(b: [u8]) -> Digest needs { std.tasks.Tasks } {
+    let size: u64 = 1 << 20
+    let pieces: Vec<u64> = []
+    for i in 0..(b.len() + size - 1) / size { pieces.push(i) }
+    let parts = std.tasks.par_map(pieces) { i => let d = digest(b[i * size..std.num.min((i + 1) * size, b.len())]); "${d.a} ${d.b}" }
+    digest(std.bytes.of_str("${b.len()} ${std.text.join(parts, " ")}"))
+}
+
+priv fn bytes_of(d: Digest) -> Vec<u8> {
+    let all: Vec<u8> = Vec.with_capacity<u8>(16)
+    for x in [d.a, d.b] { for i in 0..8u64 { all.push((x >> i * 8 & 255).to_u8()) } }
+    all
+}
+
+/// Puts what stands for `b` at its end.
+priv fn seal(mut b: Vec<u8>) needs { std.tasks.Tasks } {
+    let d = bytes_of(seal_of(b))
+    append(mut b, d)
+}
+
+/// Whether `b` is as `seal` left it.
+priv fn is_sealed(b: [u8]) -> bool needs { std.tasks.Tasks } {
+    if b.len() < 16 { return false }
+    bytes_of(seal_of(b[0..b.len() - 16])) == b[b.len() - 16..].to_vec()
+}
+
+/// Puts a build on the shelf. Says why not, if it cannot be.
+priv fn put(shelf: Shelf, name: str, d: Donor) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let b: Vec<u8> = Vec.with_capacity<u8>(1 << 20)
+    d.pack(mut b.items)
+    seal(mut b)
+    if (try std.sys.Fs.make_dir_all(shelf.folder)) is .Err(_) || (try std.sys.Fs.write_atomic("${shelf.folder}/${shelf.commit}-$name", b)) is .Err(_) { return "it could not be written" }
+    let all = on_shelf(shelf)
+    let size: u64 = 0
+    for i in 0..all.len() {
+        let f = "${shelf.folder}/${all[i]}"
+        size += look(f).len
+        if i >= MOST_ON_SHELF || i >= ON_SHELF && size > SHELF_SIZE { let _ = try std.sys.Fs.remove(f) }
+    }
+    ""
+}
+
+/// The versions that MinVer made for this build: it is asked again. Fails if they could have been taken apart.
+priv fn versions_of(p: Plan, r: Recording, at: Where) -> Vec<Version> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Unfit } {
+    let lines: Vec<str> = []
+    let known = Set.new<str>()
+    for c in r.ran {
+        if c.task != "Exec" { continue }
+        // the same for every project but for its folder, which only says which repository it is
+        let folder = std.path.parent((r.projects.get(c.project) ?? { fail Unfit { why: "it is not known for which project MinVer ran" } }).file) ?? "/"
+        let rest = c.line.replace("\"$folder\"", "")
+        if rest == c.line { fail Unfit { why: "it is not known for which folder MinVer ran" } }
+        if known.contains(rest) { continue }
+        known.insert(rest)
+        lines.push(c.line.clone())
+    }
+    if lines.len() == 0 { return [] }
+    for i in 0..p.files.len() {
+        let f = p.files[i].clone()
+        if p.roles[i] != STILL || f.starts_with("${at.root}/") || f.starts_with("${at.packages}/minver/") || !(is_project(f) || f.ends_with(".props") || f.ends_with(".targets")) { continue }
+        if takes_apart(std.sys.Fs.read_text(f) ?? "") { fail Unfit { why: "${leaf(f)} makes something else of the version" } }
+    }
+    let said = say_versions(lines)?
+    let all: Vec<Version> = []
+    for i in 0..lines.len() {
+        for f in p.files { if f.starts_with("${at.packages}/") && f.contains("/${said[i]}/") { fail Unfit { why: "a package has the same version" } } }
+        all.push(Version { line: lines[i].clone(), said: said[i].clone() })
+    }
+    all
+}
+
+/// Whether a project file does more with the version than hand it on. Its first three numbers do not matter:
+/// they have to be the same for a build to be taken over.
+priv fn takes_apart(text: str) -> bool {
+    if text.contains("$$(MinVerPreRelease") { return true }
+    for line in text.lines() {
+        for name in ["Version", "PackageVersion", "InformationalVersion", "MinVerVersion", "AssemblyInformationalVersion"] {
+            if line.contains("$$($name.") || line.contains("$$([") && line.contains("$$($name)") { return true }
+        }
+    }
+    false
+}
+
+/// Runs MinVer's commands.
+priv fn say_versions(lines: Vec<str>) -> Vec<str> needs { std.sys.Process, std.tasks.Tasks } fails { Unfit } {
+    let done = std.tasks.par_map_dynamic(lines, 1) { l =>
+        let c = std.sys.command("/bin/sh")
+        std.sys.arg(mut c, "-c")
+        std.sys.arg(mut c, l)
+        try { std.text.from_utf8_lossy(std.sys.Process.run(c)?.stdout) } catch { _ => "" }
+    }
+    let all: Vec<str> = []
+    for d in done {
+        let found = ""
+        for l in d.lines() { if l.trim() != "" && !l.starts_with("MinVer:") { found = if found == "" { l.trim() } else { "?" } } }
+        let k = next(found, "-", 0)
+        // without a hyphen it is a release, where other things can be different
+        if k == found.len() || found.contains("+") || found.contains("?") { fail Unfit { why: "its version is not one between two releases" } }
+        all.push(move found)
+    }
+    all
+}
+
+/// Whether what comes after the hyphen in version `v` stands somewhere without the rest of it.
+priv fn has_part(d: [u8], v: str) -> bool {
+    let k = next(v, "-", 0) + 1
+    for (whole, some, unit) in [(std.bytes.of_str(v), std.bytes.of_str(v[k..]), 1u64), (wide(v), wide(v[k..]), 2u64)] {
+        let i = std.bytes.find(d, 0, d.len(), some)
+        while i < d.len() {
+            let before = k * unit
+            if i < before || !std.slice.eq(d[i - before..i + some.len()], whole) { return true }
+            i = std.bytes.find(d, i + some.len(), d.len(), some)
+        }
+    }
+    false
+}
+
+/// The versions of `d` at the commit that is checked out here.
+priv fn new_versions(d: Donor, to: str) -> Vec<(str, str)> needs { std.sys.Process, std.tasks.Tasks } fails { Unfit } {
+    let lines: Vec<str> = []
+    for v in d.versions { lines.push(v.line.replace("\"${d.root}", "\"$to")) }
+    if lines.len() == 0 { return [] }
+    let said = say_versions(lines)?
+    let all: Vec<(str, str)> = []
+    for i in 0..said.len() {
+        let old = d.versions[i].said.clone()
+        if old[0..next(old, "-", 0)] != said[i][0..next(said[i], "-", 0)] { fail Unfit { why: "its version was $old and is ${said[i]} here" } }
+        for x in all { if x.0 == old && x.1 != said[i] { fail Unfit { why: "$old stands for two versions" } } }
+        all.push((move old, said[i].clone()))
+    }
+    all
+}
+
+/// Removes builds from the shelf that nobody has used since `old`, and what is known of generators from before.
+priv fn tidy_shelf(cache: str, old: i64) needs { std.sys.Fs } {
+    for d in std.sys.Fs.list("$cache/shelf") ?? Vec.new<std.sys.DirEntry>() {
+        let folder = "$cache/shelf/${d.name}"
+        for e in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() { if look("$folder/${e.name}").modified < old { let _ = try std.sys.Fs.remove("$folder/${e.name}") } }
+    }
+}
+
+/// The names of the builds on the shelf: the newest first.
+priv fn on_shelf(shelf: Shelf) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<(i64, str)> = []
+    for e in std.sys.Fs.list(shelf.folder) ?? Vec.new<std.sys.DirEntry>() { if !e.name.starts_with(".") { all.push((look("${shelf.folder}/${e.name}").modified, e.name.clone())) } }
+    all.sort_by { (a: (i64, str), b: (i64, str)) -> Ordering => b.0.cmp(a.0) }
+    let names: Vec<str> = []
+    for x in all { names.push(x.1.clone()) }
+    names
+}
+
+/// What is needed to carry out the plan of a build that was taken over.
+pub struct Hand {
+    donor: Option<Donor>
+    way: Way
+    ids: Moved
+    /// For each file of the plan, whether it is what it was in the other checkout but for the path: 1 yes, 2 no,
+    /// 0 not known yet.
+    same: Vec<u8>
+    /// The number of each compiled file among the donor's.
+    good: Map<u32, u64>
+    /// What each copy is a copy of.
+    source: Map<u32, u32>
+    /// Why each step can only be compiled, or nothing.
+    fixed: Vec<str>
+    /// The steps that are compiled to see whether their generators make the same here.
+    learn: Vec<u32>
+    /// Assemblies that did not have to be compiled.
+    moved: u64
+}
+
+/// For a plan of this checkout's own.
+pub fn Hand.none() -> Hand { Hand { donor: .None, way: Way { from: "", to: "" }, ids: Moved.new(), same: [], good: Map.new<u32, u64>(), source: Map.new<u32, u32>(), fixed: [], learn: [], moved: 0 } }
+
+/// Whether the file `f` is the same as in the other checkout, but for the path.
+fn Hand.is_same(mut h: Hand, f: u32, p: Plan) -> bool needs { std.sys.Fs } {
+    if h.source.lookup(f) is .Some(from) { return h.is_same(from, p) }
+    let v = h.same[f.to_u64()]
+    if v != 0 { return v == 1 }
+    let .Some(d) = h.donor else { return false }
+    let ok = false
+    if h.good.lookup(f) is .Some(g) {
+        // compiled here: a reference to it means the same if only its id is another
+        let now = std.sys.Fs.read(p.files[f.to_u64()]) ?? Vec.new<u8>()
+        if now == d.goods[g].data { ok = true }
+        else if d.goods[g].path.ends_with(".dll") || d.goods[g].path.ends_with(".exe") {
+            ok = try { let same = shape(h.way.recommitted(d.goods[g].data)?)? == shape(now)?; if same { h.ids.ids.insert(identity(d.goods[g].data)?, identity(now)?) }; same } catch { _ => false }
+        }
+    }
+    h.same[f.to_u64()] = if ok { 1 } else { 2 }
+    ok
+}
+
+fn Hand.can_move(mut h: Hand, i: u32, p: Plan) -> bool needs { std.sys.Fs } {
+    let .Some(d) = h.donor else { return false }
+    if h.fixed[i.to_u64()] != "" || d.state.told[i.to_u64()] == "?" { return false }
+    for x in p.steps[i.to_u64()].reads { if !h.is_same(x, p) { return false } }
+    true
+}
+
+/// One step whose output was moved: the ids of its assembly before and after, or why it was not.
+priv struct Shifted { ids: Vec<(Vec<u8>, Vec<u8>)>, why: str }
+
+/// A file that a step writes, moved: the assembly last, as it stands for the rest.
+priv struct Outcome { file: u32, data: Vec<u8>, mode: u16 }
+
+/// Writes what step `i` makes, from what it made in the other checkout.
+fn Hand.move_step(h: Hand, i: u32, p: Plan) -> Shifted needs { std.sys.Fs, Zlib } {
+    let ids: Vec<(Vec<u8>, Vec<u8>)> = []
+    try {
+        for o in h.outcome(i, p, mut ids)? { write_new(p.files[o.file.to_u64()], o.data, o.mode)? }
+        Shifted { ids: move ids, why: "" }
+    } catch {
+        Stuck { why } => Shifted { ids: [], why: why.clone() }
+        std.sys.IoError { path, .. } => Shifted { ids: [], why: "$path could not be written" }
+    }
+}
+
+/// Whether what the compiler made in step `i` is what moving would have made.
+fn Hand.is_right(h: Hand, i: u32, p: Plan) -> bool needs { std.sys.Fs, Zlib } {
+    let ids: Vec<(Vec<u8>, Vec<u8>)> = []
+    try {
+        for o in h.outcome(i, p, mut ids)? { if std.sys.Fs.read(p.files[o.file.to_u64()])? != o.data { return false } }
+        true
+    } catch { _ => false }
+}
+
+/// After a build: takes note of the generators that made the same here as in the other checkout, and of those
+/// that did not. `notes`: the folder for that. Gives back how many steps it was about.
+priv fn Hand.learned(mut h: Hand, p: Plan, notes: str) -> str needs { std.sys.Fs, std.tasks.Tasks, Zlib } {
+    let steps: Vec<u32> = []
+    for i in h.learn.clone() {
+        let all = true
+        for x in p.steps[i.to_u64()].reads { if !h.is_same(x, p) { all = false } }
+        if all { steps.push(i) }
+    }
+    if steps.len() == 0 { return "" }
+    let _ = try std.sys.Fs.make_dir_all(notes)
+    let right = std.tasks.par_map_dynamic(steps, 1) { i => h.is_right(i, p) }
+    let .Some(d) = h.donor else { return "" }
+    let good: u64 = 0
+    for k in 0..steps.len() {
+        if right[k] { good += 1 }
+        for g in d.unseen[steps[k].to_u64()] { let _ = try std.sys.Fs.write_atomic("$notes/${g.1}${if right[k] { ".same" } else { ".other" }}", std.bytes.of_str(g.0)) }
+    }
+    "the generators of $good of ${steps.len()} projects made the same here, which can be moved from now on"
+}
+
+/// What step `i` makes, from what it made in the other checkout. Its ids before and after go to `ids`.
+fn Hand.outcome(h: Hand, i: u32, p: Plan, mut ids: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<Outcome> needs { std.sys.Fs, Zlib } fails { Stuck } {
+    let .Some(d) = h.donor else { fail Stuck { why: "there is nothing to move" } }
+    let x = p.steps[i.to_u64()].clone()
+    let library = d.libraries[i.to_u64()].clone()
+    let main = h.good.lookup(x.writes[0]) ?? { fail Stuck { why: "it is not there" } }
+    let key = option_of(x.args, "/keyfile:")
+    let key_data: Vec<u8> = if key == "" { [] } else { std.sys.Fs.read(absolute(std.path.parent(x.project) ?? "/", key)) ?? Vec.new<u8>() }
+    let debug = embedded(d.goods[main].data, library)?
+    for w in x.writes { let g = h.good.lookup(w) ?? main; if d.goods[g].path.ends_with(".pdb") { debug = d.goods[g].data.clone() } }
+    let sources: Vec<Good> = []
+    for r in x.reads { if p.files[r.to_u64()].ends_with(".cs") { if h.good.lookup(r) is .Some(g) { if d.goods[g].kind != COMPILED { sources.push(d.goods[g].clone()) } } } }
+    let c = changes_of(sources, debug, h.way, library)?
+    let new_debug: Vec<u8> = if debug.len() > 0 { moved_debug(debug, h.way, h.ids, c.edits, library)? } else { [] }
+    let tools = Tools { way: h.way.clone(), library, key: key_data, renames: c.renames }
+    let new = moved_assembly(d.goods[main].data, new_debug, tools)?
+    ids.push((identity(d.goods[main].data)?, identity(new)?))
+    let all: Vec<Outcome> = []
+    for w in x.writes.view_of()[1..] {
+        let g = h.good.lookup(w) ?? main
+        let to = p.files[w.to_u64()].clone()
+        let data = if to.ends_with(".pdb") { new_debug.clone() } else if to.ends_with(".dll") { moved_reference(d.goods[g].data, tools)? } else { d.goods[g].data.clone() }
+        if to.ends_with(".dll") { ids.push((identity(d.goods[g].data)?, identity(data)?)) }
+        all.push(Outcome { file: w, data, mode: d.modes[g] })
+    }
+    all.push(Outcome { file: x.writes[0], data: move new, mode: d.modes[main] })
+    all
+}
+
+/// Moves the output of every step that is ready and can be moved, and of those that then become ready. Leaves
+/// the others for the compiler. Says what went wrong, if anything.
+fn Hand.wave(mut h: Hand, mut w: Work, p: Plan, mut s: State, mut changed: Vec<bool>, mut said: Vec<bool>, mut out: Console) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Zlib } {
+    if h.donor is .None { return "" }
+    while true {
+        let now: Vec<u32> = []
+        let rest: Vec<u32> = []
+        for i in w.ready.clone() { if h.can_move(i, p) { now.push(i) } else { rest.push(i) } }
+        if now.len() == 0 { return "" }
+        w.ready = move rest
+        let made = std.tasks.par_map_dynamic(now, 1) { i => h.move_step(i, p) }
+        for k in 0..now.len() {
+            let i = now[k]
+            if made[k].why != "" {
+                h.fixed[i.to_u64()] = made[k].why.clone()
+                w.ready.push(i)
+                continue
+            }
+            for x in made[k].ids { h.ids.ids.insert(x.0.clone(), x.1.clone()) }
+            for x in p.steps[i.to_u64()].writes { h.same[x.to_u64()] = 1 }
+            h.moved += 1
+            out.warn(p, i)
+            let lost = w.compiled(i, inputs_digest(p.steps[i.to_u64()], s.seen), Reply { ok: true, declined: false, code: 0, text: s.told[i.to_u64()].clone() }, p, mut s, mut changed, mut said, mut out)
+            if lost != "" { return lost }
+        }
+    }
+    ""
+}
+
+/// What is taken from the shelf for this checkout, ready to be replayed.
+priv struct Taken { plan: Plan, state: State, hand: Hand, missing: Set<u64>, written: Vec<str>, newest: i64 }
+
+/// Why a build could not be taken over.
+priv struct Unfit { why: str }
+
+/// The plan of `d` for the checkout `shelf` is for, and what is to be written there. Nothing is written yet.
+priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32, notes: str) -> Taken needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { Unfit, Stuck } {
+    let other = d.plan.commit != "" && d.plan.commit != shelf.commit
+    let way = Way { from: d.root.clone(), to: shelf.root.clone(), old: if other { d.plan.commit.clone() } else { "" }, new: if other { shelf.commit.clone() } else { "" } }
+    let made = std.sys.Clock.wall().ns
+    if d.format != FORMAT || d.plan.format != FORMAT { fail Unfit { why: "it is of another version" } }
+    if !is_plain_path(shelf.root) { fail Unfit { why: "the path of this checkout has unusual letters in it" } }
+    if d.plan.year != 0 && d.plan.year != year { fail Unfit { why: "the year has changed" } }
+    if relevant(at.environment, d.plan.variables) != d.plan.environment { fail Unfit { why: "the environment is different" } }
+    if other && d.bound != "" { fail Unfit { why: "it is of another commit, and ${d.bound}" } }
+    if other && shelf.commit.len() != d.plan.commit.len() { fail Unfit { why: "it is of another commit, and there is none here" } }
+    if other { way.versions = new_versions(d, shelf.root)? }
+    for l in d.literals {
+        let small = l.lower()
+        if small == "" || way.from.lower().contains(small) != way.to.lower().contains(small) { fail Unfit { why: "a project file looks for \"$l\" in a path" } }
+    }
+    if above_of(shelf.root, d.looks_up) != d.above { fail Unfit { why: "there are other files above this checkout" } }
+
+    // the plan, for here
+    let common = "${shelf.common}/"
+    let within = "${d.root}/"
+    let p = d.plan.clone()
+    p.made = made
+    // caches that are not taken along; what is in them depends on nothing but the times of other files
+    for i in 0..p.files.len() { if kind_of(p.files[i]) is .Some(k) && k == LEFT_OUT { p.files[i] = "/"; p.roles[i] = THERE } }
+    let is_own: Vec<bool> = Vec.with_capacity(p.files.len())
+    for i in 0..p.files.len() {
+        let f = p.files[i].clone()
+        let own = f.starts_with(within) && !f.starts_with(common) || f == d.root
+        is_own.push(own)
+        if own { p.files[i] = "${shelf.root}${f[d.root.len()..]}" }
+    }
+    for x in mut p.steps {
+        x.project = way.text(x.project)?
+        for a in mut x.args { a = way.text(a)? }
+    }
+    for f in mut p.folders { f = way.text(f)? }
+    for f in mut p.filter.homes { f = way.text(f)? }
+    for f in mut p.said { f = way.text(f)? }
+    for f in mut p.warnings { f = way.text(f)? }
+    if other { p.commit = shelf.commit.clone() }
+    if p.checkout != "" { p.checkout = (repository(shelf.root)).0 }
+    // the order of files in a command line comes from sorting their paths, mostly
+    for i in 0..p.steps.len() { keeps_order(std.bytes.of_str(std.text.join(d.plan.steps[i].args, "\n")), std.bytes.of_str(std.text.join(p.steps[i].args, "\n")), "\n", true)? }
+
+    // what the build made, and has to make again
+    let good = Map.new<u32, u64>()
+    let index = Map.new<str, u32>()
+    for i in 0..p.files.len() { if !index.contains(p.files[i]) { index.insert(p.files[i].clone(), i.to_u32()) } }
+    let comes = Set.new<str>()
+    let written: Vec<str> = []
+    let fixed = d.fixed.clone()
+    let longer: Vec<Vec<u8>> = []
+    for v in way.versions { if v.0.len() != v.1.len() { longer.push(std.bytes.of_str(v.0)) } }
+    let missing = Set.new<u64>()
+    for g in 0..d.goods.len() {
+        let to = "${shelf.root}${d.goods[g].path[d.root.len()..]}"
+        if d.goods[g].kind == EMITTED {
+            // part of the repository, or written by the compiler if it runs
+            let here = try std.sys.Fs.read(to)
+            if here is .Ok(x) && x == d.goods[g].data { continue }
+            let runs = false
+            for i in 0..p.steps.len() {
+                let into = option_of(p.steps[i].args, "/generatedfilesout:")
+                if into == "" || !to.starts_with("${absolute(std.path.parent(p.steps[i].project) ?? "/", into)}/") { continue }
+                if here is .Ok(_) { fixed[i] = "its generators write a file that is different here" }
+                if fixed[i] != "" { runs = true }
+            }
+            if runs { continue }
+            missing.insert(g)
+        }
+        if index.lookup(to) is .Some(i) { good.insert(i, g) }
+        comes.insert(to.clone())
+        written.push(to)
+    }
+    for i in 0..p.files.len() { if p.roles[i] == OURS && !comes.contains(p.files[i]) { comes.insert(p.files[i].clone()); written.push(p.files[i].clone()) } }
+
+    for i in 0..p.steps.len() {
+        if fixed[i] != "" || longer.len() == 0 { continue }
+        for w in p.steps[i].writes { if good.lookup(w) is .Some(g) { for l in longer { if std.bytes.find(d.goods[g].data, 0, d.goods[g].data.len(), l) < d.goods[g].data.len() { fixed[i] = "its version is of another length" } } } }
+    }
+
+    // what is here has to be what was there
+    let git = "${shelf.root}/.git"
+    let ids: Vec<u64> = []
+    for i in 0..p.files.len() { ids.push(i) }
+    let was = d.state.seen.view_of()
+    let files = p.files.view_of()
+    let roles = p.roles.clone()
+    let own_v = is_own.view_of()
+    let now = std.tasks.par_map_dynamic(ids, 32) { i =>
+        let v = look(files[i])
+        if v.is_gone() || roles[i] == THERE || roles[i] == ABSENT || roles[i] == OURS { return v }
+        if roles[i] == NAMES { v.digest = names_digest(files[i]) }
+        else if !own_v[i] && v.same_stamp(was[i]) { v.digest = was[i].digest }
+        else { v.digest = read_digest(files[i]) }
+        v
+    }
+    let same: Vec<u8> = Vec.filled(files.len(), 1u8)
+    let newest: i64 = 0
+    for i in 0..files.len() {
+        let f = files[i]
+        if f == "/" { continue }
+        if f == git { p.roles[i] = if (std.sys.Fs.read_text(git) ?? "") == "" { THERE } else { STILL }; if p.roles[i] == STILL { now[i].digest = read_digest(git) }; continue }
+        if comes.contains(f) {
+            if !now[i].is_gone() { fail Unfit { why: "$f is there already" } }
+            same[i] = 0
+            continue
+        }
+        if own_v[i] && now[i].modified > newest { newest = now[i].modified }
+        match roles[i] {
+            ABSENT => { if !now[i].is_gone() { fail Unfit { why: "$f is only here" } } }
+            THERE => { if now[i].is_gone() { fail Unfit { why: "$f is not here" } } }
+            _ => {
+                if now[i].is_gone() { fail Unfit { why: "$f is not here" } }
+                if now[i].digest == was[i].digest { continue }
+                if roles[i] == INPUT && own_v[i] { same[i] = 2; continue }
+                fail Unfit { why: "$f is different" }
+            }
+        }
+    }
+    if newest >= made { fail Unfit { why: "there are files here from the future" } }
+    for g in d.goods {
+        if g.kind != COPIED { continue }
+        for x in g.from { let from = way.text(x)?; if index.lookup(from) is .Some(i) { if same[i.to_u64()] == 2 { fail Unfit { why: "$from is copied, and different" } } } }
+    }
+    // the names in each folder have to be the same, once everything is there
+    let coming = Map.new<str, Vec<str>>()
+    for f in comes.items_view() { let at = std.path.parent(f) ?? "/"; let all = coming.remove(at) ?? Vec.new<str>(); all.push(leaf(f)); coming.insert(at, move all) }
+    let stamps: Vec<i64> = []
+    let known = Set.new<str>()
+    for f in p.folders { known.insert(f.clone()) }
+    for k in 0..p.folders.len() {
+        let below: Vec<str> = []
+        stamps.push(look(p.folders[k]).modified)
+        if listing_with(p.folders[k], p.filter, coming.lookup(p.folders[k]) ?? Vec.new<str>(), mut below) != d.state.folder_digests[k] { fail Unfit { why: "there are other files in ${p.folders[k]}" } }
+        // whether those in the last one were there before is not known, and does not matter
+        if p.flat && k + 1 == p.folders.len() { continue }
+        for f in below { if !known.contains(f) && matters_below(f, p.filter) { fail Unfit { why: "$f is only here" } } }
+    }
+
+    // files that must not turn up in the folders above this checkout
+    let m = Making { plan: move p, index: Map.new<str, u32>() }
+    for x in index.keys_view() { m.index.insert(x.clone(), index.lookup(x) ?? 0) }
+    let up = std.path.parent(shelf.root) ?? "/"
+    while true {
+        for n in LOOKED_FOR { m.either(if up == "/" { "/$n" } else { "$up/$n" }) }
+        if up == "/" { break }
+        up = std.path.parent(up) ?? "/"
+    }
+    let Making { plan: whole, .. } = move m
+    for i in now.len()..whole.files.len() { let v = look(whole.files[i]); if whole.roles[i] == STILL { v.digest = read_digest(whole.files[i]) }; now.push(v); same.push(1) }
+
+    let source = Map.new<u32, u32>()
+    for v in whole.moves { source.insert(v.to, v.from) }
+    // what MSBuild can see of an assembly has the commit in it too
+    let outlines = d.state.outlines.clone()
+    if other {
+        let mains: Vec<u64> = []
+        for x in whole.steps { mains.push(good.lookup(x.writes[0]) ?? { fail Unfit { why: "it is not whole" } }) }
+        let goods = d.goods.view_of()
+        outlines = std.tasks.par_map_dynamic(mains, 1) { g => try { outline_in(goods[g].data, way)? } catch { _ => GONE } }
+    }
+    let told: Vec<str> = []
+    for t in d.state.told { told.push(way.text(t)?) }
+    let none: Vec<Digest> = Vec.filled(whole.steps.len(), GONE)
+    let s = State { plan: made, seen: move now, dir_modified: [], dir_changed: [], folder_stamps: move stamps, folder_digests: d.state.folder_digests.clone(), done: move none, outlines: move outlines, told: move told, clean: false }
+    for i in 0..whole.files.len() { if whole.roles[i] == OURS { s.seen[i] = NOTHING } }
+    let learn: Vec<u32> = []
+    for i in 0..fixed.len() {
+        if fixed[i] != "" { continue }
+        for g in d.unseen[i] {
+            if !look("$notes/${g.1}.other").is_gone() { fixed[i] = "what ${g.0} makes is different in another place"; break }
+            if fixed[i] == "" && look("$notes/${g.1}.same").is_gone() { fixed[i] = "we have not yet seen what ${g.0} makes in two checkouts"; learn.push(i.to_u32()) }
+        }
+    }
+    Taken { plan: move whole, state: move s, hand: Hand { donor: .Some(move d), fixed: move fixed, learn: move learn, way, ids: Moved.new(), same: move same, good: move good, source: move source, moved: 0 }, missing: move missing, written: move written, newest }
+}
+
+/// What MSBuild will see of the assembly `d` when it has been compiled at the other commit.
+priv fn outline_in(d: [u8], way: Way) -> Digest fails { Stuck, metadata.BadImage } {
+    let info = version_info(d)
+    let none = Way { from: "", to: "" }
+    if none.version_info(info)? != info.to_vec() { fail Stuck { why: "its version is written in another way" } }
+    outline_with(d, way.version_info(info)?)?
+}
+
+/// Writes a file that is not there yet.
+priv fn write_new(path: str, data: [u8], mode: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode.to_u32())?
+    let done = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close(move fd)?
+    done?
+}
+
+/// One file that was written: where it stands in the plan, what is there now, and whether it is what it was.
+priv struct Laid { file: u32, now: Seen, same: bool, why: str }
+
+/// Writes everything that no compiler makes: MSBuild's own files, in the order in which they were made, as
+/// MSBuild goes by that, and then the copies of files that are not compiled.
+priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks } fails { Unfit, Stuck, std.sys.IoError } {
+    let .Some(d) = t.hand.donor else { return }
+    let way = t.hand.way
+    let index = Map.new<str, u32>()
+    for i in 0..t.plan.files.len() { index.insert(t.plan.files[i].clone(), i.to_u32()) }
+    let order: Vec<(i64, u64)> = []
+    let folders = Set.new<str>()
+    for g in 0..d.goods.len() {
+        // what is there already, or will be written by the compiler
+        if d.goods[g].kind == EMITTED && !t.missing.contains(g) { continue }
+        folders.insert(std.path.parent(way.text(d.goods[g].path)?) ?? "/")
+        if d.goods[g].kind != COMPILED { order.push((d.times[g], g)) }
+    }
+    order.sort_by { (a: (i64, u64), b: (i64, u64)) -> Ordering => a.0.cmp(b.0) }
+    for f in folders.items_view() { std.sys.Fs.make_dir_all(f)? }
+    for f in d.empty { std.sys.Fs.make_dir_all(way.text(f)?)? }
+    // after every source, and before now; the finest that .NET sees is 100 nanoseconds
+    let step = (t.plan.made - t.newest) / (order.len().to_i64() + 2) / 100 * 100
+    if step < 100 { fail Unfit { why: "the files here are too new" } }
+    let step = if step > 1_000_000 { 1_000_000 } else { step }
+    let from = (t.plan.made - step * (order.len().to_i64() + 1)) / 100 * 100
+    let work: Vec<(u64, i64)> = []
+    let rank: i64 = 0
+    for k in 0..order.len() {
+        if k > 0 && order[k].0 != order[k - 1].0 { rank += 1 }
+        work.push((order[k].1, from + rank * step))
+    }
+    let seen = t.state.seen.view_of()
+    let laid = std.tasks.par_map_dynamic(work, 8) { x =>
+        let g = d.goods[x.0]
+        try {
+            let data = g.moved(way)?
+            let to = way.text(g.path)?
+            let same = data == g.data || way.old != "" && data == g.moved(way.only_commit())? || g.path.ends_with(".editorconfig") || g.path.ends_with(".sourcelink.json") || g.path.ends_with(".cs")
+            write_new(to, data, d.modes[x.0])?
+            let time = x.1
+            if g.kind == COPIED { if index.lookup(way.text(g.from[0])?) is .Some(i) { if !seen[i.to_u64()].is_gone() { time = seen[i.to_u64()].modified } } }
+            let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: time } }
+            std.sys.Fs.set_times(to, at, at)?
+            let now = look(to)
+            now.digest = digest(data)
+            Laid { file: index.lookup(to) ?? NONE, now, same, why: "" }
+        } catch {
+            Stuck { why } => Laid { file: NONE, now: NOTHING, same: false, why: "${g.path}: $why" }
+            std.sys.IoError { path, .. } => Laid { file: NONE, now: NOTHING, same: false, why: "$path could not be written" }
+        }
+    }
+    for l in laid {
+        if l.why != "" { fail Unfit { why: l.why.clone() } }
+        if l.file == NONE { continue }
+        t.state.seen[l.file.to_u64()] = l.now
+        t.hand.same[l.file.to_u64()] = if l.same { 1 } else { 2 }
+    }
+
+    let targets = Set.new<u32>()
+    for v in t.plan.moves { targets.insert(v.to) }
+    let first: Vec<Move> = []
+    let into = Set.new<str>()
+    for v in t.plan.moves {
+        into.insert(std.path.parent(t.plan.files[v.to.to_u64()]) ?? "/")
+        if v.step != NONE || targets.contains(v.from) { continue }
+        first.push(v)
+    }
+    for f in into.items_view() { std.sys.Fs.make_dir_all(f)? }
+    let files = t.plan.files.view_of()
+    let after = t.state.seen.view_of()
+    let copied = std.tasks.par_map_dynamic(first, 16) { v =>
+        let to = files[v.to.to_u64()]
+        try {
+            let was = after[v.from.to_u64()]
+            let _ = std.sys.Fs.copy_file_with(files[v.from.to_u64()], to, std.sys.CopyOptions {})?
+            let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: was.modified } }
+            std.sys.Fs.set_times(to, at, at)?
+            let now = look(to)
+            now.digest = was.digest
+            Laid { file: v.to, now, same: true, why: "" }
+        } catch { std.sys.IoError { path, .. } => Laid { file: v.to, now: NOTHING, same: false, why: "$path could not be copied" } }
+    }
+    for l in copied {
+        if l.why != "" { fail Unfit { why: l.why.clone() } }
+        t.state.seen[l.file.to_u64()] = l.now
+    }
+}
+
+/// Removes what an adoption wrote that did not come to its end.
+priv fn undo(marker: str) needs { std.sys.Fs } {
+    if look(marker).is_gone() { return }
+    let folders = Set.new<str>()
+    for f in (std.sys.Fs.read_text(marker) ?? "").lines() { let _ = try std.sys.Fs.remove(f); folders.insert(std.path.parent(f) ?? "/") }
+    // copies that were not finished
+    for d in folders.items_view() { for e in std.sys.Fs.list(d) ?? Vec.new<std.sys.DirEntry>() { if e.name.starts_with(".") && e.name.contains(".blood-tmp-") { let _ = try std.sys.Fs.remove("$d/${e.name}") } } }
+    let _ = try std.sys.Fs.remove(marker)
+}
+
+/// Does a build that is new here by taking over one from the shelf. Nothing if there is none that fits, with
+/// the reason in `why`.
+priv fn take_over(kept: Kept, at: Where, ask: Asked, args: Vec<str>, t0: u64, explain: bool, mut why: str) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Zlib } {
+    let marker = "${kept.folder}/adopting"
+    let notes = "${at.cache}/shelf/generators"
+    undo(marker)
+    let .Some(shelf) = shelf_of(at.cache, at, args, at.tool) else { return .None }
+    let names = on_shelf(shelf)
+    // those of the same commit first
+    names.sort_by { (a: str, b: str) -> Ordering => b.starts_with(shelf.commit).cmp(a.starts_with(shelf.commit)) }
+    let refused = ""
+    for n in names {
+        let path = "${shelf.folder}/$n"
+        let b = std.sys.Fs.read(path) ?? { continue }
+        if !is_sealed(b) {
+            // half of it is there after a power cut, or the disk is failing
+            let _ = try std.sys.Fs.remove(path)
+            if refused == "" { refused = "$path was damaged, and is removed" }
+            continue
+        }
+        let t = try {
+            let r = bind.reader_with_limit(b, b.len())?
+            let d: Donor = bind.Pack.unpack(b, mut r)?
+            fit(move d, shelf, at, year(), notes)?
+        } catch {
+            Unfit { why } => { if refused == "" { refused = why.clone() }; continue }
+            Stuck { why } => { if refused == "" { refused = why.clone() }; continue }
+            _ => { if refused == "" { refused = "$path cannot be read" }; continue }
+        }
+        let t1 = std.perf.now_ns()
+        if (try std.sys.Fs.write_atomic(marker, std.bytes.of_str(std.text.join(t.written, "\n")))) is .Err(_) { return .None }
+        let lost = try { t.lay_out()?; "" } catch {
+            Unfit { why } => why.clone()
+            Stuck { why } => why.clone()
+            std.sys.IoError { path, .. } => "$path could not be written"
+        }
+        if lost != "" { undo(marker); refused = lost.clone(); break }
+        let t2 = std.perf.now_ns()
+        let _ = try std.sys.Fs.set_times(path, .Now, .Now)
+        let Taken { plan, state, hand, .. } = move t
+        let out = Console.new(ask.quiet, ask.restores, prints_for_terminal(), at.folder, t0)
+        if hand.donor is .Some(d) { for p in d.restored { out.restored.push(p.replace(hand.way.from, hand.way.to)) } }
+        out.begin(plan)
+        let changed: Vec<bool> = Vec.filled(plan.files.len(), false)
+        let ended = try { replay(plan, mut state, mut changed, mut out, mut hand)? } catch { e => Ended.Lost { why: "${e.path}: ${e.kind.message()}" } }
+        if ended is .Lost { why: l } { undo(marker); refused = l.clone(); break }
+        state.clean = ended is .Built
+        let w = watch_of(plan)
+        state.dir_modified = Vec.filled(w.dirs.len(), 0i64)
+        state.dir_changed = Vec.filled(w.dirs.len(), 0i64)
+        kept.keep(plan, w, state)
+        let _ = try std.sys.Fs.remove(marker)
+        out.end()
+        let learned = if state.clean { hand.learned(plan, notes) } else { "" }
+        if explain && learned != "" { std.sys.Stdio.eprintln("accel: $learned") }
+        if explain {
+            std.sys.Stdio.eprintln("accel: took over the build in ${hand.way.from} in ${(std.perf.now_ns() - t0) / 1_000_000} ms, of which ${(t1 - t0) / 1_000_000} ms looking and ${(t2 - t1) / 1_000_000} ms writing: ${hand.moved} assemblies moved, ${plan.steps.len() - hand.moved} compiled")
+            for i in 0..plan.steps.len() { if hand.fixed[i] != "" { std.sys.Stdio.eprintln("accel: compiled ${label(plan.steps[i])}, because ${hand.fixed[i]}") } }
+        }
+        return .Some(if state.clean { 0 } else { 1 })
+    }
+    if refused != "" { why = "$why, and a build of another checkout cannot be taken over: $refused" }
+    .None
+}
+
+test "a build that was damaged" {
+    provide { std.tasks.PoolTasks } {
+        let b: Vec<u8> = []
+        for i in 0..3_000_000u64 { b.push((i * 7 % 251).to_u8()) }
+        seal(mut b)
+        assert is_sealed(b)
+        b[2_500_000] = b[2_500_000] ^ 1
+        assert !is_sealed(b)
+        b[2_500_000] = b[2_500_000] ^ 1
+        assert is_sealed(b) && !is_sealed(b[0..b.len() - 1]) && !is_sealed([])
+    }
+}
+
+test "other versions" {
+    let w = Way { from: "/a", to: "/a", old: "0123456789", new: "9876543210", versions: [("1.2.3-alpha.0.9", "1.2.3-alpha.0.8"), ("1.2.3-alpha.0.95", "1.2.3-alpha.0.96")].to_vec() }
+    let t = std.bytes.of_str("x/1.2.3-alpha.0.9 1.2.3-alpha.0.95+0123456789,")
+    assert w.recommitted(t)? == std.bytes.of_str("x/1.2.3-alpha.0.8 1.2.3-alpha.0.96+9876543210,")
+    for bad in ["1.2.3-alpha.0.91", "1.2.3-alpha.0.9.1", "11.2.3-alpha.0.9", "1.2.3-alpha.0.9-x"] { assert (try w.recommitted(std.bytes.of_str(bad))) is .Err(_) }
+    // the byte before it is the length of what follows, and looks like a digit
+    let b: Vec<u8> = [0u8, 0x32].to_vec()
+    append(mut b, std.bytes.of_str("1.2.3-alpha.0.9+${"0123456789".repeat(3)}abcd"))
+    b.push(0)
+    assert w.recommitted(b)?.len() == b.len()
+    let x = Way { from: "/a", to: "/a", old: "0123456789", new: "9876543210", versions: [("1.2.3-alpha.0.9", "1.2.3-alpha.0.10")].to_vec() }
+    assert x.recommitted(std.bytes.of_str("v1.2.3-alpha.0.9 "))? == std.bytes.of_str("v1.2.3-alpha.0.10 ")
+    assert (try x.recommitted(b)) is .Err(_)
+    assert has_part(std.bytes.of_str("alpha.0.9"), "1.2.3-alpha.0.9") && !has_part(std.bytes.of_str("1.2.3-alpha.0.9"), "1.2.3-alpha.0.9")
+    assert unreal("1.2.3-alpha.0.9") == "1.2.3-alpha.5.4"
+    assert takes_apart("<X>$$(Version.Split('-')[0])</X>") && takes_apart("$$([A]::B('$$(PackageVersion)'))") && !takes_apart("<PackageVersion>$$(Version)</PackageVersion>")
+}
