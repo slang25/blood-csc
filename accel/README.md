@@ -36,7 +36,10 @@ A build is recorded again after
 - code that makes an assembly refer to an assembly it did not refer to before, or gives it another version
 
 A build is left to MSBuild altogether if it runs a task that is not in `tasks.blood`, another program,
-or a target with inputs of its own. `explain` names the reason.
+or a target with inputs of its own, or if it copies a compiled file only when it is newer. `explain` names the
+reason. One such project is enough for a whole solution, and that is common: F#, a NuGet package made with every
+build, gRPC, Nerdbank.GitVersioning and translated resources all do it. Targets that are never started, such as
+those for publishing, do not count.
 
 ## Taking over the build of another checkout
 
@@ -48,7 +51,8 @@ be moved is compiled. The other checkout is not needed any more by then: it can 
 
 A process of its own puts the build on the shelf, after `dotnet build` has returned. That takes up to a second or
 two. If anything was edited or built in the meantime, or if it is killed, nothing goes on the shelf. With `explain`
-the build waits for it, and says how it went.
+the build waits for it, and says how it went. Up to 16 builds of a kind stay on the shelf, or 1 GiB of them, and
+always the last 4. One that was damaged is noticed and removed.
 
 It has to be the same `dotnet`, arguments, environment and build files. Sources can be different, and so can
 the commit; what depends on them is compiled.
@@ -105,6 +109,7 @@ information. That happened with folders of one letter.
 | `sign.blood` | strong names |
 | `movecheck.blood`, `movecheck.sh` | moves every assembly of one real build, and compares with another |
 | `verify_adopt.py` | takes over a build, and compares all that is there with a real one |
+| `verify_shelf.py` | takes over a build in worktrees that differ in 30 ways, and damages, kills and races it |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
 
 ## Checking it
@@ -121,6 +126,12 @@ and the exit code.
 builds a worktree with the stand-in, has another one take that over, and compares every file, its
 permissions, the text and the exit code with a real build in the same place. Then `dotnet build` has to find
 nothing to compile. `EDIT=file` puts the second worktree one commit further.
+
+    accel/verify_shelf.py ~/some/folder CLONE WORK [build arguments]
+
+changes worktrees in 30 ways before or after they take over a build, and compares each with a real build at the same
+path. Then it damages what is on the shelf, kills take-overs, and has several made at once. `ONLY=name,name` limits
+it. Each build leaves processes behind; `MSBUILDDISABLENODEREUSE=1` keeps the memory down.
 
 ## Good to know
 

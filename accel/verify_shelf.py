@@ -236,7 +236,7 @@ if "second hand" in faults:
     build(second, "explain")
     write(probe, probe_class)(second)
     commit(second)
-    build(second, "explain")
+    failed, _, saved, _ = build(second, "explain")
     there = subprocess.run(["git", "-C", second, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     aside = [p for p in glob.glob(work + "/cache/blood-dotnet/shelf/*/*") if not os.path.basename(p).startswith(there)]
     for p in aside:
@@ -247,7 +247,7 @@ if "second hand" in faults:
         git(third, "checkout", "-q", "--detach", there)
         code, text, notes, _ = build(third, mode)
         got.append((code, text, tree(third)))
-    wrong += report("second hand", compare(*got), notes[0].replace(work, "")[7:230])
+    wrong += report("second hand", compare(*got), "the edit does not compile here, so there was nothing to take over" if failed else (notes[0] if any("took over" in n for n in notes) else saved[-1]).replace(work, "")[7:230])
     for p in aside:
         os.rename(work + "/aside-" + os.path.basename(p), p)
 

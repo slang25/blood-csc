@@ -137,8 +137,8 @@ if not os.environ.get("KEEP_DONOR"):
     subprocess.run(["rm", "-rf", work + "/cache"])
     checkout(a)
     git(a, "clean", "-xdfq")
-    c, _, notes, t = build(a, "explain")
-    print(f"  donor: exit {c}, {t:.2f} s", *notes, sep="\n    ")
+    c, said, notes, t = build(a, "explain")
+    print(f"  donor: exit {c}, {t:.2f} s", *notes, *([l for l in said.splitlines() if "error" in l][:5] if c else []), sep="\n    ")
 wrong, notes = check(b)
 if any("not yet seen" in n for n in notes):
     # now they have been

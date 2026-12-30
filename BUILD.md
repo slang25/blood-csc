@@ -1,6 +1,6 @@
 # A fast `dotnet build`
 
-Status: 29 December 2026. **Milestones 1 and 2 are built**: a stand-in for `dotnet` in [accel](accel/README.md) that records and replays `dotnet build`, and lets a fresh worktree take over the build of another. The rest is a proposal, backed by throwaway experiments in [tools/build](tools/build/README.md). **What comes next was decided again on 29 December**: see [Next](#next-builds-that-are-not-edits).
+Status: 30 December 2026. **Milestones 1 and 2 are built**: a stand-in for `dotnet` in [accel](accel/README.md) that records and replays `dotnet build`, and lets a fresh worktree take over the build of another. The rest is a proposal, backed by throwaway experiments in [tools/build](tools/build/README.md). **What comes next was decided again on 29 December**: see [Next](#next-builds-that-are-not-edits).
 
 ## Milestone 1: the gate is met
 
@@ -75,6 +75,35 @@ Also tried, on one or two repositories each, and right:
 - **All 203 assemblies that can be compared are byte for byte Roslyn's,** with a path a little longer and about 160 characters longer, and both ways back. So are their reference assemblies. 3 others are never built the same twice. The experiment in Python refused 11 of 86.
 - **Generators are believed only after they have been seen** to make the same in two checkouts, per project, version and compiler. This is evidence and not proof: one that uses the path only for some sources could still fool us.
 
+### Beyond the first ten
+
+On 30 December we tried 25 other repositories (a 26th needs a private feed). **Nothing taken over was wrong, but few can be taken over**: 3 of 25, fglair-dotnet, nuget-to-complog and cli. In 21 others the real `dotnet` does the build, as it should. One project that we do not understand is enough for the whole solution, so the first ten, which were chosen when milestone 1 was made, say little about others.
+
+| Why not | Repositories |
+|---|---|
+| F# in the solution | curb, mutato, OpenTelemetry, TUnit, Verify, WoofWare.PawPrint |
+| A NuGet package with every build | goa, lunr-core, MSBuildStructuredLog |
+| Nerdbank.GitVersioning | Humanizer, MSBuildStructuredLog, WoofWare.PawPrint |
+| gRPC | Kevlar, OpenTelemetry, spectreconsole-playground |
+| A build that writes into its own sources | aws-dotnet-messaging, LocalSqsSnsMessaging |
+| Runs `dotnet` or other programs | glosharp, csharpc |
+| A compiled file that is copied only if newer | XenoAtom.MsBuildPipeLogger |
+| Packages of static web assets, and nothing else | Brighter, with 265 projects |
+| Other tasks of packages or of its own | cake, extensions, Shouldly |
+
+Several have more than one reason. The first build of cli failed once, on a machine that was short of memory, and then succeeded three times; we do not know why. Playwright does not build without steps of its own.
+
+**What this found, and what is fixed:**
+
+- **Wrong without a word, since milestone 1.** A compiled file that another project copies only if newer (`CopyToOutputDirectory="PreserveNewest"`) stayed as it was after an edit. There was a check against this, but it came before we knew which files are copies of what we compile. Such builds are now left to MSBuild.
+- The first build on a machine was not put on the shelf, because NuGet had just unpacked the packages.
+- The shelf held four builds, so a few worktrees that went their own way pushed out the one that the next needed. Now it holds 16, or 1 GiB.
+- What is on the shelf had no checksum.
+- Targets that are never started, such as those for publishing, kept a build from being replayed.
+- An empty folder that MSBuild makes for generators was missing.
+
+[verify_shelf.py](accel/verify_shelf.py) tries 30 ways in which a worktree can differ, and then damage, kills and races. All are right in fglair-dotnet and in a made-up repository of 20 projects with unusual settings: embedded, missing and mapped debug information, `file`-local types, caller paths, resources, links, several frameworks.
+
 ### What we learned
 
 - **The order of files on the command line comes from sorting,** not from the file system, on the three SDKs tried. That was the open question about new files, below.
@@ -87,9 +116,10 @@ Also tried, on one or two repositories each, and right:
 
 Keep this, and use it every day behind `BLOOD_DOTNET=explain` before anything is built on it. Next, in this order:
 
-1. **A commit in the same worktree.** It is still recorded again, which takes as long as `dotnet build`. Everything needed to replace the commit and the version in place is there now.
-2. **Projects that build with their own generator,** the only ones below 3x. Their first take-over compiles to see whether the generator can be believed. That could be done ahead of time, when nobody waits.
-3. **A version of another length** without compiling.
+1. **More builds that can be replayed at all.** F# comes first, as it stops the most solutions: run its compiler as a step of its own, and compile rather than move. Then packages made with every build, and Nerdbank.GitVersioning in the way of MinVer.
+2. **A commit in the same worktree.** It is still recorded again, which takes as long as `dotnet build`. Everything needed to replace the commit and the version in place is there now.
+3. **Projects that build with their own generator,** the only ones below 3x. Their first take-over compiles to see whether the generator can be believed. That could be done ahead of time, when nobody waits.
+4. **A version of another length** without compiling.
 
 Done since the first version of this list: builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; and plans over 16 MiB are read, though we have not had one to try it on.
 
