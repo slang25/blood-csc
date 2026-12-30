@@ -1,6 +1,8 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using Microsoft.Build.Framework;
 
@@ -22,12 +24,19 @@ public sealed class Recorder : ILogger
     readonly Dictionary<string, bool> exists = new();
     /// <summary>The projects that have what they refer to: an error in one of those stops MSBuild before this.</summary>
     readonly HashSet<int> referencesDone = new();
+    /// <summary>Properties that say where no sources are looked for.</summary>
+    static readonly HashSet<string> Places = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "DefaultItemExcludes", "DefaultExcludesInProjectFolder", "OutputPath", "OutDir", "BaseOutputPath", "IntermediateOutputPath", "BaseIntermediateOutputPath",
+        "PublishDir", "ArtifactsPath", "PackageOutputPath", "CompilerGeneratedFilesOutputPath",
+    };
     StreamWriter? to;
 
     public void Initialize(IEventSource source)
     {
         to = new StreamWriter(Parameters ?? throw new LoggerException("Recorder needs a file to write to"), false, new UTF8Encoding(false), 1 << 16);
         Say("user", Environment.UserName);
+        if (source is IEventSource4 more) more.IncludeEvaluationPropertiesAndItems();
         source.AnyEventRaised += (_, e) => { lock (line) Take(e); };
     }
 
@@ -81,7 +90,15 @@ public sealed class Recorder : ILogger
                 var framework = "";
                 if (p.GlobalProperties != null)
                     foreach (var g in p.GlobalProperties) if (g.Key == "TargetFramework") framework = g.Value;
-                Say("project", id, pf, framework);
+                Say("project", id, pf, framework, c.EvaluationId.ToString());
+                break;
+            case ProjectEvaluationFinishedEventArgs v:
+                if (v.Properties == null || c == null) break;
+                foreach (var o in v.Properties)
+                {
+                    var (name, value) = Property(o);
+                    if (name != null && Places.Contains(name)) Say("place", c.EvaluationId.ToString(), name, value ?? "");
+                }
                 break;
             case ProjectImportedEventArgs i:
                 if (i.ImportedProjectFile != null) SayOnce("import", i.ImportedProjectFile);
@@ -108,6 +125,20 @@ public sealed class Recorder : ILogger
             case BuildFinishedEventArgs f: Say("finished", f.Succeeded ? "yes" : "no"); break;
         }
     }
+
+    /// <summary>A property as it comes from another node, or from this one as MSBuild itself has it: that type is not in the assembly for loggers.</summary>
+    static (string?, string?) Property(object? o)
+    {
+        if (o is DictionaryEntry d) return (d.Key as string, d.Value as string);
+        if (o is KeyValuePair<string, string> k) return (k.Key, k.Value);
+        var t = o?.GetType();
+        if (t == null) return (null, null);
+        if (nameOf?.DeclaringType != t) (nameOf, valueOf) = (t.GetProperty("Name"), t.GetProperty("EvaluatedValue"));
+        var name = nameOf?.GetValue(o) as string;
+        return name != null && Places.Contains(name) ? (name, valueOf?.GetValue(o) as string) : (null, null);
+    }
+
+    static PropertyInfo? nameOf, valueOf;
 
     /// <summary>The items of a parameter, each followed by U+2028; each with its version and whether it is published, after U+2029.</summary>
     static string Joined(TaskParameterEventArgs p, bool whole)
@@ -142,7 +173,7 @@ public sealed class Recorder : ILogger
         var task = later ? "AddItem" : Task(c);
         var dir = ProjectDir(c);
         // what MSBuild's caches are hashes of: whole, as the order and the spelling count
-        if (task == "Hash" && p.ParameterName == "ItemsToHash") Say("hash", Joined(p, false));
+        if (task == "Hash" && p.ParameterName == "ItemsToHash") Say("hash", (c?.ProjectContextId ?? -1).ToString(), Joined(p, false));
         if (task == "ResolvePackageAssets") Say("asset", $"{c!.NodeId}:{c.TaskId}", p.ParameterName ?? "", Joined(p, true));
         foreach (var o in p.Items)
         {

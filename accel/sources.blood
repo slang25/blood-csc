@@ -1,0 +1,581 @@
+/// Source files that appear or disappear, without a recording.
+///
+/// The SDK compiles every `*.cs` below a project's folder. A new one changes three things: the command line, the
+/// hash of what is compiled in `*.CoreCompileInputs.cache`, and what has to be watched. We only make these changes
+/// ourselves where we could have made the list that MSBuild made: it is sorted as we sort, its hash comes out of it,
+/// and there are sources in it that nothing but the SDK's own pattern can have found. And no project file may say
+/// anything that could be about the new file. Otherwise the build is recorded.
+namespace accel
+
+/// Why a plan does not hold when nothing but sources came or went.
+priv const SOURCES: str = "sources were added or removed"
+
+/// Something that a project file says of files, which can be about a source.
+@derive(bind.Pack)
+pub struct Saying {
+    /// The project that it is about; nothing if it may be any.
+    project: str
+    /// The file that says it.
+    file: str
+    pattern: str
+    /// It adds sources.
+    adds: bool
+}
+
+/// What is needed to change the lists of sources of a plan.
+@derive(bind.Pack)
+pub struct Sources {
+    /// `made` of the plan.
+    made: i64
+    /// Why that cannot be done, or nothing.
+    why: str
+    /// For each step, what MSBuild made a hash of: the sources first, each with U+2028 after it.
+    lists: Vec<str>
+    /// For each step, why its sources cannot change.
+    whys: Vec<str>
+    mentions: Vec<Saying>
+}
+
+pub fn Sources.none() -> Sources { Sources { made: 0, why: "it is not known what the sources are", lists: [], whys: [], mentions: [] } }
+
+/// Properties that name folders for output. The SDK's pattern leaves those out.
+priv const FOR_OUTPUT: [str; 9] = ["OutputPath", "OutDir", "BaseOutputPath", "IntermediateOutputPath", "BaseIntermediateOutputPath", "PublishDir", "ArtifactsPath", "PackageOutputPath", "CompilerGeneratedFilesOutputPath"]
+
+/// Folders that some SDK leaves out, and in which a new source is left to MSBuild.
+priv const LEFT_TO_MSBUILD: [str; 9] = ["bin", "obj", "artifacts", "publish", "wwwroot", "node_modules", "jspm_packages", "bower_components", "packages"]
+
+priv fn is_left_out(folder: str) -> bool { for n in LEFT_TO_MSBUILD { if n == folder { return true } }; false }
+
+/// Items that are not files of the project.
+priv fn is_no_file(item: str) -> bool {
+    match item {
+        "PackageReference" | "PackageVersion" | "GlobalPackageReference" | "PackageDownload" | "ProjectReference" | "FrameworkReference" | "KnownFrameworkReference" | "Reference" | "Analyzer" => true
+        "Using" | "InternalsVisibleTo" | "AssemblyAttribute" | "AssemblyMetadata" | "ProjectCapability" | "RuntimeHostConfigurationOption" | "TrimmerRootAssembly" | "SourceRoot" => true
+        "CompilerVisibleProperty" | "CompilerVisibleItemMetadata" | "NuGetAuditSuppress" | "SupportedPlatform" | "Folder" | "Service" | "UpToDateCheckInput" | "UpToDateCheckOutput" => true
+        _ => false
+    }
+}
+
+/// Whether the item whose metadata are in `body` is only given `Visible`.
+priv fn only_shows(body: str) -> bool {
+    let i = next(body, "<", 0)
+    if i == body.len() { return false }
+    while i < body.len() {
+        if !body[i..].starts_with("<Visible>") && !body[i..].starts_with("<Visible ") && !body[i..].starts_with("</Visible>") { return false }
+        i = next(body, "<", i + 1)
+    }
+    true
+}
+
+/// What a package says of the items that it then removes from the sources. Only if it is said just like this.
+priv const TEST_PROGRAM: str = "<RemoveExistingMicrosoftNETTestSdkProgram Include=\"@(Compile)\" Condition=\"'%(FileName)' == 'Microsoft.NET.Test.Sdk.Program'\" />"
+
+/// Whose project file it is.
+@derive(Copy, Eq)
+pub enum Whose { User, Package, Sdk }
+
+/// Takes in what the project file `file` says of sources. `text`: without the targets that were not started. `project`:
+/// itself if it is a project, and nothing if others use it.
+pub fn Sources.take(mut s: Sources, text: str, file: str, project: str, whose: Whose) {
+    let i = next(text, "<", 0)
+    while i < text.len() {
+        if text[i..].starts_with("<!--") { i = next(text, "<", next(text, "-->", i + 4)); continue }
+        let from = i + 1
+        let end = from
+        while end < text.len() && (is_word(text.byte(end)) || text.byte(end) == '-' || text.byte(end) == '.') { end += 1 }
+        if end == from { i = next(text, "<", from); continue }
+        let name = text[from..end].clone()
+        let close = end
+        let quote: u8 = 0
+        while close < text.len() && (quote != 0 || text.byte(close) != '>') {
+            let c = text.byte(close)
+            if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == '\'' { quote = c }
+            close += 1
+        }
+        i = next(text, "<", close)
+        if whose == Whose.Sdk && name != "Compile" { continue }
+        if is_no_file(name) { continue }
+        for how in ["Include", "Remove", "Update"] {
+            // what the SDK itself takes in is known
+            if whose == Whose.Sdk && how == "Include" { continue }
+            for value in attributes(text[end..close], how) {
+                // Microsoft.NET.Test.Sdk, in every project with tests: it takes out one source by its name
+                if name == "Compile" && how == "Remove" && value == "@(RemoveExistingMicrosoftNETTestSdkProgram)" && text.contains(TEST_PROGRAM) { s.mention("Microsoft.NET.Test.Sdk.Program*", file, project, whose, true, false); s.mention("**/Microsoft.NET.Test.Sdk.Program*", file, project, whose, true, false); continue }
+                // how an editor shows all of them
+                if name == "Compile" && how == "Update" && value == "@(Compile)" && only_shows(text[std.num.min(close, text.len())..next(text, "</Compile>", close)].clone()) { continue }
+                for one in value.split(";") { s.mention(one, file, project, whose, name == "Compile", name == "Compile" && how == "Include") }
+            }
+        }
+    }
+}
+
+/// A property that is not known can be anything, in the project or outside.
+priv const UNKNOWN: str = "$$(?)"
+
+/// `is_source`: it is about sources, whatever their names end in.
+pub fn Sources.mention(mut s: Sources, one: str, file: str, project: str, whose: Whose, is_source: bool, adds: bool) {
+    let p = one.trim().replace("\\", "/")
+    if p == "" { return }
+    let wild = p.contains("*") || p.contains("?")
+    let named = p.contains("$$(")
+    if p.contains("@(") || p.contains("%(") {
+        // other items, or those that a target goes through; if a package gives sources to a task, that was recorded
+        if whose == Whose.Sdk || whose == Whose.Package && (adds || !is_source) { return }
+        if !is_source && !p.contains("(Compile") { return }
+        p = UNKNOWN.clone()
+    } else if !wild {
+        if named && !p.lower().ends_with(".cs") {
+            // the name of one file, which a package makes
+            if whose != Whose.User || !is_source { return }
+        } else if !p.lower().ends_with(".cs") { return }
+    }
+    if whose == Whose.Sdk && named { return }
+    // other spellings of a letter
+    if p.contains("&") || p.contains("%") { p = UNKNOWN.clone() }
+    let here = "${std.path.parent(file) ?? "/"}/"
+    s.mentions.push(Saying { project: project.clone(), file: file.clone(), pattern: p.replace("$$(MSBuildThisFileDirectory)", here), adds })
+}
+
+/// Instead of the file that says it.
+priv const LEFT_OUT_BY_SDK: str = "what the SDK leaves out"
+
+/// Puts in what MSBuild made of the properties: what the SDK's pattern leaves out, and the folders for output.
+pub fn Sources.settle(mut s: Sources, r: Recording) {
+    let known: Vec<(str, str, str)> = []
+    for x in r.projects.values_view() {
+        for v in r.places.lookup(x.evaluation) ?? Vec.new<(str, str)>() {
+            let one = (x.file.clone(), v.0.lower(), v.1.replace("\\", "/"))
+            if one.2 != "" && !known.contains(one) { known.push(one) }
+        }
+    }
+    let said: Vec<Saying> = []
+    for m in s.mentions {
+        let of = ""
+        for o in FOR_OUTPUT { if m.pattern.contains("$$($o)") { of = o.clone(); break } }
+        if of == "" { said.push(m.clone()); continue }
+        // without a value, such a pattern is of no use to anyone
+        for v in known { if v.1 == of.lower() && (m.project == "" || m.project == v.0) { said.push(Saying { project: v.0.clone(), file: m.file.clone(), pattern: m.pattern.replace("$$($of)", v.2), adds: m.adds }) } }
+    }
+    s.mentions = move said
+    for v in known { if v.1.starts_with("default") { for one in v.2.split(";") { s.mention(one, LEFT_OUT_BY_SDK.clone(), v.0, Whose.User, true, false) } } }
+}
+
+/// The same for another checkout, and for the plan that was `made` for it.
+pub fn Sources.moved(s: Sources, from: str, to: str, made: i64) -> Sources {
+    let s = s.clone()
+    let (a, b) = ("$from/", "$to/")
+    s.made = made
+    for x in mut s.lists { x = x.replace(a, b) }
+    for m in mut s.mentions { m.project = m.project.replace(a, b); m.file = m.file.replace(a, b); m.pattern = m.pattern.replace(a, b) }
+    s
+}
+
+/// Stands for any text, slashes too.
+priv const ANY: u8 = 1
+/// Stands for any number of folders, each with its slash.
+priv const FOLDERS: u8 = 2
+
+/// Whether `m` could be about the file `f` in the project `project`. Yes, when it is not certain.
+pub fn Saying.may_be(m: Saying, project: str, f: str) -> bool {
+    if m.project != "" && m.project != project { return false }
+    let home = std.path.parent(project) ?? "/"
+    let p = m.pattern.replace("$$(MSBuildProjectDirectory)", home).replace("$$(ProjectDir)", "$home/")
+    // any other property could be anything
+    let plain: Vec<u8> = []
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == '$' && i + 1 < p.len() && p.byte(i + 1) == '(' {
+            let depth: u64 = 1
+            i += 2
+            while i < p.len() && depth > 0 { if p.byte(i) == '(' { depth += 1 } else if p.byte(i) == ')' { depth -= 1 }; i += 1 }
+            plain.push(ANY)
+            continue
+        }
+        plain.push(p.byte(i))
+        i += 1
+    }
+    let full = std.text.from_utf8_lossy(plain)
+    if !full.starts_with("/") && plain.len() > 0 && plain[0] != ANY { full = "$home/$full" }
+    let parts: Vec<str> = []
+    for x in full.split("/") {
+        if x == "" || x == "." { continue }
+        if x != ".." { parts.push(x.clone()); continue }
+        let last = parts.pop() ?? ""
+        for c in std.bytes.of_str(last) { if c == ANY || c == '*' || c == '?' { parts.clear(); parts.push(std.text.from_utf8_lossy([ANY])); break } }
+    }
+    let q: Vec<u8> = []
+    q.push('/')
+    for k in 0..parts.len() {
+        // which can be no folder at all
+        if parts[k] == "**" && k + 1 < parts.len() { q.push(FOLDERS); continue }
+        if parts[k].contains("**") { q.push(ANY); continue }
+        q.push_bytes(std.bytes.of_str(parts[k]))
+        if k + 1 < parts.len() { q.push('/') }
+    }
+    fits(q, 0, std.bytes.of_str(f), 0)
+}
+
+priv fn small(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Whether the name `f` from `j` on is what the pattern `p` from `i` on says, in letters of any size.
+priv fn fits(p: [u8], i: u64, f: [u8], j: u64) -> bool {
+    let i = i
+    let j = j
+    while i < p.len() {
+        let c = p[i]
+        if c == ANY || c == '*' {
+            let k = j
+            while true {
+                if fits(p, i + 1, f, k) { return true }
+                if k >= f.len() || c == '*' && f[k] == '/' { return false }
+                k += 1
+            }
+        }
+        if c == FOLDERS {
+            let k = j
+            while true {
+                if fits(p, i + 1, f, k) { return true }
+                while k < f.len() && f[k] != '/' { k += 1 }
+                if k == f.len() { return false }
+                k += 1
+            }
+        }
+        if j >= f.len() || c == '?' && f[j] == '/' || c != '?' && small(c) != small(f[j]) { return false }
+        i += 1
+        j += 1
+    }
+    j == f.len()
+}
+
+/// Whether `word` of a command line is a source rather than an option.
+priv fn is_source_word(word: str) -> bool {
+    if !word.starts_with("/") && !word.starts_with("-") { return true }
+    let head = word[1..std.num.max(word.find(":") ?? word.len(), 1)]
+    head.contains("/") || head.contains(".")
+}
+
+/// Whether the source `word` is one of the project's own, below its folder and not made by the build.
+priv fn is_own(word: str) -> bool { word.ends_with(".cs") && !word.starts_with("/") && !word.starts_with("../") && !word.starts_with("obj/") && !word.starts_with("bin/") }
+
+/// Where the project's own sources stand among `words`: the first, and the one after the last. They have to follow
+/// each other in the order in which we would sort them.
+priv fn own_sources(words: Vec<str>) -> Option<(u64, u64)> {
+    let from = words.find_index { w => is_own(w) } ?? { return .None }
+    let to = from
+    while to < words.len() && is_own(words[to]) {
+        for c in std.bytes.of_str(words[to]) { if c >= 0x80 { return .None } }
+        if to > from && !comes_before(words[to - 1], words[to]) { return .None }
+        to += 1
+    }
+    for k in to..words.len() { if is_own(words[k]) { return .None } }
+    .Some((from, to))
+}
+
+/// MSBuild sorts the files that one pattern finds by their whole path, as if in capitals.
+priv fn comes_before(a: str, b: str) -> bool { a.upper().cmp(b.upper()) == Ordering.Less }
+
+/// The parts of a list that has U+2028 after each.
+priv fn parts_of(list: str) -> Vec<str> {
+    let all = list.split("\u{2028}")
+    let _ = all.pop() ?? ""
+    all
+}
+
+priv fn sources_in(args: Vec<str>) -> Vec<str> {
+    let words: Vec<str> = []
+    for a in args { if is_source_word(a) { words.push(a.clone()) } }
+    words
+}
+
+/// The list of sources that MSBuild made a hash of for a step with these `args`: the only one of `hashed` with the same
+/// sources in it.
+priv fn list_of(args: Vec<str>, hashed: Vec<str>) -> Option<str> {
+    let words = sources_in(args)
+    let .Some((from, to)) = own_sources(words) else { return .None }
+    let found: Option<str> = .None
+    for h in hashed {
+        let parts = parts_of(h)
+        let .Some((a, b)) = own_sources(parts) else { continue }
+        if parts[a..b].to_vec() != words[from..to].to_vec() { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(h.clone())
+    }
+    found
+}
+
+/// Which sources came and went, and how the folders look now. All paths are those of the plan.
+priv struct Drift {
+    fresh: Vec<str>
+    gone: Vec<str>
+    /// Folders of the plan with other names in them, and what stands for those.
+    folders: Vec<(u64, Digest, i64)>
+    /// New folders.
+    more: Vec<(str, Digest, i64)>
+}
+
+/// `path` of a plan, where it is on the disk.
+priv fn placed(path: str, way: (str, str)) -> str { if way.0 != way.1 && path.starts_with("${way.0}/") { "${way.1}${path[way.0.len()..]}" } else { path.clone() } }
+
+/// Finds the sources that came or went since the folders `which` of `p` had what stands for their names in `was`.
+/// `way`: the checkout that the plan is about, and the one to look in. `coming`: names that will be in each folder.
+/// Refuses if there is anything else.
+priv fn drift_of(p: Plan, was: Vec<Digest>, which: Vec<u64>, way: (str, str), coming: Map<str, Vec<str>>) -> Drift needs { std.sys.Fs } fails { Unfit } {
+    let d = Drift { fresh: [], gone: [], folders: [], more: [] }
+    let all = Set.new<str>()
+    for f in p.folders { all.insert(f.clone()) }
+    let known = Map.new<str, Vec<str>>()
+    for i in 0..p.files.len() {
+        if p.roles[i] != INPUT && p.roles[i] != STILL || !p.files[i].ends_with(".cs") { continue }
+        let at = std.path.parent(p.files[i]) ?? "/"
+        let names = known.remove(at) ?? Vec.new<str>()
+        names.push(leaf(p.files[i]))
+        known.insert(at, move names)
+    }
+    let new_folders: Vec<str> = []
+    for k in which {
+        let folder = p.folders[k].clone()
+        let below: Vec<str> = []
+        let stamp = look(placed(folder, way)).modified
+        let names = names_in(placed(folder, way), folder, p.filter, coming.lookup(folder) ?? Vec.new<str>(), mut below)
+        if !(p.flat && k + 1 == p.folders.len()) { for b in below { if !all.contains(b) { new_folders.push(b.clone()) } } }
+        let now = digest_of(names)
+        if now == was[k] { continue }
+        let there = Set.new<str>()
+        for n in names { there.insert(n.clone()) }
+        let mine = known.lookup(folder) ?? Vec.new<str>()
+        let before: Vec<str> = []
+        for n in names { if n.ends_with(".cs") && !mine.contains(n) { d.fresh.push("$folder/$n") } else { before.push(n.clone()) } }
+        for n in mine { if !there.contains(n) { d.gone.push("$folder/$n"); before.push(n.clone()) } }
+        before.sort()
+        if digest_of(before) != was[k] { fail Unfit { why: "files were added or removed in ${placed(folder, way)}" } }
+        d.folders.push((k, now, stamp))
+    }
+    let i: u64 = 0
+    while i < new_folders.len() {
+        let folder = new_folders[i].clone()
+        i += 1
+        let below: Vec<str> = []
+        let stamp = look(placed(folder, way)).modified
+        let names = names_in(placed(folder, way), folder, p.filter, coming.lookup(folder) ?? Vec.new<str>(), mut below)
+        for n in names { if !n.ends_with(".cs") { fail Unfit { why: "${placed(folder, way)}/$n is new" } }; d.fresh.push("$folder/$n") }
+        d.more.push((folder, digest_of(names), stamp))
+        for b in below { new_folders.push(b.clone()) }
+    }
+    d
+}
+
+/// A list of sources that was changed: what MSBuild made a hash of before, and what it would now.
+priv struct Relisted { step: u32, cache: str, old: str, new: str }
+
+/// Changes `p` for the sources that came and went. New files are added to the end of `s`, as they are now. Refuses if
+/// anything is not certain. Then `p` is of no more use.
+priv fn grow(mut p: Plan, mut s: State, mut known: Sources, d: Drift, way: (str, str)) -> Vec<Relisted> needs { std.sys.Fs, std.sys.Process } fails { Unfit } {
+    if known.made != p.made { fail Unfit { why: "it is not known what the sources are" } }
+    if known.why != "" { fail Unfit { why: known.why.clone() } }
+    let both: Vec<str> = []
+    for f in d.fresh { both.push(f.clone()) }
+    for f in d.gone { both.push(f.clone()) }
+    for f in both {
+        let here = placed(f, way)
+        if !is_plain_path(f) { fail Unfit { why: "the name of $here has unusual letters in it" } }
+        // resources can be named after the class in it
+        let stem = "${leaf(f)[0..leaf(f).len() - 3].lower()}."
+        for e in std.sys.Fs.list(std.path.parent(here) ?? "/") ?? Vec.new<std.sys.DirEntry>() { if e.name.lower().starts_with(stem) && e.name.lower().ends_with(".resx") { fail Unfit { why: "$here has resources beside it" } } }
+    }
+    let outputs = Set.new<str>()
+    for i in 0..p.files.len() { if p.roles[i] == OURS { outputs.insert(std.path.parent(p.files[i]) ?? "/") } }
+    for x in p.steps { let to = option_of(x.args, "/generatedfilesout:"); if to != "" { outputs.insert(absolute(std.path.parent(x.project) ?? "/", to)) } }
+    let m = Making { plan: p.clone(), index: Map.new<str, u32>() }
+    for i in 0..p.files.len() { m.index.insert(p.files[i].clone(), i.to_u32()) }
+
+    let all: Vec<Relisted> = []
+    let taken = Set.new<str>()
+    for i in 0..p.steps.len() {
+        let x = p.steps[i].clone()
+        let home = std.path.parent(x.project) ?? "/"
+        for f in both { for y in known.mentions { if y.may_be(x.project, f) { fail Unfit { why: "${placed(y.file, way)} may say something of ${placed(f, way)}" } } } }
+        let fresh: Vec<str> = []
+        for f in d.fresh { if f.starts_with("$home/") { fresh.push(f.clone()) } }
+        let gone: Vec<str> = []
+        for f in d.gone { if m.index.lookup(f) is .Some(n) && x.reads.contains(n) { gone.push(f.clone()) } }
+        if fresh.len() == 0 && gone.len() == 0 { continue }
+        let label = "the sources of ${leaf(x.project)} cannot change"
+        if known.whys[i] != "" { fail Unfit { why: "$label: ${known.whys[i]}" } }
+
+        // the list as it was, on the command line and in the hash
+        let words: Vec<str> = []
+        let places: Vec<u64> = []
+        for k in 0..x.args.len() { if is_source_word(x.args[k]) { words.push(x.args[k].clone()); places.push(k) } }
+        let parts = parts_of(known.lists[i])
+        let .Some((from, to)) = own_sources(words) else { fail Unfit { why: "$label: they are in an order that we do not know" } }
+        let .Some((first, last)) = own_sources(parts) else { fail Unfit { why: "$label: they are in an order that we do not know" } }
+        if words[from..to].to_vec() != parts[first..last].to_vec() { fail Unfit { why: "$label: they are not those that MSBuild made a hash of" } }
+        if fresh.len() > 0 {
+            let found = false
+            for w in words[from..to] {
+                let named = false
+                for y in known.mentions { if y.adds && y.may_be(x.project, "$home/$w") { named = true; break } }
+                if !named { found = true; break }
+            }
+            if !found { fail Unfit { why: "$label: they may all be named one by one" } }
+        }
+        let own = words[from..to].to_vec()
+        for f in gone {
+            let w = f[home.len() + 1..].clone()
+            let uses: u64 = 0
+            let n = m.index.lookup(f) ?? 0
+            for r in x.reads { if r == n { uses += 1 } }
+            if !f.starts_with("$home/") || !own.contains(w) || uses != 1 { fail Unfit { why: "${leaf(x.project)} names ${placed(f, way)}" } }
+            own.retain { o => o != w }
+        }
+        for f in fresh {
+            let w = f[home.len() + 1..].clone()
+            let parts = w.split("/")
+            for q in parts { if q.starts_with(".") || is_left_out(q.lower()) { fail Unfit { why: "${placed(f, way)} may not be a source" } } }
+            let at = std.path.parent(f) ?? "/"
+            while true {
+                if outputs.contains(at) { fail Unfit { why: "${placed(f, way)} is in a folder for output" } }
+                // settings for the compiler that it did not have before
+                for n in [".editorconfig", ".globalconfig"] {
+                    if look("${placed(at, way)}/$n").is_gone() { continue }
+                    let had = if m.index.lookup("$at/$n") is .Some(k) { x.reads.contains(k) } else { false }
+                    if !had { fail Unfit { why: "${placed(at, way)}/$n was not in use" } }
+                }
+                if at == home || at == "/" { break }
+                at = std.path.parent(at) ?? "/"
+            }
+            let k = own.find_index { o => !comes_before(o, w) } ?? own.len()
+            if k < own.len() && !comes_before(w, own[k]) { fail Unfit { why: "${placed(f, way)} is there twice" } }
+            own.insert(k, w) ?? ()
+            taken.insert(f.clone())
+        }
+        if gone.len() > 0 {
+            // settings that were only there for what is gone
+            for r in x.reads {
+                let c = p.files[r.to_u64()]
+                if leaf(c) != ".editorconfig" && leaf(c) != ".globalconfig" || !c.starts_with("$home/") { continue }
+                let at = std.path.parent(c) ?? "/"
+                if at == home { continue }
+                let used = false
+                for o in own { if "$home/$o".starts_with("$at/") { used = true } }
+                if !used { fail Unfit { why: "${placed(c, way)} is not in use any more" } }
+            }
+        }
+
+        let args = x.args[0..places[from]].to_vec()
+        for o in own { args.push(o.clone()) }
+        for a in x.args[places[to - 1] + 1..] { args.push(a.clone()) }
+        if places[to - 1] - places[from] != to - from - 1 { fail Unfit { why: "$label: there is something between them" } }
+        let list = parts[0..first].to_vec()
+        for o in own { list.push(o.clone()) }
+        for q in parts[last..] { list.push(q.clone()) }
+        let new = "${std.text.join(list, "\u{2028}")}\u{2028}"
+        // the settings that MSBuild makes for the compiler can have a part for a source
+        for r in x.reads { let c = p.files[r.to_u64()]; if c.ends_with(".GeneratedMSBuildEditorConfig.editorconfig") && (std.sys.Fs.read_text(placed(c, way)) ?? "").contains(".cs]") { fail Unfit { why: "$label: some have settings of their own" } } }
+        let cache = "${std.path.parent(p.files[x.writes[0].to_u64()]) ?? "/"}/${leaf(x.project)}.CoreCompileInputs.cache"
+        all.push(Relisted { step: i.to_u32(), cache, old: known.lists[i].clone(), new: new.clone() })
+        known.lists[i] = new
+        let reads: Vec<u32> = []
+        for r in x.reads { if !gone.contains(p.files[r.to_u64()]) { reads.push(r) } }
+        for f in fresh { reads.push(m.file(f, INPUT)) }
+        m.plan.steps[i].reads = move reads
+        m.plan.steps[i].args = move args
+    }
+    // a project may be there that compiles nothing yet
+    for f in d.fresh { if !taken.contains(f) { for h in p.filter.homes { if f.starts_with("$h/") { fail Unfit { why: "it is not known what takes in ${placed(f, way)}" } } } } }
+    // what git leaves out goes into the debug information
+    let looked: Vec<str> = []
+    for f in taken.items_view() { looked.push(placed(f, way)) }
+    if looked.len() > 0 && (repository(std.path.parent(looked[0]) ?? "/")).1 != "" && are_ignored(looked) { fail Unfit { why: "git leaves out a new source" } }
+
+    for f in d.gone { if m.index.lookup(f) is .Some(n) { m.plan.roles[n.to_u64()] = THERE; m.forget(n); s.seen[n.to_u64()] = look("/") } }
+    let before = p.files.len()
+    for f in d.fresh {
+        let at = std.path.parent(f) ?? "/"
+        while at != "/" && !m.index.contains("$at/${LOOKED_FOR[0]}") {
+            for n in LOOKED_FOR {
+                let t = "$at/$n"
+                if m.index.contains(t) { continue }
+                let kind = try std.sys.Fs.stat(placed(t, way))
+                let _ = m.file(t, match kind { .Ok(k) => if k.kind == std.sys.FileKind.Dir { THERE } else { STILL }, .Err(_) => ABSENT })
+            }
+            at = std.path.parent(at) ?? "/"
+        }
+    }
+    for i in s.seen.len()..m.plan.files.len() {
+        let f = placed(m.plan.files[i], way)
+        let v = look(f)
+        if m.plan.roles[i] == INPUT || m.plan.roles[i] == STILL { v.digest = read_digest(f) }
+        s.seen.push(v)
+    }
+    for x in d.folders { s.folder_digests[x.0] = x.1; s.folder_stamps[x.0] = x.2 }
+    // the last one stays the last if it is watched in another way
+    let at = if p.flat { p.folders.len() - 1 } else { p.folders.len() }
+    for x in d.more {
+        m.plan.folders.insert(at, x.0.clone()) ?? ()
+        s.folder_digests.insert(at, x.1) ?? ()
+        s.folder_stamps.insert(at, x.2) ?? ()
+        at += 1
+    }
+    let Making { plan: whole, .. } = move m
+    p = move whole
+    all
+}
+
+/// Whether git leaves out any of `files`, or cannot tell.
+priv fn are_ignored(files: Vec<str>) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/env")
+    for a in ["git", "-C", std.path.parent(files[0]) ?? "/", "check-ignore", "--no-index", "--"] { std.sys.arg(mut c, a) }
+    for f in files { std.sys.arg(mut c, f) }
+    match try std.sys.run_batch([move c].to_vec(), 1) { .Ok(r) => !(r.len() == 1 && r[0].status is .Code { code: 1 }), .Err(_) => true }
+}
+
+priv fn about(s: Sources, f: str) -> u64 { let n: u64 = 0; for m in s.mentions { if m.may_be("/r/a/a.csproj", f) { n += 1 } }; n }
+
+test "what a pattern may be about" {
+    let s = Sources.none()
+    s.take(r#"<P><!-- <Compile Remove="**" /> --><Compile Remove="Templates\**" /><Compile Include="$(MSBuildThisFileDirectory)..\Shared\*.cs;One.cs" Link="x" /><None Remove="*.txt" />
+      <Compile Remove="$(CompilerGeneratedFilesOutputPath)/**/*.cs" /><PackageReference Include="*" /><Content Include="$(X)b/**/*" /><EmbeddedResource Include="Data\*.*" /><None Include="@(Compile)" /></P>"#, "/r/a/a.csproj", "/r/a/a.csproj", Whose.User)
+    assert s.mentions.len() == 8
+    let r = recording("project\t7\t/r/a/a.csproj\t\t3\nplace\t3\tCompilerGeneratedFilesOutputPath\tGen\nplace\t3\tDefaultItemExcludes\t;out\\\\/**;**/*.user;/r/b/**\nplace\t4\tDefaultItemExcludes\t**\n")
+    s.settle(r)
+    assert s.mentions.len() == 11
+    assert about(s, "/r/a/Gen/x.cs") == 2 && about(s, "/r/a/out/net10.0/x.cs") == 2 && about(s, "/r/a/outer/x.cs") == 1
+    let h = Sources.none()
+    for p in ["**/.*/**", "**/x*.cs"] { h.mention(p, "", "/r/a/a.csproj", Whose.User, true, false) }
+    assert about(h, "/r/a/.h/a.cs") == 1 && about(h, "/r/a/m/.h/n/a.cs") == 1 && about(h, "/r/a/m.h/a.cs") == 0 && about(h, "/r/a/m./a.cs") == 0
+    assert about(h, "/r/a/xy.cs") == 1 && about(h, "/r/a/m/xy.cs") == 1 && about(h, "/r/a/m/axy.cs") == 0
+    // one of them may be about anything
+    assert about(s, "/r/a/x.cs") == 1
+    assert about(s, "/r/a/Templates/deep/x.cs") == 2 && about(s, "/r/a/templates/x.cs") == 2 && about(s, "/r/a/TemplatesX/x.cs") == 1
+    assert about(s, "/r/Shared/x.cs") == 2 && about(s, "/r/Shared/deep/x.cs") == 1 && about(s, "/r/a/one.cs") == 2
+    assert about(s, "/r/a/Data/x.cs") == 2 && about(s, "/q/b/deep/x.cs") == 2
+    for m in s.mentions { assert !m.may_be("/r/b/b.csproj", "/r/a/Templates/x.cs") }
+}
+
+test "where the SDK leaves files out" {
+    let s = Sources.none()
+    s.take(r#"<P><Compile Include="**/*$(DefaultLanguageSourceExtension)" /><Compile Remove="wwwroot\**" /><Compile Remove="@(X)" /><None Include="**/*" /></P>"#, "/d/sdk/x.props", "", Whose.Sdk)
+    assert s.mentions.len() == 1 && s.mentions[0].may_be("/r/a/a.csproj", "/r/a/wwwroot/x.cs")
+    s.take("<T>$TEST_PROGRAM<Compile Remove=\"@(RemoveExistingMicrosoftNETTestSdkProgram)\" /></T>", "/p/x.targets", "", Whose.Package)
+    assert s.mentions.len() == 3 && !s.mentions[2].may_be("/r/a/a.csproj", "/r/a/x.cs") && s.mentions[2].may_be("/r/a/a.csproj", "/r/a/b/Microsoft.NET.Test.Sdk.Program.cs")
+    s.take("<T><Compile Remove=\"@(RemoveExistingMicrosoftNETTestSdkProgram)\" /></T>", "/p/x.targets", "", Whose.Package)
+    assert s.mentions.len() == 4 && s.mentions[3].may_be("/r/a/a.csproj", "/r/a/x.cs")
+    s.take(r#"<P><Compile Update="@(Compile)"><Visible Condition="'%(X)' == 'y'">false</Visible></Compile></P>"#, "/p/x.props", "", Whose.Package)
+    assert s.mentions.len() == 4
+    s.take(r#"<P><Compile Update="@(Compile)"><Visible>false</Visible><Link>x</Link></Compile></P>"#, "/p/x.props", "", Whose.Package)
+    assert s.mentions.len() == 5
+    s.take(r#"<P><Compile Update="@(Compile)" /><Compile Update="@(Compile)" Pack="true"></Compile></P>"#, "/p/x.props", "", Whose.Package)
+    assert s.mentions.len() == 7
+}
+
+test "the order of sources" {
+    assert comes_before("Ab.cs", "a_b.cs") && comes_before("a/b.cs", "A0.cs") && !comes_before("a.cs", "A.cs")
+    let words = ["../x.cs", "A.cs", "b/C.cs", "B0.cs", "obj/Debug/z.cs", "/p/q.cs"].to_vec()
+    let (from, to) = own_sources(words) ?? (0, 0)
+    assert from == 1 && to == 4
+    assert own_sources(["b.cs", "A.cs"].to_vec()) is .None && own_sources(["a.cs", "../b.cs", "c.cs"].to_vec()) is .None && own_sources(["obj/a.cs"].to_vec()) is .None
+    let hashed = ["Company\u{2028}a.cs\u{2028}", "A.cs\u{2028}B.cs\u{2028}/x/a.dll\u{2028}DEBUG\u{2028}"].to_vec()
+    assert (list_of(["/out:x.dll", "A.cs", "B.cs", "/p/late.cs"].to_vec(), hashed) ?? "") == hashed[1]
+    assert list_of(["/out:x.dll", "A.cs"].to_vec(), hashed) is .None
+}
