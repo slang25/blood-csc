@@ -136,8 +136,10 @@ public sealed class Recorder : ILogger
     /// <summary>The files given to a task, and for items whether they are to be copied to the output.</summary>
     void Given(TaskParameterEventArgs p, BuildEventContext? c)
     {
-        if (p.Kind != TaskParameterMessageKind.TaskInput || p.Items == null) return;
-        var task = Task(c);
+        // what is to be copied if it is newer: when nothing is, the target is skipped and names none of it
+        var later = p.Kind == TaskParameterMessageKind.AddItem && p.ItemType == "_SourceItemsToCopyToOutputDirectory";
+        if (p.Kind != TaskParameterMessageKind.TaskInput && !later || p.Items == null) return;
+        var task = later ? "AddItem" : Task(c);
         var dir = ProjectDir(c);
         // what MSBuild's caches are hashes of: whole, as the order and the spelling count
         if (task == "Hash" && p.ParameterName == "ItemsToHash") Say("hash", Joined(p, false));
@@ -149,7 +151,7 @@ public sealed class Recorder : ILogger
             try { path = Path.GetFullPath(Path.Combine(dir, i.ItemSpec.Replace('\\', Path.DirectorySeparatorChar))); } catch (ArgumentException) { continue; }
             if (!exists.TryGetValue(path, out var there)) exists[path] = there = File.Exists(path);
             if (!there) continue;
-            var copied = task == "AssignTargetPath" && i.GetMetadata("CopyToOutputDirectory") is not ("" or "Never");
+            var copied = later || task == "AssignTargetPath" && i.GetMetadata("CopyToOutputDirectory") is not ("" or "Never");
             SayOnce("given", task, p.ParameterName ?? p.ItemType ?? "", path, copied ? "copied" : "");
         }
     }

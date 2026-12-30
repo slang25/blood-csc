@@ -110,6 +110,7 @@ information. That happened with folders of one letter.
 | `movecheck.blood`, `movecheck.sh` | moves every assembly of one real build, and compares with another |
 | `verify_adopt.py` | takes over a build, and compares all that is there with a real one |
 | `verify_shelf.py` | takes over a build in worktrees that differ in 30 ways, and damages, kills and races it |
+| `verify_copies.sh` | edits a file that is copied only if newer, after builds in which it was not copied |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
 
 ## Checking it
