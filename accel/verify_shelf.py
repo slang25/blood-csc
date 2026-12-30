@@ -125,7 +125,7 @@ scenarios = {
     "committed edit": (lambda w: (append(source, "\n// one more line\n")(w), commit(w)), None),
     "branch": (lambda w: git(w, "checkout", "-q", "-B", "blood-probe-" + os.path.basename(w)), None),
     "restored": (lambda w: subprocess.run(["dotnet", "restore", *[a for a in args if not a.startswith("-")]], cwd=w, env=dict(env, BLOOD_DOTNET="off"), capture_output=True), None),
-    "error, then fixed": (append(source, "\nnowhere\n"), lambda w: git(w, "checkout", "-q", source)),
+    "error then fixed": (append(source, "\nnowhere\n"), lambda w: git(w, "checkout", "-q", source)),
     # after taking over
     "then nothing": (nothing, nothing),
     "then comment": (nothing, append(source, "\n// one more line\n")),
@@ -199,6 +199,11 @@ def compare(truth, mine):
     return bad
 
 
+def file_lists(at):
+    """The lines of the files where MSBuild lists what it wrote, in no order."""
+    return {os.path.relpath(p, at): sorted(open(p).read().splitlines()) for p in glob.glob(at + "/**/obj/**/*.FileListAbsolute.txt", recursive=True)}
+
+
 def run(name):
     before, after = scenarios[name]
     w = place(name)
@@ -210,6 +215,7 @@ def run(name):
         step(w)
         code, text, _, slow = build(w, "off")
     truth = code, text, tree(w)
+    lists = file_lists(w)
     fresh(w)
     before(w)
     code, text, notes, fast = build(w, "explain")
@@ -221,6 +227,10 @@ def run(name):
         notes = ["accel: nothing was taken over"] + notes
     mine = tree(w)
     bad = compare(truth, (code, text, mine))
+    if name == "error then fixed":
+        # MSBuild puts first what it wrote before the error, and we were not there to see the order
+        ours = file_lists(w)
+        bad = [x for x in bad if not (x.startswith("different: ") and x[11:] in lists and lists[x[11:]] == ours.get(x[11:]))]
     if not code:
         bad += again(w, mine)
     said = next((n for n in notes if "took over" in n), None) or (notes[0] if notes else "replayed")
@@ -327,6 +337,11 @@ if "killed" in faults:
         code, text, notes, t = build(w, "explain")
         # what was restored or compiled before it was killed is not told again
         bad = [x for x in compare(truth, (code, text, tree(w))) if not x.startswith("text")]
+        # seen once, on a very busy machine: a reference assembly that differed
+        for x in bad:
+            if x.startswith("different: "):
+                os.makedirs(work + "/kept", exist_ok=True)
+                shutil.copy2(w + "/" + x[11:], f"{work}/kept/{ms}-{os.path.basename(x)}")
         wrong += report(f"killed after {ms} ms{' (it had ended)' if ended else ''}", bad, f"{t:.2f} s: {(notes or ['replayed'])[0][-120:]}")
 
 if "killed at a commit" in faults:
