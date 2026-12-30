@@ -1,0 +1,535 @@
+/// What `dotnet test` says of tests while they run and at the end, with Microsoft.Testing.Platform.
+/// It follows the SDK's own reporter, which is not the same in versions 10 and 11.
+namespace accel
+
+/// What became of a test: numbers that the test programs send.
+priv const PASSED: u8 = 1
+priv const SKIPPED: u8 = 2
+priv const FAILED: u8 = 3
+priv const BROKE: u8 = 4
+priv const LATE: u8 = 5
+priv const CANCELLED: u8 = 6
+
+priv struct Fault { message: str, kind: str, stack: Option<str> }
+
+/// A test that has ended.
+priv struct Told {
+    uid: str
+    name: str
+    state: u8
+    /// In nanoseconds.
+    took: Option<u64>
+    reason: str
+    faults: Vec<Fault>
+    out: str
+    err: str
+    expected: str
+    actual: str
+}
+
+/// A test that was found.
+priv struct Found { name: str, file: str, line: u64 }
+
+/// What a test came to, in the last attempt at it.
+priv struct Tally { passed: u64, skipped: u64, failed: u64, attempt: u64, attempts: u64 }
+
+/// A test that is running.
+priv struct Busy { key: str, name: str, since: u64 }
+
+/// One test program.
+priv struct Assembly {
+    dll: str
+    framework: Option<str>
+    arch: Option<str>
+    execution: str
+    since: u64
+    took: Option<u64>
+    passed: u64
+    skipped: u64
+    failed: u64
+    /// Failures that a later attempt made up for or repeated.
+    retried_failures: u64
+    extra_runs: u64
+    retried: Set<str>
+    /// Tests that failed in an earlier attempt, with their names.
+    failed_before: Vec<(str, str)>
+    tallies: Map<str, Tally>
+    /// The number of the attempt, by the name that a process gives itself.
+    attempts: Map<str, u64>
+    tries: u64
+    found: Vec<Found>
+    well: bool
+    code: i32
+    busy: Vec<Busy>
+    done: Set<str>
+}
+
+/// A test program that did not introduce itself.
+priv struct Silent { dll: str, framework: str, code: i32, out: str, err: str }
+
+priv struct Report {
+    page: Page
+    /// Whether it is version 10 of the SDK.
+    ten: bool
+    listing: bool
+    /// Which tests to name.
+    names_passed: bool
+    names_skipped: bool
+    retry: bool
+    minimum: u64
+    cancelled: bool
+    since: u64
+    assemblies: Vec<Assembly>
+    silent: Vec<Silent>
+    /// The test and the file.
+    artifacts: Vec<(str, str)>
+    /// What is being shown at the end of a terminal.
+    bar: Bar
+}
+
+priv fn put_assembly(mut p: Page, dll: str, framework: Option<str>, arch: Option<str>) {
+    put_link(mut p, dll, -1)
+    if framework is .None && arch is .None { return }
+    write_on(mut p, " (")
+    if framework is .Some(f) { write_on(mut p, f); if arch is .Some(_) { raw(mut p, "|") } }
+    if arch is .Some(a) { write_on(mut p, a) }
+    raw(mut p, ")")
+}
+
+/// Where the test program called `execution` is among the others.
+priv fn assembly_at(r: Report, execution: str) -> Option<u64> {
+    for i in 0..r.assemblies.len() { if r.assemblies[i].execution == execution { return .Some(i) } }
+    .None
+}
+
+/// A process of a test program has introduced itself. `attempt`: zero if it did not say.
+priv fn report_started(mut r: Report, dll: str, framework: Option<str>, arch: Option<str>, execution: str, instance: str, attempt: u64, now: u64) {
+    if assembly_at(r, execution) is .None {
+        r.assemblies.push(Assembly {
+            dll: dll.clone(), framework: framework.clone(), arch: arch.clone(), execution: execution.clone(), since: now, took: .None, passed: 0, skipped: 0, failed: 0, retried_failures: 0, extra_runs: 0,
+            retried: Set.new<str>(), failed_before: [], tallies: Map.new<str, Tally>(), attempts: Map.new<str, u64>(), tries: 0, found: [], well: false, code: 0, busy: [], done: Set.new<str>()
+        })
+        take_slot(mut r.bar, r.assemblies.len() - 1)
+    }
+    let i = assembly_at(r, execution) ?? { return }
+    if !r.assemblies[i].attempts.contains(instance) {
+        let n = if attempt > 0 { attempt } else { r.assemblies[i].tries + 1 }
+        r.assemblies[i].attempts.insert(instance.clone(), n)
+        if n > r.assemblies[i].tries { r.assemblies[i].tries = n }
+    }
+    if r.assemblies[i].tries > 1 { r.retry = true }
+    let current = if r.ten { r.assemblies[i].tries } else { r.assemblies[i].attempts.get(instance) ?? 1 }
+    if r.retry { ink(mut r.page, INK_DIM); write_on(mut r.page, "(try $current) "); no_ink(mut r.page) }
+    write_on(mut r.page, if r.listing { "Discovering tests from" } else { "Running tests from" })
+    raw(mut r.page, " ")
+    put_assembly(mut r.page, dll, framework, arch)
+    raw(mut r.page, "\n")
+}
+
+/// Counts a test that has ended.
+priv fn tally(mut a: Assembly, t: Told, attempt: u64) {
+    let old = a.tallies.get_view(t.uid) is .Some(_)
+    if !old { a.tallies.insert(t.uid.clone(), Tally { passed: 0, skipped: 0, failed: 0, attempt, attempts: 1 }) }
+    let was = a.tallies.lookup(t.uid) ?? Tally { passed: 0, skipped: 0, failed: 0, attempt, attempts: 1 }
+    if was.attempt == attempt { if old && a.retried.contains(t.uid) { a.extra_runs += 1 } } else {
+        a.retried_failures += was.failed
+        a.passed -= was.passed
+        a.skipped -= was.skipped
+        a.failed -= was.failed
+        let _ = a.retried.insert(t.uid.clone())
+        a.extra_runs += 1
+        if was.failed > 0 {
+            let known = false
+            for i in 0..a.failed_before.len() { if a.failed_before[i].0 == t.uid { a.failed_before[i].1 = t.name.clone(); known = true } }
+            if !known { a.failed_before.push((t.uid.clone(), t.name.clone())) }
+        }
+        was = Tally { passed: 0, skipped: 0, failed: 0, attempt, attempts: was.attempts + 1 }
+    }
+    match t.state {
+        PASSED => { was.passed += 1; a.passed += 1 }
+        SKIPPED => { was.skipped += 1; a.skipped += 1 }
+        _ => { was.failed += 1; a.failed += 1 }
+    }
+    a.tallies.insert(t.uid.clone(), move was)
+}
+
+/// Tests that failed at first and passed later, by name, with the number of attempts.
+priv fn flaky(a: Assembly) -> Vec<(str, u64)> {
+    let all: Vec<(str, u64)> = []
+    for f in a.failed_before { if a.tallies.get_view(f.0) is .Some(t) { if t.failed == 0 && t.skipped == 0 && t.passed > 0 { all.push((f.1.clone(), t.attempts)) } } }
+    all.sort_by { x, y => x.0.cmp(y.0) }
+    all
+}
+
+/// A test has ended in the program at `i`.
+priv fn report_ended(mut r: Report, i: u64, instance: str, t: Told) {
+    let attempt = r.assemblies[i].attempts.get(instance) ?? 1
+    let key = if r.ten { t.uid.clone() } else { "$instance\0${t.uid}" }
+    r.assemblies[i].busy.retain { b => b.key != key }
+    if !r.ten { let _ = r.assemblies[i].done.insert(move key) }
+    tally(mut r.assemblies[i], t, attempt)
+    if t.state == PASSED && !r.names_passed || t.state == SKIPPED && !r.names_skipped { return }
+
+    let shown = if r.ten { r.assemblies[i].tries } else { attempt }
+    ink(mut r.page, match t.state { PASSED => INK_GREEN, SKIPPED => INK_YELLOW, _ => INK_RED })
+    write_on(mut r.page, match t.state { PASSED => "passed", SKIPPED => "skipped", FAILED | BROKE => "failed", _ => "failed (canceled)" })
+    if r.retry { ink(mut r.page, INK_DIM); write_on(mut r.page, " (try $shown)") }
+    no_ink(mut r.page)
+    raw(mut r.page, " ")
+    write_on(mut r.page, t.name)
+    if t.took is .Some(ns) { raw(mut r.page, " "); put_span(mut r.page, ns) }
+    if t.reason != "" { raw(mut r.page, "\n"); write_on(mut r.page, "  "); write_on(mut r.page, t.reason) }
+    raw(mut r.page, "\n")
+    write_on(mut r.page, "  ")
+    write_on(mut r.page, "from")
+    raw(mut r.page, " ")
+    put_assembly(mut r.page, r.assemblies[i].dll, r.assemblies[i].framework, r.assemblies[i].arch)
+    raw(mut r.page, "\n")
+    if t.faults.len() > 0 { put_fault(mut r.page, t.faults[0], t.state == FAILED) }
+    if !is_blank(t.expected) || !is_blank(t.actual) {
+        ink(mut r.page, INK_RED)
+        for x in [("Expected", t.expected.clone()), ("Actual", t.actual.clone())] { write_on(mut r.page, "  "); put_line(mut r.page, x.0); put_indented(mut r.page, x.1, "    ") }
+        no_ink(mut r.page)
+    }
+    if t.faults.len() > 0 { put_stack(mut r.page, t.faults[0]) }
+    for k in 1..std.num.max(t.faults.len(), 1) {
+        ink(mut r.page, INK_RED)
+        write_on(mut r.page, "  ")
+        write_on(mut r.page, "--->")
+        put_fault(mut r.page, t.faults[k], false)
+        put_stack(mut r.page, t.faults[k])
+    }
+    if !is_blank(t.out) || !is_blank(t.err) {
+        ink(mut r.page, INK_DIM)
+        for x in [("Standard output", t.out.clone()), ("Error output", t.err.clone())] { write_on(mut r.page, "  "); put_line(mut r.page, x.0); put_indented(mut r.page, x.1.replace("\0", "\u{2400}").replace("\u{1B}", "\u{241B}"), "    ") }
+        no_ink(mut r.page)
+    }
+}
+
+/// `bare`: without the type of the exception, as for an assertion.
+priv fn put_fault(mut p: Page, f: Fault, bare: bool) {
+    if is_blank(f.message) && is_blank(f.kind) && is_blank(f.stack ?? "") { return }
+    ink(mut p, INK_RED)
+    put_indented(mut p, if bare || f.stack is .None { f.message.clone() } else { "${f.kind}: ${f.message}" }, "  ")
+    no_ink(mut p)
+}
+
+priv fn put_stack(mut p: Page, f: Fault) {
+    let s = f.stack ?? ""
+    if is_blank(s) { return }
+    ink(mut p, INK_DIM)
+    for l in lines_in(s) { put_frame(mut p, l) }
+    no_ink(mut p)
+}
+
+/// A line about a test program that has ended.
+priv fn put_summary(mut p: Page, a: Assembly, ten: bool) {
+    no_ink(mut p)
+    put_assembly(mut p, a.dll, a.framework, a.arch)
+    raw(mut p, " ")
+    let none = if ten { !a.well && a.failed == 0 && a.passed + a.skipped == 0 } else { a.code == ZERO_TESTS }
+    ink(mut p, if a.well && !none { INK_GREEN } else { INK_RED })
+    write_on(mut p, if none { "Zero tests ran" } else if a.well { "passed" } else if a.failed > 0 { "failed with ${a.failed} error(s)" } else { "failed" })
+    no_ink(mut p)
+    raw(mut p, " ")
+    if !ten {
+        let full = p.look == Look.Full
+        raw(mut p, "[")
+        for x in [(if full { "✓" } else { "+" }, a.passed, INK_GREEN), ("x", a.failed, INK_RED), (if full { "↓" } else { "?" }, a.skipped, INK_YELLOW), ("r", a.retried_failures, INK_GRAY)] {
+            if x.0 == "r" && x.1 == 0 { continue }
+            if x.0 != "+" && x.0 != "✓" { raw(mut p, "/") }
+            ink(mut p, x.2)
+            raw(mut p, x.0)
+            write_on(mut p, "${x.1}")
+            no_ink(mut p)
+        }
+        raw(mut p, "]")
+        raw(mut p, " ")
+    }
+    put_span(mut p, a.took ?? 0)
+    raw(mut p, "\n")
+}
+
+/// The exit code and the output of a program that did not end well.
+priv fn put_remains(mut p: Page, code: i32, out: str, err: str, ten: bool) {
+    write_on(mut p, "Exit code")
+    write_on(mut p, ": ")
+    put_line(mut p, "$code")
+    if !is_blank(out) { put_indented(mut p, "Standard output: ${if ten { out.clone() } else { shortened(out) }}", "  ") }
+    if !is_blank(err) { put_indented(mut p, "Error output: $err", "  ") }
+}
+
+/// Long output without its middle.
+priv fn shortened(s: str) -> str {
+    let all = lines_in(s)
+    if all.len() <= 40 { return s.clone() }
+    let kept: Vec<str> = []
+    for l in all.view_of()[0..30] { kept.push(l.clone()) }
+    kept.push("... output truncated, ${all.len() - 40} lines omitted ...")
+    for l in all.view_of()[all.len() - 10..] { kept.push(l.clone()) }
+    let t = std.text.join(kept, "\n")
+    let end = t.len()
+    while end > 0 && (t.byte(end - 1) == '\n' || t.byte(end - 1) == '\r') { end -= 1 }
+    t[0..end].clone()
+}
+
+/// The test program at `i` has ended.
+priv fn report_finished(mut r: Report, i: u64, code: i32, out: str, err: str, now: u64) {
+    free_slot(mut r.bar, i)
+    r.assemblies[i].code = code
+    r.assemblies[i].well = (code == 0 || !r.ten && code == ZERO_TESTS) && r.assemblies[i].failed == 0
+    r.assemblies[i].took = .Some(now - r.assemblies[i].since)
+    if !r.listing { put_summary(mut r.page, r.assemblies[i], r.ten) }
+    if code != 0 { put_remains(mut r.page, code, out, err, r.ten) }
+}
+
+/// A test program did not introduce itself, or not well.
+priv fn report_silent(mut r: Report, s: Silent) {
+    no_ink(mut r.page)
+    put_assembly(mut r.page, s.dll, .Some(s.framework.clone()), .None)
+    raw(mut r.page, " ")
+    ink(mut r.page, INK_RED)
+    write_on(mut r.page, "Zero tests ran")
+    no_ink(mut r.page)
+    raw(mut r.page, "\n")
+    put_remains(mut r.page, s.code, s.out, s.err, r.ten)
+    r.silent.push(Silent { dll: s.dll.clone(), framework: s.framework.clone(), code: s.code, out: s.out.clone(), err: s.err.clone() })
+}
+
+/// A test has started.
+priv fn report_busy(mut r: Report, i: u64, instance: str, uid: str, name: str, now: u64) {
+    let key = "$instance\0$uid"
+    if r.assemblies[i].done.contains(key) { return }
+    for b in r.assemblies[i].busy { if b.key == key { return } }
+    r.assemblies[i].busy.push(Busy { key, name: name.clone(), since: now })
+}
+
+/// How many tests there were.
+priv fn total(r: Report) -> u64 {
+    let n: u64 = 0
+    for a in r.assemblies { n += if r.listing { a.found.len() } else { a.passed + a.skipped + a.failed } }
+    n
+}
+
+/// The end of a run of tests, or of a search for them.
+priv fn report_all(mut r: Report, code: i32, now: u64) { if r.listing { report_found(mut r, code) } else { report_run(mut r, code, now) } }
+
+priv fn report_run(mut r: Report, code: i32, now: u64) {
+    if r.artifacts.len() > 0 {
+        raw(mut r.page, "\n")
+        write_on(mut r.page, "  ")
+        put_line(mut r.page, "In process file artifacts produced:")
+        for a in r.artifacts {
+            write_on(mut r.page, "    ")
+            write_on(mut r.page, "- ")
+            if !is_blank(a.0) { write_on(mut r.page, "For test"); write_on(mut r.page, " '"); write_on(mut r.page, a.0); write_on(mut r.page, "': ") }
+            put_link(mut r.page, a.1, -1)
+            raw(mut r.page, "\n")
+        }
+    }
+    raw(mut r.page, "\n")
+    let (passed, skipped, failed, retried_failures, extra, retried, flakies, errors) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, r.silent.len())
+    let ill = r.silent.len() > 0
+    for a in r.assemblies {
+        passed += a.passed
+        skipped += a.skipped
+        failed += a.failed
+        retried_failures += a.retried_failures
+        extra += a.extra_runs
+        retried += a.retried.len()
+        flakies += flaky(a).len()
+        if !a.well { ill = true; if a.failed == 0 { errors += 1 } }
+    }
+    let all = passed + skipped + failed
+    let said = ""
+    let bad = true
+    if r.ten {
+        said = if r.cancelled { "Aborted" } else if all < r.minimum { "Minimum expected tests policy violation, tests ran $all, minimum expected ${r.minimum}" } else if failed > 0 || r.silent.len() > 0 { "Failed!" } else if all == skipped { "Zero tests ran" } else if ill { "Failed!" } else { bad = false; "Passed!" }
+    } else {
+        said = if code == 0 { bad = false; "Passed!" } else if r.cancelled { "Aborted" } else if code == TOO_FEW && r.minimum > 0 { "Minimum expected tests policy violation, tests ran $all, minimum expected ${r.minimum}" } else if code == ZERO_TESTS { "Zero tests ran" } else { "Failed!" }
+    }
+    ink(mut r.page, if bad { INK_RED } else { INK_GREEN })
+    write_on(mut r.page, "Test run summary:")
+    raw(mut r.page, " ")
+    write_on(mut r.page, said)
+    raw(mut r.page, "\n")
+    if r.assemblies.len() > 1 {
+        for a in r.assemblies { write_on(mut r.page, "  "); put_summary(mut r.page, a, r.ten) }
+        raw(mut r.page, "\n")
+    }
+    if errors > 0 { ink(mut r.page, INK_RED); put_line(mut r.page, "  error: $errors"); no_ink(mut r.page); raw(mut r.page, "\n") }
+    no_ink(mut r.page)
+    if r.ten {
+        write_on(mut r.page, "  total: $all")
+        if retried_failures > 0 { ink(mut r.page, INK_DIM); write_on(mut r.page, " (+$retried_failures retried)"); no_ink(mut r.page) }
+        raw(mut r.page, "\n")
+    } else { put_line(mut r.page, "  total: $all") }
+    let fine = failed == 0 && errors == 0
+    for x in [("  failed: $failed", failed > 0, INK_RED), ("  succeeded: $passed", passed > 0 && fine, INK_GREEN), ("  skipped: $skipped", skipped > 0 && (!r.ten || skipped == all && fine), INK_YELLOW)] {
+        if x.1 { ink(mut r.page, x.2) }
+        put_line(mut r.page, x.0)
+        if x.1 { no_ink(mut r.page) }
+    }
+    if !r.ten && flakies > 0 { ink(mut r.page, INK_YELLOW); put_line(mut r.page, "  flaky: $flakies (passed after retry)"); no_ink(mut r.page) }
+    if !r.ten && retried > 0 { ink(mut r.page, INK_DIM); write_on(mut r.page, "  retried: "); put_line(mut r.page, "$retried test(s), $extra extra run(s)"); no_ink(mut r.page) }
+    write_on(mut r.page, "  duration: ")
+    write_on(mut r.page, span_text(now - r.since, true))
+    raw(mut r.page, "\n")
+    if !r.ten && flakies > 0 {
+        raw(mut r.page, "\n")
+        put_line(mut r.page, "Flaky tests:")
+        let several = r.assemblies.len() > 1
+        for a in r.assemblies {
+            let these = flaky(a)
+            if these.len() == 0 { continue }
+            if several { write_on(mut r.page, "  "); put_assembly(mut r.page, a.dll, a.framework, a.arch); raw(mut r.page, "\n") }
+            for t in these {
+                write_on(mut r.page, if several { "    " } else { "  " })
+                write_on(mut r.page, t.0)
+                ink(mut r.page, INK_DIM)
+                raw(mut r.page, " ")
+                write_on(mut r.page, "failed -> passed")
+                write_on(mut r.page, " (")
+                write_on(mut r.page, "${t.1} attempts")
+                raw(mut r.page, ")")
+                no_ink(mut r.page)
+                raw(mut r.page, "\n")
+            }
+        }
+    }
+    put_code(mut r, code)
+    if r.silent.len() > 0 {
+        raw(mut r.page, "\n")
+        ink(mut r.page, INK_RED)
+        put_line(mut r.page, "Handshake failures:")
+        no_ink(mut r.page)
+        for s in r.silent {
+            write_on(mut r.page, "  ")
+            put_assembly(mut r.page, s.dll, .Some(s.framework.clone()), .None)
+            raw(mut r.page, "\n")
+            put_remains(mut r.page, s.code, s.out, s.err, r.ten)
+        }
+    }
+}
+
+/// Exit codes that mean something here.
+priv const ZERO_TESTS: i32 = 8
+priv const TOO_FEW: i32 = 9
+
+priv fn put_code(mut r: Report, code: i32) {
+    if code == 0 { return }
+    let first = "Test ${if r.listing { "discovery" } else { "run" }} completed with non-success exit code: $code"
+    if r.ten { put_line(mut r.page, "$first (see: https://aka.ms/testingplatform/exitcodes)"); return }
+    let why = match code {
+        1 => "An unexpected error occurred."
+        2 => "At least one test failed."
+        3 => "The test session was aborted."
+        4 => "The test platform setup or extension configuration is invalid."
+        5 => "The command-line arguments are invalid."
+        7 => "The test host process exited unexpectedly."
+        8 => "No tests ran."
+        9 => "Fewer tests ran than required by the minimum expected tests policy."
+        10 => "The test adapter reported a test session failure."
+        11 => "A dependent process exited."
+        12 => "The test platform protocol version is incompatible."
+        13 => "Test execution stopped after reaching the maximum failed tests limit."
+        14 => "One or more code coverage thresholds were not met."
+        15 => "Test execution stopped because the configured deadline was approaching."
+        _ => "The exit code is not recognized."
+    }
+    put_line(mut r.page, "$first. $why See: https://aka.ms/testingplatform/exitcodes")
+}
+
+priv fn report_found(mut r: Report, code: i32) {
+    raw(mut r.page, "\n")
+    let order: Vec<u64> = []
+    for i in 0..r.assemblies.len() { order.push(i) }
+    order.sort_by { x, y => compare_paths(r.assemblies[x].dll, r.assemblies[y].dll) }
+    for i in order {
+        let a = r.assemblies[i]
+        write_on(mut r.page, "Discovered ${a.found.len()} tests in assembly")
+        write_on(mut r.page, " - ")
+        put_assembly(mut r.page, a.dll, a.framework, a.arch)
+        raw(mut r.page, "\n")
+        for t in a.found { write_on(mut r.page, "  "); put_line(mut r.page, if r.ten || t.file == "" { t.name.clone() } else { "${t.name} [${t.file}${if t.line > 0 { ":${t.line}" } else { "" }}]" }) }
+        raw(mut r.page, "\n")
+    }
+    let all = total(r)
+    ink(mut r.page, if r.cancelled || all == 0 { INK_RED } else { INK_GREEN })
+    put_line(mut r.page, if r.assemblies.len() <= 1 { "Discovered $all tests." } else { "Discovered $all tests in ${r.assemblies.len()} assemblies." })
+    no_ink(mut r.page)
+    raw(mut r.page, "\n")
+    if r.cancelled { write_on(mut r.page, "Aborted"); raw(mut r.page, "\n") }
+    put_code(mut r, code)
+}
+
+/// How text is sorted: signs, then figures, then letters whatever their case.
+priv fn weight(c: u8) -> u64 {
+    if c >= 'a' && c <= 'z' { return 1000 + c.to_u64() }
+    if c >= 'A' && c <= 'Z' { return 1032 + c.to_u64() }
+    if c >= '0' && c <= '9' { return 500 + c.to_u64() }
+    let signs = std.bytes.of_str("_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$")
+    for i in 0..signs.len() { if signs[i] == c { return i + 1 } }
+    2000 + c.to_u64()
+}
+
+priv fn compare_paths(a: str, b: str) -> std.Ordering {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() {
+        let (x, y) = (weight(a.byte(i)), weight(b.byte(i)))
+        if x != y { return x.cmp(y) }
+        i += 1
+    }
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    // small letters before capitals
+    b.cmp(a)
+}
+
+
+test "what is said of a run" {
+    let r = Report { page: page_of(.Plain, "/w"), ten: false, listing: false, names_passed: false, names_skipped: true, retry: false, minimum: 0, cancelled: false, since: 0, assemblies: [], silent: [], artifacts: [], bar: no_bar() }
+    report_started(mut r, "/w/A.dll", .Some("net11.0"), .Some("x64"), "e", "i", 0, 0)
+    let t = Told { uid: "1", name: "One", state: PASSED, took: .Some(1_000_000), reason: "", faults: [], out: "", err: "", expected: "", actual: "" }
+    report_ended(mut r, 0, "i", t)
+    t.uid = "2"
+    t.name = "Two"
+    t.state = FAILED
+    t.faults.push(Fault { message: "no", kind: "X", stack: .Some("   at A.B() in /w/a.cs:line 3") })
+    report_ended(mut r, 0, "i", t)
+    report_finished(mut r, 0, 2, "", "", 5_000_000)
+    report_all(mut r, 2, 7_000_000)
+    assert r.page.out == """
+        Running tests from /w/A.dll (net11.0|x64)
+        failed Two (1ms)
+          from /w/A.dll (net11.0|x64)
+          no
+            at A.B() in /w/a.cs:3
+        /w/A.dll (net11.0|x64) failed with 1 error(s) [+1/x1/?0] (5ms)
+        Exit code: 2
+
+        Test run summary: Failed!
+          total: 2
+          failed: 1
+          succeeded: 1
+          skipped: 0
+          duration: 7ms
+        Test run completed with non-success exit code: 2. At least one test failed. See: https://aka.ms/testingplatform/exitcodes
+
+        """
+}
+
+test "a test that passes at the second attempt" {
+    let r = Report { page: page_of(.Plain, "/w"), ten: false, listing: false, names_passed: false, names_skipped: true, retry: false, minimum: 0, cancelled: false, since: 0, assemblies: [], silent: [], artifacts: [], bar: no_bar() }
+    report_started(mut r, "/w/A.dll", .None, .None, "e", "i", 1, 0)
+    let t = Told { uid: "1", name: "One", state: FAILED, took: .None, reason: "", faults: [], out: "", err: "", expected: "", actual: "" }
+    report_ended(mut r, 0, "i", t)
+    report_started(mut r, "/w/A.dll", .None, .None, "e", "j", 2, 0)
+    t.state = PASSED
+    report_ended(mut r, 0, "j", t)
+    assert r.assemblies[0].passed == 1 && r.assemblies[0].failed == 0 && r.assemblies[0].retried_failures == 1 && r.assemblies[0].extra_runs == 1
+    assert flaky(r.assemblies[0]).len() == 1 && r.page.out.contains("(try 2) Running tests from /w/A.dll\n")
+}
+
+test "paths in order" {
+    assert compare_paths("/w/a/x", "/w/B/x") == .Less && compare_paths("/w/a-b", "/w/a.b") == .Less && compare_paths("/w/a", "/w/a") == .Equal
+}

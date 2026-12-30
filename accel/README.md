@@ -8,6 +8,9 @@ file, folder, environment variable and commit that the answer depended on. The n
 that still holds, the stand-in compiles what is out of date, copies what has changed, prints what
 `dotnet build` prints, and is done. MSBuild is not started.
 
+`dotnet run` and `dotnet test` build in the same way. `run` then starts the program itself, and `test`
+runs test programs of Microsoft.Testing.Platform itself. VSTest is handed to the real `dotnet test --no-build`.
+
 Whenever something does not hold, or was never understood, the real `dotnet` does the build, and is
 recorded again if that is worth it. All other commands go straight to the real `dotnet`, which takes
 the place of the stand-in's process.
@@ -25,6 +28,23 @@ Plans are kept in `~/.cache/blood-dotnet`, and may be deleted at any time.
 `dotnet build` of a project, a solution or a folder, with `-c`, `-f`, `-r`, `-o`, `-p`, `-a`, `--os`,
 `--version-suffix`, `--no-restore`, `--nologo` and `-v` `q` or `m`. Compiling is done by the SDK's own
 compiler server, so the assemblies are Roslyn's.
+
+`dotnet run` of a project, with its launch profile. The first start with a given profile is made by the
+real `dotnet run --no-build`, and only if it starts exactly what we expected do we start the program
+ourselves the next time. Projects that hook into `run`, such as Aspire's, are built by us and always
+started by the real one. `dotnet run file.cs` is passed on.
+
+`dotnet test` of a project or solution, with VSTest or Microsoft.Testing.Platform. An option that is
+not known, coverlet.msbuild, or a VSTest build with errors goes to the real command altogether.
+
+On 10.0.4xx and 11.0.1xx we run the programs of Microsoft.Testing.Platform ourselves. The first time, the
+real `dotnet test --no-build` does it while we look on, and only if it starts what we expected do we do it
+the next time. Results of several programs that version 11 would merge are left to the real command.
+
+Taking over the build of another worktree is for `dotnet build` only so far; the first `dotnet test` in a new
+one is recorded.
+
+Both follow versions 10.0.1xx, 10.0.3xx, 10.0.4xx and 11.0.1xx of the SDK, in English only.
 
 A build is recorded again after
 
@@ -112,6 +132,13 @@ information. That happened with folders of one letter.
 | `replay.blood` | carries out a plan |
 | `server.blood` | talks to the compiler server |
 | `console.blood` | prints what `dotnet build` prints |
+| `run.blood` | `dotnet run`: options, launch profiles, and starting the program |
+| `test.blood` | `dotnet test`: options, and handing over |
+| `platform.blood` | whether we can run the tests ourselves, and looking on the first time |
+| `conduct.blood` | starts the test programs and speaks the SDK's pipe protocol with them |
+| `report.blood`, `page.blood`, `bar.blood` | what is said about the tests, how it is written, and the progress lines of a terminal |
+| `verify_run.py`, `verify_test.py` | compare `run` and `test` with the real ones, on small projects |
+| `verify_talk.cs` | a test program that says what it is told to, for `verify_test.py` |
 | `adopt.blood` | the shelf, and taking over a build from it |
 | `caches.blood` | MSBuild's and NuGet's files under `obj`, in another place |
 | `relocate.blood` | moves an assembly and its debug file |
@@ -127,13 +154,19 @@ information. That happened with folders of one letter.
 
 ## Checking it
 
-    accel/verify.py ~/some/folder CLONE src/A/B.cs [build arguments]
+    accel/verify.py ~/some/folder CLONE src/A/B.cs [build arguments | run ... | test ...]
 
 makes 23 kinds of change to a clone, one after another: edits, an error and its repair, lost output,
 files that come and go, settings, project files, the environment, commits and branches. After each it
 builds the same tree with `dotnet` and with the stand-in, and compares every file, the text printed
 and the exit code.
 
+    accel/verify_run.py ~/some/folder [SDK version ...] [--only name] [-v]
+    accel/verify_test.py ~/some/folder [SDK version ...] [--only vstest|mtp|talk|pipe|terminal] [--no-pipe] [--no-terminal] [--signals] [-v]
+
+make small projects and do the same things to them with both: text on a pipe and on a terminal, exit
+codes, and what the program or the tests see. A program that prints times differs from itself in
+`verify.py`.
     accel/verify_adopt.py ~/some/folder CLONE WORK [build arguments]
 
 builds a worktree with the stand-in, has another one take that over, and compares every file, its
@@ -159,4 +192,10 @@ processes behind; `MSBUILDDISABLENODEREUSE=1` keeps the memory down.
   long as a build after `dotnet clean`.
 - A few tools look for the SDK in the folder of the first `dotnet` on the PATH. They need `DOTNET_ROOT`
   to be set.
+- `dotnet test` prints nothing until the build has ended. The first time, that takes as long as a
+  recording does. All projects are built before the first is tested, so VSTest's lines come in another order.
+- After SIGTERM to the whole process group, `dotnet run` of version 11 usually returns 0. The stand-in
+  returns the program's own code, as version 10 does.
+- Where the SDK breaks down over what a test program says, the stand-in prints the error without the stack
+  trace of .NET. Ctrl-C twice on version 11 always returns 3; the real one returns 3 or 137.
 - Linux only so far.

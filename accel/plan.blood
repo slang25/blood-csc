@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 18
+priv const FORMAT: u64 = 19
 
 /// The one reason after which a saved build can replace the one that is here.
 priv const OTHER_COMMIT: str = "another commit is checked out"
@@ -78,6 +78,14 @@ pub struct Plan {
     year: i32
     /// Cached `(bincore_dir, compiler_commit_hash)` so replay never reads `VBCSCompiler.dll`.
     server_hashes: Vec<(str, str)>
+    /// The version of the SDK.
+    sdk: str
+    /// For `dotnet run`: what each project starts, and why we should not, if so.
+    programs: Vec<Program>
+    suites: Vec<Suite>
+    unrunnable: str
+    /// For `dotnet test`: words that matter to it, each with a project file that has it.
+    mentions: Vec<(str, str)>
     /// The names of all targets that were started in the recordings that led to this plan, in lower case, or nothing
     /// if the first of those was not of a whole build.
     targets: Vec<str>
@@ -124,6 +132,12 @@ pub struct Watch {
     warned_by: Vec<u32>
     step_projects: Vec<str>
     step_frameworks: Vec<str>
+    sdk: str
+    programs: Vec<Program>
+    suites: Vec<Suite>
+    unrunnable: str
+    /// For `dotnet test`: words that matter to it, each with a project file that has it.
+    mentions: Vec<(str, str)>
 }
 
 /// What was on the disk when the plan was last carried out.
@@ -252,7 +266,7 @@ priv enum Made {
 /// everything was made to run.
 priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool, whole: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks } {
     let filter = Filter { endings: [], names: [], every: false, web: false, homes: [] }
-    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], targets: [], newer: false }
+    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], sdk: "", programs: r.programs.clone(), suites: r.suites.clone(), unrunnable: "", mentions: [], targets: [], newer: false }
     let m = Making { plan: move plan, index: Map.new<str, u32>() }
 
     // the project files, which matter even if the rest cannot be replayed
@@ -282,6 +296,9 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     for idx in 0..init_files.len() {
         let p = init_files[idx]
         for v in init_scanned[idx].1 { scan.variables.insert(v) }
+        if m.plan.sdk == "" && p.starts_with("${at.root}/sdk/") { m.plan.sdk = p[at.root.len() + 5..next(p, "/", at.root.len() + 5)].clone() }
+        note_mentions(p, std.text.from_utf8_lossy(init_scanned[idx].0), at.root, mut m.plan.mentions)
+        if m.plan.unrunnable == "" { let h = hook_in(p, std.text.from_utf8_lossy(init_scanned[idx].0), at.root); if h != "" { m.plan.unrunnable = "$p has a say in it ($h)" } }
         if p.starts_with("${at.root}/") || p.contains(".nuget.g.") { continue }
         let ours = !at.is_foreign(p)
         let s = std.text.from_utf8_lossy(init_scanned[idx].0)
@@ -302,6 +319,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     for k in r.kinds {
         if k.assembly.starts_with("${at.packages}/minver/") { continue }
         if k.name == "Exec" || k.name.ends_with(".Exec") { execs = true; continue }
+        if is_ours(k) { continue }
         if studied(k.name) == Studied.No { m.refuse("the task ${k.name} is not one we know (${k.assembly})") }
     }
     for s in r.skipped { if s.target != "CoreCompile" && !may_be_skipped(s.target) { m.refuse("the target ${s.target} has inputs of its own, and is not one we know") } }
@@ -793,6 +811,7 @@ priv fn watch_of(p: Plan) -> Watch {
         checkout: p.checkout.clone(), shared: p.shared.clone(), commit: p.commit.clone(), year: p.year,
         said: p.said.clone(), said_after: p.said_after.clone(), warnings: p.warnings.clone(), warned_by: p.warned_by.clone(),
         step_projects: move step_projects, step_frameworks: move step_frameworks,
+        sdk: p.sdk.clone(), programs: p.programs.clone(), suites: p.suites.clone(), unrunnable: p.unrunnable.clone(), mentions: p.mentions.clone(),
     }
 }
 

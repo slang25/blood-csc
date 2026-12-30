@@ -1,0 +1,687 @@
+/// `dotnet run`: the build as `dotnet build` does it, then the program.
+///
+/// What the program is given, in arguments, environment and working directory, is worked out by the
+/// SDK and by whatever targets the project has. We do not work it out again. The first time, the
+/// real `dotnet run --no-build` starts this program in place of the project's: the witness. It
+/// writes down what it was given and becomes the project's program. After that we give the same.
+namespace accel
+
+extern service Calls {
+    @target(os = "linux")
+    fn pidfd_open(number: i64, pid: i32, flags: u32) -> i64 = "syscall";
+    @target(os = "linux")
+    fn getppid() -> i32 = "getppid";
+}
+
+priv const PIDFD_OPEN: i64 = 434
+
+/// A `dotnet run` that we understand.
+priv struct AskedRun {
+    /// As given, or nothing for the one in this folder.
+    project: str
+    framework: str
+    /// For the build: configuration, properties and the like, as given.
+    options: Vec<str>
+    /// The same, as properties for MSBuild, but for the framework.
+    properties: Vec<str>
+    quiet: bool
+    builds: bool
+    /// The launch profile by name, or nothing for the first that will do.
+    profile: str
+    profiles: bool
+    profile_args: bool
+    /// Variables for the program, in order.
+    set: Vec<(str, str)>
+    /// What the program is to be given.
+    args: Vec<str>
+}
+
+/// What `dotnet run` has MSBuild do, as commands for the real `dotnet`: `run` does not take a logger of
+/// ours. `dotnet build` would do, but for a summary that `run` does not print.
+fn AskedRun.commands(a: AskedRun, project: str) -> (Vec<str>, Vec<str>) {
+    let restores = !a.options.contains("--no-restore")
+    let before: Vec<str> = []
+    let main: Vec<str> = ["msbuild", project.clone(), "-v:q", "-nologo"].to_vec()
+    for p in a.properties { main.push("-p:$p") }
+    if a.framework != "" {
+        // packages are for all frameworks, so that has to be a command of its own
+        main.push("-p:TargetFramework=${a.framework}")
+        if restores {
+            for x in ["restore", project.clone(), "-v:q", "-nologo", "-tlp:verbosity=quiet"] { before.push(x.clone()) }
+            for p in a.properties { before.push("-p:$p") }
+        }
+    } else if restores {
+        main.push("-restore")
+        for p in a.properties { main.push("-rp:$p") }
+        for p in ["EnableDefaultCompileItems", "EnableDefaultEmbeddedResourceItems", "EnableDefaultNoneItems"] { main.push("-rp:$p=false") }
+    }
+    (move before, move main)
+}
+
+/// Reads the arguments after `run`. Nothing if there is one that we do not know.
+priv fn asked_run(args: [str]) -> Option<AskedRun> {
+    let a = AskedRun { project: "", framework: "", options: [], properties: [], quiet: false, builds: true, profile: "", profiles: true, profile_args: true, set: [], args: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let w = args[i].clone()
+        i += 1
+        if w == "--" { for x in args[i..] { a.args.push(x.clone()) }; return .Some(a) }
+        if !w.starts_with("-") {
+            // `/p:` is an option too, `x.cs` a program of its own or a warning, `@x` a file of arguments
+            if w == "" || w.starts_with("/") || w.starts_with("@") || w.lower().ends_with(".cs") { return .None }
+            a.args.push(w)
+            continue
+        }
+        match w {
+            "--no-build" => { a.builds = false; continue }
+            "--no-restore" => { a.options.push(w); continue }
+            "--no-launch-profile" => { a.profiles = false; continue }
+            "--no-launch-profile-arguments" => { a.profile_args = false; continue }
+            _ => {}
+        }
+        let end = w.len()
+        for k in 0..w.len() { if w.byte(k) == ':' || w.byte(k) == '=' { end = k; break } }
+        let name = w[0..end].clone()
+        let value: str = if end < w.len() { w[end + 1..].clone() } else { "" }
+        if end == w.len() {
+            if i >= args.len() { return .None }
+            value = args[i].clone()
+            i += 1
+        }
+        if value == "" || value.starts_with("-") || value.starts_with("@") { return .None }
+        match name {
+            "--project" => { if a.project != "" { return .None }; a.project = value }
+            "-lp" | "--launch-profile" => { if a.profile != "" { return .None }; a.profile = value }
+            "-v" | "--verbosity" => { if value != "q" && value != "quiet" || a.quiet { return .None }; a.quiet = true }
+            "-c" | "--configuration" | "-r" | "--runtime" => {
+                if a.options.contains(name) { return .None }
+                a.options.push(name.clone())
+                a.options.push(value.clone())
+                if name == "-r" || name == "--runtime" { a.properties.push("_CommandLineDefinedRuntimeIdentifier=true") }
+                a.properties.push("${if name == "-r" || name == "--runtime" { "RuntimeIdentifier" } else { "Configuration" }}=$value")
+            }
+            "-f" | "--framework" => { if a.framework != "" { return .None }; a.framework = value.clone(); a.options.push(name); a.options.push(value) }
+            "-p" | "--property" => {
+                let at = value.find("=") ?? { return .None }
+                for c in std.bytes.of_str(value) { if c == ';' || c == ',' || c == '"' || c == '%' { return .None } }
+                // these say what to run
+                match value[0..at].trim().lower() { "runcommand" | "device" | "targetframework" | "targetframeworks" => return .None, _ => {} }
+                a.options.push(name)
+                a.options.push(value.clone())
+                a.properties.push(value)
+            }
+            "-e" | "--environment" => {
+                let at = value.find("=") ?? value.len()
+                let key = value[0..at].trim().clone()
+                if key == "" { return .None }
+                a.set.push((key, if at < value.len() { value[at + 1..].clone() } else { "" }))
+            }
+            _ => return .None
+        }
+    }
+    .Some(a)
+}
+
+/// The project that `run` takes: the only one in the folder.
+priv fn project_of(asked: str, here: str) -> Option<str> needs { std.sys.Fs } {
+    if asked.contains("\\") || asked.contains("//") || asked == "/" { return .None }
+    let at = if asked == "" { here.clone() } else { absolute(here, asked) }
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at)) {
+        .Err(_) => return .None
+        .Ok(s) => if s.kind != std.sys.FileKind.Dir { return .Some(at) }
+    }
+    let found = ""
+    for e in std.sys.Fs.list(at) ?? Vec.new<std.sys.DirEntry>() {
+        if !ending(e.name).ends_with("proj") { continue }
+        if found != "" { return .None }
+        found = "${if at == "/" { "" } else { at.clone() }}/${e.name}"
+    }
+    if found == "" { .None } else { .Some(found) }
+}
+
+/// Whether `dotnet build` without a name would build `project` in `here`: then the two commands
+/// have one plan.
+priv fn is_only_one(project: str, here: str) -> bool needs { std.sys.Fs } {
+    if (std.path.parent(project) ?? "") != here { return false }
+    for e in std.sys.Fs.list(here) ?? Vec.new<std.sys.DirEntry>() {
+        let kind = ending(e.name)
+        if kind.starts_with(".sln") || kind.ends_with("proj") && e.name != leaf(project) { return false }
+    }
+    true
+}
+
+/// A profile of `launchSettings.json`, of the kind that starts the project's program.
+priv struct Profile {
+    file: str
+    contents: Digest
+    messages: bool
+    /// In the order in which they are set.
+    set: Vec<(str, str)>
+    /// Arguments for the program, as one text.
+    args: str
+}
+
+/// What there is to say of launch profiles.
+priv enum Profiles { None, One { profile: Profile }, Unsure { why: str } }
+
+/// The folder of the project as the SDK shows it, which is as it was asked for.
+priv fn shown_folder(asked: str, project: str) -> str {
+    let folder = std.path.parent(project) ?? "/"
+    if asked == "" { return folder }
+    if ending(asked).ends_with("proj") && leaf(asked) == leaf(project) { return if asked.contains("/") { asked[0..asked.len() - leaf(asked).len() - 1].clone() } else { "" } }
+    if asked.ends_with("/") { asked[0..asked.len() - 1].clone() } else { asked.clone() }
+}
+
+priv fn profile_of(project: str, ask: AskedRun) -> Profiles needs { std.sys.Fs } {
+    if !ask.profiles { return .None }
+    let folder = std.path.parent(project) ?? "/"
+    let name = leaf(project)
+    let one = "$folder/${if ending(name) == ".vbproj" { "My Project" } else { "Properties" }}/launchSettings.json"
+    let other = "$folder/${name[0..name.len() - ending(name).len()]}.run.json"
+    let file = one.clone()
+    if look(one).is_gone() { if look(other).is_gone() { return if ask.profile == "" { .None } else { .Unsure { why: "there are no launch profiles" } } }; file = other } else if !look(other).is_gone() { return .Unsure { why: "there are two files with launch profiles" } }
+    let bytes = std.sys.Fs.read(file) ?? { return .Unsure { why: "$file cannot be read" } }
+    try {
+        let p = profile_in(bytes, ask.profile)? ?? { return .Unsure { why: "$file has no profile for us" } }
+        p.file = file.clone()
+        .One { profile: p }
+    } catch { _ => .Unsure { why: "$file is not plain JSON" } }
+}
+
+/// The profile called `name`, or else the first that starts a program. Nothing if it is of another
+/// kind, or has something in it that has to be filled in.
+priv fn profile_in(bytes: [u8], name: str) -> Option<Profile> fails { std.json.Bad } {
+    let text = if bytes.len() >= 3 && bytes[0] == 0xEF { bytes[3..] } else { bytes }
+    let found: Option<(str, std.json.Cursor)> = .None
+    let all = std.json.Cursor.new(text).field("profiles")?
+    if all.kind()? != std.json.Kind.Object { return .None }
+    while true {
+        let f = all.next_field()? ?? { break }
+        let key = f.key_str()?
+        if name == "" {
+            if found is .Some(_) || f.value.kind()? != std.json.Kind.Object { continue }
+            let kind = f.value.opt_field("commandName")? ?? { continue }
+            if kind.kind()? != std.json.Kind.Str { continue }
+            let k = kind.as_str()?
+            if k == "Project" || k == "Executable" { found = .Some((key, f.value)) }
+        } else if key.lower() == name.lower() {
+            if found is .Some(_) { return .None }
+            found = .Some((key, f.value))
+        }
+    }
+    let .Some((title, it)) = found else { return .None }
+    if title == "" || it.kind()? != std.json.Kind.Object { return .None }
+    if it.str_or("commandName", "")? != "Project" { return .None }
+    let p = Profile { file: "", contents: digest(bytes), messages: it.bool_or("dotnetRunMessages", false)?, set: [], args: it.opt_str("commandLineArgs")? ?? "" }
+    let url = it.opt_str("applicationUrl")? ?? ""
+    if url != "" { p.set.push(("ASPNETCORE_URLS", url)) }
+    p.set.push(("DOTNET_LAUNCH_PROFILE", title))
+    if it.opt_field("environmentVariables")? is .Some(it) {
+        let v = it
+        while true {
+            let f = v.next_field()? ?? { break }
+            let key = f.key_str()?
+            if key == "" { return .None }
+            p.set.push((key, f.value.as_str()?))
+        }
+    }
+    p.set.push(("", p.args.clone()))
+    // `%NAME%` and `$(Name)` are filled in by the SDK
+    for s in p.set { if s.1.contains("%") || s.1.contains("$$(") { return .None } }
+    p.set.truncate(p.set.len() - 1)
+    .Some(p)
+}
+
+/// What `dotnet run` says before it builds.
+pub struct Notice {
+    settings: str
+    building: bool
+    project: str
+    /// The framework asked for, if any.
+    framework: str
+    /// Whether variables were asked for with `-e`.
+    sets: bool
+    /// What has to be done before MSBuild can be recorded, if anything.
+    before: Vec<str>
+    /// What tells us about the project, as a command for the real `dotnet`.
+    question: Vec<str>
+    /// When it is for `dotnet test` instead.
+    tests: Tests
+}
+
+/// Whether we know how `run` behaves in this version of the SDK.
+priv fn is_followed(sdk: str) -> bool {
+    if sdk.contains("-") || sdk.len() != 8 { return false }
+    for band in ["10.0.1", "10.0.3", "10.0.4", "11.0.1"] { if sdk.starts_with(band) { return true } }
+    false
+}
+
+/// What the build of version 10 leaves in the environment for the program. Version 11 does so too in
+/// about half of all runs, whatever is asked, so there it is nothing that a program can count on.
+priv fn left_by_build(sdk: str) -> Vec<(str, str)> needs { std.sys.Stdio, std.sys.Env } {
+    let all: Vec<(str, str)> = []
+    if !sdk.starts_with("10.") { return all }
+    all.push(("_MSBUILDTLENABLED", if prints_for_terminal() { "1" } else { "0" }))
+    if !sdk.starts_with("10.0.4") { all.push(("MSBuildLoadMicrosoftTargetsReadOnly", "true")) }
+    all
+}
+
+/// Version 11 names the launch settings on standard error, version 10 did so on standard output.
+pub fn Notice.say(n: Notice, sdk: str) needs { std.sys.Stdio } {
+    let first = if n.settings == "" { "" } else { "Using launch settings from ${n.settings}...\n" }
+    if first != "" && !sdk.starts_with("10.") { let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(first)); first = "" }
+    let all = "$first${if n.building { "Building...\n" } else { "" }}"
+    if all != "" { let _ = try std.sys.Stdio.write_out(all) }
+}
+
+/// Why the build with the plan `w` is not what `run` would do, or nothing if it is.
+priv fn cannot_run(n: Notice, w: Watch) -> str {
+    if !is_followed(w.sdk) { return "we have not studied version ${w.sdk} of the SDK" }
+    if n.tests != Tests.None { return cannot_test(n, w) }
+    if n.framework == "" { for p in w.programs { if p.project == n.project && p.framework != "" { return "there are several target frameworks" } } }
+    if n.sets && w.unrunnable.contains("RuntimeEnvironmentVariableSupport") { return "variables may be for the build too: ${w.unrunnable}" }
+    ""
+}
+
+/// The same before there is a plan. Asks MSBuild, which is also what `run` starts with. `sdk` becomes
+/// its version.
+priv fn cannot_record(n: Notice, dotnet: str, mut sdk: str) -> str needs { std.sys.Process } {
+    if n.tests != Tests.None { return cannot_record_tests(n, dotnet, mut sdk) }
+    let c = std.sys.command(dotnet)
+    for a in n.question { std.sys.arg(mut c, a) }
+    let all = std.sys.run_batch([c].to_vec(), 1) ?? { return "dotnet did not start" }
+    if all[0].status != (std.sys.Exit.Code { code: 0 }) { return "$PROJECT_UNREAD ${n.project}" }
+    try {
+        let said = std.json.Cursor.new(all[0].stdout).field("Properties")?
+        sdk = said.str_or("NETCoreSdkVersion", "")?
+        if !is_followed(sdk) { return "we have not studied version $sdk of the SDK" }
+        if n.framework == "" && said.str_or("TargetFrameworks", "")? != "" { return "there are several target frameworks" }
+    } catch { _ => return "$PROJECT_UNREAD ${n.project}" }
+    if n.sets && all[0].stdout.contains("\"RuntimeEnvironmentVariableSupport\"") { return "variables are for the build too" }
+    ""
+}
+
+priv const PROJECT_UNREAD: str = "MSBuild cannot read"
+
+/// What a project starts, as far as MSBuild knows before it runs any target.
+@derive(bind.Pack)
+pub struct Program { project: str, framework: str, command: str }
+
+/// Words that stand for a say in what `run` starts, or in how.
+priv const HOOKS: [str; 5] = ["ComputeRunArguments", "RunCommand", "DeployToDevice", "ComputeAvailableDevices", "RuntimeEnvironmentVariableSupport"]
+
+/// The first of `HOOKS` in a project file, other than the SDK's own that defines them.
+priv fn hook_in(path: str, text: str, root: str) -> str {
+    if path.starts_with("$root/sdk/") && path.ends_with("/Microsoft.NET.Sdk.targets") { return "" }
+    // adds the property `TestingPlatformCommandLineArguments`, which is as good as fixed
+    if path.ends_with("/Microsoft.Testing.Platform.targets") && !path.contains("/tools/") { return "" }
+    for h in HOOKS {
+        let i = next(text, h, 0)
+        while i < text.len() {
+            let end = i + h.len()
+            if in_comment(text, i) { i = next(text, h, end); continue }
+            if (i == 0 || !is_word(text.byte(i - 1)) || h == "ComputeRunArguments") && (end == text.len() || !is_word(text.byte(end))) { return h.clone() }
+            i = next(text, h, end)
+        }
+    }
+    ""
+}
+
+/// Whether the place `at` is within an XML comment.
+priv fn in_comment(text: str, at: u64) -> bool {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if text.byte(i) != '-' && text.byte(i) != '<' { continue }
+        if text[i..].starts_with("-->") { return false }
+        if text[i..].starts_with("<!--") { return true }
+    }
+    false
+}
+
+/// How the program was started when the SDK did it.
+@derive(bind.Pack)
+priv struct Launch {
+    format: u64
+    /// `made` of the plan.
+    plan: i64
+    command: str
+    /// What comes before the arguments that `run` was given.
+    args: Vec<str>
+    /// Nothing for the folder that `run` was asked in.
+    folder: str
+    /// What the SDK set, besides what the profile and the command line say.
+    set: Vec<(str, str)>
+}
+
+/// What the witness has to know. The values of variables can be secret, so it gets digests.
+@derive(bind.Pack)
+priv struct Errand {
+    format: u64
+    plan: i64
+    command: str
+    path: str
+    here: str
+    given: Vec<str>
+    set: Vec<(str, Digest)>
+    /// Where to write it down.
+    launch: str
+    explain: bool
+}
+
+/// The variables that the SDK sets for a program. It can set others in some case that we have not
+/// seen, and then we leave it to that.
+priv const SET_BY_SDK: [str; 7] = ["DOTNET_HOST_PATH", "DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64", "MSBUILDFAILONDRIVEENUMERATINGWILDCARD", "MSBuildExtensionsPath", "MSBuildSDKsPath"]
+
+/// Whether messages are in English, which is all we have.
+priv fn speaks_english() -> bool needs { std.sys.Env } {
+    for v in ["DOTNET_CLI_UI_LANGUAGE", "VSLANG", "PreferredUILang"] { if (std.sys.Env.var(v) ?? "") != "" { return false } }
+    for v in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let l = std.sys.Env.var(v) ?? ""
+        if l != "" { return l == "C" || l.starts_with("C.") || l == "POSIX" || l.starts_with("en") }
+    }
+    true
+}
+
+priv fn left(explain: bool, why: str) needs { std.sys.Stdio } { if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet run, because $why") } }
+
+/// `dotnet run`, for which `given` is all the arguments. Nothing if the real one should do it.
+priv fn run_program(given: Vec<str>, dotnet: str, log: str, here: str, home: str, env_pairs: Vec<(str, str)>, explain: bool, t0: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, Zlib, std.os.Libc, Calls } {
+    let .Some(ask) = asked_run(given.view_of()[1..]) else { left(explain, "it is not a run that we know how to follow"); return .None }
+    let .Some(project) = project_of(ask.project, here) else { left(explain, "there is not just one project"); return .None }
+    if !speaks_english() { left(explain, "messages are to be in another language"); return .None }
+    if std.sys.Env.var("_MSBUILDTLENABLED") is .Some(_) { left(explain, "_MSBUILDTLENABLED is set"); return .None }
+    let profile: Option<Profile> = match profile_of(project, ask) {
+        .None => .None
+        .One { profile } => .Some(profile)
+        .Unsure { why } => { left(explain, why); return .None }
+    }
+    let notice = Notice { settings: "", building: false, project: project.clone(), framework: ask.framework.clone(), sets: ask.set.len() > 0, before: [], question: [], tests: .None }
+    let sets: Vec<(str, str)> = []
+    let signature = "$dotnet\n${ask.profiles}\n${ask.profile}\n${ask.profile_args}\n${ask.args.len() > 0}"
+    if profile is .Some(p) {
+        if !ask.quiet { let d = shown_folder(ask.project, project); notice.settings = if d == "" { p.file[(std.path.parent(project) ?? "/").len() + 1..].clone() } else { "$d${p.file[(std.path.parent(project) ?? "/").len()..]}" } }
+        notice.building = p.messages && ask.builds
+        for s in p.set { sets.push((s.0.clone(), s.1.clone())) }
+        signature.push("\n${p.file}\n${p.contents.a}-${p.contents.b}")
+    }
+    for s in ask.set { sets.push((s.0.clone(), s.1.clone())); signature.push("\n${s.0}=${s.1}") }
+
+    let like: Vec<str> = ["build"].to_vec()
+    if !is_only_one(project, here) { like.push(project.clone()) }
+    for o in ask.options { like.push(o.clone()) }
+    let kept = kept_for(like, dotnet, here, home, log) ?? { return .None }
+    let guard = std.sys.Fs.lock_path("${kept.folder}/build") ?? { return .None }
+    let sdk = ""
+    if ask.builds {
+        let (before, main) = ask.commands(project)
+        notice.before = move before
+        for a in ["msbuild", project.clone(), "-nologo", "-getProperty:NETCoreSdkVersion,TargetFrameworks", "-getItem:ProjectCapability"] { notice.question.push(a.clone()) }
+        for p in ask.properties { notice.question.push("-p:$p") }
+        if ask.framework != "" { notice.question.push("-p:TargetFramework=${ask.framework}") }
+        let code = build(kept, here, dotnet, home, env_pairs, Asked { quiet: true, restores: false, apart: false, run: .Some(notice.clone()) }, main, log, explain, t0)
+        if code is .None { std.sys.Fs.Lock.release(move guard); return .None }
+        if code is .Some(c) && c != 0 {
+            std.sys.Fs.Lock.release(move guard)
+            let sad = "The build failed. Fix the build errors and run again."
+            std.sys.Stdio.eprintln(if std.sys.Stdio.is_tty(2) && prints_for_terminal() { "\n\u{1B}[39;49m\u{1B}[91m$sad\u{1B}[39;49m" } else { "\n$sad" })
+            return .Some(1)
+        }
+    } else {
+        let why = kept.holds(env_pairs)
+        if why != "" { std.sys.Fs.Lock.release(move guard); left(explain, why); return .None }
+    }
+    let watch = kept.watch()
+    std.sys.Fs.Lock.release(move guard)
+    if watch is .Some(w) { sdk = w.sdk.clone() } else if !ask.builds { return .None }
+    if !ask.builds {
+        if !is_followed(sdk) { left(explain, "we have not studied version $sdk of the SDK"); return .None }
+        notice.say(sdk)
+    }
+    let t1 = std.perf.now_ns()
+
+    let command = ""
+    let made: i64 = 0
+    let why = "there is no plan yet"
+    if watch is .Some(w) {
+        made = w.made
+        why = w.unrunnable.clone()
+        command = w.command_of(project, ask.framework)
+        if why == "" && command == "" { why = "it is not clear what it starts" }
+    }
+    // the SDK finds the `dotnet` that it runs in itself
+    let path = if command == "dotnet" { dotnet.clone() } else { command.clone() }
+    let id = digest(std.bytes.of_str(signature))
+    let place = "${kept.folder}/launch-${id.a}-${id.b}"
+    if why == "" && plain_env() {
+        if kept_launch(place) is .Some(l) && l.plan == made && l.command == command && can_run(path) {
+            if ask.builds { for v in left_by_build(sdk) { l.set.push((v.0.clone(), v.1.clone())) } }
+            for s in sets { l.set.push((s.0.clone(), s.1.clone())) }
+            for a in ask.args { l.args.push(a.clone()) }
+            if explain { std.sys.Stdio.eprintln("accel: starting ${l.command} after ${(std.perf.now_ns() - t0) / 1000} us, of which ${(t1 - t0) / 1000} us for the build") }
+            start(l, path)
+            why = "this program could not start again"
+        } else { why = "it is the first time since the plan was made" }
+    }
+
+    // the rest of the real command
+    if explain { std.sys.Stdio.eprintln("accel: started by the real dotnet run --no-build, because $why") }
+    let argv: Vec<str> = ["dotnet", "run", "--no-build", "-v", "q"].to_vec()
+    if ask.project != "" { argv.push("--project"); argv.push(ask.project.clone()) }
+    for o in ask.options { if o != "--no-restore" { argv.push(o.clone()) } }
+    if !ask.profiles { argv.push("--no-launch-profile") }
+    if !ask.profile_args { argv.push("--no-launch-profile-arguments") }
+    if ask.profile != "" { argv.push("-lp"); argv.push(ask.profile.clone()) }
+    for s in ask.set { argv.push("-e"); argv.push("${s.0}=${s.1}") }
+    if command != "" && why == "it is the first time since the plan was made" {
+        let set: Vec<(str, Digest)> = []
+        for s in sets { set.push((s.0.clone(), digest(std.bytes.of_str(s.1)))) }
+        let witness = send(kept, Errand { format: FORMAT, plan: made, command: command.clone(), path: path.clone(), here: here.clone(), given: ask.args.clone(), set: move set, launch: place.clone(), explain })
+        if witness != "" { argv.push("-p:RunCommand=$witness") }
+    }
+    if ask.args.len() > 0 { argv.push("--"); for a in ask.args { argv.push(a.clone()) } }
+    let env = std.sys.Env.snapshot()
+    if ask.builds { for v in left_by_build(sdk) { env = std.sys.EnvMap.set(move env, v.0, v.1) ?? { return .None } } }
+    let _ = try std.sys.exec_replace(dotnet, argv, env)
+    std.sys.Stdio.eprintln("$dotnet could not be started")
+    .Some(127)
+}
+
+priv fn can_run(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(s) => s.kind == std.sys.FileKind.File && (s.mode & 0o111) != 0, .Err(_) => false }
+}
+
+/// What `project` starts, or nothing if it is not clear.
+fn Watch.command_of(w: Watch, project: str, framework: str) -> str {
+    let found = ""
+    for p in w.programs {
+        if p.project != project { continue }
+        if p.framework != framework { if framework == "" { return "" }; continue }
+        found = p.command.clone()
+    }
+    if found.starts_with("/") || found == "dotnet" { found } else { "" }
+}
+
+/// Whether every variable is text, which is what we can hand on.
+priv fn plain_env() -> bool needs { std.sys.Env } {
+    for e in std.sys.Env.snapshot().entries_bytes() { if (try std.text.from_utf8_slice(e.key.view_of())) is .Err(_) || (try std.text.from_utf8_slice(e.value.view_of())) is .Err(_) { return false } }
+    true
+}
+
+priv fn kept_launch(place: str) -> Option<Launch> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(place) ?? { return .None }
+    try {
+        let r = bind.reader(b)?
+        let l: Launch = bind.Pack.unpack(b, mut r)?
+        if l.format == FORMAT { .Some(l) } else { .None }
+    } catch { _ => .None }
+}
+
+/// Becomes a process that starts a program as the SDK did, and waits for it. A new one, for it has to
+/// be without other threads: a signal goes to any thread that would take it. Nothing if it cannot.
+priv fn start(l: Launch, path: str) needs { std.sys.Env, std.sys.Process, std.sys.ProcSys } {
+    let env = std.sys.Env.snapshot()
+    for s in l.set { env = std.sys.EnvMap.set(move env, s.0, s.1) ?? { return } }
+    let argv: Vec<str> = [STARTER, l.folder.clone(), path.clone(), l.command.clone()].to_vec()
+    for a in l.args { argv.push(a.clone()) }
+    let _ = try std.sys.exec_replace(std.sys.Process.self_path() ?? "", argv, env)
+}
+
+/// What such a process is called.
+priv const STARTER: str = "dotnet-run-starter"
+
+/// The process that `start` became. `args`: the folder, the path of the program, its name, and its
+/// arguments. The environment is already the program's.
+priv fn starter(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.os.Libc, Calls } {
+    // the terminal sends the first two to the program as well, which decides what they mean
+    let ears = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Quit, std.sys.Signal.Term].to_vec()) ?? { return 1 }
+    // .NET leaves it so, and programs that are not .NET notice
+    let _ = std.sys.ProcSys.signal(13, 1)
+    let words: Vec<str> = []
+    for e in std.sys.Env.snapshot().entries_bytes() { words.push("${std.text.from_utf8_lossy(e.key.view_of())}=${std.text.from_utf8_lossy(e.value.view_of())}") }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    if args[0] != "" { let _ = std.sys.actions_dir(mut actions, args[0]) }
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let none = std.sys.SigSet { words: [0u64; 16] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, 8)
+    let argv: Vec<str> = args.view_of()[2..].to_vec()
+    let failed = match try std.sys.ProcSys.spawn_attrs(mut pid, args[1], .Some(actions), .Some(attrs), argv, words) { .Ok(n) => n, .Err(e) => e.code }
+    let code: u8 = 1
+    if failed != 0 { std.sys.Stdio.eprintln("${args[1]} could not be started: error $failed") } else {
+        attend(pid.value, ears)
+        let status = std.sys.SpawnStatus { value: 0 }
+        while true { match try std.sys.ProcSys.wait(pid.value, mut status, 0) { .Ok(_) => break, .Err(e) => if e.code != std.os.EINTR { break } } }
+        code = match std.sys.wait_exit(status.value) { .Code { code: c } => c, .Signal { number } => 128 + number, .Unknown => 1 }
+    }
+    let _ = try std.sys.Signals.close(move ears)
+    code
+}
+
+/// Until `pid` ends, hands on the request to end, as `dotnet run` does.
+priv fn attend(pid: i32, ears: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Poll, std.sys.ProcSys, std.os.Libc, Calls } {
+    let raw = Calls.pidfd_open(PIDFD_OPEN, pid, 0)
+    if raw < 0 { return }
+    let end = std.os.from_raw(raw.to_i32())
+    defer { std.os.close_quiet(move end) }
+    let poll = std.sys.Poll.open() ?? { return }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let _ = try std.sys.Poll.register_fd(mut poll, end.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    if std.sys.Signals.poll_fd(ears) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) }
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        match try std.sys.Poll.wait(mut poll, mut events, .None) { .Ok(_) => {}, .Err(_) => return }
+        for e in events { if e.token.raw == 0 { return } }
+        while true {
+            let s = (std.sys.Signals.try_recv(ears) ?? .None) ?? { break }
+            if s == std.sys.Signal.Term { let _ = std.sys.ProcSys.kill(pid, 15) }
+        }
+    }
+}
+
+/// Makes a witness for the `dotnet` that this process is about to become, and says where it is.
+priv fn send(kept: Kept, e: Errand) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // the path goes through MSBuild, as a property
+    for c in std.bytes.of_str(kept.folder) { if !is_word(c) && c != '/' && c != '-' && c != '.' { return "" } }
+    let old = std.sys.Clock.wall().ns - 600_000_000_000
+    for x in std.sys.Fs.list(kept.folder) ?? Vec.new<std.sys.DirEntry>() {
+        if x.name.starts_with("errand-") && look("${kept.folder}/${x.name}").modified < old { let _ = try std.sys.Fs.remove_tree("${kept.folder}/${x.name}") }
+    }
+    let folder = "${kept.folder}/errand-${std.sys.Process.pid()}"
+    let _ = try std.sys.Fs.remove_tree(folder)
+    if (try std.sys.Fs.make_dir_all(folder)) is .Err(_) { return "" }
+    let b: Vec<u8> = []
+    e.pack(mut b.items)
+    if (try std.sys.Fs.write_atomic("$folder/errand", b)) is .Err(_) { return "" }
+    if (try std.sys.Fs.symlink(std.sys.Process.self_path() ?? "", "$folder/witness")) is .Err(_) { return "" }
+    "$folder/witness"
+}
+
+/// This program, started by the real `dotnet run` as if it were the project's: writes down how, and
+/// becomes the project's.
+priv fn witness(me: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.sys.Stdio, Calls } {
+    let folder = std.path.parent(me) ?? "/"
+    let b = std.sys.Fs.read("$folder/errand") ?? Vec.new<u8>()
+    let read: Option<Errand> = try { let r = bind.reader(b)?; let e: Errand = bind.Pack.unpack(b, mut r)?; .Some(e) } catch { _ => .None }
+    let .Some(e) = read else { std.sys.Stdio.eprintln("dotnet: $folder/errand cannot be read"); return 127 }
+    let _ = try std.sys.Fs.remove_tree(folder)
+    let why = ""
+    match launch_of(e, args) {
+        .Ok(l) => {
+            let out: Vec<u8> = []
+            l.pack(mut out.items)
+            let _ = try std.sys.Fs.write_atomic(e.launch, out)
+        }
+        .Err(w) => { why = w }
+    }
+    if e.explain { std.sys.Stdio.eprintln(if why == "" { "accel: how it is started is kept" } else { "accel: how it is started cannot be kept, because $why" }) }
+    let argv: Vec<str> = [e.command.clone()].to_vec()
+    for a in args { argv.push(a.clone()) }
+    let _ = try std.sys.exec_replace(e.path, argv, std.sys.Env.snapshot())
+    std.sys.Stdio.eprintln("${e.command} could not be started")
+    127
+}
+
+/// What there is to keep of how this process was started, if it is as we would expect.
+priv fn launch_of(e: Errand, args: Vec<str>) -> std.Result<Launch, str> needs { std.sys.Fs, std.sys.Env, Calls } {
+    if e.format != FORMAT { return .Err("it was asked by another version") }
+    if args.len() < e.given.len() || args.view_of()[args.len() - e.given.len()..] != e.given.view_of() { return .Err("its arguments are not those that were given") }
+    let l = Launch { format: FORMAT, plan: e.plan, command: e.command.clone(), args: args.view_of()[0..args.len() - e.given.len()].to_vec(), folder: "", set: [] }
+    let at = std.sys.Fs.resolve(".") ?? { return .Err("its folder is gone") }
+    if at != e.here { l.folder = at }
+
+    // the variables, against those of the `dotnet` that started this
+    let parent = "/proc/${Calls.getppid()}"
+    let asked = std.text.from_utf8_lossy(std.sys.Fs.read("$parent/cmdline") ?? Vec.new<u8>())
+    if !asked.contains("RunCommand=") { return .Err("another process than dotnet run started it") }
+    let before = Map.new<str, str>()
+    for x in std.text.from_utf8_lossy(std.sys.Fs.read("$parent/environ") ?? Vec.new<u8>()).split("\0") { let i = x.find("=") ?? { continue }; before.insert(x[0..i].clone(), x[i + 1..].clone()) }
+    if before.len() == 0 { return .Err("the environment before it cannot be read") }
+    let want = Map.new<str, Digest>()
+    for s in e.set { want.insert(s.0.clone(), s.1) }
+    for v in std.sys.Env.vars() {
+        let was = before.remove(v.0)
+        if want.remove(v.0) is .Some(d) { if d != digest(std.bytes.of_str(v.1)) { return .Err("${v.0} has another value than we expect") }; continue }
+        if was is .Some(w) && w == v.1 { continue }
+        if (SET_BY_SDK.find_index { x => x == v.0 }) is .None { return .Err("${v.0} was set, and we do not know why") }
+        l.set.push((v.0.clone(), v.1.clone()))
+    }
+    for left in before.keys_view() { return .Err("$left was taken away") }
+    for left in want.keys_view() { return .Err("$left was not set") }
+    .Ok(l)
+}
+
+test "runs that we follow" {
+    let .Some(a) = asked_run(["-c", "Release", "--project", "x/y.csproj", "-lp:http", "-e", "A = b=c", "-e", "B", "--", "-c", "--", ""]) else { assert false; return }
+    assert a.project == "x/y.csproj" && a.options == ["-c", "Release"].to_vec() && a.profile == "http" && a.args == ["-c", "--", ""].to_vec()
+    assert a.set[0].0 == "A" && a.set[0].1 == " b=c" && a.set[1].0 == "B" && a.set[1].1 == ""
+    let .Some(b) = asked_run(["one", "--no-build", "two", "-v", "q"]) else { assert false; return }
+    assert b.args == ["one", "two"].to_vec() && !b.builds && b.quiet
+    for no in [["x.cs"], ["-bl"], ["-v:m"], ["--device:x"], ["-"], ["--nope"], ["-p:RunCommand=x"], ["-p:x.csproj"], ["-p:A=1;B=2"], ["/p:A=1"], ["@x"], ["-c"], ["-a:x64"], ["-lp="]] { assert asked_run(no) is .None }
+}
+
+test "launch profiles" {
+    let text = r#"{ "profiles": { "IIS": { "commandName": "IISExpress" }, "web": { "commandName": "Project", "dotnetRunMessages": true, "applicationUrl": "http://x:1;https://x:2",
+        "environmentVariables": { "ASPNETCORE_ENVIRONMENT": "Development" } }, "tool": { "commandName": "Executable" }, "fill": { "commandName": "Project", "commandLineArgs": "%HOME%" } } }"#
+    let p = profile_in(std.bytes.of_str(text), "")? ?? Profile { file: "", contents: GONE, messages: false, set: [], args: "" }
+    assert p.messages && p.set.len() == 3
+    assert p.set[0].0 == "ASPNETCORE_URLS" && p.set[0].1 == "http://x:1;https://x:2" && p.set[1].1 == "web" && p.set[2].1 == "Development"
+    assert profile_in(std.bytes.of_str(text), "WEB")? is .Some(_)
+    assert profile_in(std.bytes.of_str(text), "tool")? is .None
+    assert profile_in(std.bytes.of_str(text), "fill")? is .None
+    assert profile_in(std.bytes.of_str(text), "IIS")? is .None
+    assert profile_in(std.bytes.of_str(text), "none")? is .None
+}
+
+test "say in what is run" {
+    let root = "/d"
+    assert hook_in("/d/sdk/11.0.101/Sdks/Microsoft.NET.Sdk/targets/Microsoft.NET.Sdk.targets", "<Target Name=\"ComputeRunArguments\" />", root) == ""
+    assert hook_in("/p/a.targets", "<Target Name=\"X\" BeforeTargets=\"ComputeRunArguments\" />", root) == "ComputeRunArguments"
+    assert hook_in("/p/a.targets", "<MvcRazorRunCommand>x</MvcRazorRunCommand>", root) == ""
+    assert hook_in("/p/a.targets", "<!-- a --><!-- the RunCommand --> <A />", root) == ""
+    assert hook_in("/p/a.targets", "<!-- a --><A B=\"$$(RunCommand)\" />", root) == "RunCommand"
+    assert hook_in("/p/a.csproj", "<RunCommand>x</RunCommand>", root) == "RunCommand"
+}
