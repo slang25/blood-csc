@@ -46,8 +46,16 @@ stand-in takes the newest build that fits from the shelf, writes MSBuild's own f
 copies, and moves the assemblies to the new path, byte for byte as Roslyn would have written them. What cannot
 be moved is compiled. The other checkout is not needed any more by then: it can have been changed or deleted.
 
+A process of its own puts the build on the shelf, after `dotnet build` has returned. That takes up to a second or
+two. If anything was edited or built in the meantime, or if it is killed, nothing goes on the shelf. With `explain`
+the build waits for it, and says how it went.
+
 It has to be the same `dotnet`, arguments, environment and build files. Sources can be different, and so can
 the commit; what depends on them is compiled.
+
+**Versions from git tags:** at another commit MinVer is asked again, with the command that was recorded. If only
+the part after the hyphen is different, it is replaced wherever it stands. If it is longer or shorter than before, as
+from `alpha.0.9` to `alpha.0.10`, the assemblies that hold it are compiled.
 
 **Nothing goes on the shelf that we could not make ourselves.** Each file is made again from what we think it
 is made of, moved to a place that does not exist and back, and has to be the same. If one of MSBuild's files
@@ -61,8 +69,9 @@ the generator or the compiler changes.
 
 Not taken over:
 
-- a build of another commit, if versions are made from git tags, as MinVer does, or if a short form of the
-  commit is written somewhere
+- a build of another commit, if a short form of the commit is written somewhere
+- a build of another commit with versions from git tags, if there are other tags, if the first three numbers of the
+  version change, if either commit is a release, or if a project file takes the version apart
 - a build that writes outside its checkout, or reads files next to it
 - a checkout with unusual letters in its path, or where a project file looks for something in paths that is
   only in one of the two

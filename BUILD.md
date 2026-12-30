@@ -32,24 +32,24 @@ Medians on a shared machine with other work going on, so trust the ratios more t
 
 ## Milestone 2: a fresh worktree takes over a build
 
-**The trees are right on all ten repositories. The speed gate is met, except the first time in two repositories that build with their own source generator.**
+**The trees are right on all ten repositories, also one commit further. The speed gate is met, except the first time in two repositories that build with their own source generator, and at some commits where versions come from tags.**
 
 [verify_adopt.py](accel/verify_adopt.py) builds one worktree with the stand-in, lets another take that over, and compares with a real `dotnet build` in the same place: every file, its permissions, the text and the exit code. Then `dotnet build` runs once more. **No differences, and nothing was compiled again.** It leaves out three kinds of cache that hold file times, and assemblies with `<Deterministic>false`.
 
-| | `dotnet build` | Taken over, first time | | Compiled | Once generators are known | | Compiled |
-|---|---|---|---|---|---|---|---|
-| NodaMoney | 18.76 s | 0.86 s | 22x | 0 of 25 | 0.71 s | 26x | 0 |
-| Polly | 31.14 s | 0.69 s | 45x | 0 of 45 | 0.42 s | 74x | 0 |
-| JustSaying | 3.21 s | 0.69 s | 4.6x | 7 of 28 | 0.19 s | 17x | 1 |
-| FusionCache | 4.06 s | 0.37 s | 11x | 1 of 33 | 0.24 s | 17x | 0 |
-| Spectre.Console | 3.49 s | 2.26 s | **1.5x** | 10 of 19 | 0.62 s | 5.6x | 2 |
-| MinVer | 2.94 s | 0.07 s | 45x | 0 of 22 | 0.06 s | 51x | 0 |
-| dotnet-outdated | 1.13 s | 0.19 s | 5.8x | 2 of 8 | 0.05 s | 21x | 0 |
-| EfficientDynamoDb | 1.36 s | 0.06 s | 21x | 0 of 8 | 0.06 s | 21x | 0 |
-| Buildalyzer, one test project | 1.96 s | 0.04 s | 50x | 0 of 5 | 0.03 s | 66x | 0 |
-| DynamoDB.SourceGenerator | 3.02 s | 1.60 s | **1.9x** | 6 of 8 | 0.16 s | 19x | 0 |
+| | `dotnet build` | Taken over, first time | | Compiled | Once generators are known | | One commit further | | Compiled |
+|---|---|---|---|---|---|---|---|---|---|
+| NodaMoney | 3.90 s | 0.17 s | 24x | 0 of 25 | 0.16 s | 24x | 0.25 s, or 1.77 s | 11x, or **2.1x** | 0, or 25 |
+| Polly | 13.54 s | 0.27 s | 50x | 0 of 45 | 0.27 s | 50x | 0.39 s | 35x | 0 |
+| JustSaying | 3.22 s | 0.74 s | 4.4x | 7 of 28 | 0.19 s | 17x | 0.20 s | 15x | 1 |
+| FusionCache | 3.31 s | 0.19 s | 17x | 1 of 33 | 0.12 s | 28x | 0.12 s | 27x | 0 |
+| Spectre.Console | 3.09 s | 2.21 s | **1.4x** | 10 of 19 | 0.53 s | 5.9x | 0.52 s | 6.0x | 2 |
+| MinVer | 2.33 s | 0.05 s | 44x | 0 of 22 | 0.05 s | 44x | 0.06 s | 40x | 0 |
+| dotnet-outdated | 1.12 s | 0.19 s | 6.0x | 2 of 8 | 0.05 s | 22x | 0.05 s | 22x | 0 |
+| EfficientDynamoDb | 1.25 s | 0.06 s | 20x | 0 of 8 | 0.06 s | 20x | 0.17 s | 7.7x | 0 |
+| Buildalyzer, one test project | 1.71 s | 0.03 s | 62x | 0 of 5 | 0.03 s | 65x | 0.03 s | 59x | 0 |
+| DynamoDB.SourceGenerator | 1.73 s | 1.19 s | **1.4x** | 6 of 8 | 0.08 s | 21x | 0.09 s | 21x | 0 |
 
-Medians of 3, **on a machine short of memory and with a load of 31 to 63 on 16 cores**. An earlier run at a load of 15 to 28 gave the same picture: 5x or more the first time but for the same two (1.4x each), and 4.5x to 48x after that. The times of NodaMoney and Polly are far above what they take on a quiet machine (NodaMoney about 3 s), so do not trust their ratios. Now and then a build of either kind took over a minute. The kernel was killing compiler servers for want of memory in that hour, which is the likely reason.
+Medians of 5, taken by turns, with warm servers and enough memory. The load was 10 to 27 on 16 cores, mostly from the real builds themselves. The commit is an empty one, and each ratio is to a real build of the same commit. NodaMoney has two values there: its version went from `alpha.0.9` to `alpha.0.10` in the second, see below. Two earlier runs on a busier machine gave the same two repositories below 3x.
 
 **The allowances:** Buildalyzer as a whole is refused, as one of its projects builds into `/tmp`. NodaMoney's lock files are out of date and restoring rewrites them, so they were brought up to date first; otherwise the first build is not recorded.
 
@@ -59,8 +59,14 @@ Also tried, on one or two repositories each, and right:
 - another file system, without reflinks, at a path that sorts elsewhere
 - an edit after taking over
 - killed after 5 to 300 ms, then built again. This left unfinished copies behind, which are now removed
+- edited, built again, or killed while the build was being put on the shelf: then nothing goes on it
 
-**Another commit** works where only the commit id is written into what is built. It was right on dotnet-outdated, DynamoDB.SourceGenerator and FusionCache; there, an edit to the core library leaves 23 of 33 to compile and gives 2.9x. **Five of the ten repositories use MinVer,** whose versions count the commits since a tag, so most of them need a recording at every commit still.
+**Another commit** was compared with a real build on all ten, and an edit in the core library on four: NodaMoney, Polly, FusionCache and EfficientDynamoDb. FusionCache then has 24 of 33 to compile and gives 2.7x to 2.9x, Polly 16 of 45 and 2.8x, both on a busy machine.
+
+**Versions from tags:** three of the ten make them in a Debug build, all with MinVer: NodaMoney, Polly and EfficientDynamoDb. (This file said five before. That counted who refers to the package; two of those switch it off for Debug.) At another commit we run MinVer again, with the command that was recorded, which takes about 0.1 s. If only the part after the hyphen is different, it is replaced wherever it stands. Limits:
+
+- A longer or shorter version, as after 9 or 99 commits, means compiling every assembly that holds it, and what refers to those: 2.1x in NodaMoney.
+- Other tags, a release, or other first three numbers mean a recording. So does a project file that takes the version apart.
 
 ### How it can be trusted
 
@@ -81,9 +87,11 @@ Also tried, on one or two repositories each, and right:
 
 Keep this, and use it every day behind `BLOOD_DOTNET=explain` before anything is built on it. Next, in this order:
 
-1. **Put builds on the shelf in a process of its own.** It now happens at the end of the first build, and costs 30 ms to 1 s, 2.3 s at worst. A crash there would also fail a build that went well, as one did during development.
-2. **Versions from tags** (MinVer), or a new commit gains nothing in half of these repositories.
-3. A plan over 16 MiB is silently never used again. Say so, or read it.
+1. **A commit in the same worktree.** It is still recorded again, which takes as long as `dotnet build`. Everything needed to replace the commit and the version in place is there now.
+2. **Projects that build with their own generator,** the only ones below 3x. Their first take-over compiles to see whether the generator can be believed. That could be done ahead of time, when nobody waits.
+3. **A version of another length** without compiling.
+
+Done since the first version of this list: builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; and plans over 16 MiB are read, though we have not had one to try it on.
 
 ## Next: builds that are not edits
 
