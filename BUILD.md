@@ -328,7 +328,7 @@ The 71 compiles in the three builds, all Debug:
 | Needed | Compiles |
 |---|---|
 | Unoptimised code, PDB | 71 |
-| Embedded sources in the PDB | 61 |
+| Embedded sources in the PDB (**done** for generated files) | 61 |
 | Reference assembly (`/refout`) | 46 |
 | Documentation file | 34 |
 | Real signing | 23 |
@@ -336,7 +336,7 @@ The 71 compiles in the three builds, all Debug:
 | A generator that produces something | 14 |
 
 - **Debug builds come first,** in milestone 6. `csc` now writes portable PDBs that are byte for byte Roslyn's, but only for optimised code, so it can still take none of these 71. Left on that point are unoptimised code (`/debug+`, `/optimize-`), `/embed`, `/sourcelink` and `/pathmap`. That puts milestone 9 of [DESIGN.md](DESIGN.md) ahead of the rest for this purpose.
-- **Generators matter less than feared.** All 71 compiles pass analyzers to the compiler, but in 57 no generator wrote anything. We need a safe way to know that in advance.
+- **Generators matter less than feared.** All 71 compiles pass analyzers to the compiler, but in 57 no generator wrote anything. `csc` now knows that in advance for the generators of the .NET SDK, and runs the others: see [DESIGN.md](DESIGN.md#analyzers-and-source-generators).
 - **Missing diagnostics are the real obstacle.** `csc` accepts wrong code, so it cannot be the only compiler in a build yet. Nullable analysis and ref safety are done, but it still accepts 1,283 of the 8,958 snippets of Roslyn's tests with errors in bodies. Until that is closed, it could write the output at once while Roslyn checks the same code behind it, and the build only succeeds when both do.
 
 ## NuGet
