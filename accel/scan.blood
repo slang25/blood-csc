@@ -19,10 +19,12 @@ pub struct Scan {
     yearly: bool
     /// Why the projects cannot be replayed at all, if so.
     unsure: str
+    /// The targets that were started, in lower case; nothing if that is not known.
+    started: Set<str>
 }
 
 pub fn Scan.new() -> Scan {
-    Scan { endings: Set.new<str>(), names: Set.new<str>(), every: false, wide: false, asked: Set.new<str>(), variables: Set.new<u64>(), yearly: false, unsure: "" }
+    Scan { endings: Set.new<str>(), names: Set.new<str>(), every: false, wide: false, asked: Set.new<str>(), variables: Set.new<u64>(), yearly: false, unsure: "", started: Set.new<str>() }
 }
 
 /// Where a project file is, and the projects that use it.
@@ -95,7 +97,7 @@ priv fn expanded(text: str, file: str, project: str) -> Option<str> {
 }
 
 /// The part of a path after the last slash.
-priv fn leaf(path: str) -> str {
+pub fn leaf(path: str) -> str {
     let i = path.len()
     while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
     path[i..].clone()
@@ -144,6 +146,43 @@ priv fn has_inputs(text: str) -> bool {
     false
 }
 
+/// `text` without comments and without the targets that were not started: what is in those has no say in the build. As
+/// long as nothing that is watched changes, they are not started the next time either.
+fn Scan.of_started(s: Scan, text: str) -> str {
+    if s.started.len() == 0 || text.contains("<![CDATA[") { return text.clone() }
+    let plain = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let open = next(text, "<!--", i)
+        plain.push(text[i..open])
+        i = if open < text.len() { std.num.min(next(text, "-->", open + 4) + 3, text.len()) } else { open }
+    }
+    let kept = ""
+    let from: u64 = 0
+    let at = next(plain, "<Target", 0)
+    while at < plain.len() {
+        let end = at + 7
+        // not `<TargetFramework>`
+        if end < plain.len() && is_word(plain.byte(end)) { at = next(plain, "<Target", end); continue }
+        let quote: u8 = 0
+        while end < plain.len() && (quote != 0 || plain.byte(end) != '>') {
+            let c = plain.byte(end)
+            if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == '\'' { quote = c }
+            end += 1
+        }
+        let close = next(plain, "</Target>", end)
+        let names = attributes(plain[at..end], "Name")
+        if names.len() == 1 && !names[0].contains("$") && !names[0].contains("&") && !names[0].contains("%") && !s.started.contains(names[0].trim().lower()) && plain.byte(end - 1) != '/' && close < plain.len() {
+            kept.push(plain[from..at])
+            from = close + 9
+            end = from
+        }
+        at = next(plain, "<Target", end)
+    }
+    kept.push(plain[std.num.min(from, plain.len())..])
+    kept
+}
+
 /// Whether what follows `[System.DateTime]::` only asks which year it is.
 priv fn asks_year(rest: str) -> bool {
     for now in ["Now.", "UtcNow.", "Today."] {
@@ -162,14 +201,15 @@ pub fn Scan.take(mut s: Scan, text: str, at: Place, ours: bool) {
         }
     }
     if !ours { return }
-    let i = next(text, "[System.DateTime]::", 0)
-    while i < text.len() {
-        if !asks_year(text[i + 19..]) { s.unsure = "${at.file} uses System.DateTime, which changes by itself"; return }
+    let live = s.of_started(text)
+    let i = next(live, "[System.DateTime]::", 0)
+    while i < live.len() {
+        if !asks_year(live[i + 19..]) { s.unsure = "${at.file} uses System.DateTime, which changes by itself"; return }
         s.yearly = true
-        i = next(text, "[System.DateTime]::", i + 19)
+        i = next(live, "[System.DateTime]::", i + 19)
     }
     for clock in ["DateTimeOffset]::", "Guid]::New", "Random", "Stopwatch]::", "Environment]::TickCount"] {
-        if text.contains("[System.$clock") { s.unsure = "${at.file} uses System.${clock.replace("]::", "")}, which changes by itself"; return }
+        if live.contains("[System.$clock") { s.unsure = "${at.file} uses System.${clock.replace("]::", "")}, which changes by itself"; return }
     }
     for call in ["Exists(", "exists("] {
         let i = next(text, call, 0)
@@ -185,9 +225,9 @@ pub fn Scan.take(mut s: Scan, text: str, at: Place, ours: bool) {
         }
     }
     for call in ["File]::Read", "File]::Open", "Directory]::Get", "Directory]::Enumerate"] {
-        let i = next(text, call, 0)
-        while i < text.len() {
-            let what = argument(text, std.num.min(next(text, "(", i) + 1, text.len()))
+        let i = next(live, call, 0)
+        while i < live.len() {
+            let what = argument(live, std.num.min(next(live, "(", i) + 1, live.len()))
             for p in at.projects {
                 let path: Option<str> = if call.starts_with("File") { expanded(what, at.file, p) } else { .None }
                 match path {
@@ -195,7 +235,7 @@ pub fn Scan.take(mut s: Scan, text: str, at: Place, ours: bool) {
                     .None => { s.unsure = "${at.file} reads $what, and we cannot tell which files that is"; return }
                 }
             }
-            i = next(text, call, i + call.len())
+            i = next(live, call, i + call.len())
         }
     }
 }
@@ -229,6 +269,19 @@ test "what a project file asks for" {
     s.take(r#"2015-$([System.DateTime]::Now.ToString(yyyy))"#, Place { file: "/r/a/a.csproj", projects: [] }, true)
     assert s.unsure == "" && s.yearly
     s.take(r#"$([System.DateTime]::UtcNow)"#, Place { file: "/r/a/a.csproj", projects: [] }, true)
+    assert s.unsure != ""
+}
+
+test "targets that were not started" {
+    let s = Scan.new()
+    let text = r#"<P><TargetFramework>x</TargetFramework><!-- <Target Name="No"> --><A V="kept" /><Target Name="Yes">1</Target><Target Name="No" Condition="1 > 0">2</Target><Target Name="no"/><B V="kept too" /></P>"#
+    assert s.of_started(text) == text
+    s.started.insert("yes")
+    assert s.of_started(text) == r#"<P><TargetFramework>x</TargetFramework><A V="kept" /><Target Name="Yes">1</Target><Target Name="no"/><B V="kept too" /></P>"#
+    s.take(r#"<Target Name="Publish"><X>$([System.IO.File]::ReadAllText('$(Y)z'))$([System.DateTime]::Now)</X></Target>"#, Place { file: "/r/a/a.csproj", projects: ["/r/a/a.csproj"].to_vec() }, true)
+    assert s.unsure == ""
+    s.started.insert("publish")
+    s.take(r#"<Target Name="Publish"><X>$([System.IO.File]::ReadAllText('$(Y)z'))</X></Target>"#, Place { file: "/r/a/a.csproj", projects: ["/r/a/a.csproj"].to_vec() }, true)
     assert s.unsure != ""
 }
 
