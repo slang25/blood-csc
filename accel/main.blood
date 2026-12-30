@@ -230,6 +230,7 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Pr
     if args[0] == "run" { return run_program(args, dotnet, log, here, home, env_pairs, explain, t0) ?? pass_on(dotnet, args) }
     if args[0] == "test" { return test_program(args, dotnet, log, here, home, env_pairs, explain, t0) ?? pass_on(dotnet, args) }
     let .Some(ask) = asked(args.view_of()[1..]) else {
+        note("left", "not a build that we know how to follow", t0)
         if explain { std.sys.Stdio.eprintln("accel: not a build that we know how to follow") }
         return pass_on(dotnet, args)
     }
@@ -284,14 +285,15 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
             }
         }
         if why == "" {
-            if w.refused != "" { if explain { std.sys.Stdio.eprintln("accel: left to MSBuild, because ${w.refused}") }; return .None }
+            if w.refused != "" { note("left", w.refused, t0); if explain { std.sys.Stdio.eprintln("accel: left to MSBuild, because ${w.refused}") }; return .None }
             let not_run = if ask.run is .Some(n) { cannot_run(n, w) } else { "" }
-            if not_run != "" { if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet ${asked_for(ask)}, because $not_run") }; return .None }
+            if not_run != "" { note("left", not_run, t0); if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet ${asked_for(ask)}, because $not_run") }; return .None }
             if state.clean && !any_changed {
                 if state_dirty { kept.keep_state(state) }
                 let out = console(ask, here, t0, w.sdk)
                 out.noop(w)
-                if is_miscounted(ask, out) { if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet test, because there are warnings") }; return .None }
+                if is_miscounted(ask, out) { note("left", "there are warnings", t0); if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet test, because there are warnings") }; return .None }
+                note("replayed", "", t0)
                 if explain { std.sys.Stdio.eprintln("accel: replayed in ${(std.perf.now_ns() - t0) / 1000} us, of which checking ${(t1 - t0) / 1000} us") }
                 return .Some(0)
             }
@@ -308,19 +310,22 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
                         state.clean = true
                         kept.keep_state(state)
                         if is_miscounted(ask, out) {
+                            note("left", "there are warnings", t0)
                             if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet test, because there are warnings") }
                             for x in out.warned { p.undo(x) }
                             return .None
                         }
                         out.end()
+                        note("replayed", "something changed$grown", t0)
                         if explain { std.sys.Stdio.eprintln("accel: replayed$grown in ${(std.perf.now_ns() - t0) / 1000} us, of which checking ${(t1 - t0) / 1000} us") }
                         return .Some(0)
                     }
                     .Failed => {
                         state.clean = false
                         kept.keep_state(state)
-                        if repeats_errors(ask) { if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet test, because there are errors") }; return .None }
+                        if repeats_errors(ask) { note("left", "there are errors", t0); if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet test, because there are errors") }; return .None }
                         out.end()
+                        note("replayed", "until the errors", t0)
                         if explain { std.sys.Stdio.eprintln("accel: replayed$grown until the errors in ${(std.perf.now_ns() - t0) / 1000} us, of which checking ${(t1 - t0) / 1000} us") }
                         return .Some(1)
                     }
@@ -335,7 +340,7 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
     if ask.run is .Some(n) {
         // the shelf is for `dotnet build` only so far
         let not_run = cannot_record(n, dotnet, mut first)
-        if not_run != "" { if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet ${asked_for(ask)}, because $not_run") }; return .None }
+        if not_run != "" { note("left", not_run, t0); if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet ${asked_for(ask)}, because $not_run") }; return .None }
     } else if why == "this build is new" { if take_over(kept, .None, at, ask, args, t0, explain, mut why) is .Some(code) { return .Some(code) } }
     else if why == OTHER_COMMIT && look("${kept.folder}/failed").is_gone() {
         // `dotnet` compiles then too, which is why all warnings are told again
@@ -348,10 +353,18 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
     if ask.run is .Some(n) {
         let out = console(ask, here, t0, first)
         out.flush()
-        if n.tests != Tests.None { return record_tests(kept, old, at, args, log, explain, n, ask, t0) }
+        if n.tests != Tests.None { let c = record_tests(kept, old, at, args, log, explain, n, ask, t0); kept.note_recorded(why, t0); return c }
         if n.before.len() > 0 { let c = run_real(dotnet, n.before) ?? { return .None }; if c != 0 { return .Some(c) } }
     }
-    record(kept, old, at, args, log, explain, "")
+    let code = record(kept, old, at, args, log, explain, "")
+    kept.note_recorded(why, t0)
+    code
+}
+
+/// That a build was recorded because of `why`, and if there is no use in that, the reason.
+fn Kept.note_recorded(k: Kept, why: str, t0: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    note("recorded", why, t0)
+    if k.watch() is .Some(w) && w.refused != "" { note("refused", w.refused, t0) }
 }
 
 /// Runs the real `dotnet` and waits for it.
@@ -532,6 +545,7 @@ priv fn shelve(all: Vec<str>, dotnet: str, explain: bool) -> u8 needs { std.sys.
     let r = recording_bytes(std.sys.Fs.read(facts) ?? Vec.new<u8>())
     if !explain { let _ = try std.sys.Fs.remove(facts) }
     let why = save(kept, args, at, r, env_pairs, all[1], std.num.parse_i64(all[2]) ?? 0, std.num.parse_i64(all[3]) ?? 0)
+    if why != "" { note("not shelved", why, t0) }
     if explain { std.sys.Stdio.eprintln(if why == "" { "accel: put on the shelf for other checkouts in ${(std.perf.now_ns() - t0) / 1_000_000} ms" } else { "accel: other checkouts cannot take this over, because $why" }) }
     0
 }

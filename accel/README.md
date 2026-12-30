@@ -23,6 +23,11 @@ the place of the stand-in's process.
 
 Plans are kept in `~/.cache/blood-dotnet`, and may be deleted at any time.
 
+    accel/used.py [DAYS] [FOLDER]           # what became of each command so far, and why
+
+It reads `~/.cache/blood-dotnet/log`, where every `build`, `run` and `test` leaves a line: replayed, taken over, recorded,
+or left to the real `dotnet`, how long that took, and the reason. The log stays on this machine, and is put aside at 4 MB.
+
 ## What it takes on
 
 `dotnet build` of a project, a solution or a folder, with `-c`, `-f`, `-r`, `-o`, `-p`, `-a`, `--os`,
@@ -147,6 +152,7 @@ information. That happened with folders of one letter.
 | `server.blood` | talks to the compiler server |
 | `console.blood` | prints what `dotnet build` prints |
 | `sources.blood` | takes in sources that came or went |
+| `ledger.blood`, `used.py` | the log of what became of each command, and a summary of it |
 | `run.blood` | `dotnet run`: options, launch profiles, and starting the program |
 | `test.blood` | `dotnet test`: options, and handing over |
 | `platform.blood` | whether we can run the tests ourselves, and looking on the first time |
