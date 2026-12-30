@@ -12,7 +12,7 @@ Says how often the stand-in did the build itself (`own`), or left it all to the 
 and how often it ran the tests itself as well (`played`). With Microsoft.Testing.Platform a program that
 says odd things on purpose (verify_talk.cs) is compared too.
 """
-import collections, concurrent.futures as cf, fcntl, hashlib, json, os, pty, re, shlex, shutil, signal, struct, subprocess, sys, termios, threading, time
+import collections, concurrent.futures as cf, fcntl, hashlib, json, os, pty, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, termios, threading, time
 
 args = [a for a in sys.argv[1:] if not a.startswith("-")]
 only = None
@@ -178,7 +178,7 @@ def seen(path):
         if k == "_MSBUILDTLENABLED" and "/11." in path: continue
         # MSTest's reports have a second process, and tell it who the first is
         l = re.sub(r"(TESTHOSTCONTROLLER_[A-Z]+)_\d+=.*", r"\1", re.sub(r"(--internal-testhostcontroller-pid)\|\d+", r"\1", l))
-        r.append(re.sub(r"--port\|\d+|127\.0\.0\.1:\d+|--parentprocessid\|\d+|/tmp/[0-9a-f]{32}", "NEW", l))
+        r.append(re.sub(r"--port\|\d+|127\.0\.0\.1:\d+|--parentprocessid\|\d+|(/tmp|" + re.escape(tempfile.gettempdir()) + r")/[0-9a-f]{32}", "NEW", l))
     return r
 
 

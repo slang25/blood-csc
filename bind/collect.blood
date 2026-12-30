@@ -192,7 +192,8 @@ priv const TO_LIST: u8 = 2
 priv const TO_OWN: u8 = 3
 
 /// `index` the variable with the position of the next element, or NONE if it is `at`.
-priv struct Goal { how: u8, v: u32, index: u32, at: i32, of: u32 }
+/// `syntax` is the whole collection expression.
+priv struct Goal { how: u8, v: u32, index: u32, at: i32, of: u32, syntax: u32 }
 
 /// How many elements there are up to the last spread, if the length of the whole is known.
 @derive(Copy)
@@ -496,7 +497,7 @@ priv fn bound.Body.spread_loop(mut b: bound.Body, d: code.Program, n: bound.Node
     let out: Vec<u32> = []
     b.walked(d, w, bound.NO_POINT, bound.NO_POINT, b.list([v]), body, b.label(), b.label(), id, mut out)
     b.s.quiet = was
-    b.spill([], out, b.int(0, id), id)
+    b.spill([], out, b.int(0, id), g.syntax)
 }
 
 // ---- The kinds ----
@@ -534,7 +535,7 @@ priv fn bound.Body.quick_array(mut b: bound.Body, d: code.Program, list: u32, of
     let index = b.keep(d, b.int(0, id), mut w)
     let size = b.whole_length(d, list, s.last, temps, id)
     let array = b.keep(d, b.add(bound.NEW_ARRAY, ty, b.list([size]), NONE, 0, id), mut w)
-    let g = Goal { how: TO_ARRAY, v: array, index, at: 0, of }
+    let g = Goal { how: TO_ARRAY, v: array, index, at: 0, of, syntax: id }
     b.put_all(d, list, temps, mut g, mut w)
     if b.stop { return NONE }
     b.always(w.locals, w.stores, b.local(array, id), id)
@@ -579,7 +580,7 @@ priv fn bound.Body.make_list(mut b: bound.Body, d: code.Program, list: u32, of: 
     if b.stop { return id }
     if !s.known || b.count(list) == 0 {
         let v = b.keep(d, b.new_in(d, lib.LIST_NEW, ty, [], [], id), mut w)
-        let g = Goal { how: TO_LIST, v, index: NONE, at: 0, of }
+        let g = Goal { how: TO_LIST, v, index: NONE, at: 0, of, syntax: id }
         b.put_all(d, list, temps, mut g, mut w)
         return if b.stop { id } else { b.always(w.locals, w.stores, b.local(v, id), id) }
     }
@@ -588,7 +589,7 @@ priv fn bound.Body.make_list(mut b: bound.Body, d: code.Program, list: u32, of: 
     let as_one = !b.functions[b.s.function.to_u64()].waits && d.lib[lib.LIST_SET_COUNT] != NONE && d.lib[lib.LIST_AS_SPAN] != NONE
     if !as_one {
         let v = b.keep(d, b.new_in(d, lib.LIST_NEW_SIZED, ty, [size], [0u8], id), mut w)
-        let g = Goal { how: TO_LIST, v, index: NONE, at: 0, of }
+        let g = Goal { how: TO_LIST, v, index: NONE, at: 0, of, syntax: id }
         b.put_all(d, list, temps, mut g, mut w)
         return if b.stop { id } else { b.always(w.locals, w.stores, b.local(v, id), id) }
     }
@@ -597,7 +598,7 @@ priv fn bound.Body.make_list(mut b: bound.Body, d: code.Program, list: u32, of: 
     w.stores.push(b.generic(d, lib.LIST_SET_COUNT, [of], [b.local(v, id), b.local(count, id)], id))
     let span = b.keep(d, b.generic(d, lib.LIST_AS_SPAN, [of], [b.local(v, id)], id), mut w)
     let index = if s.last != 0 { b.keep(d, b.int(0, id), mut w) } else { NONE }
-    let g = Goal { how: TO_SPAN, v: span, index, at: 0, of }
+    let g = Goal { how: TO_SPAN, v: span, index, at: 0, of, syntax: id }
     b.put_all(d, list, temps, mut g, mut w)
     if b.stop { return id }
     b.always(w.locals, w.stores, b.local(v, id), id)
@@ -700,7 +701,7 @@ priv fn bound.Body.make_filled(mut b: bound.Body, d: code.Program, id: u32) -> u
     let v = b.keep(d, made, mut w)
     let was = b.s.made
     b.s.made = b.local(v, n.syntax)
-    let g = Goal { how: TO_OWN, v, index: NONE, at: 0, of: n.c }
+    let g = Goal { how: TO_OWN, v, index: NONE, at: 0, of: n.c, syntax: n.syntax }
     b.put_all(d, n.a, [], mut g, mut w)
     b.s.made = was
     if b.stop { return id }

@@ -6,6 +6,8 @@ priv const NONE: u32 = 0xFFFFFFFF
 
 /// A `try` whose `finally` is to run after it. Number 0 stands for the whole body.
 priv struct Final {
+    /// Of the `try`.
+    syntax: u32
     parent: u32
     /// Labels in the `try`; jumps to all others go to `proxies` first, one for each of `leaves`.
     labels: Vec<u32>
@@ -17,7 +19,7 @@ priv struct Final {
 }
 
 /// The handlers with `await` of one `try`.
-priv struct Caught { parent: u32, pending: u32, number: u32, handlers: Vec<u32>, kept: Vec<u32> }
+priv struct Caught { syntax: u32, parent: u32, pending: u32, number: u32, handlers: Vec<u32>, kept: Vec<u32> }
 
 priv struct Work {
     finals: Vec<Final>
@@ -32,7 +34,7 @@ priv struct Work {
 /// The new body, if there is anything to do.
 pub fn bound.Body.free_handlers(mut b: bound.Body, d: code.Program, body: u32) -> u32 {
     if !hides(b, body) { return body }
-    let w = Work { finals: [Final { parent: NONE, labels: [], leaves: [], proxies: [], result_label: NONE, result: NONE }], final: 0, caughts: [], caught: NONE, plainly: false, throws: false }
+    let w = Work { finals: [Final { syntax: NONE, parent: NONE, labels: [], leaves: [], proxies: [], result_label: NONE, result: NONE }], final: 0, caughts: [], caught: NONE, plainly: false, throws: false }
     let r = b.free(d, mut w, body)
     if !w.throws || b.stop { return r }
     let id = b.node(body).syntax
@@ -127,7 +129,7 @@ priv fn bound.Body.give_back(mut b: bound.Body, mut w: Work, at: u32, value: u32
     if w.finals[f].result_label == NONE { w.finals[f].result_label = b.label() }
     let go = b.jump(w.finals[f].result_label, id)
     if value == NONE { return go }
-    if w.finals[f].result == NONE { w.finals[f].result = b.long_temp(b.ty(value), id) }
+    if w.finals[f].result == NONE { w.finals[f].result = b.long_temp(b.ty(value), bound.FOR_ASYNC_RESULT, w.finals[f].syntax) }
     b.block_of(NONE, [b.set(w.finals[f].result, value, id), go], id)
 }
 
@@ -194,9 +196,9 @@ priv fn bound.Body.free_catches(mut b: bound.Body, d: code.Program, mut w: Work,
         if waits_in(b, c) {
             if mine == NONE {
                 mine = w.caughts.len().to_u32()
-                let pending = b.long_temp(types.OBJECT, at)
-                let number = b.long_temp(types.INT, at)
-                w.caughts.push(Caught { parent: outer, pending, number, handlers: [], kept: [] })
+                let pending = b.long_temp(types.OBJECT, bound.FOR_CAUGHT, at)
+                let number = b.long_temp(types.INT, bound.FOR_PENDING_CATCH, at)
+                w.caughts.push(Caught { syntax: at, parent: outer, pending, number, handlers: [], kept: [] })
             }
             w.caught = mine
             all.push(b.free_catch(d, mut w, c))
@@ -257,7 +259,7 @@ priv fn bound.Body.free_catch(mut b: bound.Body, d: code.Program, mut w: Work, i
     let locals = n.a
     if c.filter == NONE {
         if back != NONE { handler.push(back) }
-        b.catches.push(bound.Catch { ty, prologue: c.prologue, filter: NONE, body: b.block_of(NONE, [b.idle(2, at), keep, number], at), point: bound.NO_POINT })
+        b.catches.push(bound.Catch { ty, prologue: c.prologue, filter: NONE, body: b.block_of(NONE, [b.idle(2, at), keep, number], at), point: bound.NO_POINT, slot: NONE })
     } else {
         // Its locals are used from the filter on, so they live as long as the exception that is kept.
         for v in b.items(n.a).to_vec() { b.keep_longer(mut w, v) }
@@ -267,11 +269,11 @@ priv fn bound.Body.free_catch(mut b: bound.Body, d: code.Program, mut w: Work, i
         b.free_list(d, mut w, c.prologue)
         for s in b.items(c.prologue) { first.push(s) }
         let list = b.list(first)
-        b.catches.push(bound.Catch { ty, prologue: list, filter: c.filter, body: b.block_of(NONE, [b.idle(2, at), number], at), point: c.point })
+        b.catches.push(bound.Catch { ty, prologue: list, filter: c.filter, body: b.block_of(NONE, [b.idle(2, at), number], at), point: c.point, slot: NONE })
     }
     let made = b.catches.len().to_u32() - 1
     handler.push(b.free(d, mut w, c.body))
-    let all = b.block_of(locals, handler, at)
+    let all = b.block_of(locals, handler, w.caughts[f].syntax)
     w.caughts[f].handlers.push(all)
     let r = b.add(bound.CATCH, 0, b.list([v]), b.local(v, at), made, at)
     b.nodes[r.to_u64()].point = n.point
@@ -285,7 +287,7 @@ priv fn bound.Body.keep_longer(mut b: bound.Body, mut w: Work, v: u32) {
     let twice = false
     for k in w.caughts[f].kept { if b.vars[k.to_u64()].name == x.name && b.vars[k.to_u64()].ty == x.ty { twice = true } }
     if !twice { w.caughts[f].kept.push(v); return }
-    let q = b.long_temp(x.ty, x.syntax)
+    let q = b.long_temp(x.ty, bound.FOR_FILTERED, w.caughts[f].syntax)
     for i in 0..b.nodes.len() { if b.nodes[i].op == bound.LOCAL && b.nodes[i].a == v { b.nodes[i].a = q } }
     w.caughts[f].kept.push(q)
 }
@@ -304,15 +306,15 @@ priv fn bound.Body.free_try(mut b: bound.Body, d: code.Program, mut w: Work, id:
     labels_of_try(b, id, mut labels)
     let parent = w.final
     let f = w.finals.len()
-    w.finals.push(Final { parent, labels: move labels, leaves: [], proxies: [], result_label: NONE, result: NONE })
+    w.finals.push(Final { syntax: at, parent, labels: move labels, leaves: [], proxies: [], result_label: NONE, result: NONE })
     w.final = f.to_u32()
     let body = b.free_catches(d, mut w, id)
     let end = b.free(d, mut w, n.c)
     w.final = parent
     if b.stop { return id }
-    let pending = b.long_temp(types.OBJECT, at)
+    let pending = b.long_temp(types.OBJECT, bound.FOR_PENDING_EXCEPTION, at)
     let last = b.label()
-    let branch = b.long_temp(types.INT, at)
+    let branch = b.long_temp(types.INT, bound.FOR_PENDING_BRANCH, at)
     // Jumps out of it are remembered by number.
     let first: Vec<u32> = []
     let values: Vec<Vec<i32>> = []
@@ -335,7 +337,7 @@ priv fn bound.Body.free_try(mut b: bound.Body, d: code.Program, mut w: Work, id:
         let value = if w.finals[f].result == NONE { NONE } else { b.local(w.finals[f].result, at) }
         sections.push([b.give_back(mut w, parent, value, at)])
     }
-    b.catches.push(bound.Catch { ty: types.OBJECT, prologue: NONE, filter: NONE, body: b.block_of(NONE, [], at), point: bound.NO_POINT })
+    b.catches.push(bound.Catch { ty: types.OBJECT, prologue: NONE, filter: NONE, body: b.block_of(NONE, [], at), point: bound.NO_POINT, slot: NONE })
     let all = b.add(bound.CATCH, 0, NONE, b.local(pending, at), b.catches.len().to_u32() - 1, at)
     let tried = b.add(bound.TRY, 0, b.block_of(NONE, [body, b.idle(2, at), b.jump(last, at), b.block_of(NONE, first, at)], at), b.list([all]), NONE, at)
     // Async iterators jump there to clean up.

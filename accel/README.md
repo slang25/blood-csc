@@ -41,6 +41,9 @@ On 10.0.4xx and 11.0.1xx we run the programs of Microsoft.Testing.Platform ourse
 real `dotnet test --no-build` does it while we look on, and only if it starts what we expected do we do it
 the next time. Results of several programs that version 11 would merge are left to the real command.
 
+Taking over the build of another worktree is for `dotnet build` only so far; the first `dotnet test` in a new
+one is recorded.
+
 Both follow versions 10.0.1xx, 10.0.3xx, 10.0.4xx and 11.0.1xx of the SDK, in English only.
 
 A build is recorded again after
@@ -49,11 +52,70 @@ A build is recorded again after
 - a source file that was added or removed
 - a change to a file that is copied as it is, such as `appsettings.json`
 - another value of an environment variable that a project file mentions
-- a commit or a switch of branch, where the commit is written into the assemblies
+- a commit or a switch of branch that comes with any of these. Otherwise a saved build is
+  [put in place](#after-a-commit) of the old one
 - code that makes an assembly refer to an assembly it did not refer to before, or gives it another version
 
-A build is left to MSBuild altogether if it runs a task that is not in `tasks.blood`, another program,
-or a target with inputs of its own. `explain` names the reason.
+A build is left to MSBuild altogether if it runs a task that is not in `tasks.blood`, another program, or a
+target with inputs of its own, or if it copies by hard links. `explain` names the reason. One such project is
+enough for a whole solution, and that is common: F#, a NuGet package made with every build, gRPC,
+Nerdbank.GitVersioning and translated resources all do it. Targets that are never started, such as those for
+publishing, do not count.
+
+## Taking over the build of another checkout
+
+After a build has been recorded, what it made goes on a shelf in the cache, in one file. When `dotnet build`
+is asked for in a checkout of the same repository that was never built, such as a new `git worktree`, the
+stand-in takes the newest build that fits from the shelf, writes MSBuild's own files as they would be there,
+copies, and moves the assemblies to the new path, byte for byte as Roslyn would have written them. What cannot
+be moved is compiled. The other checkout is not needed any more by then: it can have been changed or deleted.
+
+A process of its own puts the build on the shelf, after `dotnet build` has returned. That takes up to a second or
+two. If anything was edited or built in the meantime, or if it is killed, nothing goes on the shelf. With `explain`
+the build waits for it, and says how it went. Up to 16 builds of a kind stay on the shelf, or 1 GiB of them, and
+always the last 4. One that was damaged is noticed and removed.
+
+It has to be the same `dotnet`, arguments, environment and build files. Sources can be different, and so can
+the commit; what depends on them is compiled.
+
+### After a commit
+
+Where the commit is written into the assemblies, every commit is a new build. If nothing but sources changed
+with it, a build from the shelf replaces the old one in place. That is mostly the one that was recorded here
+before. The commit and the version are swapped where they stand, and only projects with other sources are
+compiled. The same is done after a switch of branch. If files are left that the new build would not have, or if
+a project has to be restored again, the build is recorded.
+
+A generator that is not trusted yet, see below, is tried at the first commit: its projects are compiled then, and
+compared. Seen at two commits in one place, it is trusted for commits only.
+
+**Versions from git tags:** at another commit MinVer is asked again, with the command that was recorded. If only
+the part after the hyphen is different, it is replaced wherever it stands. If it is longer or shorter than before, as
+from `alpha.0.9` to `alpha.0.10`, the assemblies that hold it are compiled.
+
+**Nothing goes on the shelf that we could not make ourselves.** Each file is made again from what we think it
+is made of, moved to a place that does not exist and back, and has to be the same. If one of MSBuild's files
+is not, or is of a kind we do not know, the build stays off the shelf. If an assembly is not, it is compiled in
+the other checkout. `explain` gives the reasons.
+
+**Generators have to be seen first.** A source generator can use the path in ways that do not show. The first
+time that a build is taken over, projects with an unknown generator are compiled, and the result is compared
+with what moving would have given. If it is the same, that generator is trusted for that project until either
+the generator or the compiler changes.
+
+Not taken over:
+
+- a build of another commit, if a short form of the commit is written somewhere
+- a build of another commit with versions from git tags, if there are other tags, if the first three numbers of the
+  version change, if either commit is a release, or if a project file takes the version apart
+- a build that writes outside its checkout, or reads files next to it
+- a checkout with unusual letters in its path, or where a project file looks for something in paths that is
+  only in one of the two
+- a checkout that the stand-in never built, where `bin` or `obj` hold something
+
+Assemblies that are always compiled: those with `<Deterministic>false`, those with a source that names the
+checkout, and, rarely, those where the name of a folder above the checkout is also something else in the debug
+information. That happened with folders of one letter.
 
 ## Files
 
@@ -77,6 +139,17 @@ or a target with inputs of its own. `explain` names the reason.
 | `report.blood`, `page.blood`, `bar.blood` | what is said about the tests, how it is written, and the progress lines of a terminal |
 | `verify_run.py`, `verify_test.py` | compare `run` and `test` with the real ones, on small projects |
 | `verify_talk.cs` | a test program that says what it is told to, for `verify_test.py` |
+| `adopt.blood` | the shelf, and taking over a build from it |
+| `caches.blood` | MSBuild's and NuGet's files under `obj`, in another place |
+| `relocate.blood` | moves an assembly and its debug file |
+| `heaps.blood` | the texts inside an assembly that knows its path |
+| `points.blood` | columns of statements that come after a path |
+| `compress.blood`, `deflate.c` | .NET's own compressor |
+| `sign.blood` | strong names |
+| `movecheck.blood`, `movecheck.sh` | moves every assembly of one real build, and compares with another |
+| `verify_adopt.py` | takes over a build, and compares all that is there with a real one |
+| `verify_shelf.py` | takes over a build in worktrees that differ in 44 ways, commits in them, and damages, kills and races it |
+| `verify_copies.sh` | edits a file that is copied only if newer, after builds in which it was not copied |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
 
 ## Checking it
@@ -94,6 +167,18 @@ and the exit code.
 make small projects and do the same things to them with both: text on a pipe and on a terminal, exit
 codes, and what the program or the tests see. A program that prints times differs from itself in
 `verify.py`.
+    accel/verify_adopt.py ~/some/folder CLONE WORK [build arguments]
+
+builds a worktree with the stand-in, has another one take that over, and compares every file, its
+permissions, the text and the exit code with a real build in the same place. Then `dotnet build` has to find
+nothing to compile. `EDIT=file` puts the second worktree one commit further.
+
+    accel/verify_shelf.py ~/some/folder CLONE WORK [build arguments]
+
+changes worktrees in 44 ways before or after they take over a build, commits among them, and compares each with
+a real build at the same path, after which `dotnet build` has to find nothing to do. Then it damages what is on
+the shelf, kills take-overs, and has several made at once. `ONLY=name,name` limits it. Each build leaves
+processes behind; `MSBUILDDISABLENODEREUSE=1` keeps the memory down.
 
 ## Good to know
 
@@ -101,8 +186,8 @@ codes, and what the program or the tests see. A program that prints times differ
   MSBuild compiles it.
 - When a project has errors, MSBuild leaves out others that name it only to be built after it. The
   stand-in still builds those.
-- Two caches of MSBuild's own under `obj` are not kept up: `*.AssemblyReference.cache` and
-  `*.dswa.cache.json`. They hold the times of files, and MSBuild makes them again when it next runs.
+- A few caches of MSBuild's own under `obj` are not kept up, and not taken over: `*.AssemblyReference.cache`,
+  `*.dswa.cache.json` and `*.GenerateResource.cache`. They hold the times of files, and MSBuild makes them again when it next runs.
 - The first recording of a build compiles everything, to see every command. So it takes about as
   long as a build after `dotnet clean`.
 - A few tools look for the SDK in the folder of the first `dotnet` on the PATH. They need `DOTNET_ROOT`

@@ -91,7 +91,10 @@ public sealed class Recorder : ILogger
                 if (i.ImportedProjectFile != null) SayOnce("import", i.ImportedProjectFile);
                 else SayOnce("noimport", i.Message ?? "");
                 break;
-            case TargetStartedEventArgs t: targets[(c!.NodeId, c.TargetId)] = t.TargetName; break;
+            case TargetStartedEventArgs t:
+                targets[(c!.NodeId, c.TargetId)] = t.TargetName;
+                SayOnce("target", t.TargetName);
+                break;
             case TargetFinishedEventArgs t when t.TargetName == "ResolveProjectReferences": referencesDone.Add(c!.ProjectContextId); break;
             case TargetSkippedEventArgs s when s.SkipReason == TargetSkipReason.OutputsUpToDate: Say("skipped", id, s.TargetName ?? "", s.TargetFile ?? ""); break;
             case TaskStartedEventArgs t:
@@ -104,7 +107,7 @@ public sealed class Recorder : ILogger
             case BuildMessageEventArgs m:
                 var task = Task(c);
                 if (task == "Copy") Say("copy", id, Target(c), ProjectDir(c), m.Message ?? "");
-                else if (m.Importance == MessageImportance.High) Say("said", id, task, m.Message ?? "");
+                else if (m.Importance == MessageImportance.High) Say("said", id, task, m.Message ?? "", Target(c));
                 break;
             case BuildFinishedEventArgs f: Say("finished", f.Succeeded ? "yes" : "no"); break;
         }
@@ -147,6 +150,23 @@ public sealed class Recorder : ILogger
         return "";
     }
 
+    /// <summary>The items of a parameter, each followed by U+2028; each with its version and whether it is published, after U+2029.</summary>
+    static string Joined(TaskParameterEventArgs p, bool whole)
+    {
+        var all = new StringBuilder();
+        foreach (var o in p.Items)
+        {
+            if (o is ITaskItem i)
+            {
+                all.Append(i.ItemSpec);
+                if (whole) all.Append('\u2029').Append(i.GetMetadata("Version")).Append('\u2029').Append(i.GetMetadata("Publish"));
+            }
+            else all.Append(o);
+            all.Append('\u2028');
+        }
+        return all.ToString();
+    }
+
     static string Text(BuildWarningEventArgs w)
     {
         var at = string.IsNullOrEmpty(w.File) ? "MSBUILD" : w.File;
@@ -157,9 +177,14 @@ public sealed class Recorder : ILogger
     /// <summary>The files given to a task, and for items whether they are to be copied to the output.</summary>
     void Given(TaskParameterEventArgs p, BuildEventContext? c)
     {
-        if (p.Kind != TaskParameterMessageKind.TaskInput || p.Items == null) return;
-        var task = Task(c);
+        // what is to be copied if it is newer: when nothing is, the target is skipped and names none of it
+        var later = p.Kind == TaskParameterMessageKind.AddItem && p.ItemType == "_SourceItemsToCopyToOutputDirectory";
+        if (p.Kind != TaskParameterMessageKind.TaskInput && !later || p.Items == null) return;
+        var task = later ? "AddItem" : Task(c);
         var dir = ProjectDir(c);
+        // what MSBuild's caches are hashes of: whole, as the order and the spelling count
+        if (task == "Hash" && p.ParameterName == "ItemsToHash") Say("hash", Joined(p, false));
+        if (task == "ResolvePackageAssets") Say("asset", $"{c!.NodeId}:{c.TaskId}", p.ParameterName ?? "", Joined(p, true));
         foreach (var o in p.Items)
         {
             if (o is not ITaskItem i || i.ItemSpec.Length is 0 or > 4096 || i.ItemSpec.IndexOf('\n') >= 0) continue;
@@ -167,8 +192,7 @@ public sealed class Recorder : ILogger
             try { path = Path.GetFullPath(Path.Combine(dir, i.ItemSpec.Replace('\\', Path.DirectorySeparatorChar))); } catch (ArgumentException) { continue; }
             if (!exists.TryGetValue(path, out var there)) exists[path] = there = File.Exists(path);
             if (!there) continue;
-            var copied = task == "AssignTargetPath" && i.GetMetadata("CopyToOutputDirectory") is not ("" or "Never");
-            SayOnce("given", task, p.ParameterName ?? p.ItemType ?? "", path, copied ? "copied" : "");
+            SayOnce("given", task, p.ParameterName ?? p.ItemType ?? "", path, later ? "copied" : "");
         }
     }
 }

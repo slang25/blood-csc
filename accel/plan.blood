@@ -3,7 +3,10 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 14
+priv const FORMAT: u64 = 19
+
+/// The one reason after which a saved build can replace the one that is here.
+priv const OTHER_COMMIT: str = "another commit is checked out"
 
 /// Not a step, not a file.
 priv const NONE: u32 = 0xFFFFFFFF
@@ -53,6 +56,8 @@ pub struct Plan {
     /// In the order in which they are to be done.
     moves: Vec<Move>
     folders: Vec<str>
+    /// The last of `folders` is watched for its own files only: nobody has looked at the folders in it.
+    flat: bool
     filter: Filter
     /// Hashes of names of environment variables that the project files mention, in order.
     variables: Vec<u64>
@@ -81,6 +86,11 @@ pub struct Plan {
     unrunnable: str
     /// For `dotnet test`: words that matter to it, each with a project file that has it.
     mentions: Vec<(str, str)>
+    /// The names of all targets that were started in the recordings that led to this plan, in lower case, or nothing
+    /// if the first of those was not of a whole build.
+    targets: Vec<str>
+    /// A file that we compile or copy is copied on only if it is newer. Only a recording of a whole build names all of those.
+    newer: bool
 }
 
 /// Compact metadata needed to check whether a plan still holds and print a clean no-op build,
@@ -108,6 +118,7 @@ pub struct Watch {
     name_ends: Vec<u32>
     file_count: u32
     folders: Vec<str>
+    flat: bool
     filter: Filter
     variables: Vec<u64>
     environment: Vec<str>
@@ -144,6 +155,8 @@ pub struct State {
     done: Vec<Digest>
     /// What MSBuild can see of each step's assembly.
     outlines: Vec<Digest>
+    /// What the compiler said of each step when it last ran, or `?` if we have not seen that.
+    told: Vec<str>
     /// True iff the last build succeeded cleanly with all steps and copies up to date.
     clean: bool
 }
@@ -158,6 +171,9 @@ pub struct Where {
     home: str
     /// Every variable, as `NAME=value`.
     environment: Vec<str>
+    /// Where this program keeps things, and which version of it this is.
+    cache: str
+    tool: str
 }
 
 /// Whether a file belongs to the SDK or to a package, which nobody edits.
@@ -204,7 +220,7 @@ priv fn relevant_pairs(env_pairs: [(str, str)], variables: [u64]) -> Vec<str> {
     all
 }
 
-priv struct Making { plan: Plan, index: Map<str, u32> }
+pub struct Making { plan: Plan, index: Map<str, u32> }
 
 /// The number of the file at `path`, which is at least a `role`.
 pub fn Making.file(mut m: Making, path: str, role: u8) -> u32 {
@@ -246,10 +262,11 @@ priv enum Made {
 }
 
 /// Makes a plan of the recording `r`. `old` is the plan before it, if any: MSBuild does not compile
-/// a project that has not changed, so its command is taken from there. `started`: when the build did.
-priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks } {
-    let filter = Filter { endings: [], names: [], every: false, web: false, homes: [], alone: "" }
-    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], sdk: "", programs: r.programs.clone(), suites: r.suites.clone(), unrunnable: "", mentions: [] }
+/// a project that has not changed, so its command is taken from there. `started`: when the build did. `whole`: whether
+/// everything was made to run.
+priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool, whole: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks } {
+    let filter = Filter { endings: [], names: [], every: false, web: false, homes: [] }
+    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], sdk: "", programs: r.programs.clone(), suites: r.suites.clone(), unrunnable: "", mentions: [], targets: [], newer: false }
     let m = Making { plan: move plan, index: Map.new<str, u32>() }
 
     // the project files, which matter even if the rest cannot be replayed
@@ -258,7 +275,17 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     for p in projects { let _ = m.file(p, STILL) }
     for i in r.imports { let _ = m.file(i, STILL) }
     m.plan.environment = at.environment.clone()
+    // a build that has less to do may start fewer targets, so what was started before counts as well
+    let started_before: Vec<str> = if old is .Some(o) { o.targets.clone() } else { [] }
+    if whole || started_before.len() > 0 {
+        let all = r.targets.clone()
+        for s in r.skipped { all.insert(s.target.lower()) }
+        for t in started_before { all.insert(t.clone()) }
+        m.plan.targets = all.items_view().to_vec()
+        m.plan.targets.sort()
+    }
     let scan = Scan.new()
+    for t in m.plan.targets { scan.started.insert(t.clone()) }
     let init_files = m.plan.files.clone()
     let init_scanned = std.tasks.par_map(init_files) { p =>
         let text = std.sys.Fs.read(p) ?? Vec.new<u8>()
@@ -277,7 +304,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         let s = std.text.from_utf8_lossy(init_scanned[idx].0)
         let users: Vec<str> = if is_project(p) { [p.clone()].to_vec() } else { projects.clone() }
         scan.take(s, Place { file: p.clone(), projects: move users }, ours)
-        if ours && has_inputs(s) { m.refuse("$p has a target with inputs of its own") }
+        if ours && has_inputs(scan.of_started(s)) { m.refuse("$p has a target with inputs of its own") }
     }
     m.plan.variables = scan.variables.items_view().to_vec()
     m.plan.variables.sort()
@@ -370,6 +397,20 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     }
     let moved = Set.new<str>()
     for v in m.plan.moves { moved.insert(m.plan.files[v.from.to_u64()].clone()) }
+    // each of them is named, copied or not
+    let named = false
+    for g in r.given { if g.task == "AddItem" { named = true; break } }
+    if !named {
+        for s in r.skipped { if s.target == "_CopyOutOfDateSourceItemsToOutputDirectory" { m.refuse("we cannot tell which files are copied only if they are newer"); break } }
+    }
+    let copied_from = Set.new<str>()
+    for c in r.copied { if c.target == "_CopyOutOfDateSourceItemsToOutputDirectory" && copied_paths(c.text) is .Some(x) { copied_from.insert(absolute(c.dir, x.0)) } }
+    for p in copied_later.items_view() {
+        if m.role(p) != OURS { continue }
+        m.plan.newer = true
+        if whole && !copied_from.contains(p) { m.refuse("$p is to be copied if it is newer, and we cannot tell where to") }
+    }
+    if m.plan.newer && !whole { return .Incomplete { why: "a file that we make is copied only if newer, and this was not a whole build" } }
     for p in copied_later.items_view() { if !moved.contains(p) { let _ = m.file(p, STILL) } }
     for p in embedded.items_view() { if m.role(p) != INPUT { let _ = m.file(p, STILL) } }
 
@@ -383,8 +424,8 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     let digests: Vec<Digest> = []
     for h in m.plan.filter.homes.clone() { folders_below(h, m.plan.filter, mut m.plan.folders, mut digests) }
     let (mine, common) = repository(at.folder)
-    if scan.wide { folders_below(if common == "" { at.folder.clone() } else { std.path.parent(common) ?? at.folder.clone() }, m.plan.filter, mut m.plan.folders, mut digests) }
-    if !m.plan.folders.contains(at.folder) { m.plan.folders.push(at.folder.clone()); m.plan.filter.alone = at.folder.clone() }
+    if scan.wide { folders_below(checkout_root(at.folder), m.plan.filter, mut m.plan.folders, mut digests) }
+    if !m.plan.folders.contains(at.folder) { m.plan.folders.push(at.folder.clone()); m.plan.flat = true }
 
     // the commit
     let id = commit(mine, common)
@@ -422,7 +463,8 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
 
     // what is said
     for s in r.said {
-        if s.task != "Message" { continue }
+        // what a target says that is left out when nothing is newer, it does not say again
+        if s.task != "Message" || may_be_skipped(s.target) { continue }
         m.plan.said.push(s.text.clone())
         m.plan.said_after.push(step_of.lookup(s.project) ?? NONE)
     }
@@ -433,6 +475,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         if role != INPUT && role != STILL || f.contains("/obj/") || f.contains("/bin/") || f.contains("/artifacts/") { continue }
         let s = look(f)
         if s.modified < started && s.changed < started { continue }
+        if is_unpacked(f, s, at.packages) { continue }
         // someone saved a file while it was built; if it keeps happening, the build does it itself
         if patient { return .Incomplete { why: "$f changed during the build" } }
         m.refuse("$f changes during the build")
@@ -455,6 +498,17 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     .Done { plan: move whole }
 }
 
+/// Whether nothing has touched the file `f` of a package, seen as `s`, since NuGet unpacked it. NuGet writes the marker
+/// when all else that a build reads of a package is there, and nothing uses a package before that.
+priv fn is_unpacked(f: str, s: Seen, packages: str) -> bool needs { std.sys.Fs } {
+    if !f.starts_with("$packages/") { return false }
+    let id = next(f, "/", packages.len() + 1)
+    let version = next(f, "/", id + 1)
+    if version >= f.len() { return false }
+    let marker = look("${f[0..version]}/.nupkg.metadata")
+    !s.is_gone() && !marker.is_gone() && s.changed <= marker.changed
+}
+
 /// Of a plan that cannot be replayed, keeps what could change that: the first `n` files at most,
 /// which are the project files.
 pub fn Plan.keep_only_projects(mut p: Plan, n: u64) {
@@ -465,6 +519,7 @@ pub fn Plan.keep_only_projects(mut p: Plan, n: u64) {
     p.steps.clear()
     p.moves.clear()
     p.folders.clear()
+    p.flat = false
     p.commit = ""
     p.said.clear()
     p.said_after.clear()
@@ -513,9 +568,45 @@ pub fn Making.forget(mut m: Making, x: u32) {
     m.plan.files[x.to_u64()] = "/"
 }
 
+/// The files of the package EmptyFiles, in the version that `project` has; nothing if it cannot be told.
+priv fn empty_files_of(r: Recording, project: str) -> str needs { std.sys.Fs } {
+    let found = Set.new<str>()
+    let mine = Set.new<str>()
+    for f in r.imports {
+        // what NuGet wrote for the project names the packages that it imports
+        if leaf(f) == "${leaf(project)}.nuget.g.targets" && (std.sys.Fs.read_text("${std.path.parent(f) ?? "/"}/project.assets.json") ?? "").contains("\"projectPath\": \"$project\"") { mine.insert(std.sys.Fs.read_text(f) ?? "") }
+    }
+    for f in r.imports {
+        if leaf(f) != "EmptyFiles.targets" { continue }
+        let package = std.path.parent(std.path.parent(f) ?? "/") ?? "/"
+        let version = leaf(package)
+        for text in mine.items_view() { if text.contains("/emptyfiles/$version/") || text.contains(")emptyfiles/$version/") { found.insert("$package/files") } }
+    }
+    if found.len() == 1 { found.items_view()[0].clone() } else { "" }
+}
+
+/// What the package EmptyFiles copied from its folder `from` in an earlier build, from and to. Its target is left out
+/// when that was done once, and nothing else tells of these files. `into`: folders that hold what was built.
+priv fn empty_files(from: str, into: Set<str>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let all: Vec<(str, str)> = []
+    let folders = [from.clone()].to_vec()
+    let k: u64 = 0
+    while k < folders.len() {
+        let d = folders[k].clone()
+        k += 1
+        for e in std.sys.Fs.list(d) ?? Vec.new<std.sys.DirEntry>() {
+            let f = "$d/${e.name}"
+            if e.kind == std.sys.FileKind.Dir { folders.push(f); continue }
+            for to in into.items_view() { if !look("$to/EmptyFiles").is_gone() { all.push((f.clone(), "$to/EmptyFiles${f[from.len()..]}")) } }
+        }
+    }
+    all
+}
+
 /// The copies, those of compiled files after the step that makes them.
 pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut owner: Map<u32, u32>) needs { std.sys.Fs } {
     let all: Vec<(str, str)> = []
+    let newer: Vec<(str, str)> = []
     for s in m.plan.steps {
         for w in s.writes {
             let f = m.plan.files[w.to_u64()].clone()
@@ -529,11 +620,40 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
         let to = absolute(c.dir, t)
         if from == to { continue }
         if c.target == "_CopyOutOfDateSourceItemsToOutputDirectory" {
-            // only those that were out of date are named, so a change has to go through MSBuild
-            if m.role(from) == OURS { m.refuse("$from is copied only if newer"); continue }
-            let _ = m.file(from, STILL)
-            let _ = m.file(to, THERE)
+            // only those that were out of date are named
+            newer.push((from.clone(), to.clone()))
         } else { all.push((from.clone(), to.clone())) }
+    }
+    for k in r.skipped {
+        if k.target != "CopyEmptyFilesIncremental" { continue }
+        let of = r.projects.get(k.project) ?? Project { file: "", framework: "" }
+        let into = Set.new<str>()
+        for x in m.plan.steps {
+            if x.project != of.file || x.framework != of.framework { continue }
+            for c in all.clone() { if c.0 == m.plan.files[x.writes[0].to_u64()] && !c.1.contains("/obj/") { into.insert(std.path.parent(c.1) ?? "/") } }
+        }
+        let from = empty_files_of(r, of.file)
+        if from == "" || into.len() == 0 { m.refuse("we cannot tell which files the package EmptyFiles copied for ${of.file}"); continue }
+        for x in empty_files(from, into) {
+            if read_digest(x.0) != read_digest(x.1) { m.refuse("${x.1} is not as the package has it") }
+            all.push((x.0.clone(), x.1.clone()))
+        }
+    }
+    // what we compile or copy, and so may change without a recording
+    let ours = Set.new<str>()
+    for s in m.plan.steps { for w in s.writes { ours.insert(m.plan.files[w.to_u64()].clone()) } }
+    for x in all { ours.insert(x.1.clone()) }
+    let more = true
+    while more {
+        more = false
+        for x in newer { if ours.contains(x.0) && !ours.contains(x.1) { ours.insert(x.1.clone()); more = true } }
+    }
+    for x in newer {
+        // in a whole build all of these were newer, so all of their copies were named
+        if ours.contains(x.0) { m.plan.newer = true; all.push((x.0.clone(), x.1.clone())); continue }
+        // others may be left out of the next recording, so a change has to go through MSBuild
+        let _ = m.file(x.0, STILL)
+        let _ = m.file(x.1, THERE)
     }
     // a copy of a copy comes after it
     let source = Map.new<str, str>()
@@ -687,7 +807,7 @@ priv fn watch_of(p: Plan) -> Watch {
     Watch {
         format: p.format, made: p.made, refused: p.refused.clone(), dirs: move dirs, dir_present: move dir_present, dir_has_absent: move dir_has_absent, names: std.bytes.Bytes.into_str_lossy(move names),
         dir_from: move dir_from, entry_file: move entry_file, entry_role: move entry_role, name_ends: move name_ends, file_count: p.files.len().to_u32(),
-        folders: p.folders.clone(), filter: p.filter.clone(), variables: p.variables.clone(), environment: p.environment.clone(),
+        folders: p.folders.clone(), flat: p.flat, filter: p.filter.clone(), variables: p.variables.clone(), environment: p.environment.clone(),
         checkout: p.checkout.clone(), shared: p.shared.clone(), commit: p.commit.clone(), year: p.year,
         said: p.said.clone(), said_after: p.said_after.clone(), warnings: p.warnings.clone(), warned_by: p.warned_by.clone(),
         step_projects: move step_projects, step_frameworks: move step_frameworks,
@@ -737,7 +857,7 @@ priv fn state_of(p: Plan, w: Watch, at: Where) -> State needs { std.sys.Fs, std.
         main_outputs.push(p.files[x.writes[0].to_u64()].clone())
     }
     let outlines = std.tasks.par_map_dynamic(main_outputs, 1) { path => outline_digest(path) }
-    State { plan: p.made, seen: move seen, dir_modified: move dir_modified, dir_changed: move dir_changed, folder_stamps: move folder_stamps, folder_digests: move folder_digests, done: move done, outlines: move outlines, clean: true }
+    State { plan: p.made, seen: move seen, dir_modified: move dir_modified, dir_changed: move dir_changed, folder_stamps: move folder_stamps, folder_digests: move folder_digests, done: move done, outlines: move outlines, told: [], clean: true }
 }
 
 /// Every name in a folder.
@@ -864,7 +984,7 @@ priv fn check_item(w: Watch, seen: [Seen], dir_mod: [i64], dir_chg: [i64], folde
 priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year: i32, mut changed: Vec<bool>, mut any_changed: bool, mut state_dirty: bool) -> str needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
     if w.year != 0 && w.year != year { return "the year has changed" }
     if w.environment != relevant_pairs(env_pairs, w.variables) { return "the environment is different" }
-    if w.commit != "" && commit(w.checkout, w.shared) != w.commit { return "another commit is checked out" }
+    if w.commit != "" && commit(w.checkout, w.shared) != w.commit { return OTHER_COMMIT }
     let total = w.dirs.len() + w.folders.len()
     let ids: Vec<u64> = Vec.with_capacity(total)
     for idx in 0..total { ids.push(idx) }
@@ -924,8 +1044,9 @@ priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year:
             let below: Vec<str> = []
             if listing(w.folders[i], w.filter, mut below) != s.folder_digests[i] { return "files were added or removed in ${w.folders[i]}" }
             let settled = true
+            if w.flat && i + 1 == w.folders.len() { below.clear() }
             for b in below {
-                if w.folders.contains(b) || w.folders[i] == w.filter.alone { continue }
+                if w.folders.contains(b) { continue }
                 settled = false
                 if matters_below(b, w.filter) { return "$b is new" }
             }

@@ -1,0 +1,277 @@
+/// What a debugger has to know to change the program while it runs: which part of the source each local, frame, lambda
+/// and state of a method comes from. That is an offset into the body of the method in the source that all of it is part
+/// of, in UTF-16 units; what comes before that body, such as the initializers of fields, has negative ones.
+namespace trace
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// Kinds of marks. `what` is one of `FOR_CONDITION` and the like, 0 for a local with a name and FLEETING for one that is
+/// only there for a moment.
+pub const SLOT: u8 = 0
+pub const FRAME: u8 = 1
+/// `what` is the number of the frame that it is a method of, or one of these.
+pub const LAMBDA: u8 = 2
+/// `what` is the number of the state.
+pub const STATE: u8 = 3
+
+pub const FLEETING: i32 = -1
+pub const NO_FRAME: i32 = -1
+pub const ONLY_THIS: i32 = -2
+
+/// `ordinal` is for those that would be equal without it; for a FRAME or LAMBDA it is the number of the method in its type.
+@derive(Copy)
+pub struct Mark { pub method: u32, pub kind: u8, pub what: i32, pub at: i32, pub ordinal: u32 }
+
+/// Bytes `from`..`to` of a file are an initializer of `length` units; `from` is `to` if it only counts.
+@derive(Copy)
+struct Initial { file: u32, from: u32, to: u32, length: i32 }
+
+pub struct Trace {
+    /// Those of the method and what it becomes, but for slots of their own.
+    pub all: Vec<Mark>
+    /// The slots of the function being emitted.
+    pub slots: Vec<Mark>
+    /// The initializers that are part of the constructor.
+    initial: Vec<Initial>
+    /// By file: 0 not known, 1 nothing but ASCII, 2 more.
+    wide: Vec<u8>
+    /// While values move out of expressions: what made that necessary last, which the temporaries belong to.
+    pub spilling: u32
+    /// While patterns are lowered: what the last step made belongs to, which goes for the statement around it too.
+    pub last: u32
+}
+
+pub fn Trace.new() -> Trace { Trace { all: [], slots: [], initial: [], wide: [], spilling: NONE, last: NONE } }
+
+pub fn Trace.clear(mut t: Trace) {
+    t.all.clear()
+    t.slots.clear()
+    t.initial.clear()
+}
+
+/// How many UTF-16 units some bytes of a file are.
+fn bound.Body.units(mut b: bound.Body, d: code.Program, file: u32, from: u32, to: u32) -> i32 {
+    let text = d.units[file.to_u64()].text
+    while b.trace.wide.len() <= file.to_u64() { b.trace.wide.push(0) }
+    if b.trace.wide[file.to_u64()] == 0 {
+        let ascii = true
+        for c in text { if c >= 0x80 { ascii = false; break } }
+        b.trace.wide[file.to_u64()] = if ascii { 1 } else { 2 }
+    }
+    if b.trace.wide[file.to_u64()] == 1 { return (to - from).to_i32() }
+    let n: i32 = 0
+    for c in text[from.to_u64()..to.to_u64()] { if c & 0xC0 != 0x80 { n += if c >= 0xF0 { 2 } else { 1 } } }
+    n
+}
+
+/// Notes the initializer `id` of a field; one of a parameter that becomes a property only counts.
+pub fn bound.Body.trace_initial(mut b: bound.Body, d: code.Program, file: u32, id: u32) {
+    if !d.debug { return }
+    let u = d.units[file.to_u64()]
+    let n = u.node(id)
+    let from = u.tokens.starts[n.first.to_u64()]
+    let to = u.tokens.ends[n.end.to_u64() - 1]
+    let length = b.units(d, file, from, to)
+    b.trace.initial.push(Initial { file, from, to, length })
+}
+
+fn place_of(u: code.Unit, id: u32) -> u32 {
+    let n = u.node(id)
+    // Switches in one another can start at the same place.
+    if u.kind(id) == node.SWITCH_EXPRESSION { return u.tokens.starts[u.node(u.kid(id, 0)).end.to_u64()] }
+    u.tokens.starts[n.first.to_u64()]
+}
+
+fn inside(u: code.Unit, id: u32, at: u32) -> bool {
+    if id == NONE { return false }
+    let n = u.node(id)
+    u.tokens.starts[n.first.to_u64()] <= at && at < u.tokens.ends[n.end.to_u64() - 1]
+}
+
+/// Where a node is, seen from the body of the method that it is part of.
+pub fn bound.Body.offset_of(mut b: bound.Body, d: code.Program, file: u32, id: u32) -> i32 {
+    let at = place_of(d.units[file.to_u64()], id)
+    let m = d.w.method(b.home)
+    let u = d.units[m.file.to_u64()]
+    let what = u.kind(m.node)
+    if what == node.COMPILATION_UNIT {
+        let bom = u.text[0] == 0xEF && u.text[1] == 0xBB && u.text[2] == 0xBF
+        return b.units(d, file, if bom { 3 } else { 0 }, at)
+    }
+    let is_ctor = m.name == import.name_of(import.CTOR) || m.name == import.name_of(import.CCTOR)
+    if m.file == file && m.marks & world.IMPLICIT == 0 && what != node.PARAMETER_LIST {
+        let body = m.node
+        if what != node.BLOCK && what != node.ARROW_EXPRESSION_CLAUSE {
+            body = u.find(m.node, node.BLOCK)
+            if body == NONE { body = u.find(m.node, node.ARROW_EXPRESSION_CLAUSE) }
+        }
+        if inside(u, body, at) { return b.units(d, file, u.tokens.starts[u.node(body).first.to_u64()], at) }
+    }
+    if !is_ctor { return -1 }
+    let written = m.node
+    let init = NONE
+    if m.marks & world.IMPLICIT == 0 {
+        if what == node.PARAMETER_LIST {
+            for p in d.parts_of(m.owner) {
+                if p.file != m.file || u.find(p.node, node.PARAMETER_LIST) != m.node { continue }
+                written = p.node
+                let list = u.find(p.node, node.BASE_LIST)
+                if list != NONE { init = u.find(list, node.PRIMARY_CONSTRUCTOR_BASE_TYPE) }
+            }
+        } else {
+            init = u.find(m.node, node.THIS_CONSTRUCTOR_INITIALIZER)
+            if init == NONE { init = u.find(m.node, node.BASE_CONSTRUCTOR_INITIALIZER) }
+        }
+        if m.file == file && at == u.tokens.starts[u.node(written).first.to_u64()] { return -1 }
+    }
+    let after: i32 = 0
+    if init != NONE {
+        let n = u.node(init)
+        let from = u.tokens.starts[n.first.to_u64()]
+        after = b.units(d, m.file, from, u.tokens.ends[n.end.to_u64() - 1])
+        if m.file == file && inside(u, init, at) { return b.units(d, file, from, at) - after }
+    }
+    for i in 0..b.trace.initial.len() {
+        let x = b.trace.initial[i]
+        if x.file != file || at < x.from || at >= x.to { continue }
+        for y in b.trace.initial[i..] { after += y.length }
+        return b.units(d, file, x.from, at) - after
+    }
+    -1
+}
+
+/// Adds a mark to `all`.
+pub fn bound.Body.trace_part(mut b: bound.Body, d: code.Program, method: u32, kind: u8, what: i32, file: u32, id: u32, ordinal: u32) {
+    if !d.debug || b.at.file == d.made.file { return }
+    let at = b.offset_of(d, file, id)
+    b.trace.all.push(Mark { method, kind, what, at, ordinal })
+}
+
+/// How many there are in `all` that differ from this one by nothing.
+fn alike(all: Vec<Mark>, x: Mark) -> u32 {
+    let n: u32 = 0
+    if x.what != 0 { for y in all { if y.kind == x.kind && y.method == x.method && y.what == x.what && y.at == x.at { n += 1 } } }
+    n
+}
+
+/// What a local is for, as a debugger is told.
+fn role_of(v: bound.Var) -> i32 {
+    match v.kind {
+        bound.USER_LOCAL => 0
+        bound.FRAME => bound.FOR_CLOSURE.to_i32()
+        bound.SPILL_TEMP => bound.FOR_SPILL.to_i32()
+        bound.LONG_TEMP => v.role.to_i32()
+        _ => FLEETING
+    }
+}
+
+/// Notes a field of a state machine for the local `v`, or for part of what that refers to.
+pub fn bound.Body.trace_field(mut b: bound.Body, d: code.Program, kickoff: u32, v: u32, part: bool) {
+    if !d.debug || b.at.file == d.made.file { return }
+    let x = b.vars[v.to_u64()]
+    let at = b.offset_of(d, x.file, x.syntax)
+    let r = Mark { method: kickoff, kind: SLOT, what: if part { bound.FOR_REF_SPILL.to_i32() } else { role_of(x) }, at, ordinal: 0 }
+    r.ordinal = alike(b.trace.all, r)
+    b.trace.all.push(r)
+}
+
+/// Notes that a local, or what the method returns if `v` is NONE, has got a slot of its own.
+pub fn bound.Body.trace_slot(mut b: bound.Body, d: code.Program, slot: u32, v: u32) {
+    if !d.debug || b.at.file == d.made.file { return }
+    let r = Mark { method: b.at.method, kind: SLOT, what: bound.FOR_RESULT.to_i32(), at: 0, ordinal: 0 }
+    if v != NONE {
+        let x = b.vars[v.to_u64()]
+        r.what = role_of(x)
+        if r.what == FLEETING || x.syntax == NONE { return }
+        r.at = b.offset_of(d, x.file, x.syntax)
+    } else if b.told.body != NONE { r.at = b.offset_of(d, b.told.file, b.told.body) }
+    while b.trace.slots.len() <= slot.to_u64() { b.trace.slots.push(Mark { what: FLEETING, ..r }) }
+    r.ordinal = alike(b.trace.slots, r)
+    b.trace.slots[slot.to_u64()] = r
+}
+
+/// All of the function that has just been emitted, for `to`.
+pub fn bound.Body.traces(b: bound.Body, mut to: Vec<Mark>) {
+    if b.told.starts || b.trace.slots.len() == 0 { for x in b.trace.all { if x.method == b.at.method && x.kind == SLOT { to.push(x) } } }
+    else {
+        for x in b.trace.slots { to.push(x) }
+        for _ in b.trace.slots.len()..b.e.slots.len() { to.push(Mark { method: b.at.method, kind: SLOT, what: FLEETING, at: 0, ordinal: 0 }) }
+    }
+    for x in b.trace.all { if x.method == b.at.method && x.kind != SLOT { to.push(x) } }
+}
+
+/// Numbers of the PDB: the ones for `what` in the order they are written.
+pub fn write_slots(all: [Mark], mut out: Vec<u8>) {
+    let base: i32 = -1
+    let any = false
+    for x in all { if x.kind == SLOT && x.what != FLEETING { any = true; if x.at < base { base = x.at } } }
+    if !any { return }
+    if base != -1 { out.push(0xFF); tables.push_number(mut out, (-base).to_u64()) }
+    for x in all {
+        if x.kind != SLOT { continue }
+        if x.what == FLEETING { out.push(0); continue }
+        out.push((x.what + 1).to_u8() | (if x.ordinal > 0 { 0x80u8 } else { 0 }))
+        tables.push_number(mut out, (x.at - base).to_u64())
+        if x.ordinal > 0 { tables.push_number(mut out, x.ordinal.to_u64()) }
+    }
+}
+
+pub fn write_lambdas(all: [Mark], mut out: Vec<u8>) {
+    let base: i32 = -1
+    let frames: u64 = 0
+    let lambdas = false
+    let ordinal: u32 = 0
+    for x in all {
+        if x.kind != FRAME && x.kind != LAMBDA { continue }
+        if x.at < base { base = x.at }
+        if x.kind == FRAME { frames += 1 } else { lambdas = true; ordinal = x.ordinal }
+    }
+    if !lambdas { return }
+    tables.push_number(mut out, ordinal.to_u64() + 1)
+    tables.push_number(mut out, (-base).to_u64())
+    tables.push_number(mut out, frames)
+    for x in all { if x.kind == FRAME { tables.push_number(mut out, (x.at - base).to_u64()) } }
+    for x in all {
+        if x.kind != LAMBDA { continue }
+        tables.push_number(mut out, (x.at - base).to_u64())
+        tables.push_number(mut out, (x.what - ONLY_THIS).to_u64())
+    }
+}
+
+pub fn write_states(all: [Mark], mut out: Vec<u8>) {
+    let base: i32 = 0
+    let order: Vec<Mark> = []
+    for x in all {
+        if x.kind != STATE { continue }
+        if x.at < base { base = x.at }
+        let k = order.len()
+        order.push(x)
+        while k > 0 && (order[k - 1].at > x.at || order[k - 1].at == x.at && order[k - 1].ordinal > x.ordinal) { order[k] = order[k - 1]; k -= 1 }
+        order[k] = x
+    }
+    if order.len() == 0 { return }
+    tables.push_number(mut out, order.len())
+    tables.push_number(mut out, (-base).to_u64())
+    for x in order {
+        tables.push_signed(mut out, x.what.to_i64())
+        tables.push_number(mut out, (x.at - base).to_u64())
+    }
+}
+
+test "slots, lambdas and states are written as Roslyn does" {
+    let slot = Mark { method: 0, kind: SLOT, what: 0, at: 17, ordinal: 0 }
+    let s: Vec<u8> = []
+    write_slots([slot, Mark { what: FLEETING, ..slot }, Mark { what: 1, at: 38, ordinal: 2, ..slot }], mut s)
+    assert s == [0x01u8, 0x12, 0x00, 0x82, 0x27, 0x02].to_vec()
+    s.clear()
+    write_slots([Mark { what: FLEETING, ..slot }], mut s)
+    assert s.len() == 0
+    write_slots([Mark { at: -5, ..slot }], mut s)
+    assert s == [0xFFu8, 0x05, 0x01, 0x00].to_vec()
+    s.clear()
+    write_lambdas([Mark { kind: FRAME, at: 0, ..slot }, Mark { kind: LAMBDA, what: 0, at: 9, ordinal: 3, ..slot }, Mark { kind: LAMBDA, what: NO_FRAME, at: 20, ordinal: 3, ..slot }], mut s)
+    assert s == [0x04u8, 0x01, 0x01, 0x01, 0x0A, 0x02, 0x15, 0x01].to_vec()
+    s.clear()
+    write_states([Mark { kind: STATE, what: 0, at: 30, ..slot }, Mark { kind: STATE, what: -3, at: 8, ..slot }], mut s)
+    assert s == [0x02u8, 0x00, 0x7B, 0x08, 0x00, 0x1E].to_vec()
+}

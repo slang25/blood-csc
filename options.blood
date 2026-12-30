@@ -26,6 +26,19 @@ priv struct Command {
     all_strict: bool
     /// What was asked for that this compiler cannot do.
     refused: Vec<str>
+    /// The words as they came, for Roslyn.
+    args: Vec<str>
+    /// Assemblies with analyzers and generators, and whether the analyzers run too.
+    analyzers: Vec<str>
+    analyze: bool
+    /// Where Roslyn is, if it was said; whether a server may run them; and where to be one.
+    roslyn: str
+    shared: bool
+    serve: str
+    /// Warnings that Roslyn has the last word on, so that they are not printed here.
+    doubtful: Vec<str>
+    /// Messages have whole paths, even in the folder that the compiler was started in.
+    whole: bool
 }
 
 /// The words in a response file: apart where there is space, unless in quotes, up to `#`.
@@ -45,10 +58,11 @@ priv fn words(text: str, mut all: Vec<str>) {
     }
 }
 
-/// Options that change nothing in the assembly, or only say what is done anyway.
-priv const IGNORED: [str; 20] = [
-    "fullpaths", "errorreport", "utf8output", "nologo", "noconfig", "nostdlib", "nostdlib+", "checksumalgorithm", "skipanalyzers", "skipanalyzers+", "analyzer",
-    "a", "additionalfile", "analyzerconfig", "features", "langversion", "deterministic", "deterministic+", "delaysign-", "checked-",
+/// Options that change nothing in the assembly, or only say what is done anyway. What is for analyzers and generators
+/// `host/Session.cs` reads for itself.
+priv const IGNORED: [str; 16] = [
+    "errorreport", "utf8output", "nologo", "noconfig", "nostdlib", "nostdlib+", "checksumalgorithm",
+    "additionalfile", "analyzerconfig", "generatedfilesout", "features", "langversion", "deterministic", "deterministic+", "delaysign-", "checked-",
 ]
 
 /// The numbers in a list of warnings, `CS0168;219;nullable`. Others have a number made from their letters.
@@ -74,29 +88,51 @@ priv fn Command.weight(c: Command, x: diag.Item) -> u8 {
 }
 
 /// Prints what was found as `csc` does; true if there is an error. Reading the text of a file for its lines is only done here.
-priv fn Command.print(c: Command, mut l: diag.Log, d: code.Program) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn Command.print(c: Command, mut l: diag.Log, d: code.Program) -> bool needs { std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
     l.quiet(d.units)
     l.sort()
     // What cannot be told better only matters if there is nothing else.
     let real = false
     for x in l.all { if x.code != 0 && c.weight(x) == 2 { real = true } }
     let bad = false
+    let from = folder_of_start()
     let out = std.bytes.Bytes.new()
     for i in 0..l.all.len() {
         let w = if l.all[i].code == 0 { if real { 0u8 } else { 2 } } else { c.weight(l.all[i]) }
-        if w == 0 { continue }
+        if w == 0 || c.doubtful.len() > 0 && c.doubtful.contains(l.name_of(l.all[i])) { continue }
         if w == 2 { bad = true }
-        out.push_str(line_of(d, l, i, w == 2))
+        out.push_str(line_of(d, l, i, w == 2, from, c.whole))
         out.push_byte('\n')
     }
     std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move out))?
     bad
 }
 
+/// Is there anything to print?
+priv fn Command.warns(c: Command, mut l: diag.Log, d: code.Program) -> bool {
+    l.quiet(d.units)
+    for x in l.all { if x.code != 0 && c.weight(x) != 0 { return true } }
+    false
+}
+
+/// Which of our warnings may a suppressor take away? Nothing if Roslyn does not get to its analyzers: if there are
+/// errors, but not only `inside` methods.
+priv fn Command.in_doubt(c: Command, mut l: diag.Log, d: code.Program, doubtful: Vec<str>, inside: bool) -> Option<Vec<str>> {
+    l.quiet(d.units)
+    let r: Vec<str> = []
+    for x in l.all {
+        if !inside && (x.code == 0 || diag.level(x.code) == 0 && !diag.is_experimental(x.code)) { return .None }
+        if x.code == 0 || c.weight(x) == 0 { continue }
+        let name = l.name_of(x)
+        if doubtful.contains(name) && !r.contains(name) { r.push(name) }
+    }
+    .Some(r)
+}
+
 priv fn command(args: Vec<str>) -> Command needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let all: Vec<str> = []
     for a in args { if a.starts_with("@") { words(std.sys.Fs.read_text(a[1..].clone())?, mut all) } else { all.push(a.clone()) } }
-    let r = Command { sources: [], references: [], symbols: [], out: "", key: "", options: write.Options.new("a"), nullable: false, pdb: false, pdb_path: "", parallel: true, times: false, level: 4, off: [], strict: [], lenient: [], all_strict: false, refused: [] }
+    let r = Command { sources: [], references: [], symbols: [], out: "", key: "", options: write.Options.new("a"), nullable: false, pdb: false, pdb_path: "", parallel: true, times: false, level: 4, off: [], strict: [], lenient: [], all_strict: false, refused: [], args: args.clone(), analyzers: [], analyze: true, roslyn: "", shared: false, serve: "", doubtful: [], whole: false }
     r.options.allow_unsafe = false
     let optimize = false
     for a in all {
@@ -122,13 +158,21 @@ priv fn command(args: Vec<str>) -> Command needs { std.sys.Fs } fails { std.sys.
             "parallel" | "parallel+" => r.parallel = true
             "parallel-" => r.parallel = false
             "times" => r.times = true
+            "fullpaths" => r.whole = true
+            "analyzer" | "a" => for p in value.replace(",", ";").split(";") { if p != "" { r.analyzers.push(p.clone()) } }
+            "skipanalyzers" | "skipanalyzers+" => r.analyze = false
+            "skipanalyzers-" => r.analyze = true
+            "roslyn" => r.roslyn = value.clone()
+            "shared" => r.shared = true
+            "serve" => r.serve = value.clone()
             "nowarn" => numbers(value, mut r.off)
             "warn" | "w" => { let n: u32 = 0; for x in std.bytes.of_str(value) { if x >= '0' && x <= '9' && n < 100000 { n = n * 10 + (x - '0').to_u32() } }; r.level = n }
             "warnaserror" | "warnaserror+" => if value == "" { r.all_strict = true; r.lenient.clear() } else { numbers(value, mut r.strict) }
             "warnaserror-" => if value == "" { r.all_strict = false; r.strict.clear() } else { numbers(value, mut r.lenient) }
             "nullable-" => r.nullable = false
             "debug" => { r.pdb = true; if value != "" && value != "portable" && value != "full" && value != "pdbonly" { r.refused.push(a.clone()) } }
-            "debug-" => r.pdb = false
+            "debug+" => { r.pdb = true; r.options.debug.plus = true }
+            "debug-" => { r.pdb = false; r.options.debug.plus = false }
             "pdb" => r.pdb_path = value.clone()
             "target" | "t" => if value != "library" { r.refused.push(a.clone()) }
             "filealign" => if value != "512" { r.refused.push(a.clone()) }
@@ -139,7 +183,7 @@ priv fn command(args: Vec<str>) -> Command needs { std.sys.Fs } fails { std.sys.
             }
         }
     }
-    if !optimize { r.refused.push("anything but /optimize+") }
+    r.options.debug.plain = !optimize
     if r.out == "" { r.refused.push("no /out") }
     r
 }
@@ -151,7 +195,7 @@ priv fn file_name(path: str) -> str {
 }
 
 /// The folder that the compiler was started in.
-priv fn folder() -> str needs { std.sys.Env, std.os.Libc } {
+priv fn folder_of_start() -> str needs { std.sys.Env, std.os.Libc } {
     let there: [u8; 4096] = [0u8; 4096]
     let of = std.os.DirFd.open_dir("/proc/self") catch { _ => return std.sys.Env.var("PWD") ?? "/" }
     let n = std.os.readlinkat(of, "cwd", mut there) catch { _ => 0u64 }
@@ -160,28 +204,74 @@ priv fn folder() -> str needs { std.sys.Env, std.os.Libc } {
     std.text.from_utf8_lossy(there[0..n])
 }
 
+/// Prints what was found, by us, the generators and the analyzers; true if there is an error. `inside`: did we get to the inside of methods?
+priv fn Command.conclude(mut c: Command, mut h: Host, move made: Option<Made>, extras: Vec<Extra>, mut l: diag.Log, d: code.Program, inside: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Clock, std.os.Libc, Native, Managed, std.mem.Arena } fails { std.sys.IoError, std.Malformed, NoHost } {
+    // Suppressors count even if other analyzers do not run.
+    if !is_on(h) && !l.has_errors() && c.warns(mut l, d) && (extras.any { x => x.suppressor }) { h = begin(c, false)? }
+    if !is_on(h) { return c.print(mut l, d)? }
+    let waited = made is .Some(_)
+    let m = made ?? generated_by(mut h)?
+    // That nothing wakes them was only said by us.
+    if !waited && m.files.len() > 0 { fail NoHost { why: "a generator was not expected to write ${m.files[0].path}; please report this" } }
+    let bad = m.bad
+    let said = m.said.clone()
+    let doubtful = c.in_doubt(mut l, d, m.doubtful, inside)
+    if doubtful is .Some(names) {
+        if !bad || names.len() > 0 {
+            let (worse, more) = finish_with(mut h, names)?
+            if worse { bad = true }
+            said = "$said$more"
+        }
+        c.doubtful = names.clone()
+    }
+    if c.print(mut l, d)? { bad = true }
+    std.sys.Stdio.write_out(said)?
+    bad
+}
+
 /// `csc @file.rsp ..`: compiles into an assembly.
-priv fn compile_to_file(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+priv fn compile_to_file(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Native, Managed, std.mem.Arena } fails { std.sys.IoError, std.Malformed, NoHost } {
     let c = command(args)?
+    if c.serve != "" { return serve(c)? }
     if c.refused.len() > 0 { for s in c.refused { std.sys.Stdio.eprintln("not supported: $s") }; return 1 }
     if c.key != "" {
         c.options.key = write.public_key(std.sys.Fs.read(c.key)?)
         if c.options.key.len() == 0 { std.sys.Stdio.eprintln("${c.key}: not a key"); return 1 }
         if !c.options.public_sign { std.sys.Stdio.eprintln("not supported: signing; use /publicsign+"); return 1 }
     }
+    let missing = false
+    for p in c.analyzers { if !there(p) { std.sys.Stdio.write_out("error CS0006: Metadata file '$p' could not be found\n")?; missing = true } }
+    if missing { return 1 }
     let file = file_name(c.out)
     c.options.file = std.bytes.of_str(file)
     let us: str = if file.ends_with(".dll") { file[0..file.len() - 4].clone() } else { file.clone() }
     let f = find.Finder.new(types.Types.new())
     f.nullable = c.nullable
-    let d = declared(c.references, c.sources, c.symbols, us, c.times, c.parallel, mut f)?
+    let extras = extras_of(c.analyzers)
+    // If analyzers run, or a generator that we cannot tell anything of, .NET may as well start now.
+    let h = if extras.len() > 0 && c.analyze || (extras.any { x => x.always }) { begin(c, c.pdb)? } else { Host.None }
+    let read = read_all(c.references, c.sources, c.symbols, us, c.times, c.parallel)?
+    let own = read.units.len()
+    let made: Option<Made> = .None
+    if wakes(extras, read.names, read.units) {
+        if !is_on(h) { h = begin(c, c.pdb)? }
+        let t0 = std.perf.now_ns()
+        let m = generated_by(mut h)?
+        for x in m.files { read.units.push(unit_of(x.path, x.text.clone(), c.symbols, mut read.names)) }
+        if c.times { std.sys.Stdio.write_out("waiting for generators ${(std.perf.now_ns() - t0) / 1000} us, ${m.files.len()} files\n")? }
+        made = .Some(move m)
+    }
+    let d = declare_all(move read, c.symbols, c.times, mut f)?
     let pdb = ""
+    d.debug = c.options.debug.plain
+    d.debug_plus = c.options.debug.plus
     if c.pdb {
         d.pdb = true
         pdb = if c.pdb_path != "" { c.pdb_path.clone() } else if c.out.ends_with(".dll") { "${c.out[0..c.out.len() - 4]}.pdb" } else { "${c.out}.pdb" }
-        c.options.debug.folder = folder()
+        c.options.debug.folder = folder_of_start()
         c.options.debug.path = std.bytes.of_str(write.full_path(c.options.debug.folder, pdb))
         c.options.debug.symbols = c.symbols.clone()
+        if made is .Some(m) { c.options.debug.own = own; for x in m.files { c.options.debug.written.push(x.kept.clone()) } }
         for u in d.units { if u.tokens.odd { std.sys.Stdio.eprintln("not supported with /debug: #line with a span or #pragma checksum, in ${u.path}"); return 1 } }
     }
     let b = bound.Body.new(move f)
@@ -193,12 +283,12 @@ priv fn compile_to_file(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, s
     compile.prepare(mut d, mut b, c.symbols)
     d.explicit = b.all_explicit(d)
     if c.times { std.sys.Stdio.write_out("checking declarations ${(std.perf.now_ns() - start) / 1000} us\n")? }
-    if b.f.log.has_errors() { let _ = c.print(mut b.f.log, d)?; return 1 }
+    if b.f.log.has_errors() { let _ = c.conclude(mut h, move made, extras, mut b.f.log, d, false)?; return 1 }
     let why = std.bytes.Bytes.with_capacity(1 << 16)
     let kept = compile_all(mut d, mut b, if c.parallel { std.tasks.Tasks.width() } else { 1 }, false, c.times, mut why)?
     b.watch_assembly(d)
     b.tell_unused(d)
-    if c.print(mut b.f.log, d)? { return 1 }
+    if c.conclude(mut h, move made, extras, mut b.f.log, d, true)? { return 1 }
     if why.len() > 0 { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(why.view_of())); return 1 }
     let t0 = std.perf.now_ns()
     let failed: Vec<u64> = []

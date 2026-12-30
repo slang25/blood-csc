@@ -4,15 +4,24 @@ namespace write
 
 /// What the command line says of the PDB. Without a path there is none.
 pub struct Debug {
+    /// Is nothing optimized, and was `/debug+` given?
+    pub plain: bool
+    pub plus: bool
     /// The full path of the PDB, as the assembly mentions it.
     pub path: Vec<u8>
     /// Where the compiler was started: paths in the PDB are full ones.
     pub folder: str
     /// The preprocessor symbols of the command line.
     pub symbols: Vec<str>
+    /// What generators wrote comes after `own` other sources, and is kept in the PDB.
+    pub own: u64
+    pub written: Vec<Embedded>
 }
 
-pub fn Debug.new() -> Debug { Debug { path: [], folder: "/", symbols: [] } }
+/// A text as a PDB keeps it: its length and then the text, packed; and its hash, SHA-1 if that is 20 bytes.
+pub struct Embedded { pub packed: Vec<u8>, pub hash: Vec<u8> }
+
+pub fn Debug.new() -> Debug { Debug { plain: false, plus: false, path: [], folder: "/", symbols: [], own: 0, written: [] } }
 
 /// The compiler whose work this is byte for byte, and the .NET that it runs on: a PDB names both.
 priv const COMPILER: str = "5.16.0-1.26618.5+73470d978c7389401c92365a7161ebe6efef58ba"
@@ -55,9 +64,11 @@ priv const WIDTH: [u64; 8] = [4, 2, 6, 3, 2, 2, 2, 3]
 priv const FOR_METHOD: u32 = 0
 priv const FOR_TYPE: u32 = 3
 priv const FOR_MODULE: u32 = 7
+priv const FOR_DOCUMENT: u32 = 22
 priv const FOR_VARIABLE: u32 = 24
 priv const FOR_CONSTANT: u32 = 25
 
+priv const SHA_1: [u8; 16] = [0xEC, 0x16, 0x18, 0xFF, 0x5E, 0xAA, 0x10, 0x4D, 0x87, 0xF7, 0x6F, 0x49, 0x63, 0x83, 0x34, 0x60]
 priv const SHA_256: [u8; 16] = [0x0F, 0xD0, 0x29, 0x88, 0xB8, 0x11, 0x13, 0x42, 0x87, 0x8B, 0x77, 0x0E, 0x85, 0x97, 0xAC, 0x16]
 priv const C_SHARP: [u8; 16] = [0xF8, 0x62, 0x51, 0x3F, 0xC6, 0x07, 0xD3, 0x11, 0x90, 0x53, 0x00, 0xC0, 0x4F, 0xA3, 0x02, 0xA1]
 priv const STEPPING: [u8; 16] = [0xC5, 0x2A, 0xFD, 0x54, 0x25, 0xE9, 0x1A, 0x40, 0x9C, 0x2A, 0xF9, 0x4F, 0x17, 0x10, 0x72, 0xF8]
@@ -67,6 +78,10 @@ priv const TUPLE_LOCALS: [u8; 16] = [0x71, 0xDF, 0x9F, 0xED, 0x79, 0x88, 0x47, 0
 priv const REFERENCES: [u8; 16] = [0x08, 0x47, 0x4D, 0x7E, 0x6E, 0x09, 0x5C, 0x4C, 0xAE, 0xDA, 0xCB, 0x10, 0xBA, 0x6A, 0x74, 0x0D]
 priv const OPTIONS: [u8; 16] = [0x05, 0xEC, 0xFE, 0xB5, 0xD0, 0x8C, 0x83, 0x4A, 0x96, 0xDA, 0x46, 0x62, 0x84, 0xBB, 0x4B, 0xD8]
 priv const TYPE_DOCUMENTS: [u8; 16] = [0xBC, 0x74, 0x2E, 0x93, 0xA9, 0xDB, 0x78, 0x44, 0x8D, 0x46, 0x0F, 0x32, 0xA7, 0xBA, 0xB3, 0xD3]
+priv const EMBEDDED_SOURCE: [u8; 16] = [0x1B, 0x57, 0x8A, 0x0E, 0x26, 0x69, 0x6E, 0x46, 0xB4, 0xAD, 0x8A, 0xB0, 0x46, 0x11, 0xF5, 0xFE]
+priv const SLOTS: [u8; 16] = [0xA8, 0x52, 0x5F, 0x75, 0xC5, 0x91, 0xBE, 0x45, 0xB4, 0xB8, 0x20, 0x95, 0x71, 0xE5, 0x52, 0xBD]
+priv const LAMBDAS: [u8; 16] = [0x4C, 0x00, 0x43, 0xA6, 0x40, 0x02, 0x6F, 0x49, 0xA7, 0x83, 0x30, 0xD6, 0x4F, 0x49, 0x79, 0xDE]
+priv const STATES: [u8; 16] = [0x68, 0xCD, 0x78, 0x8B, 0xDE, 0x2E, 0x0B, 0x42, 0x98, 0x0B, 0xE1, 0x58, 0x84, 0xB8, 0xAA, 0xA3]
 priv const PRIMARY: [u8; 16] = [0xE1, 0xAC, 0x40, 0x9D, 0x03, 0xC7, 0x0E, 0x4D, 0xBF, 0x41, 0x72, 0x43, 0x06, 0x0A, 0x8F, 0xB5]
 
 pub struct Pdb {
@@ -198,15 +213,15 @@ priv fn Pdb.shifts(mut p: Pdb, d: code.Program, file: u64) -> Vec<Shift> {
     r
 }
 
-/// The row of a document; `text` is what is in it, if it is a source rather than one that only `#line` mentions.
-priv fn Pdb.document(mut p: Pdb, path: str, text: [u8], is_source: bool) -> u32 {
+/// The row of a document; one that only `#line` mentions has no hash.
+priv fn Pdb.document(mut p: Pdb, path: str, sum: [u8]) -> u32 {
     if p.documents.contains(path) { return p.documents.get(path) catch { _ => 0 } }
     let name: Vec<u8> = ['/']
     for part in path.split("/") { let at = p.place(std.bytes.of_str(part)); tables.push_number(mut name, at) }
     let blob = p.blobs.add(name)
     let how: u32 = 0
     let hash: u32 = 0
-    if is_source { how = p.guid(SHA_256); hash = p.blobs.add(std.crypto.sha256(text)) }
+    if sum.len() > 0 { how = p.guid(if sum.len() == 20 { SHA_1 } else { SHA_256 }); hash = p.blobs.add(sum) }
     let language = p.guid(C_SHARP)
     let row = p.add(DOCUMENT, [blob, how, hash, language])
     p.documents.insert(path.clone(), row)
@@ -241,7 +256,7 @@ priv fn Pdb.seen(mut p: Pdb, d: code.Program, points: [debug.Spot], make: bool, 
             if s.hidden { out.push(Seen { at: x.at, document: 0, line: 0, column: 0, end_line: 0, end_column: 0 }); continue }
             y.line = (s.to + (a.line - s.line).to_i64() + 1).to_u32()
             y.end_line = (s.to + (z.line - s.line).to_i64() + 1).to_u32()
-            if s.mapped != 0 { y.document = if make { let path = p.mapped[s.mapped.to_u64() - 1].clone(); p.document(path, [], false) } else { 0 } }
+            if s.mapped != 0 { y.document = if make { let path = p.mapped[s.mapped.to_u64() - 1].clone(); p.document(path, []) } else { 0 } }
         }
         if y.column > LAST_COLUMN { y.column = if y.line == y.end_line { LAST_COLUMN - 1 } else { LAST_COLUMN } }
         if y.end_column > LAST_COLUMN { y.end_column = LAST_COLUMN }
@@ -253,14 +268,6 @@ priv fn Pdb.seen(mut p: Pdb, d: code.Program, points: [debug.Spot], make: bool, 
     for x in out { if x.line != 0 { last = x.document; any = true; break } }
     if !any { out.clear(); return }
     for i in 0..out.len() { if out[i].line == 0 { out[i].document = last } else { last = out[i].document } }
-}
-
-priv fn push_signed(mut out: Vec<u8>, v: i64) {
-    // The sign goes to the end.
-    let sign: i64 = if v < 0 { 1 } else { 0 }
-    if v >= -0x40 && v < 0x40 { out.push(((v & 0x3F) << 1 | sign).to_u8()) }
-    else if v >= -0x2000 && v < 0x2000 { let x = (v & 0x1FFF) << 1 | sign | 0x8000; out.push((x >> 8).to_u8()); out.push((x & 0xFF).to_u8()) }
-    else { let x = (v & 0xFFFFFFF) << 1 | sign | 0xC0000000; for k in 0..4i64 { out.push((x >> (24 - k * 8) & 0xFF).to_u8()) } }
 }
 
 priv fn Pdb.points(mut p: Pdb, all: Vec<Seen>, locals: u32) {
@@ -284,9 +291,9 @@ priv fn Pdb.points(mut p: Pdb, all: Vec<Seen>, locals: u32) {
         if x.line == 0 { s.push(0); s.push(0); continue }
         let across = x.end_column.to_i64() - x.column.to_i64()
         tables.push_number(mut s, (x.end_line - x.line).to_u64())
-        if x.line == x.end_line { tables.push_number(mut s, across.to_u64()) } else { push_signed(mut s, across) }
+        if x.line == x.end_line { tables.push_number(mut s, across.to_u64()) } else { tables.push_signed(mut s, across) }
         if line < 0 { tables.push_number(mut s, x.line.to_u64()); tables.push_number(mut s, x.column.to_u64()) }
-        else { push_signed(mut s, x.line.to_i64() - line); push_signed(mut s, x.column.to_i64() - column) }
+        else { tables.push_signed(mut s, x.line.to_i64() - line); tables.push_signed(mut s, x.column.to_i64() - column) }
         line = x.line.to_i64()
         column = x.column.to_i64()
     }
@@ -460,7 +467,8 @@ priv fn Pdb.build(mut p: Pdb, d: code.Program, o: Options) {
     let s: Vec<u8> = []
     // Our own file is none of the sources.
     let count = d.units.len() - 1
-    for (key, value) in [("version", "2"), ("compiler-version", COMPILER), ("language", "C#"), ("source-file-count", "$count"), ("output-kind", "DynamicallyLinkedLibrary"), ("optimization", "release"), ("platform", "AnyCpu"), ("runtime-version", RUNTIME), ("language-version", "preview")] { put_pair(mut s, key, value) }
+    let level = if o.debug.plain { if o.debug.plus { "debug-plus" } else { "" } } else if o.debug.plus { "release-debug-plus" } else { "release" }
+    for (key, value) in [("version", "2"), ("compiler-version", COMPILER), ("language", "C#"), ("source-file-count", "$count"), ("output-kind", "DynamicallyLinkedLibrary"), ("optimization", level), ("platform", "AnyCpu"), ("runtime-version", RUNTIME), ("language-version", "preview")] { if value != "" { put_pair(mut s, key, value) } }
     if d.nullable { put_pair(mut s, "nullable", "Enable") }
     if o.allow_unsafe { put_pair(mut s, "unsafe", "True") }
     if o.debug.symbols.len() > 0 { put_pair(mut s, "define", std.text.join(o.debug.symbols, ",")) }
@@ -484,7 +492,13 @@ fn Refs.pdb(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, kept: Bo
     for i in 0..d.units.len() - 1 {
         let u = d.units[i]
         let path = full_path(o.debug.folder, u.path)
-        let document = p.document(path, u.text[0..u.text.len() - lex.PADDING], true)
+        let kept: u64 = if i < o.debug.own { o.debug.written.len() } else { i - o.debug.own }
+        let document: u32 = 0
+        if kept < o.debug.written.len() {
+            let x = o.debug.written[kept]
+            document = p.document(path, x.hash)
+            if document == p.count(DOCUMENT) { p.inform(document << 5 | FOR_DOCUMENT, EMBEDDED_SOURCE, x.packed) }
+        } else { document = p.document(path, std.crypto.sha256(u.text[0..u.text.len() - lex.PADDING])) }
         p.paths.push(path)
         p.files.push(Lined { done: false, starts: [], shifts: [], document })
     }
@@ -498,6 +512,13 @@ fn Refs.pdb(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, kept: Bo
         let i = m.body[at].to_u64() - 1
         r.within = d.w.any_method(b.f.types, m.methods.items[at]).owner
         r.method_info(mut p, b, d, m, kept, i, row, mut seen)
+        let x = kept.book.all[i]
+        let all = kept.book.traces[x.traces.to_u64()..x.traces_to.to_u64()]
+        for kind in [SLOTS, LAMBDAS, STATES] {
+            let s: Vec<u8> = []
+            if kind[0] == SLOTS[0] { trace.write_slots(all, mut s) } else if kind[0] == LAMBDAS[0] { trace.write_lambdas(all, mut s) } else { trace.write_states(all, mut s) }
+            if s.len() > 0 { p.inform(row << 5 | FOR_METHOD, kind, s) }
+        }
     }
     p
 }
@@ -668,10 +689,4 @@ test "lines end where C# says" {
     assert f.starts.len() == 6
     let x = f.at(d, n.to_u32() - 2)
     assert x.line == 4 && x.column == 3
-}
-
-test "signed numbers" {
-    let s: Vec<u8> = []
-    for v in [3i64, -3, 64, -64, 8192, -8192, 268435455, -268435456] { push_signed(mut s, v) }
-    assert s == [0x06u8, 0x7B, 0x80, 0x80, 0x01, 0xC0, 0x00, 0x40, 0x00, 0x80, 0x01, 0xDF, 0xFF, 0xFF, 0xFE, 0xC0, 0x00, 0x00, 0x01].to_vec()
 }

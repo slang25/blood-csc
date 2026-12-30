@@ -179,7 +179,7 @@ def shapes(p, tfm):
     p.go("without a host of its own", times=3, want="own"); p.go("arguments", ["--", "x"], times=3, want="own")
     p.put("p/p.csproj", proj(tfm, "<StartArguments>first &quot;se cond&quot;</StartArguments><RunWorkingDirectory>sub</RunWorkingDirectory>"))
     p.go("arguments and folder of the project", times=3, want="own"); p.go("and more", ["--", "x"], want="own")
-    p.put("p/p.csproj", proj(tfm, "<StartAction>Program</StartAction><StartProgram>/bin/sh</StartProgram><StartArguments>-c &quot;ulimit -Sn; ulimit -Hn; umask; ls /proc/self/fd; grep Sig /proc/self/status; exit 3&quot;</StartArguments>"))
+    p.put("p/p.csproj", proj(tfm, "<StartAction>Program</StartAction><StartProgram>/bin/sh</StartProgram><StartArguments>-c &quot;ulimit -Sn; ulimit -Hn; umask; ls /proc/self/fd; grep Sig[^Q] /proc/self/status; exit 3&quot;</StartArguments>"))
     p.go("another program", times=3, want="own")
     p.put("p/p.csproj", proj(tfm).replace("</Project>", '<Target Name="X" BeforeTargets="ComputeRunArguments"><PropertyGroup><RunArguments>from a target</RunArguments></PropertyGroup></Target></Project>'))
     p.go("a target with a say", times=3, want="half"); p.go("and arguments", ["--", "x"], want="half")

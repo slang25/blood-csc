@@ -1,6 +1,6 @@
 # A C# compiler designed for Blood
 
-Status: 29 December 2026. It compiles 16 real assemblies, Roslyn's own two among them, to files that are **byte for byte what Roslyn writes**, on all cores. It reports the everyday errors and warnings, **nullable warnings and ref safety errors included**, with Roslyn's codes, positions and texts, but it still accepts some wrong programs (see [Errors](#errors)). When it meets a feature it does not know, it says so. It writes libraries, with a portable PDB if asked, without resources.
+Status: 30 December 2026. It compiles 16 real assemblies, Roslyn's own two among them, to files that are **byte for byte what Roslyn writes**, on all cores, both in Release and in [Debug](#debug-builds). It reports the everyday errors and warnings, **nullable warnings and ref safety errors included**, with Roslyn's codes, positions and texts, but it still accepts some wrong programs (see [Errors](#errors)). When it meets a feature it does not know, it says so. It writes libraries, with a portable PDB if asked, without resources.
 
 ## The idea in one paragraph
 
@@ -61,7 +61,18 @@ With `/debug:portable` all 16 assemblies and their PDBs are byte for byte Roslyn
 - **The same instructions with and without.** `/debug` changes nothing in the assembly but the debug directory, and what hangs on the hash. Rows for types that only the PDB mentions go into the assembly's tables, as Roslyn's do, so the PDB is gathered (`write/pdb.blood`) before those are full.
 - **A PDB names its compiler.** Roslyn writes its own version and that of the .NET it runs on into it. Both are constants in `write/pdb.blood`, those of the reference compiler here; with another .NET under Roslyn the files differ in that string.
 - **Paths are full ones,** so two PDBs can only be the same if they were built from the same place.
-- **Forms:** `/debug`, `/debug:portable`, `full` and `pdbonly` (portable too, as Roslyn does outside Windows), `/debug-`, `/pdb:`. Refused: `/debug+`, for which Roslyn emits other instructions, and what is listed below.
+- **Forms:** `/debug`, `/debug:portable`, `full` and `pdbonly` (portable too, as Roslyn does outside Windows), `/debug+`, `/debug-`, `/pdb:`. What is refused is listed below.
+
+## Debug builds
+
+With `/debug+ /debug:portable /optimize-`, which is what the SDK passes for Debug, all 16 assemblies and their PDBs are byte for byte Roslyn's. So they are with `/debug+ /optimize+`, for which Roslyn has rules of its own (`d.debug` and `d.debug_plus` here).
+
+- **Mostly less is done.** The optimiser (`emit/optimize.blood`) and the merging of blocks and slots are left out, conditions and results go through locals, and each `{`, `}` and jump gets a `nop` or a point to stop at. Closures are not merged, lambdas are not turned into static ones, and the state machine of an async method is a class with a field for every local.
+- **Every long-lived local has a reason.** `Var.role` is Roslyn's `SynthesizedLocalKind`. It decides which temporaries get a slot of their own, in what order, and what the PDB says about them.
+- **Edit and continue needs a map from the old method to the new one.** The PDB has three rows for it: the slots, the lambdas with their closures, and the states of a state machine. Each names the place in the source that a thing comes from (`emit/trace.blood`). Which place that is for a temporary is not written down anywhere: often it is the syntax that Roslyn's factory was last set to, such as the last test of a pattern or the last `await` that was moved out of an expression. `Before.syntax` in `lower/spill.blood` and `trace.last` follow that.
+- **The assembly is only comparable at the same path**, as the PDB's path and hash are in it.
+
+**On code that we did not work from:** four samples of 325 correct snippets of Roslyn's own tests (at least 500 bytes each; 1,190 different ones) were compiled as Debug. 290 were refused and 12 had no reference. Of the 998 that we compiled, 897 were the same and 101 were not. Those 101 all differ in Release too, so none is only in Debug. See [What is not done](#what-is-not-done).
 
 ## Time and memory
 
@@ -109,7 +120,8 @@ Whole process, from start to written file. Ryzen 7 8845HS, 16 threads. Medians o
 
 - **Diagnostics:** a long tail of rarer codes. See [Errors](#errors).
 - **Three known differences in the output** for small test files, none of them in the 16 assemblies: the order of custom attributes on some fields (`ci`), five method rows (`cl`), and a lambda with default parameters (`co`), which is refused. An earlier note that all test files matched was wrong.
-- **Output:** executables, resources, real signing, `/debug+` and unoptimised code.
+- **Unusual code can come out different without a word.** About one in ten of the snippets of Roslyn's tests that we compile gives another file than Roslyn's (`tools/debug/snip.py`), in Release as in Debug. Of 88 such snippets, at least 56 have other instructions; the rest differ in rows, such as attributes, or in order. Some of them **behave differently**: a struct's constructor with `: this()` leaves out the field initializers (snippet 132640), `[CallerMemberName]` in an explicit implementation gives `I.Add` for `Add` (33469), and a constant NaN has the other sign (131926). They have not been sorted yet.
+- **Output:** executables, resources, real signing.
 - **PDB:** `/debug:embedded`, `/embed`, `/sourcelink`, `/pathmap`; `#line` with a span and `#pragma checksum`, which are refused only with `/debug`.
 - **Options:** `extern alias`, older language versions.
 - **Features refused:** calls with `dynamic` arguments (they gave wrong IL until 29 December), `dynamic` or 8-element tuple equality, user-defined `&&`, fixed buffers, some function pointer forms, extension operators, unions and closed classes, `with(...)` collection arguments, `with` on a type parameter, arguments out of order in expression trees, and a few rarer ones.
@@ -227,12 +239,40 @@ Real projects build without nullable warnings, so they only show that nothing fa
 
 ## Analyzers and source generators
 
-These are .NET assemblies written against Roslyn's API, so they cannot run in this process. They stay in .NET, beside the compiler (decided 28 December 2026):
+These are .NET assemblies written against Roslyn's API, so they need .NET and Roslyn. `csc` does without both when it can, and otherwise runs them itself (`host/`):
 
-- **Generators** run first in a warm .NET helper. Their output is ordinary source, cached by input hash.
-- **Analyzers** run at the same time as compilation and do not delay the output assembly.
+1. **Is it needed?** The generators of the .NET SDK (regex, JSON, logging, options, interop) write nothing unless the source has one of their attributes. After lexing, the names in the source answer that. If nothing wakes them and analyzers are off (`/skipanalyzers+`), no .NET is started.
+2. **In this process.** Otherwise `csc` loads .NET into itself (`hostfxr`) with a small assembly, `csc-host.dll`, that drives the Roslyn of the SDK. No second program, nothing left running: for CI and single builds.
+3. **In a server,** with `/shared`: the same program stays, with Roslyn and the analyzers loaded, behind a socket that only the user can open. It is started by whoever needs it first, takes many builds at once, loads analyzers again when their files change, gives memory back after three idle seconds and leaves after ten idle minutes. If it is stopped in the middle, the compiler does the work itself.
 
-This keeps compatibility, but a build that uses generators still pays Roslyn's price for that part. On a stock web API project, analyzers and generators were already more than half of `csc` time, so **real builds will gain less than the compiler does**.
+- **Generators and analyzers start at once,** beside our own reading and parsing. We wait for the generators before declarations, as their files are part of the program, and for the analyzers only before writing the assembly, as they may report errors.
+- **Suppressors** can take away our own warnings. Only for those does Roslyn compile the code a second time, to find the same warnings itself.
+- **Which Roslyn:** that of the SDK in the paths of `/analyzer`, `/roslyn:FOLDER`, or the newest SDK there is. It has to be of SDK 9.0.200 or later.
+- **A wrong guess is loud.** If analyzers run anyway and a generator that we took to be asleep wrote something, the build fails and says so.
+
+**Checked:** 14 real projects with their own analyzers and generators, in this process and through the server.
+
+| | |
+|---|---|
+| Same assembly and PDB, byte for byte | 11 |
+| Generators that write something else in each run, with Roslyn too (Serilog, Brighter, Humanizer) | 3: the same when Roslyn compiles the files that ours generated |
+| Same messages | 13; in LiteDB, two of our own warnings on obsolete members are worded differently |
+| Small sources with awkward analyzers and generators (`tools/host/cases`) | 36 of 36 |
+| Regex and JSON generators with the Roslyn of SDK 9.0.317, 10.0.405 and 11.0.101 | same assembly |
+
+**Time,** in ms, medians of 5 (cold: of 3), 30 December 2026. The machine was very busy (load 28 to 79), so only compare within a row, and only roughly.
+
+| | Roslyn, cold | Roslyn's server | Ours, in this process | Ours, server | Without analyzers: Roslyn's server | Ours, in this process | Ours, server |
+|---|---|---|---|---|---|---|---|
+| MediatR | 3,924 | 850 | 2,641 | **162** | 327 | 1,028 | **145** |
+| Polly.Core | 7,068 | 2,222 | 7,218 | **1,424** | 1,026 | 1,686 | **171** |
+| Newtonsoft.Json | 3,616 | 2,894 | 3,713 | **1,081** | 2,350 | 1,256 | **354** |
+| Brighter | 5,371 | 2,172 | 4,004 | **591** | 2,266 | 2,465 | **396** |
+| Npgsql | 9,806 | 2,978 | 5,934 | 3,606 | 2,463 | 3,741 | **717** |
+
+- **Analyzers cost what they cost in Roslyn,** and they need Roslyn to bind everything as well. Humanizer's take over 30 s and 5 GB either way. Where they are most of the time, as in Npgsql, we gain nothing. Local builds can leave them to CI with `/skipanalyzers+`.
+- **Next: compiled ahead of time.** The 14 generators and about 325 analyzers of a web project fit in one native library that writes the same files. Its first call took 0.15 s where .NET took about 1 s. It is 72 MB, takes 7 minutes and 7 GB to build, and is only good for those exact versions, so it has to be chosen by hash, with the above for all others.
+- **Not done:** severities from `.editorconfig` count for analyzers, but not yet for our own warnings. Generators of ASP.NET are always run, as nobody has looked at what wakes them. COM interop (`[GeneratedComInterface]`) needs function pointers with other calling conventions, such as `unmanaged[MemberFunction]`, which the compiler refuses.
 
 ## Incremental builds, later
 
@@ -253,7 +293,7 @@ Phases have explicit inputs, so a body's IL can be cached by its tokens plus the
 | C#'s long tail: about 20 years of rules | Recorded corpus; unsupported features fail loudly |
 | Blood is pre-alpha; its checker accepts some unsafe programs | Pin the version; compare against Roslyn at every phase |
 | No `dyn`, no stored capturing closures | Not needed: enums, tables and `match` throughout |
-| Generators keep Roslyn in the build | Helper process and caching; accept the limit |
+| Generators keep Roslyn in the build | Start it only if a generator would write something; a server for local builds; accept the limit for analyzers |
 
 ## Milestones
 
@@ -267,6 +307,6 @@ Phases have explicit inputs, so a body's IL can be cached by its tokens plus the
 | 6 | Compile Roslyn's C# project | **Done**: 0.76 s on one thread |
 | 7 | Bodies on all cores | **Done**: still byte-identical at any thread count, 0.42 s; gate was 0.5 s |
 | 8 | Flow analysis and diagnostics | **Partly done**: see Errors, Ref safety and Nullable analysis. Left: the long tail |
-| 9 | Executables, resources, PDB (**done** for optimised code); run in a real `dotnet build` | |
+| 9 | Executables, resources, PDB (**done**), unoptimised code (**done**); run in a real `dotnet build` | |
 
-The refused features and the long tail of errors are what is left of the language; executables, resources and unoptimised code are the largest left of the output.
+The refused features and the long tail of errors are what is left of the language; executables and resources are the largest left of the output.

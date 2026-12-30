@@ -268,7 +268,12 @@ priv fn bound.Body.built_in(mut b: bound.Body, d: code.Program, o: u8, p: u32, q
         }
         let rx = null_x || b.is_reference(d, p) || null_y && b.is_type_param(p) && !b.is_value(d, p)
         let ry = null_y || b.is_reference(d, q) || null_x && b.is_type_param(q) && !b.is_value(d, q)
+        let on_delegates = Choice { found: true, kind: bound.ON_DELEGATE, left: types.DELEGATE, right: types.DELEGATE, ret: types.BOOL, ..NOTHING }
+        // Not between a delegate type and `Delegate` itself: that compares references.
+        let delegates = !b.is_delegate(d, p) && !b.is_delegate(d, q) && b.classify(d, x, types.DELEGATE).exists() && b.classify(d, y, types.DELEGATE).exists()
+        if delegates && (p == types.DELEGATE || q == types.DELEGATE) { return on_delegates }
         if rx && ry { return Choice { found: true, kind: bound.ON_OBJECT, left: types.OBJECT, right: types.OBJECT, ret: types.BOOL, ..NOTHING } }
+        if delegates { return on_delegates }
     }
     if o == bound.ADD && (p == types.STRING || q == types.STRING || b.op(x) == bound.INTERPOLATED || b.op(y) == bound.INTERPOLATED) {
         let sx = !maybe_x && b.classify(d, x, types.STRING).exists()
@@ -412,7 +417,7 @@ priv fn bound.Body.operators_from(mut b: bound.Body, d: code.Program, o: u8, nam
     let at = if b.is_type_param(ty) { b.class_bound(d, ty) } else { ty }
     while at != 0 && at != types.OBJECT && at != types.VALUE_TYPE {
         let def = b.f.types.def(at)
-        if def == types.NO_DEF || at == ty && (b.def(d, def).kind == world.DELEGATE || b.def(d, def).kind == world.ENUM) { return }
+        if def == types.NO_DEF || at == types.DELEGATE || at == types.MULTICAST || at == ty && (b.def(d, def).kind == world.DELEGATE || b.def(d, def).kind == world.ENUM) { return }
         b.operators_of(d, o, name, at, x, y, mut out)
         if out.len() > 0 { return }
         at = b.base_of(d, at)

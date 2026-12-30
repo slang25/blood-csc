@@ -47,7 +47,10 @@ priv fn outline_digest(path: str) -> Digest needs { std.sys.Fs } {
     try { outline(d)? } catch { _ => GONE }
 }
 
-priv fn outline(d: [u8]) -> Digest fails { metadata.BadImage } {
+priv fn outline(d: [u8]) -> Digest fails { metadata.BadImage } { outline_with(d, version_info(d))? }
+
+/// The same, as if `info` were the version that Windows shows.
+priv fn outline_with(d: [u8], info: [u8]) -> Digest fails { metadata.BadImage } {
     let im = metadata.Image.open(d)?
     let all: Vec<str> = []
     if im.count(metadata.ASSEMBLY) > 0 {
@@ -64,17 +67,20 @@ priv fn outline(d: [u8]) -> Digest fails { metadata.BadImage } {
     all.sort()
     let b = std.bytes.Bytes.new()
     for x in all { b.push_str(x); b.push_byte(10) }
-    // the version that Windows shows, which is also written to .deps.json; it is at the end of the resources
+    b.push_bytes(info)
+    digest(b.view_of())
+}
+
+/// The version that Windows shows, which is also written to .deps.json. It is at the end of the resources.
+priv fn version_info(d: [u8]) -> [u8] {
     let mark: Vec<u8> = []
     for c in std.bytes.of_str("VS_VERSION_INFO") { mark.push(c); mark.push(0) }
     let tail_from = if d.len() > 16384 { d.len() - 16384 } else { 0 }
     let at = std.bytes.find(d, tail_from, d.len(), mark)
     if at >= d.len() && tail_from > 0 { at = std.bytes.find(d, 0, tail_from + mark.len(), mark) }
-    if at < d.len() {
-        let len = metadata.u16_at(d, at - 6)
-        b.push_bytes(d[at - 6..at - 6 + len])
-    }
-    digest(b.view_of())
+    if at >= d.len() || at < 6 { return d[..0] }
+    let len = metadata.u16_at(d, at - 6)
+    if d.len() - (at - 6) < len { d[..0] } else { d[at - 6..at - 6 + len] }
 }
 
 priv fn version_at(d: [u8], im: metadata.Image, t: u32, r: u32, c: u64) -> str { "${im.get(d, t, r, c)}.${im.get(d, t, r, c + 1)}.${im.get(d, t, r, c + 2)}.${im.get(d, t, r, c + 3)}" }
@@ -99,8 +105,6 @@ pub struct Filter {
     web: bool
     /// Folders with a project in them: their `bin` and `obj` are left out.
     homes: Vec<str>
-    /// A folder of which only the names in it matter, and nothing below: where the build was asked for.
-    alone: str
 }
 
 /// Files that MSBuild, NuGet or the compiler look for by name, in a project's folder and above it.
@@ -126,9 +130,19 @@ pub fn Filter.takes(f: Filter, folder: str, name: str) -> bool {
 }
 
 /// A digest of the names in `folder` that matter. Adds the folders in it to look in as well.
-priv fn listing(folder: str, f: Filter, mut below: Vec<str>) -> Digest needs { std.sys.Fs } {
+priv fn listing(folder: str, f: Filter, mut below: Vec<str>) -> Digest needs { std.sys.Fs } { listing_with(folder, f, [], mut below) }
+
+/// The same, as if the files `more` were there as well.
+priv fn listing_with(folder: str, f: Filter, more: Vec<str>, mut below: Vec<str>) -> Digest needs { std.sys.Fs } {
     let names = std.bytes.Bytes.new()
-    for e in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() {
+    let there = std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>()
+    if more.len() > 0 {
+        let known = Set.new<str>()
+        for e in there { known.insert(e.name.clone()) }
+        for m in more { if known.insert(m.clone()) { there.push(std.sys.DirEntry { name: m.clone(), kind: std.sys.FileKind.File }) } }
+        there.sort_by { (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering => a.name.cmp(b.name) }
+    }
+    for e in there {
         let is_folder = e.kind == std.sys.FileKind.Dir
         if e.kind == std.sys.FileKind.Symlink {
             // a link to a folder counts as one, unless it leads back up
@@ -182,6 +196,16 @@ priv fn repository(folder: str) -> (str, str) needs { std.sys.Fs } {
     ("", "")
 }
 
+/// The topmost folder of the checkout that `folder` is in, or `folder` itself if it is in none.
+priv fn checkout_root(folder: str) -> str needs { std.sys.Fs } {
+    let at = folder.clone()
+    while at != "" && at != "/" {
+        if !look("$at/.git").is_gone() { return at }
+        at = std.path.parent(at) ?? ""
+    }
+    folder.clone()
+}
+
 /// The commit that is checked out, or nothing if it cannot be told.
 priv fn commit(mine: str, common: str) -> str needs { std.sys.Fs } {
     let head = (std.sys.Fs.read_text("$mine/HEAD") ?? "").trim()
@@ -201,7 +225,7 @@ test "folders" {
             std.sys.Fs.make_dir_all(std.path.parent(p)?)?
             std.sys.Fs.write(p, std.bytes.of_str("1"))?
         }
-        let f = Filter { endings: [], names: [], every: false, web: false, homes: ["/r/a"].to_vec(), alone: "" }
+        let f = Filter { endings: [], names: [], every: false, web: false, homes: ["/r/a"].to_vec() }
         let all: Vec<str> = []
         let digests: Vec<Digest> = []
         folders_below("/r/a", f, mut all, mut digests)

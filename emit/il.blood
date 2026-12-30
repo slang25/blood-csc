@@ -1,5 +1,5 @@
 /// Builds the instructions of one method out of basic blocks, and lays them out exactly as Roslyn's
-/// `ILBuilder` does in release mode: unreachable blocks go, branches get short, reversed or dropped.
+/// `ILBuilder` does: unreachable blocks go, branches get short and, unless the build is `plain`, reversed or dropped.
 namespace il
 
 const NONE: u32 = 0xFFFFFFFF
@@ -92,8 +92,10 @@ pub struct Builder {
     pub max: i32
     /// Whether it makes room on the stack; such a body never has the short form.
     pub grows: bool
-    count: u32
+    pub count: u32
     at_label: u32
+    /// Branches stay as they are, only that they get short.
+    pub plain: bool
     /// Is anything kept for a debugger?
     pub noting: bool
     marks: Vec<Mark>
@@ -111,7 +113,7 @@ pub struct Builder {
 pub fn Builder.new() -> Builder {
     let b = Builder {
         code: [], blocks: [], labels: [], targets: [], scopes: [], scope: 0, current: 0, last: NONE, handler: NONE, pending: false,
-        stack: 0, max: 0, grows: false, count: 0, at_label: NONE, noting: false, marks: [], raw: [], named: [], leading: NONE, seen: false, waits: [], caught: NONE,
+        stack: 0, max: 0, grows: false, count: 0, at_label: NONE, plain: false, noting: false, marks: [], raw: [], named: [], leading: NONE, seen: false, waits: [], caught: NONE,
     }
     b.reset()
     b
@@ -273,10 +275,9 @@ priv fn Builder.slot(mut b: Builder, slot: u32, first: u16, short: u16, long: u1
         b.op(short)
         b.byte(slot.to_u8())
     } else {
-        // As Roslyn, which writes four bytes and patches nothing: there are no such methods.
+        // Roslyn writes four bytes where two belong, so two `nop` follow.
         b.op(long)
-        b.byte((slot & 0xFF).to_u8())
-        b.byte((slot >> 8 & 0xFF).to_u8())
+        b.int(slot)
     }
 }
 
@@ -312,6 +313,13 @@ pub fn Builder.point(mut b: Builder, span: u32) {
     }
     let mark = b.mark_here()
     b.raw.push(debug.Raw { mark, span })
+}
+
+/// The last point so far that is not hidden, or NO_POINT.
+pub fn Builder.last_point(b: Builder) -> u32 {
+    let i = b.raw.len()
+    while i > 0 { i -= 1; if b.raw[i].span != bound.HIDDEN { return b.raw[i].span } }
+    bound.NO_POINT
 }
 
 /// The method stops for an `await` here, or goes on after it.
@@ -686,7 +694,7 @@ priv fn Builder.adjust_branches(mut b: Builder) -> bool {
         i = 0
         while i != NONE {
             b.blocks[i.to_u64()].start += delta
-            if b.optimize(i, mut delta) { optimized = true }
+            if !b.plain && b.optimize(i, mut delta) { optimized = true }
             b.shorten(i, mut delta)
             i = b.blocks[i.to_u64()].next
         }
@@ -805,8 +813,8 @@ pub fn Builder.realize(mut b: Builder, mut out: Vec<u8>, mut regions: Vec<Region
         i = x.next
     }
     let _ = b.drop_unreachable()
-    let moved = b.forward(false)
-    if b.forward(true) { moved = true }
+    let moved = !b.plain && b.forward(false)
+    if !b.plain && b.forward(true) { moved = true }
     if moved {
         b.unmark()
         b.reach()

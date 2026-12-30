@@ -13,7 +13,7 @@ priv enum Ended {
 /// Compilers at work at the same time. Each uses several cores itself.
 priv const AT_ONCE: u64 = 8
 
-priv struct Work {
+pub struct Work {
     /// For each step, how many it still waits for, and which wait for it.
     waits: Vec<u64>
     then: Vec<Vec<u32>>
@@ -65,8 +65,9 @@ priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) needs { s
 
 priv fn label(x: Step) -> str { if x.framework == "" { x.project.clone() } else { "${x.project}::TargetFramework=${x.framework}" } }
 
-/// Carries out `p`. `changed` says which files are not as they were at the last time.
-priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console) -> Ended needs { std.sys.Fs, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+/// Carries out `p`. `changed` says which files are not as they were at the last time. `hand` can stand in for
+/// the compiler where the build was taken over from another checkout.
+priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, mut hand: Hand) -> Ended needs { std.sys.Fs, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, Zlib } fails { std.sys.IoError } {
     let w = work_of(p)
     for v in p.moves { if v.step == NONE { follow(v, p, mut s, mut changed)? } }
     let said: Vec<bool> = []
@@ -90,6 +91,7 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console) 
     let alone_digests: Vec<Digest> = []
 
     while lost == "" && (w.ready.len() > 0 || steps.len() > 0 || alone_steps.len() > 0) {
+        lost = hand.wave(mut w, p, mut s, mut changed, mut said, mut out)
         // start what can be started; what is up to date is done at once
         while w.ready.len() > 0 && steps.len() < AT_ONCE && lost == "" {
             let i = w.ready.pop() ?? 0
@@ -166,7 +168,7 @@ pub fn Console.after(mut c: Console, p: Plan, i: u32, mut said: Vec<bool>) needs
 
 /// Takes in what the compiler answered for step `i`, which had read `d`. Says what went wrong, if
 /// anything, which an error in the code is not.
-fn Work.compiled(mut w: Work, i: u32, d: Digest, answer: Reply, p: Plan, mut s: State, mut changed: Vec<bool>, mut said: Vec<bool>, mut out: Console) -> str needs { std.sys.Fs, std.sys.Stdio } {
+pub fn Work.compiled(mut w: Work, i: u32, d: Digest, answer: Reply, p: Plan, mut s: State, mut changed: Vec<bool>, mut said: Vec<bool>, mut out: Console) -> str needs { std.sys.Fs, std.sys.Stdio } {
     let x = p.steps[i.to_u64()].clone()
     let errors = out.errors.len()
     out.flush()
@@ -187,6 +189,7 @@ fn Work.compiled(mut w: Work, i: u32, d: Digest, answer: Reply, p: Plan, mut s: 
         s.seen[k] = now
     }
     s.done[i.to_u64()] = d
+    s.told[i.to_u64()] = answer.text.clone()
     let main = p.files[x.writes[0].to_u64()].clone()
     let out_dig = try { outline(main_bytes)? } catch { _ => GONE }
     if out_dig != s.outlines[i.to_u64()] { return "$main has another version, or refers to other assemblies" }
@@ -196,7 +199,7 @@ fn Work.compiled(mut w: Work, i: u32, d: Digest, answer: Reply, p: Plan, mut s: 
 }
 
 /// Copies what step `i` made, and lets go those that wait for it. Says what went wrong, if anything.
-fn Work.finished(mut w: Work, i: u32, p: Plan, mut s: State, mut changed: Vec<bool>) -> str needs { std.sys.Fs } {
+pub fn Work.finished(mut w: Work, i: u32, p: Plan, mut s: State, mut changed: Vec<bool>) -> str needs { std.sys.Fs } {
     for m in w.moves[i.to_u64()] {
         match try follow(p.moves[m], p, mut s, mut changed) { .Ok(_) => {}, .Err(e) => return "${e.path} could not be copied" }
     }

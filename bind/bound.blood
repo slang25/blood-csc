@@ -108,9 +108,12 @@ pub const TRY: u8 = 57
 pub const CATCH: u8 = 58
 /// `a` the value, `b` list of value index, label pairs, `c` the label for all others.
 pub const SWITCH: u8 = 59
+/// In a debug build `mode` may ask for something after all, see STEP and the like.
 pub const NOTHING: u8 = 60
 /// Like BLOCK, for locals that an outer block declares.
 pub const SCOPE: u8 = 61
+/// The mode of a SCOPE: it is an arm of a switch expression.
+pub const ARM: u8 = 1
 /// No arm of a switch expression matched `a`, an object or NONE.
 pub const THROW_SWITCH: u8 = 62
 /// Where the local function `a` is declared.
@@ -156,8 +159,12 @@ pub const OUT_VAR: u8 = 115
 pub const DISCARD: u8 = 116
 pub const NAMELESS_NEW: u8 = 117
 pub const COLLECTION: u8 = 118
-/// `a` the call of `GetAwaiter`, `b` index into `awaits`. Gone once async methods are state machines.
+/// `a` the call of `GetAwaiter`, `b` index into `awaits`, `c` SPARE or SECOND. Gone once async methods are state machines.
 pub const AWAIT: u8 = 119
+/// The one of an `await foreach` that disposes of nothing: a debug build keeps a state free for that.
+pub const SPARE: u32 = 1
+/// The one that disposes, in an `await foreach`.
+pub const SECOND: u32 = 2
 pub const FROM_END: u8 = 120
 pub const RANGE: u8 = 121
 /// `a` list of assignments and `Add` calls on PLACEHOLDER.
@@ -205,7 +212,8 @@ pub struct Span { pub file: u32, pub from: u32, pub to: u32 }
 
 pub const NO_POINT: u32 = 0
 pub const HIDDEN: u32 = 1
-/// The mode of a BLOCK of the source: its point is that of `{`, the one after it that of `}`.
+/// The mode of a BLOCK of the source: its point is that of `{`, the one after it that of `}`. The first `ty` statements
+/// come before the `{`.
 pub const BRACES: u8 = 2
 /// The mode of a BLOCK with one statement in which fields of a state machine are there; `ty` is a LIST of their numbers.
 pub const SHOWN: u8 = 3
@@ -371,6 +379,39 @@ pub const SPILL_TEMP: u8 = 6
 /// The original `this` in an iterator, which is never null.
 pub const THIS_LOCAL: u8 = 7
 
+// Roslyn's `SynthesizedLocalKind`: a debugger goes by these numbers when code changes while it runs.
+pub const FOR_CONDITION: u8 = 1
+pub const FOR_LOCK_TAKEN: u8 = 2
+pub const FOR_LOCK: u8 = 3
+pub const FOR_USING: u8 = 4
+pub const FOR_ENUMERATOR: u8 = 5
+pub const FOR_ARRAY: u8 = 6
+pub const FOR_ARRAY_LIMIT: u8 = 7
+pub const FOR_ARRAY_INDEX: u8 = 8
+pub const FOR_FIXED: u8 = 9
+pub const FOR_ASYNC_RESULT: u8 = 20
+pub const FOR_RESULT: u8 = 21
+pub const FOR_PENDING_EXCEPTION: u8 = 22
+pub const FOR_PENDING_BRANCH: u8 = 23
+pub const FOR_PENDING_CATCH: u8 = 24
+pub const FOR_CAUGHT: u8 = 25
+pub const FOR_FILTERED: u8 = 26
+pub const FOR_STATE: u8 = 27
+pub const FOR_SPILL: u8 = 28
+pub const FOR_REF_SPILL: u8 = 29
+pub const FOR_CLOSURE: u8 = 30
+pub const FOR_DELEGATE: u8 = 31
+pub const FOR_AWAITER: u8 = 33
+pub const FOR_PATTERN: u8 = 35
+
+// Modes of NOTHING. STEP is an instruction to stop at; STEP_THROUGH a place with the debug point `b` that is never
+// stopped at but counts for what comes next; SAVE_POINT remembers the point before it as number `b`, which BACK_TO makes
+// such a place of.
+pub const STEP: u8 = 1
+pub const STEP_THROUGH: u8 = 2
+pub const SAVE_POINT: u8 = 3
+pub const BACK_TO: u8 = 4
+
 pub const BY_FOREACH: u8 = 1
 pub const BY_USING: u8 = 2
 pub const BY_FIXED: u8 = 3
@@ -391,6 +432,8 @@ pub struct Var {
     pub held: u8
     /// Declared in a section of a `switch`: its names are there in a SCOPE.
     pub in_section: bool
+    /// What a LONG_TEMP or SPILL_TEMP is for, as a debugger is told: one of FOR_CONDITION and the like.
+    pub role: u8
     /// Parameters: the argument number. Locals: the slot once the emitter gave it one.
     pub slot: u32
     /// Optimizer: index into its table.
@@ -398,6 +441,8 @@ pub struct Var {
     /// The value of a constant.
     pub value: u32
     pub syntax: u32
+    /// The file that `syntax` is in.
+    pub file: u32
 }
 
 /// A method as called: in which type, with which type arguments (a LIST type or 0).
@@ -412,6 +457,8 @@ pub struct Access { pub has_value: u32, pub when_null: u32, pub force_copy: bool
 pub struct Catch { pub ty: u32, pub prologue: u32, pub filter: u32, pub body: u32,
     /// The debug point of the filter.
     pub point: u32
+    /// The number of the field that the exception goes to, if a debugger is told of that, or NONE.
+    pub slot: u32
 }
 
 /// The parts of `x op= y` beyond target and value. `left` converts what is read, which PLACEHOLDER
@@ -529,6 +576,9 @@ pub struct Body {
     /// Is there a delegate to be made only once?
     /// Which of the generated types and methods the bodies need; see `generated`.
     pub used: u32
+    /// The first method that hashes a span, times 4, plus the helper for it; and the helper that there is not.
+    pub hashed: u32
+    pub unhashed: u32
     /// The attributes of `generated.EMBEDDED` that are written, as bits.
     pub embedded: u32
     pub caching: bool
@@ -546,6 +596,7 @@ pub struct Body {
     /// What was done with each field of the source, see `unused.blood`.
     pub uses: Vec<u8>
     pub flow: flow.Flow
+    pub trace: trace.Trace
 }
 
 /// A method in a type, not yet called.
@@ -584,6 +635,9 @@ pub struct Told {
     pub primary: bool
     /// The debug point of its `}`, or NO_POINT.
     pub end: u32
+    /// The body in the source, and its file.
+    pub body: u32
+    pub file: u32
     /// Is it the MoveNext of a state machine: MOVES, WAITS or WAITS_VOID?
     pub moves: u8
     /// The method that starts it.
@@ -597,7 +651,7 @@ pub struct Told {
 pub const MOVES: u8 = 1
 pub const WAITS: u8 = 2
 pub const WAITS_VOID: u8 = 3
-pub const UNTOLD: Told = Told { says: false, hides: false, written: false, primary: false, end: NO_POINT, moves: 0, kickoff: NONE, starts: false, bare: false }
+pub const UNTOLD: Told = Told { says: false, hides: false, written: false, primary: false, end: NO_POINT, body: NONE, file: 0, moves: 0, kickoff: NONE, starts: false, bare: false }
 /// Made from something that is in the source.
 pub const FROM_SOURCE: Told = Told { hides: true, says: true, ..UNTOLD }
 
@@ -607,7 +661,7 @@ pub fn Body.new(move f: find.Finder) -> Body {
     Body {
         f: move f, converts: world.Table.new(1 << 12), nodes: [], lists: [], points: [NOWHERE, NOWHERE], vars: [], targets: [], accesses: [], catches: [], awaits: [], compounds: [], steps: [], compares: [], implicit_accesses: [], values: [world.Const { ty: 0, bits: 0 }], text: [], decimals: [],
         symbols: [], symbol_index: world.Table.new(1 << 10), data: [], data_symbols: [], labels: 0, at: code.Context { file: 0, scope: 0, def: NONE, method: NONE }, home: NONE, outer: NONE, bail: "", stop: false, careful: false, working: [], failed: false, need: NONE, bail_node: NONE, untold: [], put_off: [], uses_off: [], clashes: [], nothing: false,
-        me: NO_FUNCTION, told: UNTOLD, il: il.Builder.new(), e: emit.State.new(), found: [], groups: [], s: bind.State.new(), pats: [], dags: [], walks: [], escapes: [], functions: [], lambdas: [], lambda_params: [], tries: [], depth: 0, seen: [], hidden: [], results: [], failure: "", failure_node: NONE, caching: false, used: 0, embedded: 0, outputs: [], numbered: 0, frames: 0, generic_caches: [], per_type: closure.PerType.new(), past: past.Past.new(), facts: [], uses: [], flow: flow.Flow.new(),
+        me: NO_FUNCTION, told: UNTOLD, il: il.Builder.new(), e: emit.State.new(), found: [], groups: [], s: bind.State.new(), pats: [], dags: [], walks: [], escapes: [], functions: [], lambdas: [], lambda_params: [], tries: [], depth: 0, seen: [], hidden: [], results: [], failure: "", failure_node: NONE, caching: false, used: 0, hashed: NONE, unhashed: 0, embedded: 0, outputs: [], numbered: 0, frames: 0, generic_caches: [], per_type: closure.PerType.new(), past: past.Past.new(), facts: [], uses: [], flow: flow.Flow.new(), trace: trace.Trace.new(),
     }
 }
 
@@ -643,6 +697,7 @@ pub fn Body.reset(mut b: Body) {
     b.results.clear()
     b.caching = false
     b.outputs.clear()
+    b.trace.clear()
     b.numbered = 0
     b.frames = 0
     b.generic_caches.clear()
@@ -864,7 +919,7 @@ pub fn Body.label(mut b: Body) -> u32 {
 }
 
 pub fn Body.temp(mut b: Body, ty: u32, ref_kind: u8, syntax: u32) -> u32 {
-    b.vars.push(Var { name: 0, ty, ref_kind, kind: TEMP, pinned: false, refers_temp: false, function: 0, captured: false, held: 0, in_section: false, slot: NONE, uses: NONE, value: 0, syntax })
+    b.vars.push(Var { name: 0, ty, ref_kind, kind: TEMP, pinned: false, refers_temp: false, function: 0, captured: false, held: 0, in_section: false, role: 0, file: b.at.file, slot: NONE, uses: NONE, value: 0, syntax })
     b.vars.len().to_u32() - 1
 }
 
