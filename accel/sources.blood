@@ -70,6 +70,31 @@ priv fn only_shows(body: str) -> bool {
 /// What a package says of the items that it then removes from the sources. Only if it is said just like this.
 priv const TEST_PROGRAM: str = "<RemoveExistingMicrosoftNETTestSdkProgram Include=\"@(Compile)\" Condition=\"'%(FileName)' == 'Microsoft.NET.Test.Sdk.Program'\" />"
 
+/// The properties that `text`, a project file of a package, sets once and always to a folder beside itself, and then uses
+/// in a pattern.
+priv fn own_folders(text: str) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    let here = ">$$(MSBuildThisFileDirectory)"
+    let i = next(text, here, 0)
+    while i < text.len() {
+        let from = i
+        while from > 0 && is_word(text.byte(from - 1)) { from -= 1 }
+        let name = text[from..i].clone()
+        let end = next(text, "<", i)
+        let value = text[i + 1..end].clone()
+        if name != "" && from > 0 && next(text, "<$name", 0) == from - 1 && next(text, "<$name", from) == text.len() && !value[2..].contains("$$(") {
+            let used = "\"$$($name)"
+            let k = next(text, used, 0)
+            while k < text.len() {
+                if text[k..next(text, "\"", k + 1)].contains("*") { all.push((name.clone(), value.clone())); break }
+                k = next(text, used, k + 1)
+            }
+        }
+        i = next(text, here, end)
+    }
+    all
+}
+
 /// Whose project file it is.
 @derive(Copy, Eq)
 pub enum Whose { User, Package, Sdk }
@@ -567,6 +592,13 @@ test "where the SDK leaves files out" {
     assert s.mentions.len() == 5
     s.take(r#"<P><Compile Update="@(Compile)" /><Compile Update="@(Compile)" Pack="true"></Compile></P>"#, "/p/x.props", "", Whose.Package)
     assert s.mentions.len() == 7
+}
+
+test "folders of a package" {
+    let t = r#"<P><F>$(MSBuildThisFileDirectory)..\files</F><G>$(MSBuildThisFileDirectory)g</G><H>$(MSBuildThisFileDirectory)h</H><H>x</H><I Condition="'$(I)' == ''">$(MSBuildThisFileDirectory)i</I><J>$(MSBuildThisFileDirectory)$(X)</J>
+      <None Include="$(F)\**\*.*;$(H)/*;" /><None Include="$(G)/a.txt" /><None Include="$(I)/*" /><None Include="$(J)/*" /><None Include="$(H)/*" /></P>"#
+    let all = own_folders(t)
+    assert all.len() == 1 && all[0].0 == "F" && all[0].1 == r#"$(MSBuildThisFileDirectory)..\files"#
 }
 
 test "the order of sources" {
