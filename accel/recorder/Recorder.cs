@@ -151,8 +151,7 @@ public sealed class Recorder : ILogger
             try { path = Path.GetFullPath(Path.Combine(dir, i.ItemSpec.Replace('\\', Path.DirectorySeparatorChar))); } catch (ArgumentException) { continue; }
             if (!exists.TryGetValue(path, out var there)) exists[path] = there = File.Exists(path);
             if (!there) continue;
-            var copied = later || task == "AssignTargetPath" && i.GetMetadata("CopyToOutputDirectory") is not ("" or "Never");
-            SayOnce("given", task, p.ParameterName ?? p.ItemType ?? "", path, copied ? "copied" : "");
+            SayOnce("given", task, p.ParameterName ?? p.ItemType ?? "", path, later ? "copied" : "");
         }
     }
 }

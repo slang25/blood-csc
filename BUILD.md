@@ -97,6 +97,8 @@ Several have more than one reason. The first build of cli failed once, on a mach
 
 - **Wrong without a word, since milestone 1.** A compiled file that another project copies only if newer (`CopyToOutputDirectory="PreserveNewest"`) stayed as it was after an edit. There was a check against this, but it came before we knew which files are copies of what we compile. Such builds are now left to MSBuild.
 - **The same for a project's own file,** if it is copied only if newer and has a target path of its own (`ContentWithTargetPath`). After a recording in which it did not have to be copied, or the first one over a build of the real `dotnet`, an edit to it went unnoticed. The recorder now takes MSBuild's list of what is to be copied. [verify_copies.sh](accel/verify_copies.sh) checks it.
+- **An old version in `*.deps.json`.** MSBuild does not write that file again when only the commit changed. With versions from tags, a worktree that took over a build recorded after a commit got the version of the one before. It is now given the version that MinVer made; if it cannot be told which that is, the build stays off the shelf.
+- Spectre.Console was left to MSBuild after the first new file: it lists its own output as an item, which we took for a file to be copied.
 - The first build on a machine was not put on the shelf, because NuGet had just unpacked the packages.
 - The shelf held four builds, so a few worktrees that went their own way pushed out the one that the next needed. Now it holds 16, or 1 GiB.
 - What is on the shelf had no checksum.

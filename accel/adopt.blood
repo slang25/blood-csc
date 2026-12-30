@@ -320,9 +320,73 @@ priv fn emitted_of(p: Plan, started: i64) -> Map<str, Vec<Good>> needs { std.sys
     all
 }
 
+/// Whose version a `*.deps.json` has in it, and what that can be now.
+priv struct Named { name: str, minver: str, others: Vec<str> }
+
+/// The text with the version of this build. MSBuild only writes the file again when a project file or a package
+/// is newer, so a version made from the commit is that of an earlier build. Nothing if it cannot be told.
+priv fn Named.current(n: Named, text: str) -> Option<str> {
+    let start = next(text, "\"${n.name}/", 0) + n.name.len() + 2
+    if start >= text.len() { return .None }
+    let was = text[start..next(text, "\"", start)].clone()
+    if n.minver == "" { return if n.others.contains(was) { .Some(text.clone()) } else { .None } }
+    if was == n.minver { return .Some(text.clone()) }
+    let old = "\"${n.name}/$was\": {"
+    if text.split(old).len() != 3 { return .None }
+    .Some(text.replace(old, "\"${n.name}/${n.minver}\": {"))
+}
+
+/// The `*.deps.json` that were not written in this recording, by name.
+priv fn kept_versions(p: Plan, r: Recording, versions: Vec<Version>) -> Map<str, Named> needs { std.sys.Fs } {
+    let all = Map.new<str, Named>()
+    for k in r.skipped {
+        if k.target != "GenerateBuildDependencyFile" { continue }
+        let of = r.projects.get(k.project) ?? { continue }
+        for x in p.steps {
+            if x.project != of.file || x.framework != of.framework { continue }
+            let made = p.files[x.writes[0].to_u64()].clone()
+            let name = leaf(made)[0..leaf(made).len() - ending(made).len()].clone()
+            let project = leaf(x.project)
+            let info = std.sys.Fs.read_text("${std.path.parent(made) ?? "/"}/${project[0..project.len() - ending(project).len()]}.AssemblyInfo.cs") ?? ""
+            let mark = "AssemblyInformationalVersionAttribute(\""
+            let start = next(info, mark, 0) + mark.len()
+            let others: Vec<str> = []
+            let minver = ""
+            if start < info.len() {
+                let whole = info[start..next(info, "\"", start)].clone()
+                let said = whole[0..next(whole, "+", 0)].clone()
+                for v in versions { if v.said == said { minver = said.clone() } }
+                others.push(move said)
+            }
+            // a project can call itself something else there; NuGet has its version too
+            for f in p.files {
+                if minver != "" || leaf(f) != "project.assets.json" { continue }
+                let text = std.sys.Fs.read_text(f) ?? ""
+                if !text.contains("\"projectPath\": \"${x.project}\"") { continue }
+                let from = next(text, "\"version\": \"", next(text, "\n  \"project\": {", 0)) + 12
+                if from < text.len() { others.push(text[from..next(text, "\"", from)].clone()) }
+            }
+            let file = "$name.deps.json"
+            // built for several frameworks, and not the same in all
+            if all.lookup(file) is .Some(y) && y.minver != minver { minver = ""; others = [] }
+            all.insert(file, Named { name, minver, others })
+        }
+    }
+    all
+}
+
+test "the version of an earlier build" {
+    let text = "{ \"A/1.0.0-alpha.0.9\": { \"B\": \"1.0.0-alpha.0.9\" }, \"A/1.0.0-alpha.0.9\": { } }"
+    let made = Named { name: "A", minver: "1.0.0-alpha.0.10", others: [] }
+    assert made.current(text) == .Some("{ \"A/1.0.0-alpha.0.10\": { \"B\": \"1.0.0-alpha.0.9\" }, \"A/1.0.0-alpha.0.10\": { } }")
+    assert (Named { name: "A", minver: "", others: ["1.0.0-alpha.0.9"].to_vec() }).current(text) == .Some(text.clone())
+    assert (Named { name: "A", minver: "", others: ["1.0.0"].to_vec() }).current(text) is .None
+    assert (Named { name: "C", minver: "1.0.0", others: [] }).current(text) is .None
+}
+
 /// The files that a build made beside those of the plan's steps and copies, not yet looked into; or why
 /// they cannot all be told.
-priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, emitted: Map<str, Vec<Good>>, versions: Vec<Version>) -> (Vec<Good>, Vec<str>, str) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, emitted: Map<str, Vec<Good>>, versions: Vec<Version>, kept: Map<str, Named>) -> (Vec<Good>, Vec<str>, str) needs { std.sys.Fs, std.tasks.Tasks } {
     let ours = Set.new<str>()
     for i in 0..p.files.len() { if p.roles[i] == OURS { ours.insert(p.files[i].clone()) } }
     let project_of = Map.new<str, str>()
@@ -379,6 +443,10 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, emitt
         let kind = kind_of(n) ?? COPIED
         if kind == LEFT_OUT { continue }
         let g = Good { path: n.clone(), kind, data: std.sys.Fs.read(n) ?? { return ([], [], "$n could not be read") }, from: [] }
+        if n.ends_with(".deps.json") && kept.lookup(leaf(n)) is .Some(x) {
+            let .Some(now) = x.current(std.text.from_utf8_lossy(g.data)) else { return ([], [], "$n is from an earlier build, and may have the version of that") }
+            g.data = std.bytes.of_str(now)
+        }
         if kind == COPIED {
             let mine = digest(g.data)
             // any of those that are the same may be what it is a copy of
@@ -430,12 +498,13 @@ priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, start
     let emitted = emitted_of(p, started)
     let bound = ""
     let versions = try { versions_of(p, r, at)? } catch { Unfit { why } => { bound = why.clone(); Vec.new<Version>() } }
-    let (goods, empty, why) = goods_of(p, s, r, root, started, emitted, versions)
+    let kept = kept_versions(p, r, versions)
+    let (goods, empty, why) = goods_of(p, s, r, root, started, emitted, versions, kept)
     if why != "" && versions.len() > 0 {
         // it may still do for the same commit
         bound = why.clone()
         versions = []
-        let again = goods_of(p, s, r, root, started, emitted, versions)
+        let again = goods_of(p, s, r, root, started, emitted, versions, kept)
         goods = again.0.clone()
         empty = again.1.clone()
         why = again.2.clone()
