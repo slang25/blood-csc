@@ -296,6 +296,14 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
     record(kept, old, at, args, log, explain)
 }
 
+/// Writes into the file that is there, and leaves nothing else behind if this is killed.
+priv fn write_over(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let done = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close(move fd)?
+    done?
+}
+
 /// Changes the plan `p` of what was built here for sources that came or went in the folders `moved`, and keeps it before
 /// anything is built. Gives back what to watch as well, and how many projects have other sources.
 fn Kept.regrow(k: Kept, p: Plan, mut s: State, moved: Vec<u64>) -> (Plan, Watch, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Unfit } {
@@ -334,7 +342,7 @@ fn Kept.regrow(k: Kept, p: Plan, mut s: State, moved: Vec<u64>) -> (Plan, Watch,
     k.keep(p, w, s)
     // over the old one, as MSBuild does, so that it keeps its permissions
     for c in caches {
-        if (try std.sys.Fs.write(c.0, std.bytes.of_str(c.1))) is .Err(_) { fail Unfit { why: "${c.0} could not be written" } }
+        if (try write_over(c.0, std.bytes.of_str(c.1))) is .Err(_) { fail Unfit { why: "${c.0} could not be written" } }
         let i = index.lookup(c.0) ?? 0
         let now = look(c.0)
         now.digest = digest(std.bytes.of_str(c.1))

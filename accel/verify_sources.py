@@ -7,13 +7,17 @@ the same start, once by the real `dotnet` and once by the stand-in, at the same 
 every build, but for three of MSBuild's caches that hold the times of files, and so have the exit code and the errors.
 Then the real `dotnet` must find nothing to compile. `replays` says whether the stand-in should manage without a recording:
 when it does although it should not, that is a fault even if the files are the same.
+
+With TAKEN=1 another checkout is built first, by the stand-in, and the one that is compared is a worktree of it which has
+the first change from the start: then the build has to be taken over. SDK, TFM and WORKERS can be set as well.
 """
-import concurrent.futures, glob, hashlib, os, re, shutil, subprocess, sys
+import concurrent.futures, glob, hashlib, os, re, shutil, subprocess, sys, time
 
 tool, work, only = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), sys.argv[3:]
 LEFT_OUT = (".AssemblyReference.cache", ".dswa.cache.json", ".GenerateResource.cache")
 # static web assets hold the times of the files that the build itself compresses
 DATES = re.compile(rb'\w{3}, \d\d \w{3} \d{4} \d\d:\d\d:\d\d GMT|"LastWriteTime": ?"[^"]*"')
+TAKEN = os.environ.get("TAKEN")
 SDK = os.environ.get("SDK", "10.0.405")
 TFM = os.environ.get("TFM", "net10.0")
 base = {k: v for k, v in os.environ.items() if k != "BLOOD_DOTNET"} | {"NuGetAudit": "false"}
@@ -92,12 +96,14 @@ cases = {
     "first use of a reference": (False, dict(plain, **{"P/P.csproj": project('<ItemGroup><ProjectReference Include="../Q/Q.csproj" /></ItemGroup>'), "Q/Q.csproj": project(), "Q/Z.cs": code("Z")}), [{"P/N.cs": code("N", "public Z z;")}]),
     "new project": (False, plain, [{"P/N/N.csproj": project(), "P/N/N.cs": code("N")}]),
     "used by others": (True, dict(plain, **{"P/P.csproj": project('<ItemGroup><ProjectReference Include="../Q/Q.csproj" /></ItemGroup>'), "P/A.cs": code("A", "Z z;"), "Q/Q.csproj": project(), "Q/Z.cs": code("Z")}), [{"Q/N.cs": code("N"), "P/A.cs": code("A", "Z z; N n;")}, {"Q/N.cs": None, "P/A.cs": code("A", "Z z;")}]),
+    **{f"killed after {ms} ms": (True, plain, [{"kill": ms, "P/N.cs": code("N"), "P/m/B.cs": None}]) for ms in (2, 4, 7, 10, 13, 16, 19, 22, 26, 30, 45, 60, 80, 120)},
     "a target of its own": (False, dict(plain, **{"P/P.csproj": project('<Target Name="Mine" BeforeTargets="CoreCompile"><ItemGroup><Names Include="@(Compile)" /></ItemGroup><WriteLinesToFile File="$(IntermediateOutputPath)names.txt" Lines="@(Names)" Overwrite="true" /></Target>')}), [{"P/N.cs": code("N")}]),
 }
 
 
 def write(w, files):
     for f, text in files.items():
+        if f == "kill": continue
         p = f"{w}/{f}"
         os.makedirs(os.path.dirname(p), exist_ok=True)
         if text is None or text.startswith("<P/") or text.startswith("<Q/"):
@@ -114,7 +120,13 @@ def tree(w):
     for d, ds, fs in os.walk(w):
         if ".git" in ds: ds.remove(".git")
         for f in fs:
-            if not f.endswith(LEFT_OUT): p = f"{d}/{f}"; r[p[len(w) + 1:]] = hashlib.sha1(DATES.sub(b"", open(p, "rb").read()) if "staticwebassets" in f else open(p, "rb").read()).hexdigest() + oct(os.stat(p).st_mode)
+            if f.endswith(LEFT_OUT): continue
+            p = f"{d}/{f}"
+            b = open(p, "rb").read()
+            if "staticwebassets" in f: b = DATES.sub(b"", b)
+            # its order depends on whether there was an error before
+            if f.endswith(".FileListAbsolute.txt"): b = b"\n".join(sorted(b.splitlines()))
+            r[p[len(w) + 1:]] = hashlib.sha1(b).hexdigest() + oct(os.stat(p).st_mode)
     return r
 
 
@@ -126,19 +138,32 @@ def build(w, ours, cache, *more):
 
 def run(name):
     replays, files, changes = cases[name]
-    w = f"{work}/{re.sub('[^a-z]+', '-', name)}"
+    # static web assets are not taken over
+    if TAKEN and name == "web": replays = False
+    w = f"{work}/{re.sub('[^a-z0-9]+', '-', name)}"
     cache = w + ".cache"
     results = []
     # the real one twice for the web, where it does not agree with itself about everything
     for ours in (False, False, True) if "Sdk.Web" in str(files) else (False, True):
         shutil.rmtree(w, ignore_errors=True)
-        write(w, dict({".gitignore": "bin/\nobj/\nout/\n", "global.json": '{"sdk":{"version":"%s"}}' % SDK}, **files))
-        for f in glob.glob(w + "/**", recursive=True): os.utime(f, (1.76e9, 1.76e9))
+        start = w + ".from" if TAKEN else w
+        shutil.rmtree(start, ignore_errors=True)
+        write(start, dict({".gitignore": "bin/\nobj/\nout/\n", "global.json": '{"sdk":{"version":"%s"}}' % SDK}, **files))
+        for f in glob.glob(start + "/**", recursive=True): os.utime(f, (1.76e9, 1.76e9))
         for a in (["init", "-q"], ["add", "."], ["-c", "user.name=v", "-c", "user.email=v@localhost", "-c", "commit.gpgsign=false", "commit", "-qm", "one", "--date=2026-01-01T00:00:00Z"]):
-            subprocess.run(["git", *a], cwd=w, check=True, env=dict(base, GIT_COMMITTER_DATE="2026-01-01T00:00:00Z"))
-        mine = [build(w, ours, cache)]
+            subprocess.run(["git", *a], cwd=start, check=True, env=dict(base, GIT_COMMITTER_DATE="2026-01-01T00:00:00Z"))
+        mine = []
+        if TAKEN:
+            if ours: build(start, ours, cache)
+            subprocess.run(["git", "worktree", "add", "-q", "--detach", w], cwd=start, check=True)
+        else: mine.append(build(w, ours, cache))
         for c in changes:
             write(w, c)
+            if ours and "kill" in c:
+                q = subprocess.Popen(["dotnet", "build", "P/P.csproj"], cwd=w, env=dict(base, PATH=tool + ":" + base["PATH"], XDG_CACHE_HOME=cache), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(c["kill"] / 1000)
+                q.kill()
+                q.wait()
             mine.append(build(w, ours, cache))
         results.append(mine)
     bad, how = [], []
@@ -154,22 +179,26 @@ def run(name):
     for r in results:
         for b in r: b[2].update({p: "" for p in differs & b[2].keys()})
     for k, (a, b) in enumerate(zip(*results)):
+        # what was taken over is there although an error stopped MSBuild before it
+        if TAKEN and a[0]: b[2].update({p: a[2].get(p) for p in b[2] if p not in a[2] or p.endswith(".FileListAbsolute.txt")}) or [b[2].pop(p) for p in [p for p in b[2] if b[2][p] is None]]
         if a[0] != b[0]: bad.append(f"build {k}: exit {a[0]} and {b[0]}")
         # MSBuild tells the warnings of a project that it compiles again, and so do we; only the errors have to be the same
         if [l for l in a[1] if ": error" in l] != [l for l in b[1] if ": error" in l]: bad.append(f"build {k}: other errors: {a[1][:2]} and {b[1][:2]}")
         bad += [f"build {k}: {p}" for p in sorted(a[2].keys() | b[2].keys()) if a[2].get(p) != b[2].get(p)][:4]
-        note = next((n for n in b[3] if n.startswith(("replayed", "recording"))), "?")
+        note = next((n for n in b[3] if n.startswith(("replayed", "recording", "took over"))), "?")
         how.append(re.sub(r" in \d+ us.*", "", note)[:150])
-        if k and replays and not note.startswith("replayed"): bad.append(f"build {k}: could have been replayed: {note[:200]}")
-    if not replays and all(h.startswith("replayed") for h in how[1:]): bad.append("should have been recorded")
+        # after it was killed it may be recorded
+        if (k or TAKEN) and replays and not note.startswith(("replayed", "took over")) and "kill" not in changes[k - (not TAKEN)]: bad.append(f"build {k}: could have been replayed: {note[:200]}")
+    if not TAKEN: how = how[1:]
+    if not replays and all(h.startswith(("replayed", "took over")) for h in how): bad.append("should have been recorded")
     code, _, after, _ = build(w, False, cache, "-v:d")
     after.update({p: "" for p in differs & after.keys()})
     left = results[1][-1][2]
     if any(named): after, left = ({p: h for p, h in r.items() if "/compressed/" not in p} for r in (after, left))
-    if code == 0 and results[1][-1][0] == 0:
+    if code == 0 and not how[-1].startswith("recording") and results[1][-1][0] == 0:
         bad += [f"dotnet then changed {p}" for p in sorted(after.keys() | left.keys()) if after.get(p) != left.get(p)][:4]
     if differs: how.append(f"(not compared: {', '.join(sorted(os.path.basename(p) for p in differs))})")
-    return name, bad, how[1:]
+    return name, bad, how
 
 
 names = [n for n in cases if not only or n in only]
