@@ -9,7 +9,7 @@ standard output and standard error (or the terminal), the exit code, and what th
 sees: arguments, folder, environment, signals and standard input. Says how the stand-in did each:
 by itself (`own`), with a real `dotnet run --no-build` after its own build (`half`), or not at all (`real`).
 """
-import concurrent.futures as cf, fcntl, json, os, pty, re, shutil, signal, struct, subprocess, sys, termios, time
+import resource, concurrent.futures as cf, fcntl, json, os, pty, re, shutil, signal, struct, subprocess, sys, termios, time
 
 args = [a for a in sys.argv[1:] if not a.startswith("-")]
 only = None
@@ -17,6 +17,8 @@ if "--only" in sys.argv: only = sys.argv[sys.argv.index("--only") + 1]; args.rem
 shim = os.path.abspath(args[0]); versions = args[1:] or ["11.0.101", "10.0.405"]
 real = next(p for p in (os.path.realpath(os.path.join(d, "dotnet")) for d in os.environ["PATH"].split(":")) if os.path.exists(os.path.join(os.path.dirname(p), "host")))
 base = os.path.expanduser("~/.cache/blood-verify-run")
+# what most logins start with; .NET raises it, for the program too
+resource.setrlimit(resource.RLIMIT_NOFILE, (1024, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
 
 PROBE = r'''
 using System; using System.IO; using System.Linq; using System.Text; using System.Threading; using System.Runtime.InteropServices;
@@ -132,6 +134,7 @@ class Pair:
 def plain(p, tfm):
     p.put("p/p.csproj", proj(tfm))
     p.go("first", times=1); p.go("nothing changed", want="own"); p.add("p/Program.cs", "//\n"); p.go("edit", want="own")
+    p.put("p/New.cs", "class New { }\n"); p.go("a new source", want="own"); p.go("a new source, no build", ["--no-build"], want="own")
     p.go("arguments", ["--", "a b", "", "--x", "'q'", 'd"q', "\\", "\\\\\"", "*", "$HOME", "é", "-c", "--", "a\nb", "\t"], want="own")
     p.go("bare arguments", ["one", "two"], want="own")
     p.go("one empty argument", ["--", ""], want="own")

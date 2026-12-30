@@ -11,6 +11,9 @@ extern service Calls {
     fn pidfd_open(number: i64, pid: i32, flags: u32) -> i64 = "syscall";
     @target(os = "linux")
     fn getppid() -> i32 = "getppid";
+    /// Two numbers in each: the limit that holds, and how far it may be raised.
+    @target(os = "linux")
+    fn prlimit(pid: i32, what: i32, @ptr to: Option<[u64]>, @ptr mut was: [u64]) -> i32 = "prlimit";
 }
 
 priv const PIDFD_OPEN: i64 = 434
@@ -530,6 +533,15 @@ priv fn start(l: Launch, path: str) needs { std.sys.Env, std.sys.Process, std.sy
 /// What such a process is called.
 priv const STARTER: str = "dotnet-run-starter"
 
+/// Lets what is started have as many files open as is allowed at all, as .NET does for itself and so for what it starts.
+priv fn may_open_all() needs { Calls } {
+    let files: i32 = 7
+    let limit: [u64; 2] = [0u64; 2]
+    if Calls.prlimit(0, files, .None, mut limit) != 0 || limit[0] >= limit[1] { return }
+    let to: [u64; 2] = [limit[1], limit[1]]
+    let _ = Calls.prlimit(0, files, .Some(to), mut limit)
+}
+
 /// The process that `start` became. `args`: the folder, the path of the program, its name, and its
 /// arguments. The environment is already the program's.
 priv fn starter(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.os.Libc, Calls } {
@@ -537,6 +549,7 @@ priv fn starter(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.
     let ears = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Quit, std.sys.Signal.Term].to_vec()) ?? { return 1 }
     // .NET leaves it so, and programs that are not .NET notice
     let _ = std.sys.ProcSys.signal(13, 1)
+    may_open_all()
     let words: Vec<str> = []
     for e in std.sys.Env.snapshot().entries_bytes() { words.push("${std.text.from_utf8_lossy(e.key.view_of())}=${std.text.from_utf8_lossy(e.value.view_of())}") }
     let pid = std.sys.SpawnPid { value: 0 }

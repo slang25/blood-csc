@@ -150,7 +150,7 @@ def screen(b, colours=False):
 def plain(s, root, exact=False):
     """Without what is never the same twice. `exact`: lines in their order, and blank ones too."""
     s = s.replace(root, "ROOT")
-    s = re.sub(r"\d+(\.\d+)?m?s( \d+ms)?\b|< 1 ms|\d+ ms|\d+(\.\d+)? s\b|\d\d:\d\d:\d\d(\.\d+)?", "TIME", s)
+    s = re.sub(r"\d+(\.\d+)?m?s( \d+ms)?\b|< 1 ms|\d+ ms|\d+(\.\d+)? s(ec)?\b|\d\d:\d\d:\d\d(\.\d+)?", "TIME", s)
     s = re.sub(r"\d{4}-\d\d-\d\d[T_ ]?[\d_.:+-]*", "DATE", s)
     s = re.sub(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", "NEW", s)
     s = re.sub(r"merged-[0-9a-f]{32}", "merged-NEW", s)
@@ -304,6 +304,7 @@ class Pair:
         s.test("first", *A); s.test("nothing", *A, want="own")
         s.put("a/T.cs", s.xunit + "// edit\n"); s.test("edit", *A, want="own")
         s.put("lib/Calc.cs", CALC.replace("a + b", "b + a")); s.test("edit of a library", *A, want="own")
+        s.put("a/New.cs", "using Xunit; namespace T; public class NewTests { [Fact] public void Fresh() { } }\n"); s.test("new tests in a new source", *A, want="own"); s.test("nothing after a new source", *A, want="own")
         s.test("a test fails", *A, want="own", FAIL="1")
         s.put("a/T.cs", s.xunit + "#warning oh\n"); s.test("a warning", *A, want=warns); s.test("nothing after a warning", *A, want="own")
         s.put("a/T.cs", s.xunit + "class X { int P() => nothing; }\n"); s.test("an error", *A); s.test("the error again", *A)
