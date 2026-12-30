@@ -26,7 +26,7 @@ Status: 30 December 2026. **Milestones 1 and 2 are built**: a stand-in for `dotn
 
 Medians on a shared machine with other work going on, so trust the ratios more than the times. The last row changes a generator, so everything that uses it has to be compiled again.
 
-**What is not faster:** the first build, a new commit or branch, an added or removed file, and a project or settings edit. Those are recorded again, which costs a little more than `dotnet build`: up to 35% in two repositories measured on a quiet machine, and two or three times as long in some runs on the busy one. Milestones 2 and 5 are about them.
+**What is not faster:** the first build, an added or removed file, and a project or settings edit. (A new commit or branch was not either; see [below](#a-commit-in-the-same-worktree).) Those are recorded again, which costs a little more than `dotnet build`: up to 35% in two repositories measured on a quiet machine, and two or three times as long in some runs on the busy one. Milestones 2 and 5 are about them.
 
 **What is refused:** of 23 repositories tried, 10 are the ones above, 2 did not restore and 11 are left to MSBuild. Their reasons: running other programs, F#, packing during the build, rewriting their own sources, and packages with tasks we do not know (MarkdownSnippets, Grpc.Tools, BenchmarkDotNet, IgnoresAccessChecksToGenerator).
 
@@ -77,7 +77,7 @@ Also tried, on one or two repositories each, and right:
 
 ### Beyond the first ten
 
-On 30 December we tried 25 other repositories (a 26th needs a private feed). **Nothing taken over was wrong, but few can be taken over**: 3 of 25, fglair-dotnet, nuget-to-complog and cli. In 21 others the real `dotnet` does the build, as it should. One project that we do not understand is enough for the whole solution, so the first ten, which were chosen when milestone 1 was made, say little about others.
+On 30 December we tried 25 other repositories (a 26th needs a private feed). **Nothing taken over was wrong, but few can be taken over**: 4 of 25, fglair-dotnet, nuget-to-complog, cli and, since then, XenoAtom.MsBuildPipeLogger. In 20 others the real `dotnet` does the build, as it should. One project that we do not understand is enough for the whole solution, so the first ten, which were chosen when milestone 1 was made, say little about others.
 
 | Why not | Repositories |
 |---|---|
@@ -87,15 +87,14 @@ On 30 December we tried 25 other repositories (a 26th needs a private feed). **N
 | gRPC | Kevlar, OpenTelemetry, spectreconsole-playground |
 | A build that writes into its own sources | aws-dotnet-messaging, LocalSqsSnsMessaging |
 | Runs `dotnet` or other programs | glosharp, csharpc |
-| A compiled file that is copied only if newer | XenoAtom.MsBuildPipeLogger |
-| Packages of static web assets, and nothing else | Brighter, with 265 projects |
+| Hard links instead of copies | Brighter, with 265 projects |
 | Other tasks of packages or of its own | cake, extensions, Shouldly |
 
-Several have more than one reason. The first build of cli failed once, on a machine that was short of memory, and then succeeded three times; we do not know why. Playwright does not build without steps of its own.
+Several have more than one reason. The first build of cli failed once, on a machine that was short of memory, and then succeeded three times; we do not know why. A build of dotnet-outdated once ended after the restore with exit code 1 and no message. That one is explained: SDK 11 builds in a server that all sessions of a user share, and another session ended and took it along. Plain `dotnet build` does exactly the same when its server is killed, and the build after it is right on both sides. `DOTNET_CLI_USE_MSBUILD_SERVER=0` avoids it. Playwright does not build without steps of its own.
 
 **What this found, and what is fixed:**
 
-- **Wrong without a word, since milestone 1.** A compiled file that another project copies only if newer (`CopyToOutputDirectory="PreserveNewest"`) stayed as it was after an edit. There was a check against this, but it came before we knew which files are copies of what we compile. Such builds are now left to MSBuild.
+- **Wrong without a word, since milestone 1.** A compiled file that another project copies only if newer (`CopyToOutputDirectory="PreserveNewest"`) stayed as it was after an edit. There was a check against this, but it came before we knew which files are copies of what we compile. Now it is copied like any other. Which files those are is only certain when all were copied, so such a build is always recorded whole.
 - **The same for a project's own file,** if it is copied only if newer and has a target path of its own (`ContentWithTargetPath`). After a recording in which it did not have to be copied, or the first one over a build of the real `dotnet`, an edit to it went unnoticed. The recorder now takes MSBuild's list of what is to be copied. [verify_copies.sh](accel/verify_copies.sh) checks it.
 - **An old version in `*.deps.json`.** MSBuild does not write that file again when only the commit changed. With versions from tags, a worktree that took over a build recorded after a commit got the version of the one before. It is now given the version that MinVer made; if it cannot be told which that is, the build stays off the shelf.
 - **Files that an earlier build copied,** and a later recording does not mention, were not on the shelf: those of the package EmptyFiles, which come with Verify. The next worktree went without them. The same went for an empty folder that the SDK makes for static web assets.
@@ -106,7 +105,36 @@ Several have more than one reason. The first build of cli failed once, on a mach
 - Targets that are never started, such as those for publishing, kept a build from being replayed.
 - An empty folder that MSBuild makes for generators was missing.
 
-[verify_shelf.py](accel/verify_shelf.py) tries 30 ways in which a worktree can differ, and then damage, kills and races. All are right in fglair-dotnet and in a made-up repository of 20 projects with unusual settings: embedded, missing and mapped debug information, `file`-local types, caller paths, resources, links, several frameworks.
+[verify_shelf.py](accel/verify_shelf.py) tries 44 ways in which a worktree can differ, commits among them, and then damage, kills and races. All are right in a made-up repository of 22 projects with unusual settings, and the first 30 in fglair-dotnet: embedded, missing and mapped debug information, `file`-local types, caller paths, resources, links, several frameworks, and a web application with its tests.
+
+### A commit in the same worktree
+
+Where the commit is written into the assemblies, every commit used to be recorded again. Now a build from the shelf replaces the old one in place, mostly the one that was recorded here before. Everything else that a take-over checks has to hold, so a commit with a new file or a changed project is only fast if it was built before it was committed, which is the usual order.
+
+| | `dotnet build` | First commit | Later commits | Faster | Compiled |
+|---|---|---|---|---|---|
+| Buildalyzer | 1.98 s | 0.09 s | 0.05 s | 36x | 0 of 5 |
+| dotnet-outdated | 1.78 s | 0.53 s | 0.06 s | 30x | 0 of 8 |
+| FusionCache | 3.06 s | 0.31 s | 0.16 s | 19x | 0 of 33 |
+| JustSaying | 2.45 s | 0.82 s | 0.24 s | 10x | 1 of 28 |
+| minver | 2.12 s | 0.24 s | 0.23 s | 9x | 4 of 22 |
+| EfficientDynamoDb | 1.58 s | 0.24 s | 0.20 s | 8x | 0 of 8 |
+| Spectre.Console | 9.74 s | 6.00 s | 1.38 s | 7x | 2 of 19 |
+| Polly | 21.15 s | 8.89 s | 5.97 s | 4x | 10 of 45 |
+| DynamoDB.SourceGenerator | 6.53 s | 5.97 s | 3.65 s | 2x | 1 of 8 |
+| NodaMoney | 5.05 s | 3.73 s | 3.29 s | 2x | 25 of 25 |
+
+An empty commit in a folder that was just built, 30 December. `dotnet` and later commits are medians of five, by turns; the first commit is one run, and there generators are tried. **The machine was busy,** with a load of 15 to 35 on its own and other work, so take the ratios as rough. NodaMoney, with versions from tags, went from height 9 to 10 at the first commit. A build that was taken over is not saved again, so the one from the shelf stays a digit shorter, and all 25 are compiled at every commit until the next recording. What the others compile every time: in Polly and minver, test projects that hold a name in a way we do not know; in JustSaying and Spectre.Console, test projects that are never made the same twice; in DynamoDB.SourceGenerator, a project whose generator makes something else at each commit.
+
+What is different from a take-over in a new worktree:
+
+- **MSBuild leaves alone what has not become older than its inputs.** After a commit it does not write `*.deps.json` again, so that file keeps the version of an earlier commit. We leave it too, if no project file or package is newer. If one is, the build is recorded.
+- Files left over from the old build, which MSBuild would remove, mean a recording. So does a project that would have to be restored.
+- What a generator makes is compared between two commits and not two places, and trusted for commits only.
+- A build that is killed while it replaces the old one leaves no plan behind, and the next one starts afresh.
+- One line of text can be missing: in dotnet-outdated, "1 of 4 projects are up-to-date for restore." in a worktree that takes over from one that took over itself. The files are right.
+
+Running it on eleven repositories found the first of these, and that the same file was wrong on the shelf. The made-up repository could not show it, as it has no versions from tags.
 
 ### What we learned
 
@@ -120,10 +148,10 @@ Several have more than one reason. The first build of cli failed once, on a mach
 
 Keep this, and use it every day behind `BLOOD_DOTNET=explain` before anything is built on it. Next, in this order:
 
-1. **More builds that can be replayed at all.** F# comes first, as it stops the most solutions: run its compiler as a step of its own, and compile rather than move. Then packages made with every build, and Nerdbank.GitVersioning in the way of MinVer.
-2. **A commit in the same worktree.** It is still recorded again, which takes as long as `dotnet build`. Everything needed to replace the commit and the version in place is there now.
+1. **New and removed source files,** the most common reason left for a recording in daily work.
+2. **More builds that can be replayed at all:** hard links, packages made with every build, and Nerdbank.GitVersioning in the way of MinVer. F# stops the most solutions, but is put off for now: its compiler would run as a step of its own, and compile rather than move.
 3. **Projects that build with their own generator,** the only ones below 3x. Their first take-over compiles to see whether the generator can be believed. That could be done ahead of time, when nobody waits.
-4. **A version of another length** without compiling.
+4. **A version of another length** without compiling, or at least once and not at every commit: save a build that was taken over, if much of it was compiled.
 
 Done since the first version of this list: builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; and plans over 16 MiB are read, though we have not had one to try it on.
 

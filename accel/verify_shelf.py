@@ -6,7 +6,7 @@
 FOLDER holds the stand-in (accel/build.sh). WORK is made if need be. One worktree of CLONE is built with the stand-in,
 which puts the build on the shelf. For each scenario another worktree is changed in some way and built twice at the
 same path, by the real `dotnet` and by the stand-in: files, permissions, text and exit code have to be the same,
-whether or not anything was taken over. Then builds on the shelf are damaged, take-overs are killed, and several are
+whether or not anything was taken over, and `dotnet` has to find nothing to do afterwards. Then builds on the shelf are damaged, take-overs are killed, and several are
 made at once. SOURCE=file is the source to edit, or else the longest one of a project that others refer to;
 ONLY=name,name limits the scenarios, and WORKERS (3) says how many run at the same time.
 """
@@ -98,7 +98,8 @@ def commit(w):
 probe = folder + "/BloodProbe.cs"
 probe_class = "namespace BloodProbe { internal static class Added { internal static int One() => 1; } }\n"
 nothing = lambda w: None
-# name: what is different before the first build, and what is changed after it, if anything
+# name: what is different before the first build, and what is changed after it, if anything; more changes, with a build
+# after each, make a list
 scenarios = {
     "same": (nothing, None),
     "comment": (append(source, "\n// one more line\n"), None),
@@ -133,6 +134,20 @@ scenarios = {
     "then deleted": (nothing, rename),
     "then version": (nothing, props("<Version>9.8.7</Version>")),
     "then commit": (nothing, commit),
+    "then commit an edit": (nothing, lambda w: (append(source, "\n// one more line\n")(w), commit(w))),
+    "then edit and commit": (nothing, [append(source, "\n// one more line\n"), commit]),
+    "then commits": (nothing, [commit, append(source, "\n// one more line\n"), commit, commit]),
+    "then commit an error": (nothing, [lambda w: (append(source, "\nnowhere\n")(w), commit(w)), lambda w: (git(w, "checkout", "-q", "HEAD~", source), commit(w))]),
+    "then commit a new file": (nothing, lambda w: (write(probe, probe_class)(w), commit(w))),
+    "then new file and commit": (nothing, [write(probe, probe_class), commit]),
+    "then rename and commit": (nothing, [rename, commit]),
+    "then project and commit": (nothing, [props("<Version>9.8.7</Version>"), commit]),
+    "then branches": (nothing, [write(probe, probe_class), lambda w: (commit(w), git(w, "checkout", "-qf", "--detach", head)), lambda w: git(w, "checkout", "-qf", "--detach", "HEAD@{1}")]),
+    "then commit a rename": (nothing, lambda w: (rename(w), commit(w))),
+    "then commit the project": (nothing, lambda w: (props("<Version>9.8.7</Version>")(w), commit(w))),
+    "then commit and back": (nothing, [lambda w: (append(source, "\n// one more line\n")(w), commit(w)), lambda w: git(w, "checkout", "-qf", "--detach", head)]),
+    "then project and back": (nothing, [props("<Version>9.8.7</Version>"), lambda w: git(w, "checkout", "-q", project)]),
+    "then commit with less": (nothing, [lambda w: shutil.rmtree(f"{w}/{folder}/obj", ignore_errors=True), commit]),
     "then lost": (nothing, lambda w: [shutil.rmtree(d) for d in glob.glob(f"{glob.escape(w)}/{glob.escape(folder)}/bin")]),
 }
 
@@ -145,11 +160,21 @@ def fresh(w):
     if os.path.exists(w):
         git(w, "reset", "-q", "--hard")
         git(w, "clean", "-xdfq")
-        git(w, "checkout", "-q", "--detach", head)
+        git(w, "checkout", "-qf", "--detach", head)
     # what the stand-in knows of this place
     for d in glob.glob(work + "/cache/blood-dotnet/*/plan"):
         if (w + "/").encode() in open(d, "rb").read():
             shutil.rmtree(os.path.dirname(d))
+
+
+def again(w, now):
+    """What the real `dotnet` still does after our build, which left the files `now`."""
+    facts = place("facts") + os.path.basename(w)
+    code, _, _, _ = build(w, "off", f"-logger:Recorder,{recorder};{facts}")
+    ran = [l for l in open(facts, encoding="utf-8") if l.startswith("command\t") and l.split("\t")[2] == "Csc"]
+    later = tree(w)
+    bad = [f"dotnet compiled {len(ran)} projects again"] if ran else []
+    return bad + ["dotnet then changed " + p for p in sorted(now.keys() | later.keys()) if now.get(p) != later.get(p) and not p.endswith(LEFT_OUT)]
 
 
 def compare(truth, mine):
@@ -162,7 +187,10 @@ def compare(truth, mine):
     # restoring says how long it took, and what was restored before is not restored again
     if x != y:
         bad += ["text: - " + l for l in x if l not in y][:3] + ["text: + " + l for l in y if l not in x][:3] or ["text: other counts"]
+    random = never_the_same()
     for p in sorted(files.keys() | got.keys()):
+        if os.path.splitext(os.path.basename(p))[0] in random:
+            continue
         # after an error MSBuild does not get to the projects that depend on it, and we have their files already
         if code and (p not in files or p.endswith(".FileListAbsolute.txt")) or p.endswith("/") and any(f.startswith(p) for f in got):
             continue
@@ -177,20 +205,24 @@ def run(name):
     fresh(w)
     before(w)
     code, text, _, slow = build(w, "off")
-    if after:
-        after(w)
+    steps = after if isinstance(after, list) else [after] if after else []
+    for step in steps:
+        step(w)
         code, text, _, slow = build(w, "off")
     truth = code, text, tree(w)
     fresh(w)
     before(w)
     code, text, notes, fast = build(w, "explain")
-    if after:
-        took = any("took over" in n for n in notes)
-        after(w)
+    took = any("took over" in n for n in notes)
+    for step in steps:
+        step(w)
         code, text, notes, fast = build(w, "explain")
-        if not took:
-            notes = ["accel: nothing was taken over"] + notes
-    bad = compare(truth, (code, text, tree(w)))
+    if steps and not took:
+        notes = ["accel: nothing was taken over"] + notes
+    mine = tree(w)
+    bad = compare(truth, (code, text, mine))
+    if not code:
+        bad += again(w, mine)
     said = next((n for n in notes if "took over" in n), None) or (notes[0] if notes else "replayed")
     said = said.replace(work, "").replace("accel: ", "")
     return name, bad, f"{slow:.2f} s, {fast:.2f} s: {said[:230]}"
@@ -205,8 +237,8 @@ subprocess.run(["rm", "-rf", work + "/cache"])
 subprocess.run(["git", "-C", clone, "worktree", "prune"])
 head = subprocess.run(["git", "-C", clone, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 chosen = [n for n in scenarios if not only or n in only]
-faults = [n for n in ("second hand", "damaged", "killed", "at once") if not only or n in only]
-for p in [a, *map(place, chosen), *(f"{work}/s/{x}" for x in ("f1", "f2", "f3", "f4") if faults)]:
+faults = [n for n in ("second hand", "damaged", "killed", "killed at a commit", "at once") if not only or n in only]
+for p in [a, *map(place, chosen), *(f"{work}/s/{x}" for x in ("f1", "f2", "f3", "f4") if faults or x == "f1")]:
     if not os.path.exists(p):
         git(clone, "worktree", "add", "--detach", p, head)
 git(a, "clean", "-xdfq")
@@ -296,6 +328,27 @@ if "killed" in faults:
         # what was restored or compiled before it was killed is not told again
         bad = [x for x in compare(truth, (code, text, tree(w))) if not x.startswith("text")]
         wrong += report(f"killed after {ms} ms{' (it had ended)' if ended else ''}", bad, f"{t:.2f} s: {(notes or ['replayed'])[0][-120:]}")
+
+if "killed at a commit" in faults:
+    changes = lambda: (append(source, "\n// one more line\n")(w), commit(w))
+    fresh(w)
+    build(w, "off")
+    changes()
+    code, text, _, _ = build(w, "off")
+    truth = code, text, tree(w)
+    for ms in (3, 10, 20, 35, 50, 80, 120, 200):
+        fresh(w)
+        build(w, "explain")
+        changes()
+        q = subprocess.Popen(["dotnet", "build", *args], cwd=w, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(ms / 1000)
+        ended = q.poll() is not None
+        q.kill()
+        q.wait()
+        code, text, notes, t = build(w, "explain")
+        mine = tree(w)
+        bad = [x for x in compare(truth, (code, text, mine)) if not x.startswith("text")] + again(w, mine)
+        wrong += report(f"killed {ms} ms after a commit{' (it had ended)' if ended else ''}", bad, f"{t:.2f} s: {(notes or ['replayed'])[0].replace(work, '')[-150:]}")
 
 if "at once" in faults:
     places = [f"{work}/s/{x}" for x in ("f1", "f2", "f3", "f4")]

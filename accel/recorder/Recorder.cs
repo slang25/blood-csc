@@ -103,7 +103,7 @@ public sealed class Recorder : ILogger
             case BuildMessageEventArgs m:
                 var task = Task(c);
                 if (task == "Copy") Say("copy", id, Target(c), ProjectDir(c), m.Message ?? "");
-                else if (m.Importance == MessageImportance.High) Say("said", id, task, m.Message ?? "");
+                else if (m.Importance == MessageImportance.High) Say("said", id, task, m.Message ?? "", Target(c));
                 break;
             case BuildFinishedEventArgs f: Say("finished", f.Succeeded ? "yes" : "no"); break;
         }

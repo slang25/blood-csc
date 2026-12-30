@@ -15,6 +15,8 @@ namespace accel
 /// them together are no more than `SHELF_SIZE`: every worktree that goes its own way adds one, and the one that the
 /// next worktree needs should not have to go for them.
 priv const ON_SHELF: u64 = 4
+/// How many of them are looked at where something was built before.
+priv const AGAIN: u64 = 4
 priv const MOST_ON_SHELF: u64 = 16
 priv const SHELF_SIZE: u64 = 1 << 30
 
@@ -39,6 +41,8 @@ pub struct Donor {
     libraries: Vec<str>
     /// What was said about restoring the projects, for a checkout where nothing was restored before.
     restored: Vec<str>
+    /// What targets said that only say it when something is newer.
+    once: Vec<str>
     /// Folders with nothing in them, and those that were made for generators.
     empty: Vec<str>
     /// The files in the folders above the checkout that can have mattered.
@@ -533,6 +537,18 @@ priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, start
     let restores: u64 = 0
     for x in said { if x.starts_with("Restored ") { restores += 1 } }
     if restores == restored.len() { restored = move said }
+    let once: Vec<str> = []
+    for x in r.said { if x.task == "Message" && may_be_skipped(x.target) { once.push(x.text.clone()) } }
+    // the one such target that we know says this; it was left out if it ran in an earlier build
+    for k in r.skipped {
+        if k.target != "CopyEmptyFilesIncremental" { continue }
+        let of = r.projects.get(k.project) ?? { continue }
+        let from = empty_files_of(r, of.file)
+        for x in p.steps {
+            if x.project != of.file || x.framework != of.framework || !(std.sys.Fs.read_text("${std.path.parent(from) ?? "/"}/buildTransitive/EmptyFiles.targets") ?? "").contains("Copying EmptyFiles to $(EmptyFilesTargetPath)") { continue }
+            for m in p.moves { if m.from == x.writes[0] && !p.files[m.to.to_u64()].contains("/obj/") { once.push("Copying EmptyFiles to ${std.path.parent(p.files[m.to.to_u64()]) ?? "/"}/EmptyFiles") } }
+        }
+    }
     let way = nowhere(root, p.commit, versions)
     let found = Map.new<str, Vec<str>>()
     for x in p.steps { if !found.contains(x.csc) { found.insert(x.csc.clone(), libraries(at.root, x.csc)) } }
@@ -568,7 +584,7 @@ priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, start
             if bound == "" && (has_part(g.data, v.said) || g.path.contains(v.said)) { bound = "${leaf(g.path)} has a part of the version in it" }
         }
     }
-    (.Some(Donor { versions: move versions, format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, unseen: move unseen, libraries: move used, restored: move restored, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }), "")
+    (.Some(Donor { versions: move versions, format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, unseen: move unseen, libraries: move used, restored: move restored, once: move once, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }), "")
 }
 
 /// Stands for all of `b`. In pieces, because a build can be hundreds of megabytes.
@@ -815,7 +831,7 @@ priv fn Hand.learned(mut h: Hand, p: Plan, notes: str) -> str needs { std.sys.Fs
     let good: u64 = 0
     for k in 0..steps.len() {
         if right[k] { good += 1 }
-        for g in d.unseen[steps[k].to_u64()] { let _ = try std.sys.Fs.write_atomic("$notes/${g.1}${if right[k] { ".same" } else { ".other" }}", std.bytes.of_str(g.0)) }
+        for g in d.unseen[steps[k].to_u64()] { let _ = try std.sys.Fs.write_atomic("$notes/${g.1}${if right[k] { ".same" } else { ".other" }}${if h.way.from == h.way.to { "-commit" } else { "" }}", std.bytes.of_str(g.0)) }
     }
     "the generators of $good of ${steps.len()} projects made the same here, which can be moved from now on"
 }
@@ -879,14 +895,31 @@ fn Hand.wave(mut h: Hand, mut w: Work, p: Plan, mut s: State, mut changed: Vec<b
 }
 
 /// What is taken from the shelf for this checkout, ready to be replayed.
-priv struct Taken { plan: Plan, state: State, hand: Hand, missing: Set<u64>, written: Vec<str>, newest: i64 }
+priv struct Taken {
+    plan: Plan
+    state: State
+    hand: Hand
+    missing: Set<u64>
+    written: Vec<str>
+    newest: i64
+    /// Something was built here before, and is replaced.
+    over: bool
+    /// What MSBuild keeps for itself of the build before, with the times of files. It makes them again.
+    stale: Vec<str>
+    /// What MSBuild would leave as it is, although it would write something else now.
+    leave: Set<str>
+    /// Whether MSBuild would have to restore the projects.
+    restores: bool
+}
 
 /// Why a build could not be taken over.
 priv struct Unfit { why: str }
 
-/// The plan of `d` for the checkout `shelf` is for, and what is to be written there. Nothing is written yet.
-priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32, notes: str) -> Taken needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { Unfit, Stuck } {
+/// The plan of `d` for the checkout `shelf` is for, and what is to be written there. Nothing is written yet. `old`: the
+/// plan of what was built here before, if anything was.
+priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32, notes: str, old: Option<Plan>) -> Taken needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { Unfit, Stuck } {
     let other = d.plan.commit != "" && d.plan.commit != shelf.commit
+    let stays = d.root == shelf.root
     let way = Way { from: d.root.clone(), to: shelf.root.clone(), old: if other { d.plan.commit.clone() } else { "" }, new: if other { shelf.commit.clone() } else { "" } }
     let made = std.sys.Clock.wall().ns
     if d.format != FORMAT || d.plan.format != FORMAT { fail Unfit { why: "it is of another version" } }
@@ -983,13 +1016,15 @@ priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32, notes: str) -> Ta
         v
     }
     let same: Vec<u8> = Vec.filled(files.len(), 1u8)
+    let restores = true
+    let stale: Vec<str> = []
     let newest: i64 = 0
     for i in 0..files.len() {
         let f = files[i]
         if f == "/" { continue }
         if f == git { p.roles[i] = if (std.sys.Fs.read_text(git) ?? "") == "" { THERE } else { STILL }; if p.roles[i] == STILL { now[i].digest = read_digest(git) }; continue }
         if comes.contains(f) {
-            if !now[i].is_gone() { fail Unfit { why: "$f is there already" } }
+            if !now[i].is_gone() && old is .None { fail Unfit { why: "$f is there already" } }
             same[i] = 0
             continue
         }
@@ -1008,7 +1043,65 @@ priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32, notes: str) -> Ta
     if newest >= made { fail Unfit { why: "there are files here from the future" } }
     for g in d.goods {
         if g.kind != COPIED { continue }
-        for x in g.from { let from = way.text(x)?; if index.lookup(from) is .Some(i) { if same[i.to_u64()] == 2 { fail Unfit { why: "$from is copied, and different" } } } }
+        for x in g.from {
+            let from = way.text(x)?
+            let differs = if index.lookup(from) is .Some(i) { same[i.to_u64()] == 2 } else { read_digest(from) != digest(g.data) }
+            if differs { fail Unfit { why: "$from is copied, and different" } }
+        }
+    }
+    if old is .Some(o) {
+        // MSBuild would remove what it made before and does not make any more
+        for i in 0..o.files.len() {
+            let f = o.files[i]
+            if f.starts_with("${shelf.root}/") && (kind_of(f) ?? SAME) == LEFT_OUT { continue }
+            if o.roles[i] != OURS && o.roles[i] != THERE || comes.contains(f) || index.contains(f) || !f.starts_with("${shelf.root}/") || look(f).is_gone() { continue }
+            fail Unfit { why: "$f is left from the build before" }
+        }
+        let folders = Set.new<str>()
+        for i in 0..o.files.len() { if o.roles[i] == OURS || (kind_of(o.files[i]) ?? SAME) == LEFT_OUT { folders.insert(std.path.parent(o.files[i]) ?? "/") } }
+        for d in folders.items_view() {
+            if !d.starts_with("${shelf.root}/") { continue }
+            for e in std.sys.Fs.list(d) ?? Vec.new<std.sys.DirEntry>() { if e.kind != std.sys.FileKind.Dir && (kind_of(e.name) ?? SAME) == LEFT_OUT { stale.push("$d/${e.name}") } }
+        }
+        // and it only says that a project was restored if it had to be
+        let before: u64 = 0
+        let as_now: u64 = 0
+        let all: u64 = 0
+        for g in d.goods {
+            if g.kind != RESTORED { continue }
+            all += 1
+            if (try std.sys.Fs.read(way.text(g.path)?)) is .Ok(b) { before += 1; if b == g.moved(way)? { as_now += 1 } }
+        }
+        if before > 0 && as_now < all { fail Unfit { why: "some projects have to be restored again" } }
+        restores = before == 0
+    }
+    // MSBuild only writes a `*.deps.json` again if a project file or a package is newer, whatever the version is now
+    let leave = Set.new<str>()
+    if old is .Some(_) {
+        // what it depends on: the project files, and what NuGet and the SDK wrote for that project and framework
+        let inputs: Vec<(str, bool)> = []
+        let written = Set.new<str>()
+        for g in d.goods {
+            let f = way.text(g.path)?
+            if leaf(f) != "project.assets.json" && !f.ends_with(".assets.cache") && !f.ends_with(".nuget.g.props") && !f.ends_with(".nuget.g.targets") { continue }
+            inputs.push((f.clone(), (std.sys.Fs.read(f) ?? Vec.new<u8>()) == g.moved(way)?))
+            written.insert(f)
+        }
+        let last: i64 = 0
+        for i in 0..files.len() { if (is_project(files[i]) || files[i].ends_with(".props") || files[i].ends_with(".targets")) && !written.contains(files[i]) && now[i].modified > last { last = now[i].modified } }
+        for g in d.goods {
+            let f = way.text(g.path)?
+            if !f.ends_with(".deps.json") { continue }
+            let .Ok(b) = (try std.sys.Fs.read(f)) else { continue }
+            if b == g.moved(way)? { continue }
+            let from = ""
+            let name = f[0..f.len() - 10].clone()
+            for v in p.moves { if v.step != NONE && (files[v.to.to_u64()] == "$name.dll" || files[v.to.to_u64()] == "$name.exe") { from = "${std.path.parent(files[p.steps[v.step.to_u64()].writes[0].to_u64()]) ?? "/"}/" } }
+            let kept = from != "" && look(f).modified >= last
+            for x in inputs { if from.starts_with("${std.path.parent(x.0) ?? "/"}/") && !(x.1 && look(x.0).modified <= look(f).modified) { kept = false } }
+            if !kept { fail Unfit { why: "$f may have to be written again" } }
+            leave.insert(f)
+        }
     }
     // the names in each folder have to be the same, once everything is there
     let coming = Map.new<str, Vec<str>>()
@@ -1056,11 +1149,17 @@ priv fn fit(move d: Donor, shelf: Shelf, at: Where, year: i32, notes: str) -> Ta
     for i in 0..fixed.len() {
         if fixed[i] != "" { continue }
         for g in d.unseen[i] {
+            if stays {
+                // the same place, so all that can matter to it is the commit
+                if !look("$notes/${g.1}.other-commit").is_gone() { fixed[i] = "what ${g.0} makes is different at another commit"; break }
+                if fixed[i] == "" && look("$notes/${g.1}.same").is_gone() && look("$notes/${g.1}.same-commit").is_gone() { fixed[i] = "we have not yet seen what ${g.0} makes at two commits"; if other { learn.push(i.to_u32()) } }
+                continue
+            }
             if !look("$notes/${g.1}.other").is_gone() { fixed[i] = "what ${g.0} makes is different in another place"; break }
             if fixed[i] == "" && look("$notes/${g.1}.same").is_gone() { fixed[i] = "we have not yet seen what ${g.0} makes in two checkouts"; learn.push(i.to_u32()) }
         }
     }
-    Taken { plan: move whole, state: move s, hand: Hand { donor: .Some(move d), fixed: move fixed, learn: move learn, way, ids: Moved.new(), same: move same, good: move good, source: move source, moved: 0 }, missing: move missing, written: move written, newest }
+    Taken { plan: move whole, state: move s, hand: Hand { donor: .Some(move d), fixed: move fixed, learn: move learn, way, ids: Moved.new(), same: move same, good: move good, source: move source, moved: 0 }, missing: move missing, written: move written, newest, over: old is .Some(_), stale: move stale, leave: move leave, restores }
 }
 
 /// What MSBuild will see of the assembly `d` when it has been compiled at the other commit.
@@ -1100,6 +1199,10 @@ priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks } fails 
     order.sort_by { (a: (i64, u64), b: (i64, u64)) -> Ordering => a.0.cmp(b.0) }
     for f in folders.items_view() { std.sys.Fs.make_dir_all(f)? }
     for f in d.empty { std.sys.Fs.make_dir_all(way.text(f)?)? }
+    let over = t.over
+    let leave = t.leave.clone()
+    for f in t.stale { let _ = try std.sys.Fs.remove(f) }
+    if over { for x in t.plan.steps { for w in x.writes { let _ = try std.sys.Fs.remove(t.plan.files[w.to_u64()]) } } }
     // after every source, and before now; the finest that .NET sees is 100 nanoseconds
     let step = (t.plan.made - t.newest) / (order.len().to_i64() + 2) / 100 * 100
     if step < 100 { fail Unfit { why: "the files here are too new" } }
@@ -1118,9 +1221,22 @@ priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks } fails 
             let data = g.moved(way)?
             let to = way.text(g.path)?
             let same = data == g.data || way.old != "" && data == g.moved(way.only_commit())? || g.path.ends_with(".editorconfig") || g.path.ends_with(".sourcelink.json") || g.path.ends_with(".cs")
+            if over {
+                // as MSBuild does, leave alone what would stay the same
+                if (try std.sys.Fs.read(to)) is .Ok(b) && (b == data || leave.contains(to)) {
+                    let now = look(to)
+                    now.digest = digest(b)
+                    return Laid { file: index.lookup(to) ?? NONE, now, same, why: "" }
+                }
+                let _ = try std.sys.Fs.remove(to)
+            }
             write_new(to, data, d.modes[x.0])?
             let time = x.1
-            if g.kind == COPIED { if index.lookup(way.text(g.from[0])?) is .Some(i) { if !seen[i.to_u64()].is_gone() { time = seen[i.to_u64()].modified } } }
+            if g.kind == COPIED {
+                let from = way.text(g.from[0])?
+                let was = if index.lookup(from) is .Some(i) { seen[i.to_u64()] } else { look(from) }
+                if !was.is_gone() { time = was.modified }
+            }
             let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: time } }
             std.sys.Fs.set_times(to, at, at)?
             let now = look(to)
@@ -1154,6 +1270,10 @@ priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks } fails 
         let to = files[v.to.to_u64()]
         try {
             let was = after[v.from.to_u64()]
+            if over {
+                let now = look(to)
+                if !now.is_gone() && now.len == was.len && now.modified == was.modified && read_digest(to) == read_digest(files[v.from.to_u64()]) { now.digest = was.digest; return Laid { file: v.to, now, same: true, why: "" } }
+            }
             let _ = std.sys.Fs.copy_file_with(files[v.from.to_u64()], to, std.sys.CopyOptions {})?
             let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: was.modified } }
             std.sys.Fs.set_times(to, at, at)?
@@ -1178,9 +1298,10 @@ priv fn undo(marker: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove(marker)
 }
 
-/// Does a build that is new here by taking over one from the shelf. Nothing if there is none that fits, with
-/// the reason in `why`.
-priv fn take_over(kept: Kept, at: Where, ask: Asked, args: Vec<str>, t0: u64, explain: bool, mut why: str) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Zlib } {
+/// Does a build by taking over one from the shelf. Nothing if there is none that fits, with the reason in `why`.
+/// `old`: the plan of what was built here before, which no longer holds; nothing if this build is new here. Then the
+/// build on the shelf may well have been made in this same place, at another commit.
+priv fn take_over(kept: Kept, old: Option<Plan>, at: Where, ask: Asked, args: Vec<str>, t0: u64, explain: bool, mut why: str) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Zlib } {
     let marker = "${kept.folder}/adopting"
     let notes = "${at.cache}/shelf/generators"
     undo(marker)
@@ -1189,6 +1310,8 @@ priv fn take_over(kept: Kept, at: Where, ask: Asked, args: Vec<str>, t0: u64, ex
     // those of the same commit first
     names.sort_by { (a: str, b: str) -> Ordering => b.starts_with(shelf.commit).cmp(a.starts_with(shelf.commit)) }
     let refused = ""
+    // when it is likely that none fits, do not look at all of them
+    if old is .Some(_) { names.truncate(AGAIN) }
     for n in names {
         let path = "${shelf.folder}/$n"
         let b = std.sys.Fs.read(path) ?? { continue }
@@ -1201,7 +1324,7 @@ priv fn take_over(kept: Kept, at: Where, ask: Asked, args: Vec<str>, t0: u64, ex
         let t = try {
             let r = bind.reader_with_limit(b, b.len())?
             let d: Donor = bind.Pack.unpack(b, mut r)?
-            fit(move d, shelf, at, year(), notes)?
+            fit(move d, shelf, at, year(), notes, old)?
         } catch {
             Unfit { why } => { if refused == "" { refused = why.clone() }; continue }
             Stuck { why } => { if refused == "" { refused = why.clone() }; continue }
@@ -1209,6 +1332,8 @@ priv fn take_over(kept: Kept, at: Where, ask: Asked, args: Vec<str>, t0: u64, ex
         }
         let t1 = std.perf.now_ns()
         if (try std.sys.Fs.write_atomic(marker, std.bytes.of_str(std.text.join(t.written, "\n")))) is .Err(_) { return .None }
+        // what it was about is about to go
+        if t.over { kept.forget() }
         let lost = try { t.lay_out()?; "" } catch {
             Unfit { why } => why.clone()
             Stuck { why } => why.clone()
@@ -1217,10 +1342,11 @@ priv fn take_over(kept: Kept, at: Where, ask: Asked, args: Vec<str>, t0: u64, ex
         if lost != "" { undo(marker); refused = lost.clone(); break }
         let t2 = std.perf.now_ns()
         let _ = try std.sys.Fs.set_times(path, .Now, .Now)
-        let Taken { plan, state, hand, .. } = move t
+        let Taken { plan, state, hand, over, restores, .. } = move t
         let out = Console.new(ask.quiet, ask.restores, prints_for_terminal(), at.folder, t0)
-        if hand.donor is .Some(d) { for p in d.restored { out.restored.push(p.replace(hand.way.from, hand.way.to)) } }
+        if restores && hand.donor is .Some(d) { for p in d.restored { out.restored.push(p.replace(hand.way.from, hand.way.to)) } }
         out.begin(plan)
+        if !over && hand.donor is .Some(d) { for x in d.once { out.said(x.replace(hand.way.from, hand.way.to), .None) } }
         let changed: Vec<bool> = Vec.filled(plan.files.len(), false)
         let ended = try { replay(plan, mut state, mut changed, mut out, mut hand)? } catch { e => Ended.Lost { why: "${e.path}: ${e.kind.message()}" } }
         if ended is .Lost { why: l } { undo(marker); refused = l.clone(); break }
@@ -1239,7 +1365,7 @@ priv fn take_over(kept: Kept, at: Where, ask: Asked, args: Vec<str>, t0: u64, ex
         }
         return .Some(if state.clean { 0 } else { 1 })
     }
-    if refused != "" { why = "$why, and a build of another checkout cannot be taken over: $refused" }
+    if refused != "" { why = "$why, and no saved build fits: $refused" }
     .None
 }
 

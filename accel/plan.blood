@@ -3,7 +3,10 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 16
+priv const FORMAT: u64 = 18
+
+/// The one reason after which a saved build can replace the one that is here.
+priv const OTHER_COMMIT: str = "another commit is checked out"
 
 /// Not a step, not a file.
 priv const NONE: u32 = 0xFFFFFFFF
@@ -78,6 +81,8 @@ pub struct Plan {
     /// The names of all targets that were started in the recordings that led to this plan, in lower case, or nothing
     /// if the first of those was not of a whole build.
     targets: Vec<str>
+    /// A file that we compile or copy is copied on only if it is newer. Only a recording of a whole build names all of those.
+    newer: bool
 }
 
 /// Compact metadata needed to check whether a plan still holds and print a clean no-op build,
@@ -247,7 +252,7 @@ priv enum Made {
 /// everything was made to run.
 priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool, whole: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks } {
     let filter = Filter { endings: [], names: [], every: false, web: false, homes: [] }
-    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], targets: [] }
+    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], targets: [], newer: false }
     let m = Making { plan: move plan, index: Map.new<str, u32>() }
 
     // the project files, which matter even if the rest cannot be replayed
@@ -372,16 +377,22 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         }
         let _ = m.file(g.path, STILL)
     }
+    let moved = Set.new<str>()
+    for v in m.plan.moves { moved.insert(m.plan.files[v.from.to_u64()].clone()) }
     // each of them is named, copied or not
     let named = false
     for g in r.given { if g.task == "AddItem" { named = true; break } }
     if !named {
         for s in r.skipped { if s.target == "_CopyOutOfDateSourceItemsToOutputDirectory" { m.refuse("we cannot tell which files are copied only if they are newer"); break } }
     }
-    let moved = Set.new<str>()
-    for v in m.plan.moves { moved.insert(m.plan.files[v.from.to_u64()].clone()) }
-    // a recording does not name those that were not out of date, so it cannot be told where they go
-    for p in copied_later.items_view() { if m.role(p) == OURS { m.refuse("$p is compiled, and copied only if newer") } }
+    let copied_from = Set.new<str>()
+    for c in r.copied { if c.target == "_CopyOutOfDateSourceItemsToOutputDirectory" && copied_paths(c.text) is .Some(x) { copied_from.insert(absolute(c.dir, x.0)) } }
+    for p in copied_later.items_view() {
+        if m.role(p) != OURS { continue }
+        m.plan.newer = true
+        if whole && !copied_from.contains(p) { m.refuse("$p is to be copied if it is newer, and we cannot tell where to") }
+    }
+    if m.plan.newer && !whole { return .Incomplete { why: "a file that we make is copied only if newer, and this was not a whole build" } }
     for p in copied_later.items_view() { if !moved.contains(p) { let _ = m.file(p, STILL) } }
     for p in embedded.items_view() { if m.role(p) != INPUT { let _ = m.file(p, STILL) } }
 
@@ -434,7 +445,8 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
 
     // what is said
     for s in r.said {
-        if s.task != "Message" { continue }
+        // what a target says that is left out when nothing is newer, it does not say again
+        if s.task != "Message" || may_be_skipped(s.target) { continue }
         m.plan.said.push(s.text.clone())
         m.plan.said_after.push(step_of.lookup(s.project) ?? NONE)
     }
@@ -576,7 +588,7 @@ priv fn empty_files(from: str, into: Set<str>) -> Vec<(str, str)> needs { std.sy
 /// The copies, those of compiled files after the step that makes them.
 pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut owner: Map<u32, u32>) needs { std.sys.Fs } {
     let all: Vec<(str, str)> = []
-    let newer: Vec<str> = []
+    let newer: Vec<(str, str)> = []
     for s in m.plan.steps {
         for w in s.writes {
             let f = m.plan.files[w.to_u64()].clone()
@@ -590,10 +602,8 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
         let to = absolute(c.dir, t)
         if from == to { continue }
         if c.target == "_CopyOutOfDateSourceItemsToOutputDirectory" {
-            // only those that were out of date are named, so a change has to go through MSBuild
-            newer.push(from.clone())
-            let _ = m.file(from, STILL)
-            let _ = m.file(to, THERE)
+            // only those that were out of date are named
+            newer.push((from.clone(), to.clone()))
         } else { all.push((from.clone(), to.clone())) }
     }
     for k in r.skipped {
@@ -610,6 +620,22 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
             if read_digest(x.0) != read_digest(x.1) { m.refuse("${x.1} is not as the package has it") }
             all.push((x.0.clone(), x.1.clone()))
         }
+    }
+    // what we compile or copy, and so may change without a recording
+    let ours = Set.new<str>()
+    for s in m.plan.steps { for w in s.writes { ours.insert(m.plan.files[w.to_u64()].clone()) } }
+    for x in all { ours.insert(x.1.clone()) }
+    let more = true
+    while more {
+        more = false
+        for x in newer { if ours.contains(x.0) && !ours.contains(x.1) { ours.insert(x.1.clone()); more = true } }
+    }
+    for x in newer {
+        // in a whole build all of these were newer, so all of their copies were named
+        if ours.contains(x.0) { m.plan.newer = true; all.push((x.0.clone(), x.1.clone())); continue }
+        // others may be left out of the next recording, so a change has to go through MSBuild
+        let _ = m.file(x.0, STILL)
+        let _ = m.file(x.1, THERE)
     }
     // a copy of a copy comes after it
     let source = Map.new<str, str>()
@@ -640,8 +666,6 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
         if later.len() == before { m.refuse("copies go round in a circle"); return }
         waiting = move later
     }
-    // only now is it known which files are copies of what we compile
-    for f in newer { if m.role(f) == OURS { m.refuse("$f is compiled, and copied only if newer") } }
 }
 
 /// Files that must not turn up around the projects, and those that must stay.
@@ -941,7 +965,7 @@ priv fn check_item(w: Watch, seen: [Seen], dir_mod: [i64], dir_chg: [i64], folde
 priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year: i32, mut changed: Vec<bool>, mut any_changed: bool, mut state_dirty: bool) -> str needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
     if w.year != 0 && w.year != year { return "the year has changed" }
     if w.environment != relevant_pairs(env_pairs, w.variables) { return "the environment is different" }
-    if w.commit != "" && commit(w.checkout, w.shared) != w.commit { return "another commit is checked out" }
+    if w.commit != "" && commit(w.checkout, w.shared) != w.commit { return OTHER_COMMIT }
     let total = w.dirs.len() + w.folders.len()
     let ids: Vec<u64> = Vec.with_capacity(total)
     for idx in 0..total { ids.push(idx) }
