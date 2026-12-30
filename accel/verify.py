@@ -115,7 +115,7 @@ for name, do in steps:
     how = "; ".join(l[7:] for l in said.split("\n") if l.startswith("accel: ")).replace(repo, "")
     how = re.sub(r"/\S*/(?=[^/\s]+\.(dll|props|targets))", "", how)
     differ = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k) and k not in unsteady)
-    print(f"{name:18} {t0:7.2f}s {t1:7.3f}s  {how[:200]}", flush=True)
+    print(f"{name:18} {t0:7.2f}s {t1:7.3f}s  {how[:300]}", flush=True)
     times.append((name, t0, t1, how))
     if differ:
         # is it us, or does `dotnet` not make the same twice either?

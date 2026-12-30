@@ -63,13 +63,19 @@ def lines(text):
     return sorted(l for l in text.splitlines() if l.strip())
 
 
-def differ(x, y, what):
-    bad = []
+def never_the_same():
+    """Assemblies of projects that say `<Deterministic>false`."""
     random = set()
     for f in glob.glob(work + "/cache/blood-dotnet/*/shelving"):
         for l in open(f, encoding="utf-8"):
             if l.startswith("command\t") and "/deterministic- " in l:
                 random.add(os.path.basename(re.search(r" /out:(\S+)", l)[1])[:-4])
+    return random
+
+
+def differ(x, y, what):
+    bad = []
+    random = never_the_same()
     for p in sorted(x.keys() | y.keys()):
         if x.get(p) != y.get(p) and not p.endswith(LEFT_OUT) and os.path.splitext(os.path.basename(p))[0] not in random:
             bad.append(("only in the first: " if p not in y else "only in the second: " if p not in x else "different: ") + p)

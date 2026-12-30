@@ -32,14 +32,15 @@ A build is recorded again after
 - a source file that was added or removed
 - a change to a file that is copied as it is, such as `appsettings.json`
 - another value of an environment variable that a project file mentions
-- a commit or a switch of branch, where the commit is written into the assemblies
+- a commit or a switch of branch that comes with any of these. Otherwise a saved build is
+  [put in place](#after-a-commit) of the old one
 - code that makes an assembly refer to an assembly it did not refer to before, or gives it another version
 
-A build is left to MSBuild altogether if it runs a task that is not in `tasks.blood`, another program,
-or a target with inputs of its own, or if it copies a compiled file only when it is newer. `explain` names the
-reason. One such project is enough for a whole solution, and that is common: F#, a NuGet package made with every
-build, gRPC, Nerdbank.GitVersioning and translated resources all do it. Targets that are never started, such as
-those for publishing, do not count.
+A build is left to MSBuild altogether if it runs a task that is not in `tasks.blood`, another program, or a
+target with inputs of its own, or if it copies by hard links. `explain` names the reason. One such project is
+enough for a whole solution, and that is common: F#, a NuGet package made with every build, gRPC,
+Nerdbank.GitVersioning and translated resources all do it. Targets that are never started, such as those for
+publishing, do not count.
 
 ## Taking over the build of another checkout
 
@@ -56,6 +57,17 @@ always the last 4. One that was damaged is noticed and removed.
 
 It has to be the same `dotnet`, arguments, environment and build files. Sources can be different, and so can
 the commit; what depends on them is compiled.
+
+### After a commit
+
+Where the commit is written into the assemblies, every commit is a new build. If nothing but sources changed
+with it, a build from the shelf replaces the old one in place. That is mostly the one that was recorded here
+before. The commit and the version are swapped where they stand, and only projects with other sources are
+compiled. The same is done after a switch of branch. If files are left that the new build would not have, or if
+a project has to be restored again, the build is recorded.
+
+A generator that is not trusted yet, see below, is tried at the first commit: its projects are compiled then, and
+compared. Seen at two commits in one place, it is trusted for commits only.
 
 **Versions from git tags:** at another commit MinVer is asked again, with the command that was recorded. If only
 the part after the hyphen is different, it is replaced wherever it stands. If it is longer or shorter than before, as
@@ -79,7 +91,7 @@ Not taken over:
 - a build that writes outside its checkout, or reads files next to it
 - a checkout with unusual letters in its path, or where a project file looks for something in paths that is
   only in one of the two
-- a checkout where `bin` or `obj` hold something already
+- a checkout that the stand-in never built, where `bin` or `obj` hold something
 
 Assemblies that are always compiled: those with `<Deterministic>false`, those with a source that names the
 checkout, and, rarely, those where the name of a folder above the checkout is also something else in the debug
@@ -109,7 +121,7 @@ information. That happened with folders of one letter.
 | `sign.blood` | strong names |
 | `movecheck.blood`, `movecheck.sh` | moves every assembly of one real build, and compares with another |
 | `verify_adopt.py` | takes over a build, and compares all that is there with a real one |
-| `verify_shelf.py` | takes over a build in worktrees that differ in 30 ways, and damages, kills and races it |
+| `verify_shelf.py` | takes over a build in worktrees that differ in 44 ways, commits in them, and damages, kills and races it |
 | `verify_copies.sh` | edits a file that is copied only if newer, after builds in which it was not copied |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
 
@@ -130,9 +142,10 @@ nothing to compile. `EDIT=file` puts the second worktree one commit further.
 
     accel/verify_shelf.py ~/some/folder CLONE WORK [build arguments]
 
-changes worktrees in 30 ways before or after they take over a build, and compares each with a real build at the same
-path. Then it damages what is on the shelf, kills take-overs, and has several made at once. `ONLY=name,name` limits
-it. Each build leaves processes behind; `MSBUILDDISABLENODEREUSE=1` keeps the memory down.
+changes worktrees in 44 ways before or after they take over a build, commits among them, and compares each with
+a real build at the same path, after which `dotnet build` has to find nothing to do. Then it damages what is on
+the shelf, kills take-overs, and has several made at once. `ONLY=name,name` limits it. Each build leaves
+processes behind; `MSBUILDDISABLENODEREUSE=1` keeps the memory down.
 
 ## Good to know
 
