@@ -108,8 +108,8 @@ priv fn Way.version_part(w: Way, d: [u8], at: u64, mut out: Vec<u8>) -> u64 fail
         let old = part(d, i, count * 2)?
         let text: Vec<u8> = []
         let is_plain = true
-        for k in 0..count { if old[2 * k + 1] != 0 { is_plain = false }; text.push(old[2 * k]) }
-        let new = if is_plain { wide(std.text.from_utf8_lossy(w.recommitted(text.view_of()[..count - 1])?)) } else { old[..old.len() - 2].to_vec() }
+        for k in 0..count { if old[2 * k + 1] != 0 || old[2 * k] >= 0x80 { is_plain = false }; text.push(old[2 * k]) }
+        let new = if is_plain { wide(std.text.from_utf8_lossy(w.recommitted(text.view_of()[..count - 1])?)) } else { w.recommitted(old[..old.len() - 2])? }
         append(mut out, new)
         out.push(0)
         out.push(0)
@@ -1112,4 +1112,43 @@ pub fn documents(debug: [u8]) -> Vec<str> fails { Stuck } {
     let all: Vec<str> = []
     for n in x.names.items_view() { all.push(std.text.from_utf8_lossy(document(blobs, blob_at(blobs, n.to_u64())?)?)) }
     all
+}
+
+test "the version that Windows shows" {
+    // a part that holds two texts, of which the second is made longer
+    let one = version_text("C", "\u{a9} me")
+    let whole = version_node("V", [one.clone(), version_text("P", "1.2.3-alpha.0.9+0123456789")])?
+    let none = Way { from: "", to: "" }
+    assert none.version_info(whole)? == whole
+    let way = Way { from: "/a", to: "/a", old: "0123456789", new: "9876543210", versions: [("1.2.3-alpha.0.9", "1.2.3-alpha.0.10")].to_vec() }
+    assert way.version_info(whole)? == version_node("V", [one, version_text("P", "1.2.3-alpha.0.10+9876543210")])?
+}
+
+/// A part of such a version, as a compiler writes it, for the test.
+priv fn version_text(name: str, value: str) -> Vec<u8> {
+    let v = wide(value)
+    let d: Vec<u8> = [0u8, 0, 0, 0, 1, 0].to_vec()
+    append(mut d, wide(name))
+    d.push(0)
+    d.push(0)
+    while d.len() % 4 != 0 { d.push(0) }
+    append(mut d, v)
+    d.push(0)
+    d.push(0)
+    d[0] = d.len().to_u8()
+    d[2] = (v.len() / 2 + 1).to_u8()
+    d
+}
+
+priv fn version_node(name: str, parts: [Vec<u8>]) -> Vec<u8> fails { Stuck } {
+    let d: Vec<u8> = [0u8, 0, 0, 0, 1, 0].to_vec()
+    append(mut d, wide(name))
+    d.push(0)
+    d.push(0)
+    for p in parts {
+        while d.len() % 4 != 0 { d.push(0) }
+        append(mut d, p)
+    }
+    put16(mut d, 0, d.len())?
+    d
 }
