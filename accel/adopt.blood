@@ -11,8 +11,12 @@
 /// something that only a compiler reads.
 namespace accel
 
-/// Builds of one kind that are kept on the shelf.
+/// Builds of one kind that are kept on the shelf, whatever their size. More are, up to `MOST_ON_SHELF`, while all of
+/// them together are no more than `SHELF_SIZE`: every worktree that goes its own way adds one, and the one that the
+/// next worktree needs should not have to go for them.
 priv const ON_SHELF: u64 = 4
+priv const MOST_ON_SHELF: u64 = 16
+priv const SHELF_SIZE: u64 = 1 << 30
 
 /// One build of one checkout.
 @derive(bind.Pack)
@@ -35,7 +39,7 @@ pub struct Donor {
     libraries: Vec<str>
     /// What was said about restoring the projects, for a checkout where nothing was restored before.
     restored: Vec<str>
-    /// Folders with nothing in them.
+    /// Folders with nothing in them, and those that were made for generators.
     empty: Vec<str>
     /// The files in the folders above the checkout that can have mattered.
     above: Vec<str>
@@ -358,8 +362,8 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, emitt
             if look(f).changed >= started { return ([], [], "$f is of a kind that we do not know") }
         }
     }
-    // made for generators that then wrote nothing
-    for d in emitted.keys_view() { if d.starts_with(within) && look(d).changed >= started && (std.sys.Fs.list(d) ?? Vec.new<std.sys.DirEntry>()).len() == 0 && !empty.contains(d) { empty.push(d.clone()) } }
+    // MSBuild makes these before it compiles, and the generators may write nothing
+    for d in emitted.keys_view() { if d.starts_with(within) && !look(d).is_gone() && !empty.contains(d) { empty.push(d.clone()) } }
     let by_length = Map.new<u64, Vec<str>>()
     for i in 0..p.files.len() {
         if p.roles[i] != STILL && p.roles[i] != INPUT || names.contains(p.files[i]) { continue }
@@ -477,6 +481,8 @@ priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, start
     for i in 0..p.steps.len() {
         let to = option_of(p.steps[i].args, "/generatedfilesout:")
         if to == "" || fixed[i] != "" { continue }
+        // files of an earlier build may lie beside those of the last one
+        if look(p.files[p.steps[i].writes[0].to_u64()]).changed < started { fixed[i] = "it was not compiled in the build that was recorded, so we cannot tell which files its generators wrote"; continue }
         for g in emitted.lookup(absolute(std.path.parent(p.steps[i].project) ?? "/", to)) ?? Vec.new<Good>() {
             if !g.path.starts_with(within) { return (.None, "it makes ${g.path}, which is outside the checkout") }
             if way.is_in(g.data) || has_file_local(g.data) || way.is_dated(g.data) { fixed[i] = "its generators write files that know their place" }
@@ -527,7 +533,12 @@ priv fn put(shelf: Shelf, name: str, d: Donor) -> str needs { std.sys.Fs, std.ta
     seal(mut b)
     if (try std.sys.Fs.make_dir_all(shelf.folder)) is .Err(_) || (try std.sys.Fs.write_atomic("${shelf.folder}/${shelf.commit}-$name", b)) is .Err(_) { return "it could not be written" }
     let all = on_shelf(shelf)
-    for i in ON_SHELF..std.num.max(all.len(), ON_SHELF) { let _ = try std.sys.Fs.remove("${shelf.folder}/${all[i]}") }
+    let size: u64 = 0
+    for i in 0..all.len() {
+        let f = "${shelf.folder}/${all[i]}"
+        size += look(f).len
+        if i >= MOST_ON_SHELF || i >= ON_SHELF && size > SHELF_SIZE { let _ = try std.sys.Fs.remove(f) }
+    }
     ""
 }
 

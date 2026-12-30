@@ -87,7 +87,10 @@ public sealed class Recorder : ILogger
                 if (i.ImportedProjectFile != null) SayOnce("import", i.ImportedProjectFile);
                 else SayOnce("noimport", i.Message ?? "");
                 break;
-            case TargetStartedEventArgs t: targets[(c!.NodeId, c.TargetId)] = t.TargetName; break;
+            case TargetStartedEventArgs t:
+                targets[(c!.NodeId, c.TargetId)] = t.TargetName;
+                SayOnce("target", t.TargetName);
+                break;
             case TargetFinishedEventArgs t when t.TargetName == "ResolveProjectReferences": referencesDone.Add(c!.ProjectContextId); break;
             case TargetSkippedEventArgs s when s.SkipReason == TargetSkipReason.OutputsUpToDate: Say("skipped", id, s.TargetName ?? "", s.TargetFile ?? ""); break;
             case TaskStartedEventArgs t:

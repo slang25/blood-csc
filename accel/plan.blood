@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 11
+priv const FORMAT: u64 = 12
 
 /// Not a step, not a file.
 priv const NONE: u32 = 0xFFFFFFFF
@@ -73,6 +73,9 @@ pub struct Plan {
     year: i32
     /// Cached `(bincore_dir, compiler_commit_hash)` so replay never reads `VBCSCompiler.dll`.
     server_hashes: Vec<(str, str)>
+    /// The names of all targets that were started in the recordings that led to this plan, in lower case, or nothing
+    /// if the first of those was not of a whole build.
+    targets: Vec<str>
 }
 
 /// Compact metadata needed to check whether a plan still holds and print a clean no-op build,
@@ -237,10 +240,11 @@ priv enum Made {
 }
 
 /// Makes a plan of the recording `r`. `old` is the plan before it, if any: MSBuild does not compile
-/// a project that has not changed, so its command is taken from there. `started`: when the build did.
-priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks } {
+/// a project that has not changed, so its command is taken from there. `started`: when the build did. `whole`: whether
+/// everything was made to run.
+priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool, whole: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks } {
     let filter = Filter { endings: [], names: [], every: false, web: false, homes: [] }
-    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [] }
+    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], targets: [] }
     let m = Making { plan: move plan, index: Map.new<str, u32>() }
 
     // the project files, which matter even if the rest cannot be replayed
@@ -249,7 +253,17 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     for p in projects { let _ = m.file(p, STILL) }
     for i in r.imports { let _ = m.file(i, STILL) }
     m.plan.environment = at.environment.clone()
+    // a build that has less to do may start fewer targets, so what was started before counts as well
+    let started_before: Vec<str> = if old is .Some(o) { o.targets.clone() } else { [] }
+    if whole || started_before.len() > 0 {
+        let all = r.targets.clone()
+        for s in r.skipped { all.insert(s.target.lower()) }
+        for t in started_before { all.insert(t.clone()) }
+        m.plan.targets = all.items_view().to_vec()
+        m.plan.targets.sort()
+    }
     let scan = Scan.new()
+    for t in m.plan.targets { scan.started.insert(t.clone()) }
     let init_files = m.plan.files.clone()
     let init_scanned = std.tasks.par_map(init_files) { p =>
         let text = std.sys.Fs.read(p) ?? Vec.new<u8>()
@@ -265,7 +279,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         let s = std.text.from_utf8_lossy(init_scanned[idx].0)
         let users: Vec<str> = if is_project(p) { [p.clone()].to_vec() } else { projects.clone() }
         scan.take(s, Place { file: p.clone(), projects: move users }, ours)
-        if ours && has_inputs(s) { m.refuse("$p has a target with inputs of its own") }
+        if ours && has_inputs(scan.of_started(s)) { m.refuse("$p has a target with inputs of its own") }
     }
     m.plan.variables = scan.variables.items_view().to_vec()
     m.plan.variables.sort()
