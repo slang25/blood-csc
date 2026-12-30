@@ -227,9 +227,19 @@ pub fn Way.text(w: Way, s: str) -> str fails { Stuck } {
     std.text.from_utf8_lossy(w.bytes(std.bytes.of_str(s))?)
 }
 
-/// Whether the folder is named in `d`, in UTF-8 or in UTF-16.
+/// `s` as it is in JSON where every slash has a mark before it.
+priv fn slashed(s: str) -> Vec<u8> { std.bytes.of_str(s.replace("/", "\\/")) }
+
+/// The same as `bytes` for such JSON.
+pub fn Way.slashed_bytes(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } {
+    for s in [w.from.clone(), w.to.clone()] { for c in std.bytes.of_str(s) { if c >= 0x80 || !is_name(c) && c != '/' && c != '.' && c != ' ' && c != '+' { fail Stuck { why: "it is not known how the path is written in JSON" } } } }
+    w.recommitted(w.replaced(d, slashed(w.from), slashed(w.to), 1)?)?
+}
+
+/// Whether the folder is named in `d`, in UTF-8, as JSON may write it, or in UTF-16.
 pub fn Way.is_in(w: Way, d: [u8]) -> bool {
-    std.bytes.find(d, 0, d.len(), std.bytes.of_str(w.from)) < d.len() || std.bytes.find(d, 0, d.len(), wide(w.from)) < d.len()
+    if std.bytes.find(d, 0, d.len(), std.bytes.of_str(w.from)) < d.len() { return true }
+    std.bytes.find(d, 0, d.len(), wide(w.from)) < d.len() || std.bytes.find(d, 0, d.len(), slashed(w.from)) < d.len()
 }
 
 // Reading and writing numbers in files that may not be what we take them for.
