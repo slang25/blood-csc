@@ -1,0 +1,271 @@
+/// Versions that the package Nerdbank.GitVersioning makes from the commit, the commits before it, and `version.json`.
+namespace accel
+
+/// Everything that tells one of the services it knows, and what it asks them. Without such a service none matters.
+priv fn services() -> Vec<str> { ["APPVEYOR", "bamboo.buildKey", "BITBUCKET_PIPELINE_UUID", "BITBUCKET_STEP_TRIGGERER_UUID", "BITBUCKET_COMMIT", "BUILD_VCS_NUMBER", "CI_COMMIT_SHA", "GITHUB_ACTIONS", "GITLAB_CI", "JB_SPACE_GIT_REVISION", "JENKINS_URL", "SYSTEM_TEAMPROJECTID", "TRAVIS"].to_vec() }
+/// What else it goes by.
+priv fn settings() -> Vec<str> { ["NBGV_GitEngine", "DEPENDABOT", "GITHUB_ACTOR", "_NBGV_UnitTest"].to_vec() }
+
+/// Whether a task of the package only makes the version, and a source with it in it.
+priv fn makes_version(task: str) -> bool {
+    match task[(task.rfind(".") ?? 0)..].clone() {
+        ".GetBuildVersion" | ".AssemblyVersionInfo" | ".CompareFiles" | ".SetCloudBuildVariables" => true
+        _ => false
+    }
+}
+
+/// The package's own project file without the lines that put its source before all others, which stay as they are.
+priv fn without_stamps(text: str) -> str {
+    let rest = text.clone()
+    for line in ["<_CompileWithVersionFile Include=\"$$(VersionSourceFile);@(Compile)\" />", "<Compile Remove=\"@(Compile)\" />", "<Compile Include=\"@(_CompileWithVersionFile)\" />", "<_CompileWithVersionFile Remove=\"@(_CompileWithVersionFile)\" />"] { rest = rest.replace(line, "") }
+    rest
+}
+
+/// Whether the build made its versions with this package.
+priv fn is_versioned(r: Recording, packages: str) -> bool { r.kinds.any { k => k.assembly.starts_with("$packages/nerdbank.gitversioning/") } }
+
+/// Watches what the versions are made of beside the commit. `files`: the projects, and files that say to begin in their
+/// folder. `mine` and `common`: the folders of git.
+pub fn Making.versions(mut m: Making, files: Vec<str>, at: Where, mine: str, common: str) needs { std.sys.Fs } {
+    for e in at.environment {
+        let name = e[0..e.find("=") ?? e.len()]
+        if (services().any { s => s == name }) { m.refuse("its version may come from a build server, because $name is set") }
+    }
+    let root = checkout_root(at.folder)
+    // which branch it is decides whether the version is for the public
+    m.plan.head = head_of(mine)
+    let seen = Set.new<str>()
+    let tagged = false
+    for p in files {
+        if at.is_foreign(p) || !(is_project(p) || p.ends_with(".props") || p.ends_with(".targets")) { continue }
+        let d = std.path.parent(p) ?? "/"
+        if !d.starts_with("$root/") && d != root { m.refuse("$p has a version of its own, and is not in this checkout"); continue }
+        while !seen.contains(d) {
+            seen.insert(d.clone())
+            for name in ["version.json", "version.txt"] {
+                m.either("$d/$name")
+                let text = std.sys.Fs.read_text("$d/$name") ?? ""
+                if text.contains("gitCommitIdShortAutoMinimum") { m.refuse("the version depends on every commit there is, by $d/$name") }
+                if text.contains("tags") { tagged = true }
+            }
+            if d == root { break }
+            if !look("$d/.git").is_gone() { m.refuse("$d is a checkout of its own"); break }
+            d = std.path.parent(d) ?? "/"
+        }
+    }
+    if tagged {
+        m.either("$common/packed-refs")
+        m.tags("$common/refs/tags")
+    }
+    // it is written into the source with the version
+    for s in m.plan.steps.clone() { let key = option_of(s.args, "/keyfile:"); if key != "" { let _ = m.file(absolute(std.path.parent(s.project) ?? "/", key), STILL) } }
+}
+
+/// How a project file says to begin in its own folder.
+priv const HERE: str = "<GitVersionBaseDirectory>$$(MSBuildThisFileDirectory)</GitVersionBaseDirectory>"
+
+/// Whether a project file says where the package is to look, in another way than that.
+priv fn moves_version(text: str) -> bool {
+    let rest = text.replace(HERE, "")
+    ["<GitVersionBaseDirectory", "<GitRepoRoot", "<ProjectPathRelativeToGitRepoRoot", "<NBGV_GitEngine"].any { n => rest.contains(n) }
+}
+
+/// What is checked out: a branch, or a commit.
+priv fn head_of(mine: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("$mine/HEAD") ?? "").trim() }
+
+/// What the package says of the version for a folder, in the order in which `versions/Versions.cs` says it.
+@derive(bind.Pack, Eq)
+pub struct Stamp {
+    folder: str
+    /// Whether the version is for the public.
+    is_public: str
+    assembly: str
+    file: str
+    /// With the commit in it. The only one that is always written into the assembly.
+    info: str
+    prerelease: str
+    package: str
+    commit: str
+    date: str
+    author: str
+}
+
+/// Asks the package in the folder `asker` for the versions of `folders`.
+priv fn stamps_for(at: Where, asker: str, folders: Vec<str>) -> Vec<Stamp> needs { std.sys.Process } fails { Unfit } {
+    let c = std.sys.command(at.dotnet)
+    std.sys.arg(mut c, "exec")
+    std.sys.arg(mut c, "${at.beside}/Versions.dll")
+    std.sys.arg(mut c, asker)
+    for f in folders { std.sys.arg(mut c, f) }
+    let done = std.sys.Process.run(c) catch { _ => { fail Unfit { why: "Nerdbank.GitVersioning could not be run" } } }
+    let text = std.text.from_utf8_lossy(done.stdout)
+    let lines: Vec<str> = []
+    for l in text.lines() { lines.push(l.clone()) }
+    let all: Vec<Stamp> = []
+    if lines.len() != folders.len() * 10 { fail Unfit { why: "Nerdbank.GitVersioning could not be asked for the version" } }
+    for i in 0..folders.len() {
+        let said: Vec<str> = []
+        for k in 1..10u64 { let l = lines[i * 10 + k]; said.push(l[next(l, "=", 0) + 1..].clone()) }
+        if lines[i * 10] != folders[i] || said[3] == "" || said[7].len() != 18 || said[8].len() != 18 { fail Unfit { why: "Nerdbank.GitVersioning says nothing of the version of ${folders[i]}" } }
+        all.push(Stamp { folder: folders[i].clone(), is_public: said[0].lower(), assembly: said[1].clone(), file: said[2].clone(), info: said[3].clone(), prerelease: said[4].clone(), package: said[5].clone(), commit: said[6].clone(), date: said[7].clone(), author: said[8].clone() })
+    }
+    all
+}
+
+/// Whether the text of a source with a version in it is what `s` stands for.
+priv fn Stamp.is_in(s: Stamp, text: str) -> bool {
+    if !text.contains("\"${s.info}\"") || !text.contains("\"${s.file}\"") || !text.contains("\"${s.assembly}\"") { return false }
+    for (name, value) in [("GitCommitDate", s.date.clone()), ("GitCommitAuthorDate", s.author.clone()), ("IsPublicRelease", s.is_public.clone()), ("GitCommitId", s.commit.clone())] {
+        let i = next(text, " $name = ", 0)
+        if i < text.len() && next(text, value, i) >= next(text, "\n", i) { return false }
+    }
+    true
+}
+
+/// Which of `all` the source `text` was made of.
+priv fn stamp_in(text: str, all: Vec<Stamp>) -> Option<Stamp> {
+    for s in all { if s.is_in(text) { return .Some(s.clone()) } }
+    .None
+}
+
+/// Whether the last part of the file version comes from the commit.
+priv fn Stamp.has_file(s: Stamp) -> bool { s.file.split(".").len() == 4 }
+
+/// Its first three numbers.
+priv fn Stamp.simple(s: Stamp) -> str { s.info[0..std.num.min(next(s.info, "-", 0), next(s.info, "+", 0))].clone() }
+
+/// Those with the commit, as `$(BuildVersionSimple)$(SemVerBuildSuffix)`.
+pub fn Stamp.bare(s: Stamp) -> str { "${s.simple()}${s.info[next(s.info, "+", 0)..]}" }
+
+/// What the project that has the source `text` can call its version, if that is all that is known of it.
+priv fn packages_of(text: str) -> Vec<str> {
+    let mark = "AssemblyInformationalVersionAttribute(\""
+    let at = next(text, mark, 0) + mark.len()
+    if at >= text.len() { return [] }
+    let info = text[at..next(text, "\"", at)].clone()
+    let k = next(info, "+", 0)
+    let short: str = if k < info.len() { info[k + 1..].clone() } else { "" }
+    ["${info[0..k]}", "${info[0..k]}.g$short", "${info[0..k]}-g$short"].to_vec()
+}
+
+/// Puts into `way` what changes when each of `old` becomes the one of `new` at the same place. `parted`: a project file
+/// uses the first three numbers alone, or asks whether the version is for the public.
+pub fn Way.restamp(mut way: Way, old: Vec<Stamp>, new: Vec<Stamp>, parted: bool) fails { Unfit } {
+    let stands = Map.new<str, str>()
+    for v in way.versions { stands.insert(v.0.clone(), v.1.clone()) }
+    for i in 0..old.len() {
+        let (a, b) = (old[i].clone(), new[i].clone())
+        if a.assembly != b.assembly { fail Unfit { why: "the version of its assemblies was ${a.assembly} and is ${b.assembly} here" } }
+        if (a.prerelease == "") != (b.prerelease == "") { fail Unfit { why: "its version was ${a.info} and is ${b.info} here" } }
+        if a.file != b.file && !(a.has_file() && b.has_file()) { fail Unfit { why: "the version of its files was ${a.file} and is ${b.file} here" } }
+        if parted && (a.simple() != b.simple() || a.is_public != b.is_public) { fail Unfit { why: "its version was ${a.info} and is ${b.info} here, and a project file makes something else of it" } }
+        for v in [(a.info.clone(), b.info.clone()), (a.bare(), b.bare()), (a.file.clone(), b.file.clone()), (a.package.clone(), b.package.clone())] {
+            if stands.lookup(v.0) is .Some(x) { if x != v.1 { fail Unfit { why: "${v.0} stands for two versions" } }; continue }
+            stands.insert(v.0.clone(), v.1.clone())
+            if v.0 != v.1 { way.versions.push(v.clone()) }
+        }
+        for (name, x, y) in [("GitCommitDate", a.date.clone(), b.date.clone()), ("GitCommitAuthorDate", a.author.clone(), b.author.clone()), ("IsPublicRelease", a.is_public.clone(), b.is_public.clone())] {
+            let m = Mark { of: a.info.clone(), to: b.info.clone(), name: name.clone(), old: x.clone(), new: y.clone() }
+            let known = false
+            for k in way.marks { if k.of == m.of && k.name == m.name { if k != m { fail Unfit { why: "${a.info} stands for two versions" } }; known = true } }
+            if !known { way.marks.push(m) }
+        }
+    }
+}
+
+/// `v` with other digits.
+@overflow(wrap)
+priv fn redigited(v: str) -> str {
+    let b = std.bytes.of_str(v)
+    for k in 0..b.len() { if b[k] >= '0' && b[k] <= '9' { b[k] = '0' + (b[k] - '0' + 5) % 10 } }
+    std.text.from_utf8_lossy(b)
+}
+
+/// A version like `s` of another commit, with other numbers wherever they can change.
+pub fn Stamp.unreal(s: Stamp) -> Stamp {
+    let to = s.clone()
+    to.info = redigited(s.info)
+    if s.has_file() { to.file = redigited(s.file) }
+    to.package = redigited(s.package)
+    to.date = redigited(s.date)
+    to.author = redigited(s.author)
+    to.is_public = if s.is_public == "true" { "false" } else { "true" }
+    to
+}
+
+/// What stays the same at another commit if the first three numbers do and it is for the public in both, or can be told
+/// from the commit in it.
+priv fn parts() -> Vec<str> { ["BuildVersionSimple", "BuildVersion3Components", "MajorMinorVersion", "PublicRelease", "SemVerBuildSuffix"].to_vec() }
+
+/// Whether a project file uses one of them.
+priv fn parts_stamp(text: str) -> bool { parts().any { name => text.contains("$$($name)") } }
+
+/// Whether a project file does more with what the package says than hand on the whole version, or one of its `parts`.
+priv fn takes_stamp_apart(text: str) -> bool {
+    for name in ["BuildVersion", "BuildVersionNumberComponent", "BuildNumber", "GitCommitIdShort", "GitVersionHeight", "PrereleaseVersion", "CloudBuildNumber", "NPMPackageVersion", "ChocolateyPackageVersion", "GitCommitDateTicks", "GitCommitAuthorDateTicks"] {
+        if text.contains("$$($name)") || text.contains("$$($name.") { return true }
+    }
+    for name in parts() { if text.contains("$$($name.") { return true } }
+    for line in text.lines() { if line.contains("$$([") && (parts().any { name => line.contains("$$($name)") }) { return true } }
+    takes_apart(text) || text.contains("@(NBGV_") || text.contains("@(CloudBuildVersionVars")
+}
+
+test "tasks that make a version" {
+    assert makes_version("Nerdbank.GitVersioning.Tasks.GetBuildVersion") && !makes_version("Nerdbank.GitVersioning.Tasks.StampMcpServerJson")
+    assert moves_version("<GitRepoRoot>..</GitRepoRoot>") && !moves_version("<NBGV_CacheMode>None</NBGV_CacheMode>")
+    assert moves_version("<GitVersionBaseDirectory>..</GitVersionBaseDirectory>") && !moves_version("<A/>$HERE<B/>")
+}
+
+/// A source like those of the package, for tests.
+priv fn stamped(s: Stamp, id: str) -> Vec<u8> { std.bytes.of_str("[assembly: V(\"${s.assembly}\")]\n[assembly: F(\"${s.file}\")]\n[assembly: I(\"${s.info}\")]\n x GitCommitAuthorDate = new D(${s.author}L);\n x GitCommitDate = new D(${s.date}L);\n x GitCommitId = \"$id\";\n x IsPublicRelease = ${s.is_public};\n") }
+
+test "a version of another commit" {
+    let a = Stamp { folder: "/a", is_public: "true", assembly: "1.2.0.0", file: "1.2.34.5678", info: "1.2.34-pre+0123456789", prerelease: "-pre", package: "1.2.34-pre", commit: "0123456789${"a".repeat(30)}", date: "639266162360000000", author: "639266162360000000" }
+    let w = Way { from: "/a", to: "/a", old: a.commit.clone(), new: "b".repeat(40) }
+    let b = a.clone()
+    b.is_public = "false"
+    b.file = "1.2.35.1234"
+    b.info = "1.2.35-pre+bbbbbbbbbb"
+    b.package = "1.2.35-pre.gbbbbbbbbbb"
+    b.date = "639266162370000000"
+    b.author = "639266162370000000"
+    w.restamp([a.clone()].to_vec(), [b.clone()].to_vec(), false)?
+    let there = stamped(b, "b".repeat(40))
+    assert w.marked(stamped(a, a.commit))? == there && w.back().marked(there)? == stamped(a, a.commit)
+    assert a.is_in(std.text.from_utf8_lossy(stamped(a, a.commit))) && !a.is_in(std.text.from_utf8_lossy(there))
+    // in code
+    let code = [1u8].to_vec()
+    append(mut code, loaded(a.date))
+    append(mut code, loaded(a.author))
+    let now = w.recommitted(code)?
+    assert now.view_of()[1..10] == loaded(b.date).view_of() && now.view_of()[10..] == loaded(b.author).view_of()
+    // one of the two is another now, and it cannot be told which is which
+    b.author = "639266162380000000"
+    let x = Way { from: "/a", to: "/a", old: a.commit.clone(), new: "b".repeat(40) }
+    x.restamp([a.clone()].to_vec(), [b.clone()].to_vec(), false)?
+    assert (try x.recommitted(code)) is .Err(_)
+    assert x.marked(stamped(a, a.commit))? == stamped(b, "b".repeat(40))
+    assert has_short(std.bytes.of_str("x 0123456789 y"), a.commit, [a.info.clone()].to_vec()) && !has_short(std.bytes.of_str("x ${a.info} ${a.commit}"), a.commit, [a.info.clone()].to_vec())
+    assert takes_stamp_apart("<X>$$(BuildNumber)</X>") && !takes_stamp_apart("<X>$$(AssemblyVersion)</X>")
+}
+
+test "a version with its first numbers alone" {
+    let a = Stamp { folder: "/a", is_public: "true", assembly: "4.0.0.0", file: "4.0.0", info: "4.0.0-pre.126+0123456789", prerelease: "-pre.126", package: "4.0.0-pre.126", commit: "0123456789${"a".repeat(30)}", date: "639266162360000000", author: "639266162360000000" }
+    assert a.bare() == "4.0.0+0123456789"
+    let b = a.clone()
+    b.info = "4.0.0-pre.127+bbbbbbbbbb"
+    b.package = "4.0.0-pre.127"
+    let w = Way { from: "/a", to: "/a", old: a.commit.clone(), new: "b".repeat(40) }
+    w.restamp([a.clone()].to_vec(), [b.clone()].to_vec(), true)?
+    assert w.recommitted(std.bytes.of_str("'4.0.0' '4.0.0+0123456789' '${a.info}'"))? == std.bytes.of_str("'4.0.0' '4.0.0+bbbbbbbbbb' '${b.info}'")
+    let c = b.clone()
+    c.is_public = "false"
+    assert (try w.restamp([a.clone()].to_vec(), [c].to_vec(), true)) is .Err(_)
+    b.info = "4.0.1-pre.127+bbbbbbbbbb"
+    let x = Way { from: "/a", to: "/a" }
+    assert (try x.restamp([a.clone()].to_vec(), [b].to_vec(), true)) is .Err(_)
+    assert packages_of("[AssemblyInformationalVersionAttribute(\"1.2-a+0123\")]") == ["1.2-a", "1.2-a.g0123", "1.2-a-g0123"].to_vec()
+    assert packages_of("").len() == 0
+    assert takes_stamp_apart("<X>$$(PublicRelease.ToLower())</X>") && takes_stamp_apart("<X>$$([A]::B($$(PublicRelease)))</X>")
+    assert !takes_stamp_apart("<X>$$(BuildVersionSimple)$$(SemVerBuildSuffix)</X>") && parts_stamp("<X>$$(BuildVersionSimple)</X>") && !parts_stamp("<X>$$(Version)</X>")
+}

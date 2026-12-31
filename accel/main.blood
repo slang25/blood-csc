@@ -157,7 +157,7 @@ priv fn where_of(kept: Kept, here: str, dotnet: str, home: str, log: str, env_pa
     let me = look(std.sys.Process.self_path() ?? "")
     let vars: Vec<str> = Vec.with_capacity(env_pairs.len())
     for v in env_pairs { vars.push("${v.0}=${v.1}") }
-    Where { folder: here.clone(), dotnet: dotnet.clone(), root: std.path.parent(dotnet) ?? "/", packages: std.sys.Env.var("NUGET_PACKAGES") ?? "$home/.nuget/packages", home: home.clone(), environment: move vars, cache: std.path.parent(kept.folder) ?? "/", tool: "$log ${me.modified} ${me.len}" }
+    Where { folder: here.clone(), dotnet: dotnet.clone(), root: std.path.parent(dotnet) ?? "/", packages: std.sys.Env.var("NUGET_PACKAGES") ?? "$home/.nuget/packages", home: home.clone(), environment: move vars, cache: std.path.parent(kept.folder) ?? "/", tool: "$log ${me.modified} ${me.len}", beside: std.path.parent(log) ?? "/" }
 }
 
 /// Throws away what was kept about builds that have not been asked for in a month.
@@ -347,17 +347,19 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
     }
     let at = where_of(kept, here, dotnet, home, log, env_pairs)
     let took = Took.No
-    let near = if why == "this build is new" || why == OTHER_COMMIT { near_of(kept, here) } else { [] }
+    let elsewhere = why == OTHER_COMMIT || why == OTHER_BRANCH
+    let near = if why == "this build is new" || elsewhere { near_of(kept, here) } else { [] }
     if why == "this build is new" { took = take_over(kept, .None, near, at, ask, like, t0, explain, mut why) }
-    else if why == OTHER_COMMIT && look("${kept.folder}/failed").is_gone() {
+    else if elsewhere && look("${kept.folder}/failed").is_gone() {
         // `dotnet` compiles then too, which is why all warnings are told again
         let before = kept.plan()
         if before is .Some(p) && p.refused == "" {
             // unless another command has done it already
             let done = false
-            for n in near { if n.plan.commit != "" && n.plan.commit == commit(n.plan.checkout, n.plan.shared) { done = true } }
+            let first = why.clone()
+            for n in near { if n.plan.commit != "" && n.plan.commit == commit(n.plan.checkout, n.plan.shared) && (n.plan.head == "" || n.plan.head == head_of(n.plan.checkout)) { done = true } }
             if done { took = take_over(kept, .None, near, at, ask, like, t0, explain, mut why) }
-            if took is .No { why = OTHER_COMMIT; took = take_over(kept, before, [], at, ask, like, t0, explain, mut why) }
+            if took is .No { why = first; took = take_over(kept, before, [], at, ask, like, t0, explain, mut why) }
         }
     }
     match took { .Done { code } => return .Some(code), .Left => return .None, .No => {} }

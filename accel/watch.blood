@@ -71,16 +71,20 @@ priv fn outline_with(d: [u8], info: [u8]) -> Digest fails { metadata.BadImage } 
     digest(b.view_of())
 }
 
-/// The version that Windows shows, which is also written to .deps.json. It is at the end of the resources.
+/// The version that Windows shows, which is also written to .deps.json.
 priv fn version_info(d: [u8]) -> [u8] {
+    let at = version_place(d)
+    if at == d.len() { d[..0] } else { d[at..at + metadata.u16_at(d, at)] }
+}
+
+/// Where it is, at the end of the resources, or the length of `d`.
+priv fn version_place(d: [u8]) -> u64 {
     let mark: Vec<u8> = []
     for c in std.bytes.of_str("VS_VERSION_INFO") { mark.push(c); mark.push(0) }
     let tail_from = if d.len() > 16384 { d.len() - 16384 } else { 0 }
     let at = std.bytes.find(d, tail_from, d.len(), mark)
     if at >= d.len() && tail_from > 0 { at = std.bytes.find(d, 0, tail_from + mark.len(), mark) }
-    if at >= d.len() || at < 6 { return d[..0] }
-    let len = metadata.u16_at(d, at - 6)
-    if d.len() - (at - 6) < len { d[..0] } else { d[at - 6..at - 6 + len] }
+    if at >= d.len() || at < 6 || d.len() - (at - 6) < metadata.u16_at(d, at - 6) { d.len() } else { at - 6 }
 }
 
 priv fn version_at(d: [u8], im: metadata.Image, t: u32, r: u32, c: u64) -> str { "${im.get(d, t, r, c)}.${im.get(d, t, r, c + 1)}.${im.get(d, t, r, c + 2)}.${im.get(d, t, r, c + 3)}" }

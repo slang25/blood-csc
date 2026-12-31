@@ -129,6 +129,19 @@ priv fn moved_points(d: [u8], document: u32, edited: Map<u32, Vec<Mention>>, len
     out
 }
 
+/// Whether the lines are the same but for digits.
+priv fn keeps_place(a: str, b: str) -> bool {
+    let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if x[i] != y[i] && !(x[i] >= '0' && x[i] <= '9' && y[i] >= '0' && y[i] <= '9') { return false } }
+    true
+}
+
+test "lines that keep their place" {
+    assert keeps_place("d = new D(639266162360000000L);", "d = new D(639343353480000000L);")
+    assert keeps_place("", "") && !keeps_place("a = 1;", "a = 11;") && !keeps_place("a = b;", "a = c;") && !keeps_place("a = 1;", "a = x;")
+}
+
 /// The statements that stand in another column now, by the place of their blob.
 priv fn points_of(x: Debug, d: [u8], blobs: [u8], way: Way, edits: Edits) -> Map<u32, Vec<u8>> fails { Stuck } {
     let moved = Map.new<u32, Vec<u8>>()
@@ -142,9 +155,9 @@ priv fn points_of(x: Debug, d: [u8], blobs: [u8], way: Way, edits: Edits) -> Map
         let all = mentions(old, way)?
         let expected = way.bytes(old)?
         if expected != new {
-            // lines in which something else changed too: no statement may be there
+            // lines in which something else changed too: no statement may be there, unless all keeps its place
             let (a, b) = (std.text.from_utf8_lossy(expected).split("\n"), std.text.from_utf8_lossy(new).split("\n"))
-            for k in 0..std.num.max(a.len(), b.len()) { if a.len() != b.len() || a[k] != b[k] { all.push(Mention { line: k + 1, from: 0, to: 0xFFFFFFFF }) } }
+            for k in 0..std.num.max(a.len(), b.len()) { if a.len() != b.len() || !keeps_place(a[k], b[k]) { all.push(Mention { line: k + 1, from: 0, to: 0xFFFFFFFF }) } }
         }
         edited.insert((r + 1).to_u32(), move all)
     }

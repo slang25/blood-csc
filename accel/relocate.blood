@@ -12,18 +12,24 @@ pub struct Stuck { why: str }
 
 /// From one checkout to another: absolute paths without a slash at the end. And from one commit to another,
 /// in full, where the commit is written into what is built; nothing if it stays the same. With the commit,
-/// versions that are made from it can change.
-pub struct Way { from: str, to: str, old: str = "", new: str = "", versions: Vec<(str, str)> = Vec.new<(str, str)>() }
+/// versions that are made from it can change, and what a source says of them.
+pub struct Way { from: str, to: str, old: str = "", new: str = "", versions: Vec<(str, str)> = Vec.new<(str, str)>(), marks: Vec<Mark> = Vec.new<Mark>() }
+
+/// What a source with the version `of` in it says after `NAME = `, there and here, where the version is `to`.
+@derive(Eq)
+pub struct Mark { of: str, to: str, name: str, old: str, new: str }
 
 /// The other way round.
 pub fn Way.back(w: Way) -> Way {
     let versions: Vec<(str, str)> = []
     for v in w.versions { versions.push((v.1.clone(), v.0.clone())) }
-    Way { from: w.to.clone(), to: w.from.clone(), old: w.new.clone(), new: w.old.clone(), versions }
+    let marks: Vec<Mark> = []
+    for m in w.marks { marks.push(Mark { of: m.to.clone(), to: m.of.clone(), name: m.name.clone(), old: m.new.clone(), new: m.old.clone() }) }
+    Way { from: w.to.clone(), to: w.from.clone(), old: w.new.clone(), new: w.old.clone(), versions, marks }
 }
 
 /// Only the change of commit.
-pub fn Way.only_commit(w: Way) -> Way { Way { from: w.from.clone(), to: w.from.clone(), old: w.old.clone(), new: w.new.clone(), versions: w.versions.clone() } }
+pub fn Way.only_commit(w: Way) -> Way { Way { from: w.from.clone(), to: w.from.clone(), old: w.old.clone(), new: w.new.clone(), versions: w.versions.clone(), marks: w.marks.clone() } }
 
 /// `d` with the other commit in it, in UTF-8 or UTF-16, and with the other versions. A commit is as long as the
 /// old one, so nothing moves. A version of another length is only put into text.
@@ -38,8 +44,54 @@ pub fn Way.recommitted(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } {
             }
         }
     }
+    w.redated(mut out)?
     if w.versions.len() == 0 { return out }
     w.renumbered(w.renumbered(out, 1)?, 2)?
+}
+
+/// Puts the other dates into compiled code, where each is a number that is loaded: `ldc.i8`.
+priv fn Way.redated(w: Way, mut d: Vec<u8>) fails { Stuck } {
+    for i in 0..w.marks.len() {
+        let m = w.marks[i]
+        if !is_date(m.name) || (w.marks.view_of()[..i].any { x => is_date(x.name) && x.old == m.old }) { continue }
+        let two = w.marks.any { x => is_date(x.name) && x.old == m.old && x.new != m.new }
+        if !two && m.old == m.new { continue }
+        let (old, new) = (loaded(m.old), loaded(m.new))
+        let k = std.bytes.find(d, 0, d.len(), old)
+        if two && k < d.len() { fail Stuck { why: "two dates in it were the same, and are not any more" } }
+        while k < d.len() {
+            for n in 0..new.len() { d[k + n] = new[n] }
+            k = std.bytes.find(d, k + new.len(), d.len(), old)
+        }
+    }
+}
+
+priv fn is_date(name: str) -> bool { name.ends_with("Date") }
+
+/// The instruction that loads the number `s`.
+@overflow(wrap)
+priv fn loaded(s: str) -> Vec<u8> {
+    let n: u64 = 0
+    for c in std.bytes.of_str(s) { n = n * 10 + (c - '0').to_u64() }
+    let all = [0x21u8].to_vec()
+    for k in 0..8u64 { all.push(((n >> (8 * k)) & 0xFF).to_u8()) }
+    all
+}
+
+/// The source `d`, in which Nerdbank.GitVersioning wrote down the version, as it is at the other commit.
+pub fn Way.marked(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } {
+    let text = std.text.from_utf8_lossy(d)
+    for m in w.marks {
+        if !text.contains("\"${m.of}\"") { continue }
+        let i = next(text, " ${m.name} = ", 0)
+        // it has none if there is no commit, or if the project does not want them
+        if i == text.len() { continue }
+        let end = next(text, "\n", i)
+        let at = next(text, m.old, i)
+        if at >= end { fail Stuck { why: "its ${m.name} comes from somewhere else" } }
+        text = "${text[0..at]}${m.new}${text[at + m.old.len()..]}"
+    }
+    w.recommitted(std.bytes.of_str(text))?
 }
 
 /// Where the first of the old versions is in `d`, from `at` on, and which: the longest, if one starts with another.
@@ -73,7 +125,9 @@ priv fn Way.renumbered(w: Way, d: [u8], unit: u64) -> Vec<u8> fails { Stuck } {
             if unit == 2 { c = if i > 1 && d[i - 1] == 0 { d[i - 2] } else { 0 } }
             if !is_length && (c >= '0' && c <= '9' || c == '.') { fail Stuck { why: "its version is part of a longer one" } }
         }
-        if end < d.len() && (is_name(d[end]) && d[end] < 0x80 || d[end] == '.' && end + unit < d.len() && is_name(d[end + unit])) { fail Stuck { why: "its version is part of a longer one" } }
+        // in an assembly another text can come right after it, and that starts with its length
+        let goes_on = end < d.len() && (unit == 1 || end + 1 < d.len() && d[end + 1] == 0)
+        if goes_on && (is_name(d[end]) && d[end] < 0x80 || d[end] == '.' && end + unit < d.len() && is_name(d[end + unit])) { fail Stuck { why: "its version is part of a longer one" } }
         if !is_text && news[which].len() != olds[which].len() { fail Stuck { why: "its version is of another length" } }
         out.push_bytes(d[at..i])
         out.push_bytes(news[which])
@@ -86,16 +140,82 @@ priv fn Way.renumbered(w: Way, d: [u8], unit: u64) -> Vec<u8> fails { Stuck } {
     out.into_vec()
 }
 
+/// `d`, which may be an assembly, with the other commit, versions and dates in it, and in its version for Windows, which
+/// says two of the versions in numbers too, those.
+pub fn Way.program(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } {
+    let out = w.recommitted(d)?
+    if w.versions.len() == 0 { return out }
+    let at = version_place(d)
+    if at == d.len() { return out }
+    let old = version_info(d)
+    let new = (part(out, at, old.len())?).to_vec()
+    count_anew(old, mut new, is_sharp(d))?
+    put_all(mut out, at, new)?
+    out
+}
+
+/// Whether F# made the assembly `d`.
+pub fn is_sharp(d: [u8]) -> bool { std.bytes.find(d, 0, d.len(), b"FSharpInterfaceDataVersionAttribute") < d.len() }
+
+/// Puts the numbers into `new`, a version for Windows, that belong to the texts in it, if those in `old` do.
+priv fn count_anew(old: [u8], mut new: Vec<u8>, sharp: bool) fails { Stuck } {
+    if old.len() < 92 || n32(old, 40)? != 0xFEEF04BD { return }
+    for (name, at) in [("FileVersion", 48u64), ("ProductVersion", 56)] {
+        let was = numbers(shown(old, name)?, sharp, name == "ProductVersion")
+        let now = numbers(shown(new, name)?, sharp, name == "ProductVersion")
+        if was == now { continue }
+        if part(old, at, 8)? != was { fail Stuck { why: "its version is counted in another way" } }
+        put_all(mut new, at, now)?
+    }
+}
+
+/// The text `name` in the version for Windows, `d`, or nothing.
+priv fn shown(d: [u8], name: str) -> str fails { Stuck } {
+    let key = wide("$name\0")
+    let i = std.bytes.find(d, 0, d.len(), key)
+    if i == d.len() { return "" }
+    i = aligned(i + key.len(), 4)
+    let all: Vec<u8> = []
+    while n16(d, i)? != 0 { all.push(if d[i + 1] == 0 && d[i] < 0x80 { d[i] } else { '?' }); i += 2 }
+    std.text.from_utf8_lossy(all)
+}
+
+/// The four numbers that a compiler makes of the version `s`, two and two with the second first, as Windows has them.
+/// C# takes nothing from more than four parts, and stops after one that is more than a number. F# takes such a part as
+/// zero, but for the fourth, and nothing at all if it is the version of the file.
+priv fn numbers(s: str, sharp: bool, of_product: bool) -> Vec<u8> {
+    let four = [0u64, 0, 0, 0].to_vec()
+    let parts = s.split(".")
+    let is_plain = parts.all { p => p != "" && (std.bytes.of_str(p).all { c => c >= '0' && c <= '9' }) }
+    if if sharp { is_plain || of_product } else { parts.len() <= 4 } {
+        for k in 0..std.num.min(parts.len(), 4) {
+            let n: u64 = 0
+            let whole = parts[k] != ""
+            let big = false
+            for c in std.bytes.of_str(parts[k]) {
+                if c < '0' || c > '9' { whole = false; break }
+                n = n * 10 + (c - '0').to_u64()
+                if n > 0xFFFF { big = true; n = n % 0x10000 }
+            }
+            four[k] = if sharp && !is_plain && (big || !whole && k < 3) { 0 } else { n }
+            if !sharp && !whole { break }
+        }
+    }
+    let all: Vec<u8> = []
+    for k in [1u64, 0, 3, 2] { all.push((four[k] & 0xFF).to_u8()); all.push((four[k] >> 8).to_u8()) }
+    all
+}
+
 /// The version that Windows shows, `d`, with the other commit and versions in it. Every part starts with its own
 /// length, so a longer text changes the length of all that it is in.
-pub fn Way.version_info(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } {
+pub fn Way.version_info(w: Way, d: [u8], sharp: bool) -> Vec<u8> fails { Stuck } {
     let out: Vec<u8> = []
-    if d.len() > 0 { let _ = w.version_part(d, 0, mut out)? }
+    if d.len() > 0 { let _ = w.version_part(d, 0, sharp, mut out)?; count_anew(d, mut out, sharp)? }
     out
 }
 
 /// The part at `at`, and all in it: a length, the length of its value, whether that is text, a name, and the value.
-priv fn Way.version_part(w: Way, d: [u8], at: u64, mut out: Vec<u8>) -> u64 fails { Stuck } {
+priv fn Way.version_part(w: Way, d: [u8], at: u64, sharp: bool, mut out: Vec<u8>) -> u64 fails { Stuck } {
     let start = out.len()
     let end = at + n16(d, at)?
     let count = n16(d, at + 2)?
@@ -123,10 +243,10 @@ priv fn Way.version_part(w: Way, d: [u8], at: u64, mut out: Vec<u8>) -> u64 fail
         i = aligned(i, 4)
         let whole = aligned(out.len(), 4)
         fill(mut out, whole)?
-        i = w.version_part(d, i, mut out)?
+        i = w.version_part(d, i, sharp, mut out)?
     }
     // F# counts what fills a text up to four bytes as a part of it
-    if i < end { let whole = aligned(out.len(), 4); fill(mut out, whole)? }
+    if i < end || sharp { let whole = aligned(out.len(), 4); fill(mut out, whole)? }
     put16(mut out, start, out.len() - start)?
     end
 }
@@ -139,15 +259,23 @@ pub fn Way.is_dated(w: Way, d: [u8]) -> bool {
     false
 }
 
-/// Whether the start of the commit stands somewhere without the rest of it, as in a short version.
-priv fn has_short(d: [u8], commit: str) -> bool {
+/// Whether the start of the commit stands somewhere without the rest of it, as in a short version, and not in one of
+/// the texts `known`.
+priv fn has_short(d: [u8], commit: str, known: Vec<str>) -> bool {
     if commit.len() != 40 { return false }
-    for whole in [std.bytes.of_str(commit), wide(commit)] {
-        let some = whole.len() / 40 * 7
+    for unit in [1u64, 2] {
+        let whole = if unit == 1 { std.bytes.of_str(commit) } else { wide(commit) }
+        let some = 7 * unit
+        let texts: Vec<Vec<u8>> = []
+        for k in known { texts.push(if unit == 1 { std.bytes.of_str(k) } else { wide(k) }) }
         let i = std.bytes.find(d, 0, d.len(), whole.view_of()[0..some])
         while i < d.len() {
-            if d.len() - i < whole.len() || !std.slice.eq(d[i..i + whole.len()], whole) { return true }
-            i = std.bytes.find(d, i + whole.len(), d.len(), whole.view_of()[0..some])
+            let is_whole = d.len() - i >= whole.len() && std.slice.eq(d[i..i + whole.len()], whole)
+            if !is_whole && !(texts.any { t =>
+                let k = std.bytes.find(t, 0, t.len(), whole.view_of()[0..some])
+                k < t.len() && k <= i && i - k + t.len() <= d.len() && std.slice.eq(d[i - k..i - k + t.len()], t)
+            }) { return true }
+            i = std.bytes.find(d, i + some, d.len(), whole.view_of()[0..some])
         }
     }
     false
@@ -674,6 +802,28 @@ pub fn moved_debug(d: [u8], way: Way, known: Moved, edits: Edits, library: str) 
     out
 }
 
+/// Where the names `d` are cut: the writer keeps them in buffers of 4096 bytes, and cuts no character in two.
+priv fn name_cuts(d: [u8]) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let at: u64 = 4096
+    while at < d.len() {
+        while d[at] >= 0x80 && d[at] < 0xC0 { at -= 1 }
+        all.push(at)
+        at += 4096
+    }
+    all
+}
+
+test "names in several buffers" {
+    let d: Vec<u8> = Vec.filled(9000, 'a')
+    assert name_cuts(d) == [4096u64, 8192].to_vec() && name_cuts(d[..4096]).len() == 0
+    // a character of three bytes, of which one fits
+    d[4095] = 0xE2
+    d[4096] = 0x82
+    d[4097] = 0xAC
+    assert name_cuts(d) == [4095u64, 8191].to_vec()
+}
+
 /// Where the pieces end in which Roslyn's writer hands a debug file to the compressor.
 priv fn pieces(d: [u8]) -> Vec<u32> fails { Stuck } {
     let t = tables_of(d)?
@@ -700,7 +850,9 @@ priv fn pieces(d: [u8]) -> Vec<u32> fails { Stuck } {
         last = e
     }
     all.push(strings)
-    all.push((stream(t.streams, "#US")?).at)
+    let after = (stream(t.streams, "#US")?).at
+    for x in name_cuts(part(d, strings, less(after, strings)?)?) { all.push(strings + x) }
+    all.push(after)
     let guids = stream(t.streams, "#GUID")?
     let g = guids.at
     while g < guids.at + guids.len { all.push(g); g += 16 }
@@ -864,7 +1016,7 @@ pub struct Tools {
 /// The assembly `d`, moved, given its moved debug file, also if that is inside it.
 pub fn moved_assembly(d: [u8], debug: [u8], x: Tools) -> Vec<u8> needs { Zlib } fails { Stuck } {
     let l = layout_of(d)?
-    let base = x.way.recommitted(d)?
+    let base = x.way.program(d)?
     let signed = false
     if l.signature_len > 0 {
         for c in part(d, l.signature, l.signature_len)? { if c != 0 { signed = true; break } }
@@ -1041,7 +1193,7 @@ pub fn moved_reference(d: [u8], x: Tools) -> Vec<u8> needs { Zlib } fails { Stuc
     for n in x.renames.names.keys_view() { if std.bytes.find(d, 0, d.len(), n) < d.len() { return moved_assembly(d, [], x)? } }
     if x.way.old == "" { return d.to_vec() }
     let l = outer_layout(d)?
-    let out = x.way.recommitted(d)?
+    let out = x.way.program(d)?
     let first = l.optional + n16(d, l.pe + 20)?
     l.section_count = n16(d, l.pe + 6)?
     if first != l.sections { blank_out(mut out, n32(d, first + 20)?, 16)? }
@@ -1138,18 +1290,62 @@ test "the version that Windows shows" {
     let one = version_text("C", "\u{a9} me")
     let whole = version_node("V", [one.clone(), version_text("P", "1.2.3-alpha.0.9+0123456789")])?
     let none = Way { from: "", to: "" }
-    assert none.version_info(whole)? == whole
+    assert none.version_info(whole, false)? == whole
     let way = Way { from: "/a", to: "/a", old: "0123456789", new: "9876543210", versions: [("1.2.3-alpha.0.9", "1.2.3-alpha.0.10")].to_vec() }
-    assert way.version_info(whole)? == version_node("V", [one, version_text("P", "1.2.3-alpha.0.10+9876543210")])?
+    assert way.version_info(whole, false)? == version_node("V", [one, version_text("P", "1.2.3-alpha.0.10+9876543210")])?
     // F# counts the two bytes after a text that ends in the middle of four
     let counted = version_text("P", "1.2.3+0123456789")
     let start = counted.len()
     counted.push(0)
     counted.push(0)
     put16(mut counted, 0, start + 2)?
-    let fsharp = version_node("V", [counted.clone(), version_text("C", "me")])?
-    assert start % 4 == 2 && none.version_info(fsharp)? == fsharp
-    assert way.version_info(fsharp)?.len() == fsharp.len() && way.version_info(fsharp)? != fsharp
+    let fsharp = version_node("V", [counted.clone(), version_text("C", "you")])?
+    assert start % 4 == 2 && none.version_info(fsharp, true)? == fsharp
+    assert way.version_info(fsharp, true)?.len() == fsharp.len() && way.version_info(fsharp, true)? != fsharp
+    // also after one that ended there before
+    let even = version_text("P", "1.2.9")
+    let odd = version_text("P", "1.2.10")
+    let longer = Way { from: "/a", to: "/a", old: "0123456789", new: "9876543210", versions: [("1.2.9", "1.2.10")].to_vec() }
+    assert even.len() % 4 == 0 && odd.len() % 4 == 2
+    assert longer.version_info(version_node("V", [even.clone()])?, false)? == version_node("V", [odd.clone()])?
+    let size = odd.len()
+    odd.push(0)
+    odd.push(0)
+    put16(mut odd, 0, size + 2)?
+    assert longer.version_info(version_node("V", [even])?, true)? == version_node("V", [odd])?
+}
+
+test "the numbers in it" {
+    // as csc and fsc count
+    for (s, a, b, c, d) in [("1.2.5-beta+01", 1u16, 2u16, 5u16, 0u16), ("3.0.0-preview.4+01", 3, 0, 0, 0), ("1.2.3-alpha.0.9+01", 0, 0, 0, 0), ("1.2.3", 1, 2, 3, 0), ("1.2.3.70000", 1, 2, 3, 4464), ("1.2.x.4", 1, 2, 0, 0), ("1.2.99999999-a", 1, 2, 57599, 0), ("", 0, 0, 0, 0)] {
+        assert numbers(s, false, true) == counted(a, b, c, d) && numbers(s, false, false) == counted(a, b, c, d)
+    }
+    for (s, a, b, c, d) in [("1.2.5-beta+01", 1u16, 2u16, 0u16, 0u16), ("3.0.0-preview.4+01", 3, 0, 0, 4), ("1.2.3-alpha.0.9+01", 1, 2, 0, 0), ("1.70000.3.4", 1, 4464, 3, 4), ("1.2.x.4", 1, 2, 0, 4), ("1.2.3-9.4", 1, 2, 0, 4)] {
+        assert numbers(s, true, true) == counted(a, b, c, d)
+        assert numbers(s, true, false) == if s == "1.70000.3.4" { counted(a, b, c, d) } else { counted(0, 0, 0, 0) }
+    }
+    // the numbers, which come first, and the texts
+    let whole = wide("ab\0VS_VERSION_INFO\0\0")
+    append(mut whole, [0xBDu8, 4, 0xEF, 0xFE, 0, 0, 1, 0])
+    append(mut whole, counted(1, 2, 4, 700))
+    append(mut whole, counted(1, 2, 4, 0))
+    fill(mut whole, 92)?
+    append(mut whole, version_text("FileVersion", "1.2.4.700"))
+    fill(mut whole, aligned(whole.len(), 4))?
+    append(mut whole, version_text("ProductVersion", "1.2.4-beta+0123456789"))
+    let way = Way { from: "/a", to: "/a", old: "0123456789", new: "9876543210", versions: [("1.2.4.700", "1.2.5.801"), ("1.2.4-beta", "1.2.5-beta")].to_vec() }
+    let now = way.recommitted(whole)?
+    count_anew(whole, mut now, false)?
+    assert now[48..56] == counted(1, 2, 5, 801) && now[56..64] == counted(1, 2, 5, 0)
+    whole[48] = 9
+    assert (try count_anew(whole, mut now, false)) is .Err(_)
+}
+
+/// Four numbers as Windows has them, for the test.
+priv fn counted(a: u16, b: u16, c: u16, d: u16) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for n in [b, a, d, c] { all.push((n & 0xFF).to_u8()); all.push((n >> 8).to_u8()) }
+    all
 }
 
 /// A part of such a version, as a compiler writes it, for the test.

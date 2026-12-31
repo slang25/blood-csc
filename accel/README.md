@@ -75,7 +75,7 @@ A build is recorded again after
 
 A build is left to MSBuild altogether if it runs a task that is not in `tasks.blood`, another program, or a
 target with inputs of its own, or if it copies by hard links. `explain` names the reason. One such project is
-enough for a whole solution, and that is common: Nerdbank.GitVersioning and translated resources both do it. Targets that are never started, such as those for
+enough for a whole solution, and that is common: translated resources do it. Targets that are never started, such as those for
 publishing, do not count.
 
 ### Packages made with every build
@@ -95,6 +95,19 @@ byte is different, the build is left to MSBuild.
 - Left to MSBuild: a `.nuspec` of your own, packages with sources, tools, `Deterministic=false`, empty files and names
   beyond ASCII in a package, and packages that name the commit when the assemblies do not.
 - If nothing was checked out but a commit when the build was recorded, it is recorded again on a branch.
+
+### Versions from Nerdbank.GitVersioning
+
+The version depends on the commit, those before it, the branch and `version.json`, so we watch those. At another commit or
+on another branch `Versions.dll`, a small program next to the stand-in, asks the package itself what the versions are now. That
+takes 0.2 to 0.4 seconds. The rest is as [after any commit](#after-a-commit).
+
+Left to MSBuild:
+
+- a build on a build server, as the version may come from there
+- `gitCommitIdShortAutoMinimum` in `version.json`, a project that says where the package is to look, other than in its own
+  folder, and a project in a checkout inside this one
+- versions of the package before 3
 
 ## Taking over the build of another checkout
 
@@ -145,6 +158,10 @@ compared. Seen at two commits in one place, it is trusted for commits only.
 the part after the hyphen is different, it is replaced wherever it stands. If it is longer or shorter than before, as
 from `alpha.0.9` to `alpha.0.10`, the assemblies that hold it are compiled.
 
+**Versions from Nerdbank.GitVersioning:** the versions, the commit and its two dates are swapped in the source that the package
+writes, in the assemblies and in what Windows shows of them. If a commit makes the version public, or not public any more, everything
+is compiled, and so are assemblies in which the commit had one date twice and now has two.
+
 **Nothing goes on the shelf that we could not make ourselves.** Each file is made again from what we think it
 is made of, moved to a place that does not exist and back, and has to be the same. If one of MSBuild's files
 is not, or is of a kind we do not know, the build stays off the shelf. If an assembly is not, it is compiled in
@@ -160,7 +177,10 @@ Not taken over:
 - a build of another commit, if a short form of the commit is written somewhere
 - a build of another commit with versions from git tags, if there are other tags, if the first three numbers of the
   version change, if either commit is a release, or if a project file takes the version apart
+- a build of another commit with versions from Nerdbank.GitVersioning, if the version of the assemblies changes, if a package is named after
+  the version, or if a project file makes something else of it
 - a build that writes outside its checkout, or reads files next to it
+- a build in which Myriad writes sources, as it goes by the times of files
 - a Debug build of a web project with SDK 11.0.100 or 11.0.101. For Hot Reload these make a private key in `obj`, one for each project and
   checkout, and a key must not get around. `EnableHotReloadInRuntimeConfigDevFile=false` turns that off
 - with version 1.0.0 of the SourceLink packages, the build of a clone in a `git worktree` or the other way round, as that
@@ -187,6 +207,7 @@ A worktree that takes over a build does not repeat what `protoc` warned of in it
 | `compile.blood` | reads a compiler's command line, `csc`'s or `fsc`'s |
 | `protos.blood` | what `protoc` read and made |
 | `parcels.blood` | what is in a NuGet package, and making one |
+| `versions.blood`, `versions/` | versions from Nerdbank.GitVersioning, and the program in C# that asks for them |
 | `plan.blood` | makes a plan, and says whether it still holds |
 | `watch.blood` | looks at files, folders and the commit |
 | `replay.blood` | carries out a plan |
@@ -215,8 +236,8 @@ A worktree that takes over a build does not repeat what `protoc` warned of in it
 | `verify_sources.py` | adds, renames and removes sources where that means more than one more file to compile |
 | `verify_copies.sh` | edits a file that is copied only if newer, after builds in which it was not copied |
 | `verify_fsharp.py`, `verify_protos.py` | run `verify.py` and `verify_adopt.py` on a small repository with F#, and on one with gRPC |
-| `verify_packages.py` | the same with packages made with every build |
-| `verify_made.py` | what those three share |
+| `verify_packages.py`, `verify_versions.py` | the same with packages made with every build, and with versions from Nerdbank.GitVersioning |
+| `verify_made.py` | what those four share |
 | `verify_zip.py` | what is in a package but for the times, for the others to compare |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
 
