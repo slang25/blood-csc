@@ -1,6 +1,6 @@
 """Builds the same edits with the stand-in and with `dotnet`, and compares all that they leave.
 
-    accel/verify.py SHIM_FOLDER REPOSITORY FILE.cs|FILE.fs [build arguments | run ... | test ...]
+    accel/verify.py SHIM_FOLDER REPOSITORY FILE.cs|FILE.fs|FILE.proto [build arguments | run ... | test ...]
 
 For every step the edit is made, and both build from exactly the same tree at the same path: first
 `dotnet`, then, with the tree put back as it was, the stand-in. The next step goes on from the tree
@@ -59,16 +59,27 @@ def git(*a): subprocess.run(["git", "-C", repo, "-c", "user.name=v", "-c", "user
 
 source = open(file, encoding="utf-8-sig").read()
 bom = open(file, "rb").read(3) == b"\xef\xbb\xbf"
-extra = os.path.join(where, "BloodProbeExtra.cs")
+ending = os.path.splitext(file)[1]
+extra = os.path.join(where, "BloodProbeExtra" + ending)
+
+# of each language: code that others cannot see, code that they can, a mistake, and a new file before and after an edit
+BODY, PUBLIC, ERROR, NEW, NEWER = {
+    ".cs": ("internal static class BloodProbe { internal static int P() => %d; }\n",
+            "/// <summary>P</summary>\npublic static class BloodProbe2 {\n/// <summary>P</summary>\npublic static int P%d() => 42; }\n",
+            "class BloodProbe { int P() => nothing; }\n", "internal static class BloodProbeExtra { }\n", "internal static class BloodProbeExtra { internal const int A = 1; }\n"),
+    ".fs": ("module internal BloodProbe =\n    let p () = %d\n", "module BloodProbe2 =\n    /// P\n    let p%d () = 42\n",
+            "module BloodProbe =\n    let p () : int = nothing\n", "module BloodProbeExtra\n", "module BloodProbeExtra\nlet a = 1\n"),
+    ".proto": ("// %d\n", "message BloodProbe { int32 p%d = 1; }\n", "message BloodProbe { Nothing p = 1; }\n",
+               'syntax = "proto3";\n', 'syntax = "proto3";\nmessage BloodProbeExtra { int32 a = 1; }\n'),
+}[ending]
 
 
-fsharp = file.endswith(".fs")
-if fsharp: extra = extra[:-3] + ".fs"
+def write(text, to=file, encoding="utf-8-sig" if bom else "utf-8"):
+    with open(to, "w", encoding=encoding, newline="") as f: f.write(text)
 
 
-def write(text): open(file, "w", encoding="utf-8-sig" if bom else "utf-8", newline="").write(text)
-def body(n): return source + "\nmodule internal BloodProbe =\n    let p () = %d\n" % n if fsharp else source + "\ninternal static class BloodProbe { internal static int P() => %d; }\n" % n
-def public(n): return source + "\nmodule BloodProbe2 =\n    /// P\n    let p%d () = 42\n" % n if fsharp else source + "\n/// <summary>P</summary>\npublic static class BloodProbe2 {\n/// <summary>P</summary>\npublic static int P%d() => 42; }\n" % n
+def body(n): return source + "\n" + BODY % n
+def public(n): return source + "\n" + PUBLIC % n
 
 
 def drop_output():
@@ -97,9 +108,9 @@ def branch(): git("checkout", "-q", "-b", "probe-%d" % time.time()); write(body(
 
 steps = [
     ("first build", lambda: None), ("nothing", lambda: None), ("body", lambda: write(body(1))), ("body again", lambda: write(body(2))),
-    ("public", lambda: write(public(1))), ("touch", lambda: os.utime(file)), ("error", lambda: write(source + ("\nmodule BloodProbe =\n    let p () : int = nothing\n" if fsharp else "\nclass BloodProbe { int P() => nothing; }\n"))),
-    ("error again", lambda: None), ("mended", lambda: write(body(3))), ("lost output", drop_output), ("new file", lambda: open(extra, "w").write("module BloodProbeExtra\n" if fsharp else "internal static class BloodProbeExtra { }\n")),
-    ("edit new file", lambda: open(extra, "w").write("module BloodProbeExtra\nlet a = 1\n" if fsharp else "internal static class BloodProbeExtra { internal const int A = 1; }\n")), ("file gone", lambda: os.remove(extra)),
+    ("public", lambda: write(public(1))), ("touch", lambda: os.utime(file)), ("error", lambda: write(source + "\n" + ERROR)),
+    ("error again", lambda: None), ("mended", lambda: write(body(3))), ("lost output", drop_output), ("new file", lambda: write(NEW, extra, "utf-8")),
+    ("edit new file", lambda: write(NEWER, extra, "utf-8")), ("file gone", lambda: os.remove(extra)),
     ("settings", settings), ("project", edit_project), ("after project", lambda: write(body(4))),
     ("environment", lambda: environment.update(Product="Other")), ("environment back", lambda: environment.pop("Product")),
     *([("commit", commit), ("body after commit", lambda: write(body(5))), ("branch", branch), ("switch back", lambda: git("checkout", "-q", "-"))] if is_git else []),

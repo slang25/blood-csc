@@ -1,0 +1,74 @@
+/// gRPC: C# that `protoc` makes of `.proto` files, with the package Grpc.Tools. What it makes stays as it is
+/// while the `.proto` files do, and those that they import. A replay does not run it: a change to one of them
+/// means recording again.
+namespace accel
+
+/// Beside the assembly, `protoc` writes what it made of each `.proto` file, and what it read for that.
+priv const DEPENDENCIES: str = ".protodep"
+
+/// What `protoc` made, and what it read for that.
+priv struct Protos { made: Vec<str>, read: Vec<str> }
+
+/// Reads one of those files, with paths as they are from `dir`: a name a line, with `\` after all but the last,
+/// and `:` between what was made and what was read.
+priv fn protos_in(text: str, dir: str) -> Protos {
+    let p = Protos { made: [], read: [] }
+    let reads = false
+    for l in text.lines() {
+        let line = l.trim()
+        if line.ends_with("\\") { line = line[0..line.len() - 1].trim() }
+        let i = next(line, ":", 0)
+        if !reads && i < line.len() {
+            reads = true
+            if i > 0 { p.made.push(absolute(dir, line[0..i].trim())) }
+            line = line[i + 1..].trim()
+        }
+        if line == "" { continue }
+        if reads { p.read.push(absolute(dir, line)) } else { p.made.push(absolute(dir, line)) }
+    }
+    p
+}
+
+/// What `protoc` made for the project `project`, whose assembly is made in `folder`.
+priv fn protos_of(project: str, folder: str) -> Protos needs { std.sys.Fs } {
+    let all = Protos { made: [], read: [] }
+    for e in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() {
+        if !e.name.ends_with(DEPENDENCIES) { continue }
+        let p = protos_in(std.sys.Fs.read_text("$folder/${e.name}") ?? "", std.path.parent(project) ?? "/")
+        for x in p.made { all.made.push(x.clone()) }
+        for x in p.read { all.read.push(x.clone()) }
+    }
+    all
+}
+
+/// What is in the way of leaving out the command `line`, or nothing: a program that is not from a package, or
+/// something it does that we have not studied.
+priv fn unknown_to_protoc(line: str, packages: str) -> str {
+    // the names in it are not quoted, so a space may be in one of them
+    let program = line[0..next(line, " --", 0)].clone()
+    if !program.starts_with("$packages/") || leaf(program) != "protoc" { return program }
+    for word in line.split(" --")[1..] {
+        let name = word[0..next(word, "=", 0)].clone()
+        match name {
+            "csharp_out" | "csharp_opt" | "grpc_out" | "grpc_opt" | "proto_path" | "dependency_out" | "error_format" | "experimental_allow_proto3_optional" => {}
+            "plugin" => if !word.starts_with("plugin=protoc-gen-grpc=$packages/") { return "--$word" }
+            _ => return "--$word"
+        }
+    }
+    ""
+}
+
+test "what protoc read" {
+    let p = protos_in("obj/Debug/P/A b.cs \\\nobj/Debug/P/AGrpc.cs: /p/include/google/protobuf/any.proto\\\n ../shared/c.proto\\\n P/a b.proto", "/r/x")
+    assert p.made == ["/r/x/obj/Debug/P/A b.cs", "/r/x/obj/Debug/P/AGrpc.cs"].to_vec()
+    assert p.read == ["/p/include/google/protobuf/any.proto", "/r/shared/c.proto", "/r/x/P/a b.proto"].to_vec()
+    assert (protos_in("", "/r")).made.len() == 0
+}
+
+test "what protoc is asked to do" {
+    let line = "/p/grpc.tools/2/tools/linux_x64/protoc --csharp_out=obj/P --plugin=protoc-gen-grpc=/p/grpc.tools/2/tools/linux_x64/grpc_csharp_plugin --grpc_out=obj/P --proto_path=. --dependency_out=obj/x.protodep --error_format=msvs a.proto"
+    assert unknown_to_protoc(line, "/p") == ""
+    assert unknown_to_protoc(line, "/q") == "/p/grpc.tools/2/tools/linux_x64/protoc"
+    assert unknown_to_protoc(line.replace("=/p/grpc.tools/2/tools/linux_x64/grpc_csharp", "=/w/mine"), "/p") == "--plugin=protoc-gen-grpc=/w/mine_plugin"
+    assert unknown_to_protoc(line.replace(" a.proto", " --descriptor_set_out=x.pb a.proto"), "/p") == "--descriptor_set_out=x.pb a.proto"
+}

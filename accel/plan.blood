@@ -356,6 +356,11 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
             if c.line.contains("${at.packages}/minver/") && c.line.contains("/MinVer.dll") { versions = true } else { m.refuse("it runs ${c.line[0..if c.line.len() < 100 { c.line.len() } else { 100 }]}") }
             continue
         }
+        if c.task == "ProtoCompile" {
+            let what = unknown_to_protoc(c.line, at.packages)
+            if what != "" { m.refuse("protoc is run with $what") }
+            continue
+        }
         if c.task != "Csc" && c.task != "Fsc" { m.refuse("${c.task} runs a program"); continue }
         let p = r.projects.get(c.project) ?? Project { file: "", framework: "", evaluation: NOWHERE }
         let folder = std.path.parent(p.file) ?? "/"
@@ -444,6 +449,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         }
         let _ = m.file(g.path, STILL)
     }
+    m.imports_of_protos(r)
     let moved = Set.new<str>()
     for v in m.plan.moves { moved.insert(m.plan.files[v.from.to_u64()].clone()) }
     // each of them is named, copied or not
@@ -619,6 +625,21 @@ pub fn Making.steps_are_whole(mut m: Making, at: Where) needs { std.sys.Fs } {
                 m.refuse("${s.project} refers to $full by its path")
             }
         }
+    }
+}
+
+/// Watches what the `.proto` files import, which no task is given.
+pub fn Making.imports_of_protos(mut m: Making, r: Recording) needs { std.sys.Fs } {
+    let read = Set.new<str>()
+    let any = false
+    for g in r.given { if g.task == "ProtoReadDependencies" { any = true; break } }
+    if !any { return }
+    for s in m.plan.steps.clone() {
+        for x in protos_of(s.project, std.path.parent(m.plan.files[s.writes[0].to_u64()]) ?? "/").read { read.insert(x.clone()) }
+    }
+    for x in read.items_view() { if !look(x).is_gone() { let _ = m.file(x, STILL) } }
+    for g in r.given {
+        if g.task == "ProtoReadDependencies" && g.parameter == "Protobuf" && !read.contains(g.path) { m.refuse("we cannot tell what ${g.path} imports"); return }
     }
 }
 
