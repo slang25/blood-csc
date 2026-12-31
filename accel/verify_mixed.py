@@ -222,7 +222,7 @@ def check(name):
     truth, mine = real(name, at, steps), go(at, steps, "explain")
     ways = [s for s in steps if isinstance(s, str)]
     commands = [s for s in steps if isinstance(s, list)]
-    out, bad, failed = [], 0, False
+    out, bad, failed, others = [], 0, False, False
     for k, (command, way, a, b) in enumerate(zip(commands, ways, truth, mine)):
         differ = []
         failed = failed or bool(a[0]) and command[0] != "run"
@@ -246,8 +246,10 @@ def check(name):
         how = next((w for n in b[4] for w, m in ((took, "took over"), (again, "replayed"), (noted, "recording")) if n.startswith(m)), "left")
         if way and how != way:
             differ.append(f"done in another way: {how}")
-        # How programs are started is known from the other worktree, except by the runner that we do not know
-        if way in (took, again) and (command[0] == "run" or command[0] == "test" and runner == "mtp") and not any(n.startswith(("starting ", "running the tests")) for n in b[4]):
+        # How programs are started is known from the other worktree, except by the runner that we do not know. Another
+        # sequence may have put a build on the shelf that fits as well, and not have started anything yet
+        others = others or any(n.startswith("took over the build in ") and not n.startswith(f"took over the build in {donor} ") for n in b[4])
+        if way in (took, again) and not others and (command[0] == "run" or command[0] == "test" and runner == "mtp") and not any(n.startswith(("starting ", "running the tests")) for n in b[4]):
             differ.append("the real one was asked how to start it")
         bad += bool(differ)
         said = next((n for n in b[4] if n.startswith(("took over", "recording", "left", "replayed"))), "").replace(at, "ROOT").replace(work, "")

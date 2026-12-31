@@ -103,6 +103,8 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, 
     for v in p.moves { if v.step == NONE { follow(v, p, mut s, mut changed)? } }
     let said: Vec<bool> = []
     for i in 0..p.said.len() { said.push(false) }
+    // whether packages can be made shows at the end
+    if p.parcels.len() > 0 { out.patient = true }
 
     let poll = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poll) }
@@ -242,7 +244,9 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, 
     // MSBuild takes over: it must not find a file half written
     Vec.drain_with(move others) { move child => let _ = try std.sys.IoChild.wait(move child) }
     for f in other_files { let _ = try std.sys.Fs.remove(f) }
+    if lost == "" && p.parcels.len() > 0 { lost = w.send(p, mut s, changed, mut out, mut hand) }
     if lost != "" { return .Lost { why: lost } }
+    out.patient = false
     if out.errors.len() > 0 {
         // what we did not get to is not as it should be, which has to be seen next time
         for i in 0..p.steps.len() { if !w.is_done[i] { for o in p.steps[i].writes { if changed[o.to_u64()] { s.seen[o.to_u64()] = NOTHING } } } }

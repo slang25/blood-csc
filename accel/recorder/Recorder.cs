@@ -217,6 +217,12 @@ public sealed class Recorder : ILogger
     /// <summary>The files given to a task, and for items whether they are to be copied to the output.</summary>
     void Given(TaskParameterEventArgs p, BuildEventContext? c)
     {
+        // what a package is made of, when it is not made again
+        if (p.Items != null && p.Kind == TaskParameterMessageKind.AddItem && p.ItemType is "NuGetPackInput" or "NuGetPackOutput")
+        {
+            foreach (var o in p.Items) if (o is ITaskItem x && x.ItemSpec.Length > 0) SayOnce("packed", (c?.ProjectContextId ?? -1).ToString(), p.ItemType!, Path.GetFullPath(Path.Combine(ProjectDir(c), x.ItemSpec.Replace('\\', Path.DirectorySeparatorChar))));
+            return;
+        }
         // what is to be copied if it is newer: when nothing is, the target is skipped and names none of it
         var later = p.Kind == TaskParameterMessageKind.AddItem && p.ItemType == "_SourceItemsToCopyToOutputDirectory";
         if (p.Kind != TaskParameterMessageKind.TaskInput && !later || p.Items == null) return;
@@ -225,6 +231,9 @@ public sealed class Recorder : ILogger
         // what MSBuild's caches are hashes of: whole, as the order and the spelling count
         if (task == "Hash" && p.ParameterName == "ItemsToHash") Say("hash", (c?.ProjectContextId ?? -1).ToString(), Joined(p, false));
         if (task == "ResolvePackageAssets") Say("asset", $"{c!.NodeId}:{c.TaskId}", p.ParameterName ?? "", Joined(p, true));
+        // what decides about a package, and where the SDK notes that it has checked one
+        if (task == "PackTask" || task.EndsWith("ValidatePackageTask")) Say("pack", (c?.ProjectContextId ?? -1).ToString(), $"{task}.{p.ParameterName}", Joined(p, false));
+        if (task == "Touch" && Target(c) == "RunPackageValidation" && p.Items.Count == 1 && p.Items[0] is ITaskItem seal) Say("pack", (c?.ProjectContextId ?? -1).ToString(), $"{task}.{p.ParameterName}", Path.GetFullPath(Path.Combine(dir, seal.ItemSpec)));
         foreach (var o in p.Items)
         {
             if (o is not ITaskItem i || i.ItemSpec.Length is 0 or > 4096 || i.ItemSpec.IndexOf('\n') >= 0) continue;

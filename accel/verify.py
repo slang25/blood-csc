@@ -1,15 +1,16 @@
 """Builds the same edits with the stand-in and with `dotnet`, and compares all that they leave.
 
-    accel/verify.py SHIM_FOLDER REPOSITORY FILE.cs|FILE.fs|FILE.proto [build arguments | run ... | test ...]
+    accel/verify.py SHIM_FOLDER REPOSITORY FILE.cs|FILE.fs|FILE.proto|FILE.md [build arguments | run ... | test ...]
 
 For every step the edit is made, and both build from exactly the same tree at the same path: first
 `dotnet`, then, with the tree put back as it was, the stand-in. The next step goes on from the tree
 that the stand-in left, so that a mistake of it would be built upon. Compared are all files outside
-.git, what is printed, and the exit code. When a file differs `dotnet` builds the step once more, and
+.git, without the times in packages, what is printed, and the exit code. When a file differs `dotnet` builds the step once more, and
 if its own two results differ in that file too, it does not count. REPOSITORY is changed: give it a clone. FILE is a source file
 in it that others depend on.
 """
 import hashlib, json, os, re, subprocess, sys, tempfile, time
+from verify_zip import contents
 
 shim, repo, file, args = os.path.abspath(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3], sys.argv[4:]
 if not os.path.exists(shim + "/dotnet") or not any(f.startswith("Recorder.") for f in os.listdir(shim)): sys.exit(f"there is no stand-in in {shim}")
@@ -35,7 +36,7 @@ def tree():
             # these hold the times of files, and so are never the same twice
             if f.endswith((".dswa.cache.json", ".AssemblyReference.cache", ".GenerateResource.cache")): continue
             p = os.path.join(d, f)
-            r[p[len(repo) + 1:]] = os.readlink(p) if os.path.islink(p) else hashlib.sha1(open(p, "rb").read()).hexdigest()
+            r[p[len(repo) + 1:]] = os.readlink(p) if os.path.islink(p) else hashlib.sha1(contents(p)).hexdigest()
     return r
 
 
@@ -71,6 +72,8 @@ BODY, PUBLIC, ERROR, NEW, NEWER = {
             "module BloodProbe =\n    let p () : int = nothing\n", "module BloodProbeExtra\n", "module BloodProbeExtra\nlet a = 1\n"),
     ".proto": ("// %d\n", "message BloodProbe { int32 p%d = 1; }\n", "message BloodProbe { Nothing p = 1; }\n",
                'syntax = "proto3";\n', 'syntax = "proto3";\nmessage BloodProbeExtra { int32 a = 1; }\n'),
+    # a text that is packed, in which nothing is a mistake
+    ".md": ("%d\n", "# %d\n", "nothing\n", "new\n", "newer\n"),
 }[ending]
 
 
@@ -136,16 +139,27 @@ for name, do in steps:
     times.append((name, t0, t1, how))
     if differ:
         # is it us, or does `dotnet` not make the same twice either?
-        sync(repo + "/", temp + "/ours/"); sync(kept, repo + "/"); build(False); again = tree()
-        unsteady |= {k for k in differ if a.get(k) != again.get(k)}
+        sync(repo + "/", temp + "/ours/")
+        for _ in range(4):
+            sync(kept, repo + "/"); build(False); again = tree()
+            unsteady |= {k for k in differ if a.get(k) != again.get(k)}
+            # some are even named after what is random in them
+            renamed = {os.path.dirname(k) for k in a.keys() ^ again.keys()}
+            unsteady |= {k for k in differ if k not in a and k not in again and os.path.dirname(k) in renamed}
+            if unsteady >= set(differ): break
         sync(temp + "/ours/", repo + "/")
         differ = [k for k in differ if k not in unsteady]
     if differ: print(f"    {len(differ)} of {len(a)} files differ: {differ[:5]}")
     if c0 != c1: print(f"    exit codes differ: {c0}, {c1}")
     lost = [l for l in told(o0) if l not in told(o1)]; more = [l for l in told(o1) if l not in told(o0)]
+    # nor pack again what is in no way new
+    if name == "touch" and lost and not more and all("Successfully created package" in l for l in lost): o1 = o0
+    # what was taken over and did not do is cleared away, and restored once more
+    if "no saved build fits" in how and more and all("up-to-date for restore" in l for l in lost) and all(l.strip().startswith("Restored ") for l in more): o1 = o0
     # expected: when a file is touched but the same, we do not compile it again and so do not repeat its
-    # warnings; and the first time we compile everything, also what `dotnet` finds up to date
-    if name == "touch" and all("Warning(s)" in l for l in more) or name == "first build" and all("Warning(s)" in l for l in lost): o1 = o0
+    # warnings; and when we see a build for the first time, or have to
+    # see all of it again, we compile everything, also what `dotnet` finds up to date
+    if name == "touch" and all("Warning(s)" in l for l in more) or (name == "first build" or how.startswith("recording")) and all("Warning(s)" in l for l in lost) and all("warning" in l.lower() for l in more): o1 = o0
     # when a project fails, MSBuild leaves out others that name it only to be built after it; we do not
     if c0 and c1 and not lost and all(" -> " in l for l in more): o1 = o0
     if told(o0) != told(o1): print("    printed differently:", *[f"\n      - {l[:300]}" for l in lost[:6]], *[f"\n      + {l[:300]}" for l in more[:6]], "" if lost or more else "(a line more or less often)")

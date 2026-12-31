@@ -40,6 +40,8 @@ each compilation starts a process, beside those of C#.
 With gRPC, what `protoc` made stays as it is while the `.proto` files, and all that they import, do. A change to one of
 them is recorded, and `protoc` runs in that build. It has to be the one from the package, without options of its own.
 
+NuGet packages that are [made with every build](#packages-made-with-every-build), with `GeneratePackageOnBuild`.
+
 `dotnet run` of a project, with its launch profile. The first start with a given profile is made by the
 real `dotnet run --no-build`, and only if it starts exactly what we expected do we start the program
 ourselves the next time. Projects that hook into `run`, such as Aspire's, are built by us and always
@@ -73,9 +75,26 @@ A build is recorded again after
 
 A build is left to MSBuild altogether if it runs a task that is not in `tasks.blood`, another program, or a
 target with inputs of its own, or if it copies by hard links. `explain` names the reason. One such project is
-enough for a whole solution, and that is common: a NuGet package made with every build,
-Nerdbank.GitVersioning and translated resources all do it. Targets that are never started, such as those for
+enough for a whole solution, and that is common: Nerdbank.GitVersioning and translated resources both do it. Targets that are never started, such as those for
 publishing, do not count.
+
+### Packages made with every build
+
+NuGet makes a package of what a project built, of other files that it names, and of a few texts of its own. When one
+of those files has changed, we make the package ourselves, with .NET's own compressor. The texts stay as NuGet wrote
+them, except for the branch and, in a build that is taken over, the commit. The result is what NuGet would have written at
+that moment, byte for byte. When a build is recorded each package is first made again from its parts, and if a single
+byte is different, the build is left to MSBuild.
+
+- Like MSBuild, we do not pack again just because of a switch of branch. The next package names the new one.
+- A project file, a readme or another file that is listed in the project means a recording, as it does without packages.
+- With `EnablePackageValidation` the SDK compares what the assemblies in the package offer. If there is more than one of them,
+  or an earlier package to compare with, a change to what they offer is recorded. For frameworks without reference
+  assemblies, such as `netstandard2.0`, that is every edit.
+- What a build with packages prints comes all at once at the end, as it can only then be certain that MSBuild is not needed.
+- Left to MSBuild: a `.nuspec` of your own, packages with sources, tools, `Deterministic=false`, empty files and names
+  beyond ASCII in a package, and packages that name the commit when the assemblies do not.
+- If nothing was checked out but a commit when the build was recorded, it is recorded again on a branch.
 
 ## Taking over the build of another checkout
 
@@ -142,6 +161,10 @@ Not taken over:
 - a build of another commit with versions from git tags, if there are other tags, if the first three numbers of the
   version change, if either commit is a release, or if a project file takes the version apart
 - a build that writes outside its checkout, or reads files next to it
+- a Debug build of a web project with SDK 11.0.100 or 11.0.101. For Hot Reload these make a private key in `obj`, one for each project and
+  checkout, and a key must not get around. `EnableHotReloadInRuntimeConfigDevFile=false` turns that off
+- with version 1.0.0 of the SourceLink packages, the build of a clone in a `git worktree` or the other way round, as that
+  version takes the root of a worktree for another folder
 - a checkout with unusual letters in its path, or where a project file looks for something in paths that is
   only in one of the two
 - a checkout where `bin` or `obj` hold what the stand-in did not make, unless it is only what `dotnet restore` leaves
@@ -163,6 +186,7 @@ A worktree that takes over a build does not repeat what `protoc` warned of in it
 | `scan.blood` | what project files ask about beyond what a build shows |
 | `compile.blood` | reads a compiler's command line, `csc`'s or `fsc`'s |
 | `protos.blood` | what `protoc` read and made |
+| `parcels.blood` | what is in a NuGet package, and making one |
 | `plan.blood` | makes a plan, and says whether it still holds |
 | `watch.blood` | looks at files, folders and the commit |
 | `replay.blood` | carries out a plan |
@@ -191,12 +215,14 @@ A worktree that takes over a build does not repeat what `protoc` warned of in it
 | `verify_sources.py` | adds, renames and removes sources where that means more than one more file to compile |
 | `verify_copies.sh` | edits a file that is copied only if newer, after builds in which it was not copied |
 | `verify_fsharp.py`, `verify_protos.py` | run `verify.py` and `verify_adopt.py` on a small repository with F#, and on one with gRPC |
-| `verify_made.py` | what those two share |
+| `verify_packages.py` | the same with packages made with every build |
+| `verify_made.py` | what those three share |
+| `verify_zip.py` | what is in a package but for the times, for the others to compare |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
 
 ## Checking it
 
-    accel/verify.py ~/some/folder CLONE src/A/B.cs|B.fs|B.proto [build arguments | run ... | test ...]
+    accel/verify.py ~/some/folder CLONE src/A/B.cs|B.fs|B.proto|B.md [build arguments | run ... | test ...]
 
 makes 23 kinds of change to a clone, one after another: edits, an error and its repair, lost output,
 files that come and go, settings, project files, the environment, commits and branches. After each it
@@ -236,8 +262,9 @@ the build. `SDK` and `TFM` choose another SDK.
 
     accel/verify_fsharp.py ~/some/folder WORK
     accel/verify_protos.py ~/some/folder WORK
+    accel/verify_packages.py ~/some/folder WORK
 
-make a small repository, with F# and C# that refer to each other or with gRPC, and run `verify.py` and `verify_adopt.py`
+make a small repository, with F# and C# that refer to each other, with gRPC or with packages, and run `verify.py` and `verify_adopt.py`
 on clones of it, several at the same time. Each takes less than a minute. `SDK` chooses another SDK.
 
 ## Good to know
