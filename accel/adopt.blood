@@ -263,6 +263,7 @@ priv fn try_step(x: Step, p: Plan, way: Way, found: Vec<str>, written: Map<str, 
     let sources: Vec<Good> = []
     for r in x.reads { let f = p.files[r.to_u64()]; if f.ends_with(".cs") { if written.lookup(f) is .Some(g) { sources.push(made[g].clone()) } } }
     for a in x.args { if a.lower() == "/deterministic-" { fixed = "it is made another every time" } }
+    if is_fsharp(x.csc) { fixed = "it is F#" }
     let unseen: Vec<(str, str)> = []
     let key = option_of(x.args, "/keyfile:")
     let key_data: Vec<u8> = if key == "" { [] } else { std.sys.Fs.read(absolute(std.path.parent(x.project) ?? "/", key)) ?? Vec.new<u8>() }
@@ -352,7 +353,7 @@ priv fn kept_versions(p: Plan, r: Recording, versions: Vec<Version>) -> Map<str,
             let made = p.files[x.writes[0].to_u64()].clone()
             let name = leaf(made)[0..leaf(made).len() - ending(made).len()].clone()
             let project = leaf(x.project)
-            let info = std.sys.Fs.read_text("${std.path.parent(made) ?? "/"}/${project[0..project.len() - ending(project).len()]}.AssemblyInfo.cs") ?? ""
+            let info = std.sys.Fs.read_text("${std.path.parent(made) ?? "/"}/${project[0..project.len() - ending(project).len()]}.AssemblyInfo.${if is_fsharp(x.csc) { "fs" } else { "cs" }}") ?? ""
             let mark = "AssemblyInformationalVersionAttribute(\""
             let start = next(info, mark, 0) + mark.len()
             let others: Vec<str> = []
@@ -911,6 +912,7 @@ fn Hand.wave(mut h: Hand, mut w: Work, p: Plan, mut s: State, mut changed: Vec<b
         for i in w.ready.clone() { if h.can_move(i, p) { now.push(i) } else { rest.push(i) } }
         if now.len() == 0 { return "" }
         w.ready = move rest
+        for i in now { freshen(p.steps[i.to_u64()], p, mut s) }
         let made = std.tasks.par_map_dynamic(now, 1) { i => h.move_step(i, p) }
         for k in 0..now.len() {
             let i = now[k]

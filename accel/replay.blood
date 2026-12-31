@@ -13,6 +13,9 @@ priv enum Ended {
 /// Compilers at work at the same time. Each uses several cores itself.
 priv const AT_ONCE: u64 = 8
 
+/// How often we look whether an F# compiler has ended, in nanoseconds. It takes half a second at least.
+priv const LOOK_EVERY: u64 = 5_000_000
+
 pub struct Work {
     /// For each step, how many it still waits for, and which wait for it.
     waits: Vec<u64>
@@ -53,6 +56,15 @@ priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) needs { s
     let to = p.files[t].clone()
     let want = if s.seen[f].digest == UNREAD { read_digest(from) } else { s.seen[f].digest }
     let have = if s.seen[t].digest == UNREAD { read_digest(to) } else { s.seen[t].digest }
+    // MSBuild copies a reference assembly only if it has another id. That of F# stands for less than all that is in it
+    if want != have && v.step != NONE && is_fsharp(p.steps[v.step.to_u64()].csc) && from.contains("/refint/") {
+        let old = std.sys.Fs.read(to) ?? Vec.new<u8>()
+        if old.len() > 0 && (try { module_id(old)? == module_id(std.sys.Fs.read(from)?)? } catch { _ => false }) {
+            s.seen[t] = look(to)
+            s.seen[t].digest = digest(old)
+            return
+        }
+    }
     if want != have {
         std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
         let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
@@ -63,6 +75,23 @@ priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) needs { s
     let now = look(to)
     now.digest = want
     s.seen[t] = now
+}
+
+/// Renews the texts that `GenerateResource` made for step `x`, if something that the project refers to is newer. MSBuild
+/// does so before it compiles, although they come out the same, and would do it all once more if we did not.
+priv fn freshen(x: Step, p: Plan, mut s: State) needs { std.sys.Fs } {
+    let beside = std.path.parent(p.files[x.writes[0].to_u64()]) ?? "/"
+    let newest: i64 = 0
+    for r in x.reads { let i = r.to_u64(); if p.roles[i] == OURS && s.seen[i].modified > newest { newest = s.seen[i].modified } }
+    for r in x.reads {
+        let i = r.to_u64()
+        // it writes them beside the assembly
+        if s.seen[i].modified >= newest || !p.files[i].ends_with(".resources") || (std.path.parent(p.files[i]) ?? "/") != beside { continue }
+        if (try std.sys.Fs.set_times(p.files[i], .Now, .Now)) is .Err(_) { continue }
+        let now = look(p.files[i])
+        now.digest = s.seen[i].digest
+        s.seen[i] = now
+    }
 }
 
 priv fn label(x: Step) -> str { if x.framework == "" { x.project.clone() } else { "${x.project}::TargetFramework=${x.framework}" } }
@@ -92,10 +121,16 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, 
     let alone_steps: Vec<u32> = []
     let alone_digests: Vec<Digest> = []
 
-    while lost == "" && (w.ready.len() > 0 || steps.len() > 0 || alone_steps.len() > 0) {
+    // those of F#, each a process of its own that writes what it says to a file
+    let others = Vec.new_linear<std.sys.IoChild>()
+    let other_steps: Vec<u32> = []
+    let other_digests: Vec<Digest> = []
+    let other_files: Vec<str> = []
+
+    while lost == "" && (w.ready.len() > 0 || steps.len() > 0 || alone_steps.len() > 0 || other_steps.len() > 0) {
         lost = hand.wave(mut w, p, mut s, mut changed, mut said, mut out)
         // start what can be started; what is up to date is done at once
-        while w.ready.len() > 0 && steps.len() < AT_ONCE && lost == "" {
+        while w.ready.len() > 0 && steps.len() + other_steps.len() < AT_ONCE && lost == "" {
             let i = w.ready.pop() ?? 0
             if !again.contains(i) { out.warn(p, i) }
             let d = inputs_digest(p.steps[i.to_u64()], s.seen)
@@ -107,6 +142,20 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, 
                 s.told[i.to_u64()] = hand.told[i.to_u64()].clone()
             }
             if !stale { lost = w.finished(i, p, mut s, mut changed); out.after(p, i, mut said); continue }
+            freshen(p.steps[i.to_u64()], p, mut s)
+            if is_fsharp(p.steps[i.to_u64()].csc) {
+                let to = "${temporary}accel-${std.sys.Process.pid()}-$i-${std.perf.now_ns()}"
+                match try start_fsharp(p.steps[i.to_u64()], to) {
+                    .Ok(child) => {
+                        Vec.push_linear(mut others, move child)
+                        other_steps.push(i)
+                        other_digests.push(d)
+                        other_files.push(to)
+                    }
+                    .Err(e) => { lost = "F#'s compiler did not start (${e.kind.message()})" }
+                }
+                continue
+            }
             let bincore = std.path.parent(p.steps[i.to_u64()].csc) ?? "/"
             if !servers.contains(bincore) { servers.insert(bincore.clone(), compiler_hash(std.sys.Fs.read("$bincore/VBCSCompiler.dll") ?? Vec.new<u8>())) }
             let name = pipe_name(p.user, bincore)
@@ -124,8 +173,36 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, 
             }
         }
         if lost != "" { continue }
+        let ended = false
+        let k = other_steps.len()
+        while k > 0 {
+            k -= 1
+            let child = others.swap_remove(k) ?? { continue }
+            let i = other_steps.swap_remove(k) ?? 0
+            let d = other_digests.swap_remove(k) ?? GONE
+            let file = other_files.swap_remove(k) ?? ""
+            match try std.sys.IoChild.try_wait(mut child) {
+                .Ok(.None) => {
+                    Vec.push_linear(mut others, move child)
+                    other_steps.push(i)
+                    other_digests.push(d)
+                    other_files.push(file)
+                }
+                .Ok(.Some(how)) => {
+                    let _ = try std.sys.IoChild.close_exit(move child)
+                    ended = true
+                    let text = std.sys.Fs.read_text(file) ?? ""
+                    let _ = try std.sys.Fs.remove(file)
+                    let code: i32 = match how { .Code { code } => code.to_i32(), _ => -1 }
+                    if lost != "" { continue }
+                    lost = if code != 0 && code != 1 { "F#'s compiler crashed" } else { w.compiled(i, d, Reply { ok: true, declined: false, code, text }, p, mut s, mut changed, mut said, mut out) }
+                }
+                .Err(_) => { std.sys.IoChild.abort(move child); lost = "F#'s compiler could not be waited for" }
+            }
+        }
+        if ended || lost != "" { continue }
         if steps.len() == 0 {
-            if alone_steps.len() == 0 { continue }
+            if alone_steps.len() == 0 { if other_steps.len() > 0 { std.sys.Clock.sleep(std.time.Duration { ns: LOOK_EVERY.to_i64() }) }; continue }
             let commands: Vec<std.sys.Command> = []
             for i in alone_steps { let x = p.steps[i.to_u64()].clone(); commands.push(alone(std.path.parent(x.csc) ?? "/", x.args, std.path.parent(x.project) ?? "/")) }
             let all = try std.sys.run_batch(commands, AT_ONCE)
@@ -143,7 +220,7 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, 
             alone_digests.clear()
             continue
         }
-        match try std.sys.Poll.wait(mut poll, mut events, .None) { .Ok(_) => {}, .Err(_) => { lost = "waiting for the compiler server failed"; continue } }
+        match try std.sys.Poll.wait(mut poll, mut events, if other_steps.len() > 0 { .Some(LOOK_EVERY) } else { .None }) { .Ok(_) => {}, .Err(_) => { lost = "waiting for the compiler server failed"; continue } }
         for e in events {
             let k = steps.find_index { x => x.to_u64() == e.token.raw } ?? steps.len()
             if k == steps.len() { continue }
@@ -162,6 +239,9 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, 
         }
     }
     Vec.drain_with(move calls) { move fd => std.sys.Fs.close_quiet(move fd) }
+    // MSBuild takes over: it must not find a file half written
+    Vec.drain_with(move others) { move child => let _ = try std.sys.IoChild.wait(move child) }
+    for f in other_files { let _ = try std.sys.Fs.remove(f) }
     if lost != "" { return .Lost { why: lost } }
     if out.errors.len() > 0 {
         // what we did not get to is not as it should be, which has to be seen next time

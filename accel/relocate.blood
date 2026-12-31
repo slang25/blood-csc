@@ -125,6 +125,8 @@ priv fn Way.version_part(w: Way, d: [u8], at: u64, mut out: Vec<u8>) -> u64 fail
         fill(mut out, whole)?
         i = w.version_part(d, i, mut out)?
     }
+    // F# counts what fills a text up to four bytes as a part of it
+    if i < end { let whole = aligned(out.len(), 4); fill(mut out, whole)? }
     put16(mut out, start, out.len() - start)?
     end
 }
@@ -774,7 +776,14 @@ priv fn outer_layout(d: [u8]) -> Layout fails { Stuck } {
     l
 }
 
-/// How a debug file names the assembly `d`.
+/// The id of the module in `d`, where a compiler has put it in a section of its own as well: that is what MSBuild reads.
+priv fn module_id(d: [u8]) -> Vec<u8> fails { Stuck } {
+    let l = outer_layout(d)?
+    if std.bytes.find(d, 0, l.sections, std.bytes.of_str(".mvid")) >= l.sections { fail Stuck { why: "it does not show its id" } }
+    (part(d, (stream(streams(d, l.metadata)?, "#GUID")?).at, 16)?).to_vec()
+}
+
+/// How a debug file names the assembly `d`: its time stamp, its size and its id.
 pub fn identity(d: [u8]) -> Vec<u8> fails { Stuck } {
     let l = outer_layout(d)?
     let r = (part(d, l.pe + 8, 4)?).to_vec()
@@ -1132,6 +1141,15 @@ test "the version that Windows shows" {
     assert none.version_info(whole)? == whole
     let way = Way { from: "/a", to: "/a", old: "0123456789", new: "9876543210", versions: [("1.2.3-alpha.0.9", "1.2.3-alpha.0.10")].to_vec() }
     assert way.version_info(whole)? == version_node("V", [one, version_text("P", "1.2.3-alpha.0.10+9876543210")])?
+    // F# counts the two bytes after a text that ends in the middle of four
+    let counted = version_text("P", "1.2.3+0123456789")
+    let start = counted.len()
+    counted.push(0)
+    counted.push(0)
+    put16(mut counted, 0, start + 2)?
+    let fsharp = version_node("V", [counted.clone(), version_text("C", "me")])?
+    assert start % 4 == 2 && none.version_info(fsharp)? == fsharp
+    assert way.version_info(fsharp)?.len() == fsharp.len() && way.version_info(fsharp)? != fsharp
 }
 
 /// A part of such a version, as a compiler writes it, for the test.
