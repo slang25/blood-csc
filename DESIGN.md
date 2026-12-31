@@ -245,6 +245,8 @@ These are .NET assemblies written against Roslyn's API, so they need .NET and Ro
 2. **In this process.** Otherwise `csc` loads .NET into itself (`hostfxr`) with a small assembly, `csc-host.dll`, that drives the Roslyn of the SDK. No second program, nothing left running: for CI and single builds.
 3. **In a server,** with `/shared`: the same program stays, with Roslyn and the analyzers loaded, behind a socket that only the user can open. It is started by whoever needs it first, takes many builds at once, loads analyzers again when their files change, gives memory back after three idle seconds and leaves after ten idle minutes. If it is stopped in the middle, the compiler does the work itself.
 
+**Or without .NET at all,** if somebody made a library for it: see [below](#compiled-ahead-of-time).
+
 - **Generators and analyzers start at once,** beside our own reading and parsing. We wait for the generators before declarations, as their files are part of the program, and for the analyzers only before writing the assembly, as they may report errors.
 - **Suppressors** can take away our own warnings. Only for those does Roslyn compile the code a second time, to find the same warnings itself.
 - **Which Roslyn:** that of the SDK in the paths of `/analyzer`, `/roslyn:FOLDER`, or the newest SDK there is. It has to be of SDK 9.0.200 or later.
@@ -271,8 +273,33 @@ These are .NET assemblies written against Roslyn's API, so they need .NET and Ro
 | Npgsql | 9,806 | 2,978 | 5,934 | 3,606 | 2,463 | 3,741 | **717** |
 
 - **Analyzers cost what they cost in Roslyn,** and they need Roslyn to bind everything as well. Humanizer's take over 30 s and 5 GB either way. Where they are most of the time, as in Npgsql, we gain nothing. Local builds can leave them to CI with `/skipanalyzers+`.
-- **Next: compiled ahead of time.** The 14 generators and about 325 analyzers of a web project fit in one native library that writes the same files. Its first call took 0.15 s where .NET took about 1 s. It is 72 MB, takes 7 minutes and 7 GB to build, and is only good for those exact versions, so it has to be chosen by hash, with the above for all others.
 - **Not done:** severities from `.editorconfig` count for analyzers, but not yet for our own warnings. Generators of ASP.NET are always run, as nobody has looked at what wakes them. COM interop (`[GeneratedComInterface]`) needs function pointers with other calling conventions, such as `unmanaged[MemberFunction]`, which the compiler refuses.
+
+### Compiled ahead of time
+
+`host/aot/build.py FOLDER RSP…` compiles Roslyn, `host/` and the analyzers and generators of some command lines into one native library (NativeAOT). `csc` loads it instead of .NET, in its own process or, with `/shared`, in the server.
+
+- **Only for exactly those files.** Beside the library is a list with the SHA-256 of Roslyn, of `csc-host.dll` and of each analyzer. `csc` compares, which takes about 3 ms for the largest, and uses a library if it has all that the command line asks for. Otherwise .NET runs all of them, as before: as soon as one needs it, there is nothing to gain from the others. `/aot-` never uses one, `/aot+` refuses to do without, `/aot:FOLDER` looks somewhere else than in `aot/` beside `csc`.
+- **The same code runs.** `Session.cs` is shared; only `Loader.cs` differs. Roslyn still reads each file to see what is in it, and gets the types that were compiled in, so which analyzers there are, their order and what cannot be loaded are Roslyn's decisions in both.
+- **Tried before it is kept.** The build ends with a small source for which all analyzers are switched on, once with .NET and once with the library. If messages or files differ, there is no library. This is needed: the first one loaded no analyzer at all, and still gave the right assembly for projects that need no generated code.
+- **Left out** are types that cannot be loaded beside a compiler anyway, such as code fixes, which need `Microsoft.CodeAnalysis.Workspaces` (`roots.cs`).
+- **One version of an assembly for each library.** Projects can share one if they agree on that. JustSaying cannot have one: two AWS packages each bring another `SharedAnalysisCode.dll`.
+- **One difference is left:** the stack trace in the message about an analyzer that throws has no line numbers.
+
+In ms, medians of 5 by turns, 31 December 2026, load 3 to 6. All analyzers and generators run; `native` starts no .NET.
+
+| | .NET, in this process | Native, in this process | .NET, server | Native, server |
+|---|---|---|---|---|
+| MediatR | 1,424 | **202** | 103 | 100 |
+| AutoMapper | 1,467 | **238** | 102 | 107 |
+| CsvHelper | 1,883 | **560** | 444 | 453 |
+| LiteDB | 1,940 | **569** | 566 | 443 |
+
+So it is for single builds, 3 to 7 times faster, and for CI. A server that is warm is as fast with .NET.
+
+**Checked:** MediatR, AutoMapper, CsvHelper and LiteDB with Roslyn 5.16 on .NET 10, in the process and in a server: assembly, PDB and messages of analyzers are as from Roslyn. MediatR with the Roslyn of SDK 11.0.101 on .NET 11: the same as with .NET (1,300 ms, natively 225 ms). The 36 cases of `tools/host/cases` with `/aot+`: only the two whose files cannot be in a library differ, as `/aot+` refuses those. JustSaying, FluentValidation, Newtonsoft.Json and Brighter had no library and went to .NET. With that same Roslyn of the SDK, the same 34 cases give what they give with .NET.
+
+**What it costs:** a library has 60 to 66 MB for Roslyn and one small assembly, 118 to 131 MB with what the SDK and a few packages bring. Making it takes 1.5 to 4 minutes and up to 7 GB for those. The large sets have none yet: the compiler ran out of memory for NodaMoney (Roslynator and more, 11 GB) and for Polly (SonarAnalyzer, StyleCop and more, 13 GB, after 10 minutes), so those stay with .NET. Next would be to keep only analyzers, generators and what they call, instead of every type. An update of the SDK or of one package needs a new one; until then .NET does it. `build.py` needs an SDK of .NET 10 or later, and has only been tried on Linux x64. `accel/` does not use any of this yet, as it still leaves generators to Roslyn's own server.
 
 ## Incremental builds, later
 

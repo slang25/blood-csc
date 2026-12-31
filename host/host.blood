@@ -1,6 +1,7 @@
 /// Analyzers and source generators. They are .NET assemblies that need Roslyn itself, so .NET runs them: either in this
 /// process, or in one that stays from one compilation to the next (`/shared`). What it does there is in `Entry.cs`,
-/// `Session.cs` and `Server.cs`; this is the other end, and what tells when none of it is needed.
+/// `Session.cs` and `Server.cs`; this is the other end, and what tells when none of it is needed. If exactly these files
+/// were compiled ahead of time (`aot/`), the same code is in a native library, and no .NET is started.
 namespace csc
 
 extern service Native {
@@ -54,14 +55,16 @@ priv struct Extra {
     /// Its place in `QUIET` and one more, or 0.
     quiet: u64
     suppressor: bool
+    /// The SHA-256 of the file in hexadecimal, or "" if nobody needs it.
+    hash: str
 }
 
 /// Looks for the names that a generator or suppressor cannot do without. What cannot be read may be anything.
 priv fn extra_of(d: [u8]) -> Extra {
-    let any = Extra { always: true, quiet: 0, suppressor: true }
+    let any = Extra { always: true, quiet: 0, suppressor: true, hash: "" }
     let im = metadata.Image.open(d) catch { _ => return any }
     if im.count(metadata.ASSEMBLY) != 1 { return any }
-    let r = Extra { always: false, quiet: 0, suppressor: std.bytes.find(d, im.strings, d.len(), "DiagnosticSuppressor\0") < d.len() }
+    let r = Extra { always: false, quiet: 0, hash: "", suppressor: std.bytes.find(d, im.strings, d.len(), "DiagnosticSuppressor\0") < d.len() }
     if std.bytes.find(d, im.strings, d.len(), "GeneratorAttribute\0") == d.len() { return r }
     let major = im.get(d, metadata.ASSEMBLY, 1, 1) & 0xFFFF
     let at = im.strings + im.get(d, metadata.ASSEMBLY, 1, 7).to_u64()
@@ -71,8 +74,14 @@ priv fn extra_of(d: [u8]) -> Extra {
     r
 }
 
-priv fn extras_of(paths: Vec<str>) -> Vec<Extra> needs { std.sys.Fs, std.tasks.Tasks } {
-    std.tasks.par_map(paths) { p => match try std.sys.Fs.read(p) { .Ok(d) => extra_of(d), .Err(_) => Extra { always: true, quiet: 0, suppressor: true } } }
+/// `hashed`: is there a library that they may be in?
+priv fn extras_of(paths: Vec<str>, hashed: bool) -> Vec<Extra> needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.par_map(paths) { p =>
+        match try std.sys.Fs.read(p) {
+            .Ok(d) => { let x = extra_of(d); if hashed { x.hash = hash_of(d) }; x }
+            .Err(_) => Extra { always: true, quiet: 0, suppressor: true, hash: "" }
+        }
+    }
 }
 
 /// Does the source have a name that wakes one of these generators, as `Name` or `NameAttribute`?
@@ -89,6 +98,48 @@ priv fn wakes(all: Vec<Extra>, names: intern.Names, units: Vec<code.Unit>) -> bo
     if ids.len() == 0 { return false }
     for u in units { for n in u.tokens.names { if n != 0 { for id in ids { if n == id { return true } } } } }
     false
+}
+
+// ---- Compiled ahead of time ----
+
+priv fn hash_of(d: [u8]) -> str {
+    let r = std.bytes.Bytes.new()
+    for x in std.crypto.sha256(d) { for h in [x >> 4, x & 15] { r.push_byte(if h < 10 { '0' + h } else { 'a' + h - 10 }) } }
+    std.text.from_utf8_lossy(r.view_of())
+}
+
+/// The lists of what is in each library of a folder, by the path of the library; see `aot/build.py`.
+priv fn libraries(folder: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let r: Vec<(str, str)> = []
+    if folder == "" { return r }
+    for e in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() {
+        if e.name.ends_with(".list") { r.push(("$folder/${e.name[0..e.name.len() - 5]}.so", std.sys.Fs.read_text("$folder/${e.name}") ?? "")) }
+    }
+    r
+}
+
+/// Is all of this in a library? `list` has a line for each file: what it is for, its hash, and its name for people.
+priv fn covers(list: str, host: str, roslyn: Vec<str>, analyzers: Vec<str>) -> bool {
+    let all: Vec<str> = []
+    for l in list.split("\n") { let w = l.split(" "); if w.len() >= 2 { all.push("${w[0]} ${w[1]}") } }
+    all.contains("host $host") && (roslyn.all { x => all.contains("roslyn $x") }) && (analyzers.all { x => all.contains("analyzer $x") })
+}
+
+priv fn hash_at(path: str) -> str needs { std.sys.Fs } { match try std.sys.Fs.read(path) { .Ok(d) => hash_of(d), .Err(_) => "" } }
+
+/// The library that has this Roslyn and all of these analyzers and generators in it, or "". All, as one that is missing
+/// needs .NET, and then .NET may as well run the others.
+priv fn library_for(c: Command, folder: str, assembly: str) -> str needs { std.sys.Fs } {
+    if c.libraries.len() == 0 || (c.hashes.any { x => x == "" }) { return "" }
+    let host = hash_at(assembly)
+    let roslyn: Vec<str> = []
+    for (path, list) in c.libraries {
+        // most of them are for something else, which shows without reading Roslyn
+        if !covers(list, host, [], c.hashes) || !there(path) { continue }
+        if roslyn.len() == 0 { for n in ["Microsoft.CodeAnalysis.dll", "Microsoft.CodeAnalysis.CSharp.dll"] { roslyn.push(hash_at("$folder/$n")) } }
+        if covers(list, host, roslyn, c.hashes) { return path.clone() }
+    }
+    ""
 }
 
 // ---- Where .NET is ----
@@ -164,7 +215,16 @@ priv enum Host {
     /// In this process, by the addresses of `Entry`'s functions.
     Here { generated: u64, finish: u64, take: u64 }
     /// Behind a socket. With the request, to run it here if the server goes away.
-    Away { fd: i32, folder: str, assembly: str, request: Vec<u8> }
+    Away { fd: i32, engine: Engine, request: Vec<u8> }
+}
+
+/// What can run them.
+priv struct Engine {
+    /// The folder of the Roslyn that .NET is to load, and our own assembly for that.
+    folder: str
+    assembly: str
+    /// A native library that has all of it in it instead, or "".
+    library: str
 }
 
 priv fn is_on(h: Host) -> bool { !(h is .None) }
@@ -174,17 +234,37 @@ priv fn put_words(mut b: std.bytes.Bytes, all: Vec<str>) {
     for s in all { b.push_u32_le(s.len().to_u32()); b.push_str(s) }
 }
 
-/// The address of a function of `Entry`.
-priv fn entry(load: u64, assembly: str, name: str) -> u64 needs { Managed, std.mem.Arena } fails { NoHost, std.Malformed } {
-    let to: u64 = 0
-    // -1 for the kind of delegate says that it can be called from outside .NET as it is
-    let r = Managed.method(load, std.ffi.CStr.from_str(assembly)?, c"Host.Entry, csc-host", std.ffi.CStr.from_str(name)?, 0xFFFFFFFFFFFFFFFF, 0, mut to)
-    if r != 0 || to == 0 { fail NoHost { why: "$assembly could not be loaded ($r)" } }
-    to
+/// Where the functions of `Entry` can be asked for.
+priv enum Entry { Dotnet { load: u64, assembly: str }, Library { at: u64 } }
+
+/// The address of a function of `Entry`: by its name there, or by its name in a library.
+priv fn Entry.find(e: Entry, name: str) -> u64 needs { Native, Managed, std.mem.Arena } fails { NoHost, std.Malformed } {
+    match e {
+        .Library { at } => {
+            let to = Native.find(at, std.ffi.CStr.from_str("csc_${name.lower()}")?)
+            if to == 0 { fail NoHost { why: "the library made ahead of time has no $name" } }
+            to
+        }
+        .Dotnet { load, assembly } => {
+            let to: u64 = 0
+            // -1 for the kind of delegate says that it can be called from outside .NET as it is
+            let r = Managed.method(load, std.ffi.CStr.from_str(assembly)?, c"Host.Entry, csc-host", std.ffi.CStr.from_str(name)?, 0xFFFFFFFFFFFFFFFF, 0, mut to)
+            if r != 0 || to == 0 { fail NoHost { why: "$assembly could not be loaded ($r)" } }
+            to
+        }
+    }
+}
+
+/// Gets an engine ready in this process.
+priv fn start(e: Engine) -> Entry needs { Native, Managed, std.mem.Arena, std.sys.Fs, std.sys.Env } fails { NoHost, std.Malformed } {
+    if e.library == "" { return start_runtime(e.folder, e.assembly)? }
+    let at = Native.open(std.ffi.CStr.from_str(e.library)?, 2)
+    if at == 0 { fail NoHost { why: "${e.library} could not be loaded" } }
+    Entry.Library { at: at }
 }
 
 /// Starts .NET in this process, for the Roslyn in `folder`. What gives the addresses of functions.
-priv fn start_runtime(folder: str, assembly: str) -> u64 needs { Native, Managed, std.mem.Arena, std.sys.Fs, std.sys.Env } fails { NoHost, std.Malformed } {
+priv fn start_runtime(folder: str, assembly: str) -> Entry needs { Native, Managed, std.mem.Arena, std.sys.Fs, std.sys.Env } fails { NoHost, std.Malformed } {
     // <root>/sdk/<version>/Roslyn/bincore, or a folder of a package
     let root = folder.clone()
     for _ in 0..4 { root = std.path.parent(root) ?? "/" }
@@ -203,28 +283,29 @@ priv fn start_runtime(folder: str, assembly: str) -> u64 needs { Native, Managed
     let load: u64 = 0
     let r = Managed.delegate(Native.find(library, c"hostfxr_get_runtime_delegate"), runtime, 5, mut load)
     if r != 0 || load == 0 { fail NoHost { why: ".NET did not start ($r)" } }
-    if Managed.tell(entry(load, assembly, "Start")?, std.bytes.of_str(folder)) != 0 { fail NoHost { why: "$folder could not be used" } }
-    load
+    let e = Entry.Dotnet { load: load, assembly: assembly.clone() }
+    if Managed.tell(e.find("Start")?, std.bytes.of_str(folder)) != 0 { fail NoHost { why: "$folder could not be used" } }
+    e
 }
 
 /// Where the server for this Roslyn and this version of us listens, or "" if there is no folder that is only ours.
-priv fn socket_path(folder: str, assembly: str) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn socket_path(e: Engine) -> str needs { std.sys.Fs, std.sys.Env } {
     let ours = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     if ours == "" { return "" }
-    let b = std.bytes.of_str("$folder\n")
-    for x in std.sys.Fs.read(assembly) ?? Vec.new<u8>() { b.push(x) }
+    let b = std.bytes.of_str("${e.folder}\n${e.library}\n")
+    for x in std.sys.Fs.read(e.assembly) ?? Vec.new<u8>() { b.push(x) }
     let name = std.bytes.Bytes.new()
     for x in std.crypto.sha256(b)[0..8] { for h in [x >> 4, x & 15] { name.push_byte(if h < 10 { '0' + h } else { 'a' + h - 10 }) } }
     "$ours/csc-host-${std.text.from_utf8_lossy(name.view_of())}"
 }
 
 /// A connection to the server at `path`, which is started if it is not there. -1 if that did not work.
-priv fn call(path: str, folder: str) -> i32 needs { std.sys.Unix, std.sys.Process, std.sys.Clock } {
+priv fn call(path: str, e: Engine) -> i32 needs { std.sys.Unix, std.sys.Process, std.sys.Clock } {
     for i in 0..500u64 {
         match try std.sys.Unix.connect(path) { .Ok(fd) => return std.os.into_raw(move fd), .Err(_) => {} }
         if i == 0 {
             let c = std.sys.command(std.sys.Process.self_path() ?? "")
-            for a in ["/serve:$path", "/roslyn:$folder"] { std.sys.arg(mut c, a) }
+            for a in ["/serve:$path", "/roslyn:${e.folder}", "/aot:${e.library}"] { std.sys.arg(mut c, a) }
             let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: false, reset_sigpipe: true, detached: true }
             let child = std.sys.spawn_io(c, options) catch { _ => return -1 }
             match std.sys.IoChild.detach(move child) {
@@ -260,8 +341,9 @@ priv fn post(fd: i32, request: [u8]) -> bool needs { Native } {
 
 /// Has generators and analyzers start on this compilation, and returns at once.
 priv fn begin(c: Command, embed: bool) -> Host needs { Native, Managed, std.mem.Arena, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Clock, std.os.Libc } fails { NoHost, std.Malformed } {
-    let folder = roslyn_folder(c)?
-    let assembly = host_assembly()?
+    let e = Engine { folder: roslyn_folder(c)?, assembly: host_assembly()?, library: "" }
+    e.library = library_for(c, e.folder, e.assembly)
+    if e.library == "" && c.only_aot { fail NoHost { why: "no library in ${c.aot} was made from this Roslyn and all of these analyzers" } }
     let b = std.bytes.Bytes.new()
     let from = folder_of_start()
     b.push_u32_le(from.len().to_u32())
@@ -270,29 +352,28 @@ priv fn begin(c: Command, embed: bool) -> Host needs { Native, Managed, std.mem.
     b.push_byte(if c.analyze { 1 } else { 0 })
     b.push_byte(if embed { 1 } else { 0 })
     if c.shared {
-        let path = socket_path(folder, assembly)
+        let path = socket_path(e)
         // a server may leave just as we come
         for _ in 0..2u64 {
-            let fd = if path == "" { -1 } else { call(path, folder) }
+            let fd = if path == "" { -1 } else { call(path, e) }
             if fd < 0 { break }
-            if post(fd, b.view_of()) { return Host.Away { fd: fd, folder: move folder, assembly: move assembly, request: b.view_of().to_vec() } }
+            if post(fd, b.view_of()) { return Host.Away { fd: fd, engine: move e, request: b.view_of().to_vec() } }
         }
     }
-    begin_here(folder, assembly, b.view_of())?
+    begin_here(e, b.view_of())?
 }
 
 /// As `begin`, in this process.
-priv fn begin_here(folder: str, assembly: str, request: [u8]) -> Host needs { Native, Managed, std.mem.Arena, std.sys.Fs, std.sys.Env } fails { NoHost, std.Malformed } {
-    let load = start_runtime(folder, assembly)?
-    if Managed.tell(entry(load, assembly, "Begin")?, request) != 0 { fail NoHost { why: "generators and analyzers could not be started" } }
-    Host.Here { generated: entry(load, assembly, "Generated")?, finish: entry(load, assembly, "Finish")?, take: entry(load, assembly, "Take")? }
+priv fn begin_here(e: Engine, request: [u8]) -> Host needs { Native, Managed, std.mem.Arena, std.sys.Fs, std.sys.Env } fails { NoHost, std.Malformed } {
+    let f = start(e)?
+    if Managed.tell(f.find("Begin")?, request) != 0 { fail NoHost { why: "generators and analyzers could not be started" } }
+    Host.Here { generated: f.find("Generated")?, finish: f.find("Finish")?, take: f.find("Take")? }
 }
 
 /// Is a server for others until none of them comes any more.
 priv fn serve(c: Command) -> u8 needs { Native, Managed, std.mem.Arena, std.sys.Fs, std.sys.Env, std.sys.Process } fails { NoHost, std.Malformed } {
-    let assembly = host_assembly()?
-    let load = start_runtime(c.roslyn, assembly)?
-    if Managed.tell(entry(load, assembly, "Serve")?, std.bytes.of_str(c.serve)) == 0 { 0 } else { 1 }
+    let e = start(Engine { folder: c.roslyn.clone(), assembly: host_assembly()?, library: c.aot.clone() })?
+    if Managed.tell(e.find("Serve")?, std.bytes.of_str(c.serve)) == 0 { 0 } else { 1 }
 }
 
 /// What the server says next, or nothing if it is gone.
@@ -307,11 +388,11 @@ priv fn hear(fd: i32) -> Vec<u8> needs { Native } {
 priv fn reply(mut h: Host, request: Option<std.bytes.Bytes>) -> Vec<u8> needs { Native, Managed, std.mem.Arena, std.sys.Fs, std.sys.Env } fails { NoHost, std.Malformed } {
     let r: Vec<u8> = []
     let instead: Option<Host> = .None
-    if h is .Away { fd, folder, assembly, request: first } {
+    if h is .Away { fd, engine, request: first } {
         let there = match request { .None => true, .Some(b) => post(fd, b.view_of()) }
         if there { r = hear(fd) }
         // It was stopped, or had enough. Then all of it is done here.
-        if r.len() == 0 { instead = .Some(begin_here(folder, assembly, first)?) }
+        if r.len() == 0 { instead = .Some(begin_here(engine, first)?) }
     }
     if instead is .Some(_) {
         h = instead ?? Host.None
@@ -374,13 +455,20 @@ test "versions sort" {
     assert version_key("NuGetFallbackFolder") == 0 && version_key("11.0") == 0
 }
 
+test "a library is only for the files it was made from" {
+    let list = "host h csc-host.dll\nroslyn r1 A.dll\nroslyn r2 B.dll\nanalyzer a1 One.dll\nanalyzer a2 Two dots.dll\n"
+    assert covers(list, "h", ["r1", "r2"].to_vec(), ["a2"].to_vec()) && covers(list, "h", [], ["a1", "a2"].to_vec())
+    assert !covers(list, "h", ["r1", "r3"].to_vec(), []) && !covers(list, "H", [], []) && !covers(list, "h", [], ["a1", "a3"].to_vec())
+    assert !covers(list, "h", [], ["r1"].to_vec()) && !covers("", "", [], []) && !covers(list, "h", [], [""].to_vec())
+}
+
 test "what is no assembly may be any generator" {
     let x = extra_of(std.bytes.of_str("nothing"))
     assert x.always && x.suppressor
 }
 
 test "what wakes a generator" {
-    let regex = [Extra { always: false, quiet: 7, suppressor: false }].to_vec()
+    let regex = [Extra { always: false, quiet: 7, suppressor: false, hash: "" }].to_vec()
     for (text, want) in [("[GeneratedRegex(\"a\")] partial class C {}", true), ("[System.Text.RegularExpressions.GeneratedRegexAttribute] class C {}", true), ("[Generated\\u0052egex] class C {}", true), ("class GeneratedRegexes { string s = \"GeneratedRegex\"; } // GeneratedRegex", false), ("#if NO\n[GeneratedRegex]\n#endif\nclass C {}", false), ("[@GeneratedRegex] class C {}", true)] {
         let names = intern.Names.new()
         let units: Vec<code.Unit> = []

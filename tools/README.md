@@ -50,9 +50,14 @@ The reference compiler is `microsoft.net.compilers.toolset/5.16.0-1.26618.5` fro
 
 - `host/cases/run.sh FOLDER [CASE…]`: 36 small sources with awkward analyzers and generators: that throw, suppress, report errors, read
   other files, are not there. Exit code, messages, assembly and PDB have to be Roslyn's, in this process and through the server. **Run it
-  after every change in `host/` or to how messages are printed.** `ROSLYN=folder` for another Roslyn.
+  after every change in `host/` or to how messages are printed.** `ROSLYN=folder` for another Roslyn. A server
+  that has had a few hundred of them differs in `throws`: it has inlined a method that Roslyn's stack trace has.
 - `host/all.sh FOLDER [OPTION…]`: the 14 real projects with their own analyzers and generators. `OURS=/shared` for the server. Run it with
   `job run NAME --mem 10G`, as Humanizer's analyzers take 5 GB. `host/one.sh NAME FOLDER`: one of them.
+- **With a library made ahead of time:** `OURS=/aot+` for any of these, or `OURS="/aot+ /shared"`. `/aot+` refuses to run anything
+  without one, so that nothing is checked by mistake that .NET did. For the cases, `host/cases/run.sh` once, then
+  `../host/aot/build.py FOLDER FOLDER/cases/aot.rsp`; the two without an analyzer in them (`not-an-assembly`, `no-analyzers-in`) are then refused, so 2 differ.
+- `host/times.py FOLDER ROUNDS NAME…`: what .NET, a library and a server of either take for these projects, by turns.
 - **Serilog, Brighter and Humanizer always differ**: their generators write something else in each run, with Roslyn too. For
   those, Roslyn compiles the files that ours generated, and `host/alike.py` compares all but the ids.
 
