@@ -204,7 +204,7 @@ processes behind; `MSBUILDDISABLENODEREUSE=1` keeps the memory down.
 
     accel/verify_sources.py ~/some/folder WORK [NAME ...]
 
-makes a small repository for each of 73 cases, and builds it before and after each change with `dotnet` and with the
+makes a small repository for each of 74 cases, and builds it before and after each change with `dotnet` and with the
 stand-in. It also has to be replayed or recorded as the case says. With `TAKEN=1` a worktree with the change takes over
 the build. `SDK` and `TFM` choose another SDK.
 
