@@ -23,6 +23,11 @@ the place of the stand-in's process.
 
 Plans are kept in `~/.cache/blood-dotnet`, and may be deleted at any time.
 
+    accel/used.py [DAYS] [FOLDER]           # what became of each command so far, and why
+
+It reads `~/.cache/blood-dotnet/log`, where every `build`, `run` and `test` leaves a line: replayed, taken over, recorded,
+or left to the real `dotnet`, how long that took, and the reason. The log stays on this machine, and is put aside at 4 MB.
+
 ## What it takes on
 
 `dotnet build` of a project, a solution or a folder, with `-c`, `-f`, `-r`, `-o`, `-p`, `-a`, `--os`,
@@ -49,7 +54,7 @@ Both follow versions 10.0.1xx, 10.0.3xx, 10.0.4xx and 11.0.1xx of the SDK, in En
 A build is recorded again after
 
 - a change to a project file, or to anything it imports or reads
-- a source file that was added or removed
+- a source file that was added or removed, if it is not certain [what MSBuild would do with it](#new-and-removed-sources)
 - a change to a file that is copied as it is, such as `appsettings.json`
 - another value of an environment variable that a project file mentions
 - a commit or a switch of branch that comes with any of these. Otherwise a saved build is
@@ -77,6 +82,20 @@ always the last 4. One that was damaged is noticed and removed.
 
 It has to be the same `dotnet`, arguments, environment and build files. Sources can be different, and so can
 the commit; what depends on them is compiled.
+
+### New and removed sources
+
+A `.cs` file that is new, renamed or gone does not need a recording if the SDK's own pattern finds it, and if nothing
+else can be about it. Then we change the list of sources, its hash and what is watched. The build is recorded if
+
+- a project file, a package or an option names sources, or takes them out, in a way that can match the file. A property
+  that we cannot read can be anything
+- the file is in a folder for output, in `wwwroot`, `publish` or `packages`, or in one that begins with a dot
+- a `.resx` of the same name is beside it, or an `.editorconfig` comes into use or goes out of use with it
+- git ignores it, or its name has letters in it that MSBuild could read in another way
+- all sources are named one by one, or MSBuild's list of them is not one that we could have made
+
+`explain` says which it was.
 
 ### After a commit
 
@@ -132,6 +151,8 @@ information. That happened with folders of one letter.
 | `replay.blood` | carries out a plan |
 | `server.blood` | talks to the compiler server |
 | `console.blood` | prints what `dotnet build` prints |
+| `sources.blood` | takes in sources that came or went |
+| `ledger.blood`, `used.py` | the log of what became of each command, and a summary of it |
 | `run.blood` | `dotnet run`: options, launch profiles, and starting the program |
 | `test.blood` | `dotnet test`: options, and handing over |
 | `platform.blood` | whether we can run the tests ourselves, and looking on the first time |
@@ -148,7 +169,8 @@ information. That happened with folders of one letter.
 | `sign.blood` | strong names |
 | `movecheck.blood`, `movecheck.sh` | moves every assembly of one real build, and compares with another |
 | `verify_adopt.py` | takes over a build, and compares all that is there with a real one |
-| `verify_shelf.py` | takes over a build in worktrees that differ in 44 ways, commits in them, and damages, kills and races it |
+| `verify_shelf.py` | takes over a build in worktrees that differ in 47 ways, commits in them, and damages, kills and races it |
+| `verify_sources.py` | adds, renames and removes sources where that means more than one more file to compile |
 | `verify_copies.sh` | edits a file that is copied only if newer, after builds in which it was not copied |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
 
@@ -175,10 +197,16 @@ nothing to compile. `EDIT=file` puts the second worktree one commit further.
 
     accel/verify_shelf.py ~/some/folder CLONE WORK [build arguments]
 
-changes worktrees in 44 ways before or after they take over a build, commits among them, and compares each with
+changes worktrees in 47 ways before or after they take over a build, commits among them, and compares each with
 a real build at the same path, after which `dotnet build` has to find nothing to do. Then it damages what is on
 the shelf, kills take-overs, and has several made at once. `ONLY=name,name` limits it. Each build leaves
 processes behind; `MSBUILDDISABLENODEREUSE=1` keeps the memory down.
+
+    accel/verify_sources.py ~/some/folder WORK [NAME ...]
+
+makes a small repository for each of 73 cases, and builds it before and after each change with `dotnet` and with the
+stand-in. It also has to be replayed or recorded as the case says. With `TAKEN=1` a worktree with the change takes over
+the build. `SDK` and `TFM` choose another SDK.
 
 ## Good to know
 

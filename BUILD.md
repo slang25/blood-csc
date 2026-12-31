@@ -105,7 +105,7 @@ Several have more than one reason. The first build of cli failed once, on a mach
 - Targets that are never started, such as those for publishing, kept a build from being replayed.
 - An empty folder that MSBuild makes for generators was missing.
 
-[verify_shelf.py](accel/verify_shelf.py) tries 44 ways in which a worktree can differ, commits among them, and then damage, kills and races. All are right in a made-up repository of 22 projects with unusual settings, and the first 30 in fglair-dotnet: embedded, missing and mapped debug information, `file`-local types, caller paths, resources, links, several frameworks, and a web application with its tests.
+[verify_shelf.py](accel/verify_shelf.py) tries 47 ways in which a worktree can differ, commits among them, and then damage, kills and races. All are right in a made-up repository of 22 projects with unusual settings, and the first 30 in fglair-dotnet: embedded, missing and mapped debug information, `file`-local types, caller paths, resources, links, several frameworks, and a web application with its tests.
 
 ### A commit in the same worktree
 
@@ -136,9 +136,42 @@ What is different from a take-over in a new worktree:
 
 Running it on eleven repositories found the first of these, and that the same file was wrong on the shelf. The made-up repository could not show it, as it has no versions from tags.
 
+### New, renamed and removed source files
+
+A new source used to mean a recording. It changes only three things: the compiler's command line, the hash in `*.csproj.CoreCompileInputs.cache`, and what has to be watched. Now we change these ourselves, in the same worktree and when a worktree takes over a build.
+
+| `dotnet` / stand-in | JustSaying | FusionCache | NodaMoney |
+|---|---|---|---|
+| New source file | 6.53 s / 1.27 s | 6.36 s / 1.48 s | 5.33 s / 1.41 s |
+| The same file removed | 5.96 s / 1.08 s | 6.29 s / 1.39 s | 5.09 s / 1.41 s |
+| An edit, for comparison | 4.17 s / 0.37 s | 5.77 s / 1.13 s | 4.54 s / 0.85 s |
+
+Medians of five by turns, 30 December. **The machine was busy,** with a load of 20 to 38, so only the ratios are of use: 4 to 5 times as fast. Before this, a new file took as long as with `dotnet`. A recording did not become slower: 3.23 s before, 3.29 s now in FusionCache.
+
+**A shortcut must first reproduce what MSBuild did in this repository.** So the list is only changed if
+
+- we would have put the old one in the same order. In 13 repositories our rule gave the order of all 216 compilations
+- the old hash comes out of the old list. It did in 214 of the 216. In the other two a package adds sources afterwards, so only the project's own part of the list is compared
+- at least one source is there only because of the SDK's own pattern
+- nothing in a project file, a package or the SDK can be about the file. A property that we cannot read can be anything
+- MSBuild itself does not leave the file out. The recorder asks it for `DefaultItemExcludes` after evaluation, so options, `Directory.Build.rsp` and imports are all in it
+- no `.resx` is beside it, it does not bring or end an `.editorconfig`, and git does not ignore it
+
+Otherwise the build is recorded, and `explain` says why. A new, edited, renamed and removed source, and one in a new folder, were all built without a recording in 13 of 13 repositories, and the real `dotnet` had nothing to compile afterwards.
+
+[verify_sources.py](accel/verify_sources.py) tries 59 ways in which a source can mean more than one more file to compile, and 14 in which the build is killed half way. All are right with the SDKs 9, 10 and 11, and when another worktree with these changes takes over the build with SDK 10. In real repositories the scenarios of `verify_shelf.py` that add, rename or remove sources, with commits among them, were right too: 16 in each of JustSaying, FusionCache, minver, NodaMoney and cli, none of them recorded.
+
+**What this found:**
+
+- **Wrong without a word, in a take-over:** a folder that only the new worktree has was not looked into, so sources in it were left out.
+- **The SDK leaves out all of `OutputPath`,** not only the folder below it where the output goes. A source there was compiled when `dotnet` would not have.
+- After a take-over, the first new file in that worktree was recorded.
+
 ### What we learned
 
-- **The order of files on the command line comes from sorting,** not from the file system, on the three SDKs tried. That was the open question about new files, below.
+- **`dotnet` leaves out different things while it restores and while it builds.** With `-p:DefaultItemExcludes=…` in `Directory.Build.rsp`, SDK 10 uses the option only for the build, and then compiles its own output the next time.
+- **SDK 11 builds in one server for all sessions of a user.** If the session that started it ends, a build in another one stops with exit code 1 and no message, with the real `dotnet` too. `DOTNET_CLI_USE_MSBUILD_SERVER=0` avoids that.
+- **The order of files on the command line comes from sorting,** not from the file system, on the three SDKs tried.
 - MSBuild's hashes can be made: `Hash` is SHA-256 over the items with U+2028 after each, `*.assets.cache` starts with one over the parameters, and NuGet's is FNV-1a over pieces of 4096 bytes.
 - `WriteCodeFragment` breaks a string after 81 characters and then after every 80, up to a length of 255.
 - `file`-local types are named after the SHA-256 of their file's path, and xUnit v3's entry point after that of the project's.
@@ -148,12 +181,11 @@ Running it on eleven repositories found the first of these, and that the same fi
 
 Keep this, and use it every day behind `BLOOD_DOTNET=explain` before anything is built on it. Next, in this order:
 
-1. **New and removed source files,** the most common reason left for a recording in daily work.
-2. **More builds that can be replayed at all:** hard links, packages made with every build, and Nerdbank.GitVersioning in the way of MinVer. F# stops the most solutions, but is put off for now: its compiler would run as a step of its own, and compile rather than move.
-3. **Projects that build with their own generator,** the only ones below 3x. Their first take-over compiles to see whether the generator can be believed. That could be done ahead of time, when nobody waits.
-4. **A version of another length** without compiling, or at least once and not at every commit: save a build that was taken over, if much of it was compiled.
+1. **More builds that can be replayed at all:** hard links, packages made with every build, and Nerdbank.GitVersioning in the way of MinVer. F# stops the most solutions, but is put off for now: its compiler would run as a step of its own, and compile rather than move.
+2. **Projects that build with their own generator,** the only ones below 3x. Their first take-over compiles to see whether the generator can be believed. That could be done ahead of time, when nobody waits.
+3. **A version of another length** without compiling, or at least once and not at every commit: save a build that was taken over, if much of it was compiled.
 
-Done since the first version of this list: builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; and plans over 16 MiB are read, though we have not had one to try it on.
+Done since the first version of this list: new and removed source files; builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; and plans over 16 MiB are read, though we have not had one to try it on.
 
 ## Next: builds that are not edits
 
@@ -168,7 +200,7 @@ Measured on 29 December with the machine to itself, warm servers, one run each u
 | A commit | 2.62 s / 2.63 s | 2.38 s / 2.48 s | 3.27 s / 3.30 s |
 | Fresh worktree | 3.33 s / 2.85 s | 3.11 s / 2.90 s | 5.62 s / 3.95 s |
 
-**The last four rows are the gap.** They are also what coding agents do all day.
+**The last four rows were the gap.** They are also what coding agents do all day. Three of them are closed by [milestone 2](#milestone-2-a-fresh-worktree-takes-over-a-build); a change to a project file is still recorded.
 
 ### 1. A fresh worktree takes over what another one built
 
@@ -268,7 +300,6 @@ Analyzers are not the cost here: without them the same edits took 1.10 s instead
 ### 4. Record less often
 
 - **Keep several plans,** chosen by the contents of the project files, so that switching back to a branch does not record again.
-- **A new file:** predict its place on the command line, but only where our rule gives the order that was recorded. That is the general idea: **a shortcut must first reproduce what MSBuild did in this repository.** The order comes from sorting, as we now know.
 - **A commit:** 22 of 38 reference assemblies came out exact when only the commit was replaced. Since milestone 2 whole assemblies can be given another commit too, but only when a worktree takes over a build.
 - **Refuse a project, not a build.** 11 of 23 repositories are left to MSBuild altogether. Speed does nothing for them.
 
@@ -363,7 +394,7 @@ dotnet build + recorder  ──►  plan  ──►  native driver  ──►  b
 |---|---|
 | Contents of a `.cs` file, or a referenced DLL | Replay |
 | Project file, any import, `global.json`, SDK, `project.assets.json`, an environment variable MSBuild read | Record again |
-| A source file added or removed | Record again at first; later, add it to the plan if it matches a known glob |
+| A source file added or removed | Change the plan, if it is certain what MSBuild would do with the file. Otherwise record again |
 | A file that did not exist now does, such as a new `Directory.Build.props` | Record again. MSBuild does not log failed lookups, so we must work out the candidates |
 | The git commit | It is written into `AssemblyInfo` and SourceLink files. We must write those ourselves, or every commit means recording again |
 | `.razor`, `.cshtml`, `.css`, `wwwroot` | Record again at first; these feed the static web asset tasks |

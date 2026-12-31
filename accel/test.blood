@@ -166,16 +166,16 @@ priv fn target_of(asked: str, here: str) -> Option<str> needs { std.sys.Fs } {
     if kind == ".sln" || kind == ".slnx" || kind.ends_with("proj") { .Some(found) } else { .None }
 }
 
-priv fn give_up(explain: bool, why: str) needs { std.sys.Stdio } { if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet test, because $why") } }
+priv fn give_up(explain: bool, why: str, t0: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } { note("left", why, t0); if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet test, because $why") } }
 
 /// `dotnet test`, for which `given` is all the arguments. Nothing if the real one should do it.
 priv fn test_program(given: Vec<str>, dotnet: str, log: str, here: str, home: str, env_pairs: Vec<(str, str)>, explain: bool, t0: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Zlib, std.os.Libc } {
-    let .Some(by) = runner(here) else { give_up(explain, "it is not clear who runs the tests"); return .None }
-    let .Some(ask) = asked_test(given.view_of()[1..], by) else { give_up(explain, "it is not a test that we know how to follow"); return .None }
-    let .Some(path) = target_of(ask.path, here) else { give_up(explain, "there is not just one project or solution"); return .None }
-    for l in ask.loose { if !look(absolute(here, l)).is_gone() { give_up(explain, "$l may be a file to test"); return .None } }
-    if !speaks_english() { give_up(explain, "messages are to be in another language"); return .None }
-    for v in ["_MSBUILDTLENABLED", "MSBUILDENSURESTDOUTFORTASKPROCESSES"] { if std.sys.Env.var(v) is .Some(_) { give_up(explain, "$v is set"); return .None } }
+    let .Some(by) = runner(here) else { give_up(explain, "it is not clear who runs the tests", t0); return .None }
+    let .Some(ask) = asked_test(given.view_of()[1..], by) else { give_up(explain, "it is not a test that we know how to follow", t0); return .None }
+    let .Some(path) = target_of(ask.path, here) else { give_up(explain, "there is not just one project or solution", t0); return .None }
+    for l in ask.loose { if !look(absolute(here, l)).is_gone() { give_up(explain, "$l may be a file to test", t0); return .None } }
+    if !speaks_english() { give_up(explain, "messages are to be in another language", t0); return .None }
+    for v in ["_MSBUILDTLENABLED", "MSBUILDENSURESTDOUTFORTASKPROCESSES"] { if std.sys.Env.var(v) is .Some(_) { give_up(explain, "$v is set", t0); return .None } }
 
     let like: Vec<str> = ["test", if by == Tests.VSTest { "VSTest" } else { "Platform" }, path.clone()].to_vec()
     for o in ask.options { like.push(o.clone()) }
@@ -238,7 +238,7 @@ priv fn record_tests(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, l
     if ended is .Some(0) { ended = record(kept, old, at, args, log, explain, said) }
     let text = std.sys.Fs.read_text(said) ?? ""
     let _ = try std.sys.Fs.remove(said)
-    if ended != .Some(0u8) { give_up(explain, "the build failed"); return .None }
+    if ended != .Some(0u8) { give_up(explain, "the build failed", t0); return .None }
     let warns = text.contains(": warning ") || text.contains("warning ")
     let terminal = prints_for_terminal()
     let plan = kept.plan()
@@ -248,7 +248,7 @@ priv fn record_tests(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, l
         if why != "" {
             // what was compiled is compiled again, or the warnings would be lost
             if warns && plan is .Some(p) { for x in p.steps { if text.contains("[${x.project}") { p.undo(x) } } }
-            give_up(explain, why)
+            give_up(explain, why, t0)
             return .None
         }
     }

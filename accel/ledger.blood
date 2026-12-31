@@ -1,0 +1,35 @@
+/// What became of every `dotnet build`, `run` and `test`, to see later where the time goes and what is worth doing next.
+///
+/// One line for each decision, in `log` in the cache: when, which command (all lines of one have the same number), what it
+/// was, what became of it, milliseconds until then, the folder, and why. `accel/used.py` reads it.
+namespace accel
+
+/// Beyond this the log is put aside as `log.old`, and the one before that is gone.
+priv const LOG_LIMIT: u64 = 4_194_304
+
+/// `t0`: when this command started, which also tells its lines from those of others.
+priv fn note(what: str, why: str, t0: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? "${std.sys.Env.var("HOME") ?? "/"}/.cache"
+    let log = "$cache/blood-dotnet/log"
+    if look(log).len > LOG_LIMIT { let _ = try std.sys.Fs.rename(log, "$log.old") }
+    let args = std.os.args()
+    let line = line_of(std.sys.Clock.wall().ns / 1_000_000_000, t0, if args.len() > 0 { args[0].clone() } else { "" }, what, (std.perf.now_ns() - t0) / 1_000_000, std.sys.Fs.resolve(".") ?? "", why)
+    // in one piece, as other builds write here too; a build never fails over this
+    try {
+        let fd = std.sys.Fs.open(log, .Append)?
+        let done = try std.sys.Fs.write_all(fd, std.bytes.of_str(line))
+        std.sys.Fs.close(move fd)?
+        done?
+    } catch { _ => {} }
+}
+
+priv fn flat(s: str) -> str { s.replace("\t", " ").replace("\n", " ").replace("\r", " ") }
+
+priv fn line_of(at: i64, t0: u64, command: str, what: str, ms: u64, folder: str, why: str) -> str {
+    "$at\t$t0\t${flat(command)}\t$what\t$ms\t${flat(folder)}\t${flat(why)}\n"
+}
+
+test "a line of the log is one line whatever is in it" {
+    let l = line_of(5, 6u64, "build", "recorded", 7u64, "/a\tb", "x\ny")
+    assert l == "5\t6\tbuild\trecorded\t7\t/a b\tx y\n"
+}

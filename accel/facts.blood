@@ -20,7 +20,12 @@ priv struct Kind { name: str, assembly: str }
 priv struct Said { project: u64, task: str, text: str, target: str }
 
 /// One project instance: the file, and the target framework it was asked for, if any.
-priv struct Project { file: str, framework: str }
+priv struct Project {
+    file: str
+    framework: str
+    /// The evaluation that it comes from.
+    evaluation: u64
+}
 
 pub struct Recording {
     /// What each project would start, by the last evaluation of it.
@@ -49,6 +54,10 @@ pub struct Recording {
     compiler_warned: Map<u64, str>
     /// What each `Hash` task made a hash of: items, each with U+2028 after it.
     hashed: Vec<str>
+    /// The project instance of each.
+    hashed_for: Vec<u64>
+    /// For each evaluation, the properties that say where no sources are looked for.
+    places: Map<u64, Vec<(str, str)>>
     /// The parameters of each `ResolvePackageAssets` task; see `caches.blood`.
     assets: Map<str, Map<str, str>>
 }
@@ -82,7 +91,7 @@ priv fn number_bytes(b: [u8]) -> u64 {
 priv fn recording(text: str) -> Recording { recording_bytes(std.bytes.of_str(text)) }
 
 priv fn recording_bytes(data: [u8]) -> Recording {
-    let r = Recording { programs: [], suites: [], user: "", succeeded: false, projects: Map.new<u64, Project>(), imports: [], unimported: [], kinds: [], ran: [], copied: [], targets: Set.new<str>(), skipped: [], given: [], said: [], warnings: [], warned: [], compiler_warned: Map.new<u64, str>(), hashed: [], assets: Map.new<str, Map<str, str>>() }
+    let r = Recording { programs: [], suites: [], user: "", succeeded: false, projects: Map.new<u64, Project>(), imports: [], unimported: [], kinds: [], ran: [], copied: [], targets: Set.new<str>(), skipped: [], given: [], said: [], warnings: [], warned: [], compiler_warned: Map.new<u64, str>(), hashed: [], hashed_for: [], places: Map.new<u64, Vec<(str, str)>>(), assets: Map.new<str, Map<str, str>>() }
     let pos: u64 = 0
     let len = data.len()
     let starts: [u64; 8] = [0u64; 8]
@@ -123,8 +132,14 @@ priv fn recording_bytes(data: [u8]) -> Recording {
             'n' if n == 2 && std.slice.eq(tag, "noimport") => {
                 r.unimported.push(unescaped_bytes(data[starts[1]..ends[1]]))
             }
-            'p' if n == 4 && std.slice.eq(tag, "project") => {
-                r.projects.insert(number_bytes(data[starts[1]..ends[1]]), Project { file: unescaped_bytes(data[starts[2]..ends[2]]), framework: unescaped_bytes(data[starts[3]..ends[3]]) })
+            'p' if n == 5 && std.slice.eq(tag, "project") => {
+                r.projects.insert(number_bytes(data[starts[1]..ends[1]]), Project { file: unescaped_bytes(data[starts[2]..ends[2]]), framework: unescaped_bytes(data[starts[3]..ends[3]]), evaluation: number_bytes(data[starts[4]..ends[4]]) })
+            }
+            'p' if n == 4 && std.slice.eq(tag, "place") => {
+                let of = number_bytes(data[starts[1]..ends[1]])
+                let all = r.places.remove(of) ?? Vec.new<(str, str)>()
+                all.push((unescaped_bytes(data[starts[2]..ends[2]]), unescaped_bytes(data[starts[3]..ends[3]])))
+                r.places.insert(of, move all)
             }
             'p' if n == 4 && std.slice.eq(tag, "program") => {
                 r.programs.push(Program { project: unescaped_bytes(data[starts[1]..ends[1]]), framework: unescaped_bytes(data[starts[2]..ends[2]]), command: unescaped_bytes(data[starts[3]..ends[3]]) })
@@ -157,8 +172,9 @@ priv fn recording_bytes(data: [u8]) -> Recording {
                     r.warnings.push(with_project(unescaped_bytes(data[starts[3]..ends[3]]), unescaped_bytes(data[starts[4]..ends[4]]), framework))
                 }
             }
-            'h' if n == 2 && std.slice.eq(tag, "hash") => {
-                r.hashed.push(unescaped_bytes(data[starts[1]..ends[1]]))
+            'h' if n == 3 && std.slice.eq(tag, "hash") => {
+                r.hashed_for.push(number_bytes(data[starts[1]..ends[1]]))
+                r.hashed.push(unescaped_bytes(data[starts[2]..ends[2]]))
             }
             'a' if n == 4 && std.slice.eq(tag, "asset") => {
                 let of = unescaped_bytes(data[starts[1]..ends[1]])
@@ -188,7 +204,7 @@ priv fn with_project(text: str, project: str, framework: str) -> str {
 }
 
 test "facts" {
-    let r = recording("user\tme\nproject\t7\t/a/b.csproj\tnet8.0\ncopy\t7\tT\t/a\tC \\\"x\\ty\\\\z\nwarning\t7\tCsc\tno\t/a/b.csproj\t\nwarning\t7\tX\tyes\t/a/b.csproj\t\nwarning\t9\tX\ttoo\t\tearly\nwarning\t7\tX\t/p : warning\t/p\t\nwarning\t9\tX\t/p(1): warning\t/p\t\nfinished\tyes\n")
+    let r = recording("user\tme\nproject\t7\t/a/b.csproj\tnet8.0\t1\ncopy\t7\tT\t/a\tC \\\"x\\ty\\\\z\nwarning\t7\tCsc\tno\t/a/b.csproj\t\nwarning\t7\tX\tyes\t/a/b.csproj\t\nwarning\t9\tX\ttoo\t\tearly\nwarning\t7\tX\t/p : warning\t/p\t\nwarning\t9\tX\t/p(1): warning\t/p\t\nfinished\tyes\n")
     assert r.succeeded && r.user == "me"
     assert (r.projects.get(7)?).framework == "net8.0"
     assert r.copied[0].text == "C \"x\ty\\z"

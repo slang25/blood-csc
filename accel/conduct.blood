@@ -151,6 +151,8 @@ priv struct Talk { fd: i32, playing: u64, control: bool, greeted: bool, open: bo
 priv struct Hall {
     job: Job
     ten: bool
+    /// SIGQUIT ends us at once: whoever talks to MSBuild's server sees to that, and still does during the tests.
+    rude: bool
     report: Report
     /// Suites that run one after the other.
     groups: Vec<Vec<u64>>
@@ -297,7 +299,7 @@ priv fn conduct(job: Job) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process
     let report = Report { page: page_of(look, job.here), ten, listing: job.wants.listing, names_passed: job.wants.output == "detailed", names_skipped: job.wants.output != "minimal", retry: false, minimum: job.wants.minimum ?? 0, cancelled: false, since: now, assemblies: [], silent: [], artifacts: [], bar: no_bar() }
     let poll = std.sys.Poll.open() ?? { let _ = try std.sys.Signals.close(move ears); return 1 }
     let lanes = if job.wants.lanes > 0 { job.wants.lanes } else { std.os.cpu_count() }
-    let h = Hall { ten, report: move report, groups: groups_of(job.suites), next_group: 0, playing: [], talks: [], runtime: runtime_of(job.dotnet, job.sdk), system: system_name(), result: .None, merges: Set.new<str>(), files: [], poll: move poll, job: job.clone() }
+    let h = Hall { ten, rude: by_server(ten), report: move report, groups: groups_of(job.suites), next_group: 0, playing: [], talks: [], runtime: runtime_of(job.dotnet, job.sdk), system: system_name(), result: .None, merges: Set.new<str>(), files: [], poll: move poll, job: job.clone() }
     if std.sys.Signals.poll_fd(ears) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut h.poll, fd, std.sys.Token { raw: EAR }, std.sys.Interest.of(.Readable)) }
 
     let screen = std.sys.Stdio.is_tty(1)
@@ -765,11 +767,19 @@ priv fn ignored() -> u64 needs { std.sys.Fs } {
     0
 }
 
+/// Whether the SDK would have built with MSBuild's server: version 11 unless told not to, version 10 when told to.
+priv fn by_server(ten: bool) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("MSBUILDDISABLENODEREUSE") == .Some("1") { return false }
+    let asked = std.sys.Env.var("MSBUILDUSESERVER") ?? ""
+    let said = (std.sys.Env.var("DOTNET_CLI_USE_MSBUILD_SERVER") ?? "").lower()
+    if ten { is_in(said, ["true", "1", "yes"]) || asked == "1" } else if asked != "" { asked == "1" } else { !is_in(said, ["false", "0", "no"]) }
+}
+
 /// Acts on signals. If they are to end us, says with what.
 priv fn heed(mut h: Hall, ears: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Fs, std.sys.Signals, std.sys.ProcSys, std.sys.Process, std.os.Libc, std.sys.Clock } {
     while true {
         let s = (std.sys.Signals.try_recv(ears) ?? .None) ?? { return .None }
-        if s == std.sys.Signal.Term || s == std.sys.Signal.Quit && !h.ten {
+        if s == std.sys.Signal.Term || s == std.sys.Signal.Quit && h.rude {
             bar_down(mut h, false)
             for p in h.playing { if !p.over { remove_pipes(p) } }
             return .Some(if s == std.sys.Signal.Term { 0 } else { 1 })

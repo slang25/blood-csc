@@ -133,9 +133,19 @@ pub fn Filter.takes(f: Filter, folder: str, name: str) -> bool {
 priv fn listing(folder: str, f: Filter, mut below: Vec<str>) -> Digest needs { std.sys.Fs } { listing_with(folder, f, [], mut below) }
 
 /// The same, as if the files `more` were there as well.
-priv fn listing_with(folder: str, f: Filter, more: Vec<str>, mut below: Vec<str>) -> Digest needs { std.sys.Fs } {
-    let names = std.bytes.Bytes.new()
-    let there = std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>()
+priv fn listing_with(folder: str, f: Filter, more: Vec<str>, mut below: Vec<str>) -> Digest needs { std.sys.Fs } { digest_of(names_in(folder, folder, f, more, mut below)) }
+
+/// What stands for `names`.
+priv fn digest_of(names: Vec<str>) -> Digest {
+    let b = std.bytes.Bytes.new()
+    for n in names { b.push_str(n); b.push_byte(0) }
+    digest(b.view_of())
+}
+
+/// The names in the folder `disk` that matter, in order, with the files `more` as well. `folder`: what `f` and `below` call it.
+priv fn names_in(disk: str, folder: str, f: Filter, more: Vec<str>, mut below: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let there = std.sys.Fs.list(disk) ?? Vec.new<std.sys.DirEntry>()
     if more.len() > 0 {
         let known = Set.new<str>()
         for e in there { known.insert(e.name.clone()) }
@@ -146,17 +156,17 @@ priv fn listing_with(folder: str, f: Filter, more: Vec<str>, mut below: Vec<str>
         let is_folder = e.kind == std.sys.FileKind.Dir
         if e.kind == std.sys.FileKind.Symlink {
             // a link to a folder counts as one, unless it leads back up
-            let to = std.sys.Fs.resolve("$folder/${e.name}") ?? ""
+            let to = std.sys.Fs.resolve("$disk/${e.name}") ?? ""
             let s = try std.sys.Fs.stat(to)
-            is_folder = s is .Ok(t) && t.kind == std.sys.FileKind.Dir && !"$folder/".starts_with("$to/")
+            is_folder = s is .Ok(t) && t.kind == std.sys.FileKind.Dir && !"$disk/".starts_with("$to/")
         }
-        if !is_folder { if f.takes(folder, e.name) { names.push_str(e.name); names.push_byte(0) }; continue }
-        if e.name == ".git" { names.push_str(".git"); names.push_byte(0) }
+        if !is_folder { if f.takes(folder, e.name) { names.push(e.name.clone()) }; continue }
+        if e.name == ".git" { names.push(".git") }
         if e.name.starts_with(".") || e.name == "node_modules" { continue }
         if (e.name == "bin" || e.name == "obj") && f.homes.contains(folder) { continue }
         below.push("$folder/${e.name}")
     }
-    digest(names.view_of())
+    names
 }
 
 /// A folder and every one below it that matters.

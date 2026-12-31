@@ -150,7 +150,7 @@ def screen(b, colours=False):
 def plain(s, root, exact=False):
     """Without what is never the same twice. `exact`: lines in their order, and blank ones too."""
     s = s.replace(root, "ROOT")
-    s = re.sub(r"\d+(\.\d+)?m?s( \d+ms)?\b|< 1 ms|\d+ ms|\d+(\.\d+)? s\b|\d\d:\d\d:\d\d(\.\d+)?", "TIME", s)
+    s = re.sub(r"\d+(\.\d+)?m?s( \d+ms)?\b|< 1 ms|\d+ ms|\d+(\.\d+)? s(ec)?\b|\d\d:\d\d:\d\d(\.\d+)?", "TIME", s)
     s = re.sub(r"\d{4}-\d\d-\d\d[T_ ]?[\d_.:+-]*", "DATE", s)
     s = re.sub(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", "NEW", s)
     s = re.sub(r"merged-[0-9a-f]{32}", "merged-NEW", s)
@@ -292,6 +292,11 @@ class Pair:
         for y in SAYS[:3] + SAYS[17:18]: s.test(f"{x}, says {y!r}", *D, want="played", SAY=y.partition(" | ")[0], **{x: "true"})
         for i, (x, y) in enumerate((a, b) for a in ("int", "int int", "term", "quit", "deaf int", "deaf quit", "deaf term") for b in ("hi start pass ready wait=2500 end", "stubborn hi start pass ready wait=2500 end", "stubborn hi start pass ready wait=2500 fail end code=2")):
             if i % PARTS == s.part - 1: s.test(f"{x}, says {y!r}", *D, want="played", signals=x, SAY=y)
+        # what SIGQUIT does depends on who built: MSBuild's server or not
+        for i, v in enumerate(("DOTNET_CLI_USE_MSBUILD_SERVER=0", "MSBUILDUSESERVER=0", "MSBUILDDISABLENODEREUSE=1", "DOTNET_CLI_USE_MSBUILD_SERVER=1")):
+            if i % PARTS != s.part - 1: continue
+            s.test(v, *D, want="own", SAY="hi start pass end", **dict([v.split("=")]))
+            s.test(f"quit, {v}", *D, want="played", signals="quit", SAY="stubborn hi start pass ready wait=2500 fail end code=2", **dict([v.split("=")]))
         return s
 
     def all(s):
@@ -304,6 +309,7 @@ class Pair:
         s.test("first", *A); s.test("nothing", *A, want="own")
         s.put("a/T.cs", s.xunit + "// edit\n"); s.test("edit", *A, want="own")
         s.put("lib/Calc.cs", CALC.replace("a + b", "b + a")); s.test("edit of a library", *A, want="own")
+        s.put("a/New.cs", "using Xunit; namespace T; public class NewTests { [Fact] public void Fresh() { } }\n"); s.test("new tests in a new source", *A, want="own"); s.test("nothing after a new source", *A, want="own")
         s.test("a test fails", *A, want="own", FAIL="1")
         s.put("a/T.cs", s.xunit + "#warning oh\n"); s.test("a warning", *A, want=warns); s.test("nothing after a warning", *A, want="own")
         s.put("a/T.cs", s.xunit + "class X { int P() => nothing; }\n"); s.test("an error", *A); s.test("the error again", *A)
