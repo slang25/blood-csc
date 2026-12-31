@@ -41,8 +41,6 @@ priv struct Started {
 @derive(bind.Pack)
 priv struct Rehearsal {
     format: u64
-    /// `made` of the plan.
-    plan: i64
     /// For each of `Job.suites`.
     started: Vec<Started>
     /// Why the real command should do it after all, if something came up.
@@ -81,7 +79,7 @@ priv struct Job {
     sdk: str
     dotnet: str
     here: str
-    plan: i64
+    starts: Starts
     /// Where the rehearsal is kept.
     place: str
     /// The arguments for the real `dotnet`.
@@ -316,10 +314,12 @@ priv fn play(given: Vec<str>, argv: Vec<str>, framework: str, path: str, dotnet:
         ends.push(move end)
     }
 
-    let id = digest(std.bytes.of_str(signature))
-    let job = Job { format: FORMAT, rehearse: true, explain, sdk: w.sdk.clone(), dotnet: dotnet.clone(), here: here.clone(), plan: w.made, place: "${kept.folder}/tests-${id.a}-${id.b}", given: argv.clone(), suites: move suites, started: [], sets: move sets, ends: move ends, settings: move settings, wants: move wants }
-    if kept_rehearsal(job.place) is .Some(r) && r.plan == w.made && r.leave != "" { return r.leave.clone() }
-    if kept_rehearsal(job.place) is .Some(r) && r.plan == w.made && r.started.len() == job.suites.len() {
+    let starts = starts_of(kept, w, here)
+    let place = starts.place("tests", signature)
+    let _ = try std.sys.Fs.make_dir_all(starts.folder)
+    let job = Job { format: FORMAT, rehearse: true, explain, sdk: w.sdk.clone(), dotnet: dotnet.clone(), here: here.clone(), starts: move starts, place: move place, given: argv.clone(), suites: move suites, started: [], sets: move sets, ends: move ends, settings: move settings, wants: move wants }
+    if kept_rehearsal(job) is .Some(r) && r.leave != "" { return r.leave.clone() }
+    if kept_rehearsal(job) is .Some(r) && r.started.len() == job.suites.len() {
         for s in job.suites { if !can_run(if s.command == "dotnet" { dotnet.clone() } else { s.command.clone() }) { return "${s.command} is not there" } }
         job.started = r.started.clone()
         job.rehearse = false
@@ -345,12 +345,16 @@ priv fn play(given: Vec<str>, argv: Vec<str>, framework: str, path: str, dotnet:
 /// What the process is called that runs the tests, or looks on.
 priv const PLAYER: str = "dotnet-test-player"
 
-priv fn kept_rehearsal(place: str) -> Option<Rehearsal> needs { std.sys.Fs } {
-    let b = std.sys.Fs.read(place) ?? { return .None }
+priv fn kept_rehearsal(job: Job) -> Option<Rehearsal> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(job.place) ?? { return .None }
     try {
         let r = bind.reader(b)?
         let l: Rehearsal = bind.Pack.unpack(b, mut r)?
-        if l.format == FORMAT { .Some(l) } else { .None }
+        if l.format != FORMAT { return .None }
+        let k = job.starts
+        let started: Vec<Started> = []
+        for s in l.started { started.push(Started { args: k.all_here(s.args), folder: k.here(s.folder), results: k.here(s.results), set: k.set_here(s.set) }) }
+        .Some(Rehearsal { format: FORMAT, started, leave: l.leave.clone() })
     } catch { _ => .None }
 }
 
@@ -478,12 +482,16 @@ priv fn keep_rehearsal(job: Job, found: Vec<(Vec<str>, str, str)>) -> str needs 
         if why != "" { return why }
     }
     if used.len() != found.len() { return "there were other tests than we know of" }
-    if keep(job, all, "") { "" } else { "${job.place} cannot be written" }
+    let k = job.starts
+    let kept: Vec<Started> = []
+    let why = try { for s in all { kept.push(Started { args: k.all_kept(s.args)?, folder: k.kept(s.folder)?, results: k.kept(s.results)?, set: k.kept_set(s.set)? }) }; "" } catch { Stuck { why } => why }
+    if why != "" { return why }
+    if keep(job, kept, "") { "" } else { "${job.place} cannot be written" }
 }
 
 priv fn keep(job: Job, started: Vec<Started>, leave: str) -> bool needs { std.sys.Fs } {
     let out: Vec<u8> = []
-    let r = Rehearsal { format: FORMAT, plan: job.plan, started: started.clone(), leave: leave.clone() }
+    let r = Rehearsal { format: FORMAT, started: started.clone(), leave: leave.clone() }
     r.pack(mut out.items)
     (try std.sys.Fs.write_atomic(job.place, out)) is .Ok(_)
 }
