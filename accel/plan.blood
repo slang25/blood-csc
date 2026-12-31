@@ -356,9 +356,15 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
             if c.line.contains("${at.packages}/minver/") && c.line.contains("/MinVer.dll") { versions = true } else { m.refuse("it runs ${c.line[0..if c.line.len() < 100 { c.line.len() } else { 100 }]}") }
             continue
         }
-        if c.task != "Csc" { m.refuse("${c.task} runs a program"); continue }
+        if c.task == "ProtoCompile" {
+            let what = unknown_to_protoc(c.line, at.packages)
+            if what != "" { m.refuse("protoc is run with $what") }
+            continue
+        }
+        if c.task != "Csc" && c.task != "Fsc" { m.refuse("${c.task} runs a program"); continue }
         let p = r.projects.get(c.project) ?? Project { file: "", framework: "", evaluation: NOWHERE }
-        let x = compile_of(c.line, std.path.parent(p.file) ?? "/")
+        let folder = std.path.parent(p.file) ?? "/"
+        let x = if c.task == "Fsc" { fsharp_compile_of(c.line, folder) } else { compile_of(c.line, folder) }
         if x.unknown != "" { m.refuse("${p.file} compiles with ${x.unknown}"); continue }
         step_of.insert(c.project, m.plan.steps.len().to_u32())
         instances.push(c.project)
@@ -424,7 +430,8 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     let embedded = Set.new<str>()
     let web = false
     for g in r.given {
-        let what = studied(g.task)
+        // of what a project refers to, only the names of types can matter to its texts
+        let what = if g.task == "GenerateResource" && g.parameter == "References" { Studied.Assemblies } else { studied(g.task) }
         if g.task == "DefineStaticWebAssets" { web = true }
         if g.copied { copied_later.insert(g.path.clone()) }
         if g.task == "AssignCulture" { embedded.insert(g.path.clone()) }
@@ -442,6 +449,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         }
         let _ = m.file(g.path, STILL)
     }
+    m.imports_of_protos(r)
     let moved = Set.new<str>()
     for v in m.plan.moves { moved.insert(m.plan.files[v.from.to_u64()].clone()) }
     // each of them is named, copied or not
@@ -545,6 +553,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
             let bincore = std.path.parent(s.csc) ?? "/"
             if seen_bin.contains(bincore) { continue }
             seen_bin.insert(bincore.clone())
+            if is_fsharp(s.csc) { continue }
             let h = cached.lookup(bincore) ?? compiler_hash(std.sys.Fs.read("$bincore/VBCSCompiler.dll") ?? Vec.new<u8>())
             m.plan.server_hashes.push((bincore, h))
         }
@@ -607,13 +616,30 @@ pub fn Making.steps_are_whole(mut m: Making, at: Where) needs { std.sys.Fs } {
         m.plan.steps[i].writes = move there
         // an assembly found through another may bring it along, which only MSBuild can work out
         for a in s.args {
-            if !a.starts_with("/reference:") { continue }
-            for p in references_of(a[11..].clone()) {
+            let tool: str = if a.starts_with("--compilertool:") { absolute(std.path.parent(s.project) ?? "/", a[15..].clone()) } else { "" }
+            if tool != "" && !at.is_foreign(tool) { m.refuse("${s.project} compiles with $tool, which is not from a package") }
+            let named = if a.starts_with("/reference:") { references_of(a[11..].clone()) } else if a.starts_with("-r:") { [a[3..].clone()].to_vec() } else { continue }
+            for p in named {
                 let full = absolute(std.path.parent(s.project) ?? "/", p)
                 if at.is_foreign(full) || full.contains("/packs/") || m.role(full) == OURS || full.contains("/obj/") || full.contains("/bin/") || full.contains("/artifacts/") { continue }
                 m.refuse("${s.project} refers to $full by its path")
             }
         }
+    }
+}
+
+/// Watches what the `.proto` files import, which no task is given.
+pub fn Making.imports_of_protos(mut m: Making, r: Recording) needs { std.sys.Fs } {
+    let read = Set.new<str>()
+    let any = false
+    for g in r.given { if g.task == "ProtoReadDependencies" { any = true; break } }
+    if !any { return }
+    for s in m.plan.steps.clone() {
+        for x in protos_of(s.project, std.path.parent(m.plan.files[s.writes[0].to_u64()]) ?? "/").read { read.insert(x.clone()) }
+    }
+    for x in read.items_view() { if !look(x).is_gone() { let _ = m.file(x, STILL) } }
+    for g in r.given {
+        if g.task == "ProtoReadDependencies" && g.parameter == "Protobuf" && !read.contains(g.path) { m.refuse("we cannot tell what ${g.path} imports"); return }
     }
 }
 
@@ -785,7 +811,7 @@ pub fn Making.writes_commit(m: Making, id: str) -> bool needs { std.sys.Fs } {
     for s in m.plan.steps {
         for x in s.reads {
             let f = m.plan.files[x.to_u64()].clone()
-            if !f.ends_with(".AssemblyInfo.cs") && !f.ends_with(".sourcelink.json") { continue }
+            if !f.ends_with(".AssemblyInfo.cs") && !f.ends_with(".AssemblyInfo.fs") && !f.ends_with(".sourcelink.json") { continue }
             if (std.sys.Fs.read_text(f) ?? "").contains(id) { return true }
         }
     }

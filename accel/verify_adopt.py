@@ -46,7 +46,7 @@ def compiled_again(at, facts):
     """Has the real `dotnet` do it once more: its exit code, how long that took, and how many projects it compiled."""
     if verb == "build":
         c, _, _, t = build(at, "off", f"-logger:Recorder,{recorder};{facts}")
-        return c, t, len([l for l in open(facts, encoding="utf-8") if l.startswith("command\t") and l.split("\t")[2] == "Csc"])
+        return c, t, len([l for l in open(facts, encoding="utf-8") if l.startswith("command\t") and l.split("\t")[2] in ("Csc", "Fsc")])
     # these take no logger of ours, but what is compiled is written anew
     stamps = lambda: {p: os.stat(p).st_mtime_ns for p in glob.glob(glob.escape(at) + "/**/obj/**/*.dll", recursive=True) if "/ref/" not in p and "/refint/" not in p}
     before = stamps()

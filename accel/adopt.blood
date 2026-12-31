@@ -263,6 +263,7 @@ priv fn try_step(x: Step, p: Plan, way: Way, found: Vec<str>, written: Map<str, 
     let sources: Vec<Good> = []
     for r in x.reads { let f = p.files[r.to_u64()]; if f.ends_with(".cs") { if written.lookup(f) is .Some(g) { sources.push(made[g].clone()) } } }
     for a in x.args { if a.lower() == "/deterministic-" { fixed = "it is made another every time" } }
+    if is_fsharp(x.csc) { fixed = "it is F#" }
     let unseen: Vec<(str, str)> = []
     let key = option_of(x.args, "/keyfile:")
     let key_data: Vec<u8> = if key == "" { [] } else { std.sys.Fs.read(absolute(std.path.parent(x.project) ?? "/", key)) ?? Vec.new<u8>() }
@@ -352,7 +353,7 @@ priv fn kept_versions(p: Plan, r: Recording, versions: Vec<Version>) -> Map<str,
             let made = p.files[x.writes[0].to_u64()].clone()
             let name = leaf(made)[0..leaf(made).len() - ending(made).len()].clone()
             let project = leaf(x.project)
-            let info = std.sys.Fs.read_text("${std.path.parent(made) ?? "/"}/${project[0..project.len() - ending(project).len()]}.AssemblyInfo.cs") ?? ""
+            let info = std.sys.Fs.read_text("${std.path.parent(made) ?? "/"}/${project[0..project.len() - ending(project).len()]}.AssemblyInfo.${if is_fsharp(x.csc) { "fs" } else { "cs" }}") ?? ""
             let mark = "AssemblyInformationalVersionAttribute(\""
             let start = next(info, mark, 0) + mark.len()
             let others: Vec<str> = []
@@ -423,11 +424,13 @@ priv fn there_now(p: Plan, folder: str) -> Vec<str> needs { std.sys.Fs } {
 /// they cannot all be told. `there`: what was in the folders that it wrote into when it ended.
 priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, there: Set<str>, emitted: Map<str, Vec<Good>>, versions: Vec<Version>, kept: Map<str, Named>) -> (Vec<Good>, Vec<str>, str) needs { std.sys.Fs, std.tasks.Tasks } {
     let ours = Set.new<str>()
-    for i in 0..p.files.len() { if p.roles[i] == OURS { ours.insert(p.files[i].clone()) } }
+    let read = Set.new<str>()
+    for i in 0..p.files.len() { if p.roles[i] == OURS { ours.insert(p.files[i].clone()) } else if p.roles[i] == INPUT { read.insert(p.files[i].clone()) } }
     let project_of = Map.new<str, str>()
     // where to look: the folders that MSBuild made for each project
     let made = Set.new<str>()
     let names = Set.new<str>()
+    let generated = Set.new<str>()
     let within = "$root/"
     for x in p.steps {
         let d = std.path.parent(p.files[x.writes[0].to_u64()]) ?? "/"
@@ -439,7 +442,11 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, there
             if !g.starts_with(within) { return ([], [], "it makes $g, which is outside the checkout") }
             if !look(g).is_gone() { names.insert(g) }
         }
+        // MSBuild does not list these, and an earlier build may have made them
+        for f in (protos_of(x.project, d)).made { if f.starts_with(within) && !look(f).is_gone() { names.insert(f.clone()); generated.insert(f.clone()) } }
     }
+    // for a `.proto` file without services its package makes an empty file
+    for i in 0..p.files.len() { if p.roles[i] == INPUT && p.files[i].starts_with(within) && p.files[i].contains("/obj/") && s.seen[i].len == 0 { names.insert(p.files[i].clone()); generated.insert(p.files[i].clone()) } }
     for f in p.files { if f.starts_with(within) && (f.ends_with(".nuget.g.props") || leaf(f) == "project.assets.json") { made.insert(std.path.parent(f) ?? "/") } }
     let folders = made.items_view().to_vec()
     for o in ours.items_view() { let d = std.path.parent(o) ?? "/"; if !d.starts_with(within) { return ([], [], "it makes $o, which is outside the checkout") }; if !made.contains(d) { made.insert(d.clone()); folders.push(d) } }
@@ -462,7 +469,7 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, there
             }
             if ours.contains(f) || names.contains(f) { continue }
             if kind_of(f) is .Some(kind) { if kind != SAME || look(f).changed >= started || project_of.contains(d) { names.insert(f) }; continue }
-            if look(f).changed >= started { return ([], [], "$f is of a kind that we do not know") }
+            if look(f).changed >= started || read.contains(f) { return ([], [], "$f is of a kind that we do not know") }
         }
     }
     // MSBuild makes these before it compiles, and the generators may write nothing
@@ -479,7 +486,7 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, there
     let all: Vec<Good> = []
     for n in names.items_view() {
         if ours.contains(n) { continue }
-        let kind = kind_of(n) ?? COPIED
+        let kind = kind_of(n) ?? if generated.contains(n) { SAME } else { COPIED }
         if kind == LEFT_OUT { continue }
         let g = Good { path: n.clone(), kind, data: std.sys.Fs.read(n) ?? { return ([], [], "$n could not be read") }, from: [] }
         if n.ends_with(".deps.json") && kept.lookup(leaf(n)) is .Some(x) {
@@ -911,6 +918,7 @@ fn Hand.wave(mut h: Hand, mut w: Work, p: Plan, mut s: State, mut changed: Vec<b
         for i in w.ready.clone() { if h.can_move(i, p) { now.push(i) } else { rest.push(i) } }
         if now.len() == 0 { return "" }
         w.ready = move rest
+        for i in now { freshen(p.steps[i.to_u64()], p, mut s) }
         let made = std.tasks.par_map_dynamic(now, 1) { i => h.move_step(i, p) }
         for k in 0..now.len() {
             let i = now[k]

@@ -2,7 +2,7 @@
 namespace accel
 
 pub struct Compile {
-    /// The compiler itself, `csc` or `csc.dll`.
+    /// The compiler itself, `csc`, `csc.dll` or F#'s `fsc.dll`.
     csc: str
     /// What it is given, as its server takes it.
     args: Vec<str>
@@ -121,6 +121,88 @@ priv fn compile_of(line: str, dir: str) -> Compile {
     if c.out == "" && c.unknown == "" { c.unknown = "no /out" }
     if c.pdb == "" && !embedded && c.out.len() > 4 { c.pdb = "${c.out[0..c.out.len() - 4]}.pdb" }
     c
+}
+
+/// Whether `csc` is the F# compiler of an SDK. It runs as a process of its own, as nothing serves it.
+priv fn is_fsharp(csc: str) -> bool { csc.ends_with("/FSharp/fsc.dll") }
+
+/// The folder of the `dotnet` that the F# compiler `csc` came with: it is `<root>/sdk/<version>/FSharp/fsc.dll`.
+priv fn root_of(csc: str) -> str {
+    let root = csc.clone()
+    for _ in 0..4 { root = std.path.parent(root) ?? "/" }
+    root
+}
+
+/// Options of the F# compiler that neither read nor write a file.
+priv fn is_plain_fsharp(name: str) -> bool {
+    match name {
+        "g" | "debug" | "noframework" | "define" | "d" | "optimize" | "tailcalls" | "crossoptimize" | "target" | "platform" | "warn" | "warnon" | "nowarn" | "warnaserror" | "fullpaths" | "flaterrors" | "vserrors" | "utf8output" => true
+        "highentropyva" | "targetprofile" | "nocopyfsharpcore" | "deterministic" | "simpleresolution" | "langversion" | "disableLanguageFeature" | "checknulls" | "realsig" | "reflectionfree" | "checked" | "pathmap" | "nologo" => true
+        "checksumalgorithm" | "baseaddress" | "subsystemversion" | "delaysign" | "publicsign" | "codepage" | "preferreduilang" | "nowin32manifest" | "nointerfacedata" | "nooptimizationdata" | "compressmetadata" => true
+        "parallelcompilation" | "refonly" | "always-inline" | "strict-indentation" | "consolecolors" => true
+        _ => false
+    }
+}
+
+/// Reads the command of the F# compiler, run in `dir`. Its task writes one argument a line, just as it is, the first
+/// after the program and the compiler.
+priv fn fsharp_compile_of(text: str, dir: str) -> Compile {
+    let c = Compile { csc: "", args: [], reads: [], references: [], out: "", refout: "", pdb: "", doc: "", unknown: "" }
+    let lines: Vec<str> = []
+    for l in text.lines() { lines.push(l.clone()) }
+    if lines.len() == 0 { c.unknown = "a command that we do not know"; return c }
+    let parts = lines[0].split("\"")
+    if parts.len() != 3 || !is_fsharp(parts[1]) || parts[0].trim() != "${root_of(parts[1])}/dotnet" { c.unknown = "a compiler that is not the SDK's own"; return c }
+    c.csc = parts[1].clone()
+    lines[0] = parts[2].trim()
+    let embedded = false
+    let debug = false
+    let flat = false
+    for l in lines {
+        if l == "" { continue }
+        c.args.push(l.clone())
+        if l.contains("\"") { if c.unknown == "" { c.unknown = l.clone() }; continue }
+        if !l.starts_with("-") { c.reads.push(absolute(dir, l)); continue }
+        let word: str = if l.starts_with("--") { l[2..].clone() } else { l[1..].clone() }
+        let colon = word.find(":") ?? word.len()
+        let name = word[0..colon].clone()
+        if name.ends_with("+") || name.ends_with("-") { name = name[0..name.len() - 1].clone() }
+        let value: str = if colon < word.len() { word[colon + 1..].clone() } else { "" }
+        match name {
+            "r" | "reference" => { c.reads.push(absolute(dir, value)); c.references.push(absolute(dir, value)) }
+            // what the task embeds is among the sources, and is named there as well
+            "embed" => {}
+            "resource" | "linkresource" => c.reads.push(absolute(dir, value[0..value.find(",") ?? value.len()].clone()))
+            "keyfile" | "sourcelink" | "win32icon" | "win32res" | "win32manifest" | "versionfile" => c.reads.push(absolute(dir, value))
+            "o" | "out" => c.out = absolute(dir, value)
+            "refout" => c.refout = absolute(dir, value)
+            "pdb" => c.pdb = absolute(dir, value)
+            "doc" => c.doc = absolute(dir, value)
+            // a folder with a type provider in it; whose it is, is looked at later
+            "compilertool" => {}
+            _ => if !is_plain_fsharp(name) && c.unknown == "" { c.unknown = l.clone() }
+        }
+        if name == "debug" || name == "g" { debug = !word.ends_with("-") }
+        if name == "debug" && value == "embedded" { embedded = true }
+        if l == "--flaterrors" { flat = true }
+    }
+    if c.unknown == "" && c.out == "" { c.unknown = "no --out" }
+    // otherwise a message can be of several lines, which MSBuild takes apart
+    if c.unknown == "" && !flat { c.unknown = "messages of several lines" }
+    if c.pdb == "" && debug && !embedded && c.out.len() > 4 { c.pdb = "${c.out[0..c.out.len() - 4]}.pdb" }
+    c
+}
+
+test "a command line of F#" {
+    let c = fsharp_compile_of("/d/dotnet \"/d/sdk/11.0.101/FSharp/fsc.dll\" -o:obj/x.dll\n-g\n--debug:portable\n--embed:obj/.NETCoreApp,Version=v11.0.AssemblyAttributes.fs\n--define:A B\n--resource:T x.txt,L.T x.txt\n-r:/p/a.dll\n--flaterrors\n--refout:obj/refint/x.dll\nobj/.NETCoreApp,Version=v11.0.AssemblyAttributes.fs\nA b.fs", "/w")
+    assert c.unknown == "" && c.csc == "/d/sdk/11.0.101/FSharp/fsc.dll" && root_of(c.csc) == "/d"
+    assert c.reads == ["/w/T x.txt", "/p/a.dll", "/w/obj/.NETCoreApp,Version=v11.0.AssemblyAttributes.fs", "/w/A b.fs"].to_vec()
+    assert c.out == "/w/obj/x.dll" && c.pdb == "/w/obj/x.pdb" && c.refout == "/w/obj/refint/x.dll" && c.references == ["/p/a.dll"].to_vec()
+    assert c.args[0] == "-o:obj/x.dll" && c.args.contains("A b.fs")
+    assert (fsharp_compile_of("", "/w")).unknown != ""
+    assert (fsharp_compile_of("/d/dotnet \"/p/tools/fsc.dll\" -o:x.dll\n--flaterrors", "/w")).unknown != ""
+    assert (fsharp_compile_of("/d/dotnet \"/d/sdk/11.0.101/FSharp/fsc.dll\" -o:x.dll\n--flaterrors\n--sig:x.fsi", "/w")).unknown == "--sig:x.fsi"
+    assert (fsharp_compile_of("/d/dotnet \"/d/sdk/11.0.101/FSharp/fsc.dll\" -o:x.dll\n--flaterrors\n--debug-\na.fs", "/w")).pdb == ""
 }
 
 test "aliases of references" {

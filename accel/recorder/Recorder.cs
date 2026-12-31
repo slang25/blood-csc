@@ -22,6 +22,8 @@ public sealed class Recorder : ILogger
     readonly Dictionary<(int, int), string> targets = new();
     readonly Dictionary<(int, int), string> tasks = new();
     readonly Dictionary<string, bool> exists = new();
+    /// <summary>F# compilations that have not said their command yet.</summary>
+    readonly HashSet<(int, int)> unsaid = new();
     /// <summary>The projects that have what they refer to: an error in one of those stops MSBuild before this.</summary>
     readonly HashSet<int> referencesDone = new();
     /// <summary>Properties that say where no sources are looked for.</summary>
@@ -115,13 +117,22 @@ public sealed class Recorder : ILogger
             case TaskStartedEventArgs t:
                 tasks[(c!.NodeId, c.TaskId)] = t.TaskName;
                 SayOnce("task", t.TaskName, t.TaskAssemblyLocation ?? "", t.TaskFile ?? "");
+                if (t.TaskName == "Fsc") unsaid.Add((c.NodeId, c.TaskId));
                 break;
+            // a compilation of which we do not know the command must not go unnoticed
+            case TaskFinishedEventArgs t when t.TaskName == "Fsc" && unsaid.Remove((c!.NodeId, c.TaskId)): Say("command", id, t.TaskName, ""); break;
             case TaskCommandLineEventArgs l: Say("command", id, l.TaskName ?? "", l.CommandLine ?? ""); break;
             case TaskParameterEventArgs p: Given(p, c); break;
             case BuildWarningEventArgs w: Say("warning", id, Task(c), Text(w), w.ProjectFile ?? "", c != null && referencesDone.Contains(c.ProjectContextId) ? "" : "early"); break;
             case BuildMessageEventArgs m:
                 var task = Task(c);
                 if (task == "Copy") Say("copy", id, Target(c), ProjectDir(c), m.Message ?? "");
+                // F#'s task says its command as a message like any other, one argument a line
+                else if (task == "Fsc" && m.Message is { } f && f.Contains("fsc.dll\"") && f.IndexOf('\n') > 0)
+                {
+                    unsaid.Remove((c!.NodeId, c.TaskId));
+                    Say("command", id, task, f);
+                }
                 else if (m.Importance == MessageImportance.High) Say("said", id, task, m.Message ?? "", Target(c));
                 break;
             case BuildFinishedEventArgs f: Say("finished", f.Succeeded ? "yes" : "no"); break;

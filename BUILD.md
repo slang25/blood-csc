@@ -28,7 +28,7 @@ Medians on a shared machine with other work going on, so trust the ratios more t
 
 **What is not faster:** the first build, an added or removed file, and a project or settings edit. (A new commit or branch was not either; see [below](#a-commit-in-the-same-worktree).) Those are recorded again, which costs a little more than `dotnet build`: up to 35% in two repositories measured on a quiet machine, and two or three times as long in some runs on the busy one. Milestones 2 and 5 are about them.
 
-**What is refused:** of 23 repositories tried, 10 are the ones above, 2 did not restore and 11 are left to MSBuild. Their reasons: running other programs, F#, packing during the build, rewriting their own sources, and packages with tasks we do not know (MarkdownSnippets, Grpc.Tools, BenchmarkDotNet, IgnoresAccessChecksToGenerator).
+**What is refused:** of 23 repositories tried, 10 are the ones above, 2 did not restore and 11 are left to MSBuild. Their reasons: running other programs, F# (until 31 December), packing during the build, rewriting their own sources, and packages with tasks we do not know (MarkdownSnippets, Grpc.Tools, BenchmarkDotNet, IgnoresAccessChecksToGenerator).
 
 ## Milestone 2: a fresh worktree takes over a build
 
@@ -81,14 +81,26 @@ On 30 December we tried 25 other repositories (a 26th needs a private feed). **N
 
 | Why not | Repositories |
 |---|---|
-| F# in the solution | curb, mutato, OpenTelemetry, TUnit, Verify, WoofWare.PawPrint |
 | A NuGet package with every build | goa, lunr-core, MSBuildStructuredLog |
 | Nerdbank.GitVersioning | Humanizer, MSBuildStructuredLog, WoofWare.PawPrint |
-| gRPC | Kevlar, OpenTelemetry, spectreconsole-playground |
+| Tasks that change or read what was compiled, WebAssembly | Kevlar, spectreconsole-playground |
 | A build that writes into its own sources | aws-dotnet-messaging, LocalSqsSnsMessaging |
 | Runs `dotnet` or other programs | glosharp, csharpc |
 | Hard links instead of copies | Brighter, with 265 projects |
-| Other tasks of packages or of its own | cake, extensions, Shouldly |
+| Other tasks of packages or of its own | cake, extensions, OpenTelemetry, Shouldly, TUnit, Verify |
+
+**F# and gRPC are no longer reasons,** since 31 December. That adds curb and mutato, and takes one reason away from Kevlar, OpenTelemetry, spectreconsole-playground, TUnit, Verify and WoofWare.PawPrint, which all have others.
+
+- F#'s compiler is a step of its own. Run alone with the arguments that MSBuild gave it, it writes the same bytes. In another worktree F# is compiled, never moved.
+- What `protoc` makes stays while the `.proto` files and their imports do. An edit to one is recorded.
+
+| `dotnet` / stand-in | curb (F# and C#) | mutato (21 projects, one F#, gRPC) |
+|---|---|---|
+| Nothing changed | 1.47 s / 5 ms | 1.21 s / 5 ms |
+| One edit | 2.86 s / 1.76 s, in F# | 2.35 s / 1.16 s, in C# |
+| Fresh worktree | 4.92 s / 2.56 s | 7.09 s / 5.62 s |
+
+Medians of five with other work on the machine; one run each for fresh worktrees. Mutato gains little there, because its test projects have to be compiled: they have methods that hold the path, beside lambdas. [verify_fsharp.py](accel/verify_fsharp.py) and [verify_protos.py](accel/verify_protos.py) compare small repositories on SDK 10.0.405 and 11.0.101, and [verify.py](accel/verify.py) found the same files on both of these. An edit to a `.proto` file in mutato takes longer than with `dotnet`, 8 to 13 s against 4 to 5 on a busy machine: one of its files is copied only if newer, so everything is recorded.
 
 Several have more than one reason. The first build of cli failed once, on a machine that was short of memory, and then succeeded three times; we do not know why. A build of dotnet-outdated once ended after the restore with exit code 1 and no message. That one is explained: SDK 11 builds in a server that all sessions of a user share, and another session ended and took it along. Plain `dotnet build` does exactly the same when its server is killed, and the build after it is right on both sides. `DOTNET_CLI_USE_MSBUILD_SERVER=0` avoids it. Playwright does not build without steps of its own.
 
@@ -181,7 +193,7 @@ Otherwise the build is recorded, and `explain` says why. A new, edited, renamed 
 
 Keep this, and use it every day behind `BLOOD_DOTNET=explain` before anything is built on it. Next, in this order:
 
-1. **More builds that can be replayed at all:** hard links, packages made with every build, and Nerdbank.GitVersioning in the way of MinVer. F# stops the most solutions, but is put off for now: its compiler would run as a step of its own, and compile rather than move.
+1. **More builds that can be replayed at all:** hard links, packages made with every build, and Nerdbank.GitVersioning in the way of MinVer. Packages first: they are the only reason in two repositories, goa and lunr-core.
 2. **Projects that build with their own generator,** the only ones below 3x. Their first take-over compiles to see whether the generator can be believed. That could be done ahead of time, when nobody waits.
 3. **A version of another length** without compiling, or at least once and not at every commit: save a build that was taken over, if much of it was compiled.
 

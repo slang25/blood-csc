@@ -34,6 +34,12 @@ or left to the real `dotnet`, how long that took, and the reason. The log stays 
 `--version-suffix`, `--no-restore`, `--nologo` and `-v` `q` or `m`. Compiling is done by the SDK's own
 compiler server, so the assemblies are Roslyn's.
 
+F# projects are compiled by the SDK's own `fsc`, with the arguments that MSBuild gives it. There is no server for it, so
+each compilation starts a process, beside those of C#.
+
+With gRPC, what `protoc` made stays as it is while the `.proto` files, and all that they import, do. A change to one of
+them is recorded, and `protoc` runs in that build. It has to be the one from the package, without options of its own.
+
 `dotnet run` of a project, with its launch profile. The first start with a given profile is made by the
 real `dotnet run --no-build`, and only if it starts exactly what we expected do we start the program
 ourselves the next time. Projects that hook into `run`, such as Aspire's, are built by us and always
@@ -59,6 +65,7 @@ A build is recorded again after
 - a change to a project file, or to anything it imports or reads
 - a source file that was added or removed, if it is not certain [what MSBuild would do with it](#new-and-removed-sources)
 - a change to a file that is copied as it is, such as `appsettings.json`
+- a change to a `.proto` file, or to one that it imports
 - another value of an environment variable that a project file mentions
 - a commit or a switch of branch that comes with any of these. Otherwise a saved build is
   [put in place](#after-a-commit) of the old one
@@ -66,7 +73,7 @@ A build is recorded again after
 
 A build is left to MSBuild altogether if it runs a task that is not in `tasks.blood`, another program, or a
 target with inputs of its own, or if it copies by hard links. `explain` names the reason. One such project is
-enough for a whole solution, and that is common: F#, a NuGet package made with every build, gRPC,
+enough for a whole solution, and that is common: a NuGet package made with every build,
 Nerdbank.GitVersioning and translated resources all do it. Targets that are never started, such as those for
 publishing, do not count.
 
@@ -139,9 +146,11 @@ Not taken over:
   only in one of the two
 - a checkout where `bin` or `obj` hold what the stand-in did not make, unless it is only what `dotnet restore` leaves
 
-Assemblies that are always compiled: those with `<Deterministic>false`, those with a source that names the
+Assemblies that are always compiled: those of F#, those with `<Deterministic>false`, those with a source that names the
 checkout, and, rarely, those where the name of a folder above the checkout is also something else in the debug
 information. That happened with folders of one letter.
+
+A worktree that takes over a build does not repeat what `protoc` warned of in it.
 
 ## Files
 
@@ -152,7 +161,8 @@ information. That happened with folders of one letter.
 | `facts.blood` | reads what the logger wrote |
 | `tasks.blood` | what is known about each MSBuild task |
 | `scan.blood` | what project files ask about beyond what a build shows |
-| `compile.blood` | reads a compiler's command line |
+| `compile.blood` | reads a compiler's command line, `csc`'s or `fsc`'s |
+| `protos.blood` | what `protoc` read and made |
 | `plan.blood` | makes a plan, and says whether it still holds |
 | `watch.blood` | looks at files, folders and the commit |
 | `replay.blood` | carries out a plan |
@@ -180,11 +190,13 @@ information. That happened with folders of one letter.
 | `verify_mixed.py` | lets `build`, `test` and `run` take turns, with edits, commits and errors between them |
 | `verify_sources.py` | adds, renames and removes sources where that means more than one more file to compile |
 | `verify_copies.sh` | edits a file that is copied only if newer, after builds in which it was not copied |
+| `verify_fsharp.py`, `verify_protos.py` | run `verify.py` and `verify_adopt.py` on a small repository with F#, and on one with gRPC |
+| `verify_made.py` | what those two share |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
 
 ## Checking it
 
-    accel/verify.py ~/some/folder CLONE src/A/B.cs [build arguments | run ... | test ...]
+    accel/verify.py ~/some/folder CLONE src/A/B.cs|B.fs|B.proto [build arguments | run ... | test ...]
 
 makes 23 kinds of change to a clone, one after another: edits, an error and its repair, lost output,
 files that come and go, settings, project files, the environment, commits and branches. After each it
@@ -221,6 +233,12 @@ over, replayed or recorded as the sequence says. At the end `dotnet` must not ma
 makes a small repository for each of 74 cases, and builds it before and after each change with `dotnet` and with the
 stand-in. It also has to be replayed or recorded as the case says. With `TAKEN=1` a worktree with the change takes over
 the build. `SDK` and `TFM` choose another SDK.
+
+    accel/verify_fsharp.py ~/some/folder WORK
+    accel/verify_protos.py ~/some/folder WORK
+
+make a small repository, with F# and C# that refer to each other or with gRPC, and run `verify.py` and `verify_adopt.py`
+on clones of it, several at the same time. Each takes less than a minute. `SDK` chooses another SDK.
 
 ## Good to know
 
