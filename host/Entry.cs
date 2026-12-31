@@ -8,7 +8,8 @@ namespace Host;
 
 /// <summary>
 /// What `csc` calls, by address. Nothing here may mention a type of Roslyn's: those can only be found once
-/// <see cref="Start"/> has said where they are.
+/// <see cref="Start"/> has said where they are. In a library made ahead of time (`aot/`) the same functions have names, and
+/// there is no <see cref="Start"/>, as Roslyn is in it.
 /// </summary>
 public static unsafe class Entry
 {
@@ -31,7 +32,7 @@ public static unsafe class Entry
     }
 
     /// <summary>Takes a request, see <see cref="Session"/>, and starts on it.</summary>
-    [UnmanagedCallersOnly]
+    [UnmanagedCallersOnly(EntryPoint = "csc_begin")]
     public static int Begin(byte* request, nuint length)
     {
         var all = new ReadOnlySpan<byte>(request, (int)length).ToArray();
@@ -39,7 +40,7 @@ public static unsafe class Entry
     }
 
     /// <summary>Waits for what the generators made. How long the reply is, for <see cref="Take"/>.</summary>
-    [UnmanagedCallersOnly]
+    [UnmanagedCallersOnly(EntryPoint = "csc_generated")]
     public static long Generated()
     {
         Guard(() => reply = Only.Generated());
@@ -47,7 +48,7 @@ public static unsafe class Entry
     }
 
     /// <summary>Waits for the analyzers. The request has the compiler's own warnings that a suppressor may have a say in.</summary>
-    [UnmanagedCallersOnly]
+    [UnmanagedCallersOnly(EntryPoint = "csc_finish")]
     public static long Finish(byte* request, nuint length)
     {
         var all = new ReadOnlySpan<byte>(request, (int)length).ToArray();
@@ -56,7 +57,7 @@ public static unsafe class Entry
     }
 
     /// <summary>Copies the last reply.</summary>
-    [UnmanagedCallersOnly]
+    [UnmanagedCallersOnly(EntryPoint = "csc_take")]
     public static int Take(byte* to, nuint length)
     {
         reply.AsSpan(0, (int)Math.Min(length, (nuint)reply.Length)).CopyTo(new Span<byte>(to, (int)length));
@@ -65,7 +66,7 @@ public static unsafe class Entry
     }
 
     /// <summary>Answers requests on a socket until none has come for a while.</summary>
-    [UnmanagedCallersOnly]
+    [UnmanagedCallersOnly(EntryPoint = "csc_serve")]
     public static int Serve(byte* path, nuint length)
     {
         var at = Encoding.UTF8.GetString(path, (int)length);

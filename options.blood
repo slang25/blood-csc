@@ -35,6 +35,12 @@ priv struct Command {
     roslyn: str
     shared: bool
     serve: str
+    /// The folder with libraries made ahead of time, or for a server the library that it is for. Is nothing else allowed?
+    aot: str
+    only_aot: bool
+    /// Those libraries with what is in them, and if there are any, the hashes of `analyzers`.
+    libraries: Vec<(str, str)>
+    hashes: Vec<str>
     /// Warnings that Roslyn has the last word on, so that they are not printed here.
     doubtful: Vec<str>
     /// Messages have whole paths, even in the folder that the compiler was started in.
@@ -129,11 +135,12 @@ priv fn Command.in_doubt(c: Command, mut l: diag.Log, d: code.Program, doubtful:
     .Some(r)
 }
 
-priv fn command(args: Vec<str>) -> Command needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn command(args: Vec<str>) -> Command needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let all: Vec<str> = []
     for a in args { if a.starts_with("@") { words(std.sys.Fs.read_text(a[1..].clone())?, mut all) } else { all.push(a.clone()) } }
-    let r = Command { sources: [], references: [], symbols: [], out: "", key: "", options: write.Options.new("a"), nullable: false, pdb: false, pdb_path: "", parallel: true, times: false, level: 4, off: [], strict: [], lenient: [], all_strict: false, refused: [], args: args.clone(), analyzers: [], analyze: true, roslyn: "", shared: false, serve: "", doubtful: [], whole: false }
+    let r = Command { sources: [], references: [], symbols: [], out: "", key: "", options: write.Options.new("a"), nullable: false, pdb: false, pdb_path: "", parallel: true, times: false, level: 4, off: [], strict: [], lenient: [], all_strict: false, refused: [], args: args.clone(), analyzers: [], analyze: true, roslyn: "", shared: false, serve: "", aot: "", only_aot: false, libraries: [], hashes: [], doubtful: [], whole: false }
     r.options.allow_unsafe = false
+    r.aot = "${std.path.parent(std.sys.Process.self_path() ?? "") ?? "/"}/aot"
     let optimize = false
     for a in all {
         if !a.starts_with("/") && !a.starts_with("-") || a.starts_with("/") && a.ends_with(".cs") && !a.contains(":") { r.sources.push(a.clone()); continue }
@@ -165,6 +172,9 @@ priv fn command(args: Vec<str>) -> Command needs { std.sys.Fs } fails { std.sys.
             "roslyn" => r.roslyn = value.clone()
             "shared" => r.shared = true
             "serve" => r.serve = value.clone()
+            "aot" => r.aot = value.clone()
+            "aot+" => r.only_aot = true
+            "aot-" => r.aot = ""
             "nowarn" => numbers(value, mut r.off)
             "warn" | "w" => { let n: u32 = 0; for x in std.bytes.of_str(value) { if x >= '0' && x <= '9' && n < 100000 { n = n * 10 + (x - '0').to_u32() } }; r.level = n }
             "warnaserror" | "warnaserror+" => if value == "" { r.all_strict = true; r.lenient.clear() } else { numbers(value, mut r.strict) }
@@ -247,7 +257,9 @@ priv fn compile_to_file(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, s
     let us: str = if file.ends_with(".dll") { file[0..file.len() - 4].clone() } else { file.clone() }
     let f = find.Finder.new(types.Types.new())
     f.nullable = c.nullable
-    let extras = extras_of(c.analyzers)
+    if c.analyzers.len() > 0 { c.libraries = libraries(c.aot) }
+    let extras = extras_of(c.analyzers, c.libraries.len() > 0)
+    if c.libraries.len() > 0 { for x in extras { c.hashes.push(x.hash.clone()) } }
     // If analyzers run, or a generator that we cannot tell anything of, .NET may as well start now.
     let h = if extras.len() > 0 && c.analyze || (extras.any { x => x.always }) { begin(c, c.pdb)? } else { Host.None }
     let read = read_all(c.references, c.sources, c.symbols, us, c.times, c.parallel)?

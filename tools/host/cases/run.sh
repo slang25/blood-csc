@@ -1,13 +1,16 @@
 #!/bin/bash
 # run.sh FOLDER [CASE...]: small sources with awkward analyzers and generators, by Roslyn and by FOLDER/csc, with and
 # without a server. Everything has to be the same: the exit code, what is printed, the assembly and the PDB.
+# OURS: options for ours only. With `/aot+`, all are run by a library made ahead of time, of FOLDER/cases/aot.rsp. Where
+# in an analyzer it was that something was thrown is left out then, as machine code does not know the lines.
 W=$(readlink -f "$1"); shift; here=$(dirname "$(readlink -f "$0")"); d=$W/cases; mkdir -p $d; export DOTNET_ROLL_FORWARD=LatestMajor
 R=${ROSLYN:-~/.nuget/packages/microsoft.net.compilers.toolset/5.16.0-1.26618.5/tasks/netcore/bincore}
 if [ $here/Cases.cs -nt $d/a/Cases.dll ]; then dotnet build $here/Cases.csproj -c Release -o $d/a --artifacts-path $d/obj --disable-build-servers -v q -nologo -clp:NoSummary 2>&1 | grep -E 'error|warn' | sort -u | head; fi
 [ -f $d/a/Cases.dll ] || exit 1
+printf '/analyzer:%s\n/roslyn:%s\n' $d/a/Cases.dll $R > $d/aot.rsp
 pack=$(ls -d "$(dirname "$(readlink -f "$(command -v dotnet)")")"/packs/Microsoft.NETCore.App.Ref/*/ref/net* | sort -V | tail -1)
 ls $pack/*.dll | sed 's|^|/reference:|' > $d/r.rsp; printf '/target:library\n/optimize+\n/deterministic+\n/debug:portable\n/nullable:enable\n/highentropyva+\n/langversion:preview\n' >> $d/r.rsp
-only="$*"; A=/analyzer:$d/a/Cases.dll; SETUP=; all=()
+OURS=${OURS:-/aot-}; only="$*"; A=/analyzer:$d/a/Cases.dll; SETUP=; all=()
 # try NAME OPTIONS: the source comes on stdin; four at a time
 try() {
   local n=$1; shift; [ -z "$only" ] || [[ " $only " == *" $n "* ]] || { cat > /dev/null; return; }
@@ -17,8 +20,8 @@ try() {
 }
 run() {
   local n=$1 t=$d/t/$1 o what=ok; cd $t || exit 1; eval "$2"; shift 2; local options=("$@")
-  one() { local to=$1; shift; "$@" @$d/r.rsp $n.cs /out:$t/out/$n.dll "${options[@]}" > $t/$to/text 2>&1; echo "exit $?" >> $t/$to/text; mv $t/out/* $t/$to/ 2> /dev/null; sort -o $t/$to/text $t/$to/text; }
-  one roslyn dotnet $R/csc.dll /noconfig /nologo; one here $W/csc /roslyn:$R; one server $W/csc /roslyn:$R /shared
+  one() { local to=$1; shift; "$@" @$d/r.rsp $n.cs /out:$t/out/$n.dll "${options[@]}" > $t/$to/text 2>&1; echo "exit $?" >> $t/$to/text; mv $t/out/* $t/$to/ 2> /dev/null; [[ $OURS != */aot+* ]] || sed -i '/^   at /d' $t/$to/text; sort -o $t/$to/text $t/$to/text; }
+  one roslyn dotnet $R/csc.dll /noconfig /nologo; one here $W/csc /roslyn:$R $OURS; one server $W/csc /roslyn:$R /shared $OURS
   for o in here server; do diff -r $t/roslyn $t/$o > $t/$o.diff || { what="DIFFERENT $o"; break; }; done
   echo "$n: $what ($(grep -x "exit [0-9]*" $t/roslyn/text), $(($(wc -l < $t/roslyn/text) - 1)) messages)"; [ "$what" = ok ] || head -${LINES_:-12} $t/$o.diff | cut -c1-400
 }

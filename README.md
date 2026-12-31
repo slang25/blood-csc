@@ -13,6 +13,7 @@ own two among them, it writes the same file byte for byte, in Release and in Deb
 blood check && blood test
 host/build.sh out                       # the compiler, and beside it what runs analyzers and generators
 out/csc @project.rsp /out:Some.dll      # the options and response files of csc
+host/aot/build.py out project.rsp       # optional, takes minutes: its analyzers and generators as machine code
 ```
 
 `blood build -o csc` is enough for projects without analyzers and generators. With them, a .NET SDK of 9.0.200 or later has to be there.
@@ -28,7 +29,7 @@ out/csc @project.rsp /out:Some.dll      # the options and response files of csc
 | `emit/` | instructions, their layout, and debug points |
 | `write/` | the assembly and the PDB as bytes: rows, attributes, signatures |
 | `report/` | error codes, and how messages are worded and shown |
-| `host/` | running analyzers and source generators: .NET inside this process, or a server |
+| `host/` | running analyzers and source generators: .NET inside this process, a server, or compiled ahead of time (`aot/`) |
 | `accel/` | the stand-in for `dotnet`, a program of its own |
 | `tools/` | how it is all checked against Roslyn, and the generators |
 
