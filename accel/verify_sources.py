@@ -131,9 +131,10 @@ def tree(w):
     return r
 
 
-def build(w, ours, cache, *more):
+def build(w, ours, cache, *more, wait=0):
     e = dict(base, **({"PATH": tool + ":" + base["PATH"], "XDG_CACHE_HOME": cache, "BLOOD_DOTNET": "explain"} if ours else {}))
     p = subprocess.run(["dotnet", "build", "P/P.csproj", *more], cwd=w, env=e, capture_output=True, text=True)
+    time.sleep(wait)
     return p.returncode, sorted({re.sub(r" \[.*", "", l.strip()) for l in p.stdout.splitlines() if ": error" in l or ": warning" in l}), tree(w), [l[7:].replace(w, "") for l in p.stderr.splitlines() if l.startswith("accel: ")]
 
 
@@ -165,7 +166,8 @@ def run(name):
                 time.sleep(c["kill"] / 1000)
                 q.kill()
                 q.wait()
-            mine.append(build(w, ours, cache))
+            # the compiler server may still be writing what the killed one had asked for
+            mine.append(build(w, ours, cache, wait=1 if "kill" in c else 0))
         results.append(mine)
     bad, how = [], []
     differs = {p for a, b in zip(results[0], results[-2]) for p in a[2].keys() & b[2].keys() if a[2][p] != b[2][p]}

@@ -16,6 +16,10 @@ priv const AT_ONCE: u64 = 8
 /// How often we look whether an F# compiler has ended, in nanoseconds. It takes half a second at least.
 priv const LOOK_EVERY: u64 = 5_000_000
 
+/// How often a file is copied that is being written, and how long after each other, in nanoseconds.
+priv const COPY_TRIES: u64 = 25
+priv const COPY_AGAIN: i64 = 20_000_000
+
 pub struct Work {
     /// For each step, how many it still waits for, and which wait for it.
     waits: Vec<u64>
@@ -47,11 +51,22 @@ priv fn work_of(p: Plan) -> Work {
     w
 }
 
-/// Makes the target of a copy the same as its source, if either has changed.
-priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Copies `from` to `to`, and looks at what has arrived: a compiler server goes on for a while after the build that asked
+/// it was killed, and may write `from` again meanwhile. Whether it is `want` in the end.
+priv fn copy_exactly(from: str, to: str, want: Digest) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for i in 0..COPY_TRIES {
+        if i > 0 { std.sys.Clock.sleep(std.time.Duration { ns: COPY_AGAIN }) }
+        let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
+        if read_digest(to) == want { return true }
+    }
+    false
+}
+
+/// Makes the target of a copy the same as its source, if either has changed. Says what went wrong, if anything.
+priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let f = v.from.to_u64()
     let t = v.to.to_u64()
-    if !changed[f] && !changed[t] && !s.seen[t].is_gone() { return }
+    if !changed[f] && !changed[t] && !s.seen[t].is_gone() { return "" }
     let from = p.files[f].clone()
     let to = p.files[t].clone()
     let want = if s.seen[f].digest == UNREAD { read_digest(from) } else { s.seen[f].digest }
@@ -62,12 +77,16 @@ priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) needs { s
         if old.len() > 0 && (try { module_id(old)? == module_id(std.sys.Fs.read(from)?)? } catch { _ => false }) {
             s.seen[t] = look(to)
             s.seen[t].digest = digest(old)
-            return
+            return ""
         }
     }
     if want != have {
         std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
-        let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
+        if !copy_exactly(from, to, want)? {
+            // the compiler has to run again, whoever starts it: this is newer than all that it is made of
+            if v.step != NONE { std.sys.Fs.remove(from)? }
+            return "$from is being written by another"
+        }
         let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: s.seen[f].modified } }
         std.sys.Fs.set_times(to, time, time)?
         changed[t] = true
@@ -75,6 +94,7 @@ priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) needs { s
     let now = look(to)
     now.digest = want
     s.seen[t] = now
+    ""
 }
 
 /// Renews the texts that `GenerateResource` made for step `x`, if something that the project refers to is newer. MSBuild
@@ -100,7 +120,7 @@ priv fn label(x: Step) -> str { if x.framework == "" { x.project.clone() } else 
 /// the compiler where the build was taken over from another checkout.
 priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, mut hand: Hand) -> Ended needs { std.sys.Fs, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, Zlib } fails { std.sys.IoError } {
     let w = work_of(p)
-    for v in p.moves { if v.step == NONE { follow(v, p, mut s, mut changed)? } }
+    for v in p.moves { if v.step == NONE { let why = follow(v, p, mut s, mut changed)?; if why != "" { return .Lost { why } } } }
     let said: Vec<bool> = []
     for i in 0..p.said.len() { said.push(false) }
     // whether packages can be made shows at the end
@@ -264,7 +284,7 @@ pub fn Console.after(mut c: Console, p: Plan, i: u32, mut said: Vec<bool>) needs
 
 /// Takes in what the compiler answered for step `i`, which had read `d`. Says what went wrong, if
 /// anything, which an error in the code is not.
-pub fn Work.compiled(mut w: Work, i: u32, d: Digest, answer: Reply, p: Plan, mut s: State, mut changed: Vec<bool>, mut said: Vec<bool>, mut out: Console) -> str needs { std.sys.Fs, std.sys.Stdio } {
+pub fn Work.compiled(mut w: Work, i: u32, d: Digest, answer: Reply, p: Plan, mut s: State, mut changed: Vec<bool>, mut said: Vec<bool>, mut out: Console) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let x = p.steps[i.to_u64()].clone()
     let errors = out.errors.len()
     out.flush()
@@ -295,9 +315,9 @@ pub fn Work.compiled(mut w: Work, i: u32, d: Digest, answer: Reply, p: Plan, mut
 }
 
 /// Copies what step `i` made, and lets go those that wait for it. Says what went wrong, if anything.
-pub fn Work.finished(mut w: Work, i: u32, p: Plan, mut s: State, mut changed: Vec<bool>) -> str needs { std.sys.Fs } {
+pub fn Work.finished(mut w: Work, i: u32, p: Plan, mut s: State, mut changed: Vec<bool>) -> str needs { std.sys.Fs, std.sys.Clock } {
     for m in w.moves[i.to_u64()] {
-        match try follow(p.moves[m], p, mut s, mut changed) { .Ok(_) => {}, .Err(e) => return "${e.path} could not be copied" }
+        match try follow(p.moves[m], p, mut s, mut changed) { .Ok(why) => { if why != "" { return why } }, .Err(e) => return "${e.path} could not be copied" }
     }
     w.is_done[i.to_u64()] = true
     for n in w.then[i.to_u64()].clone() {
@@ -323,4 +343,19 @@ priv fn answer_on(fd: std.os.Fd) -> Reply needs { std.sys.Fs } {
 priv fn temporary_folder() -> str needs { std.sys.Env } {
     let t = std.sys.Env.var("TMPDIR") ?? "/tmp"
     if t == "" { "/tmp/" } else if t.ends_with("/") { t } else { "$t/" }
+}
+
+test "a copy of what is being written" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("accel")?
+        defer { let _ = try std.r#test.TempDir.close(move d) }
+        let (from, to) = ("${d.path()}/from", "${d.path()}/to")
+        std.sys.Fs.write_atomic(from, "all of it")?
+        let whole = read_digest(from)
+        assert copy_exactly(from, to, whole)?
+        assert read_digest(to) == whole
+        // as far as a compiler had got
+        std.sys.Fs.write_atomic(from, "all")?
+        assert !copy_exactly(from, to, whole)?
+    }
 }

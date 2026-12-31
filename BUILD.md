@@ -59,6 +59,7 @@ Also tried, on one or two repositories each, and right:
 - another file system, without reflinks, at a path that sorts elsewhere
 - an edit after taking over
 - killed after 5 to 300 ms, then built again. This left unfinished copies behind, which are now removed
+- killed while something was being compiled, then built again at once. The compiler server goes on for a moment, so the next build could copy an assembly that was half written and take it for whole ever after. Now each copy is read again, and made again if need be
 - edited, built again, or killed while the build was being put on the shelf: then nothing goes on it
 
 **Another commit** was compared with a real build on all ten, and an edit in the core library on four: NodaMoney, Polly, FusionCache and EfficientDynamoDb. FusionCache then has 24 of 33 to compile and gives 2.7x to 2.9x, Polly 16 of 45 and 2.8x, both on a busy machine.
