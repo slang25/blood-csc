@@ -3,7 +3,7 @@
 
     accel/verify_run.py <folder with the stand-in> [SDK version ...] [--only name] [-v]
 
-Makes small projects under ~/.cache/blood-verify-run, each twice, and does the same things to both:
+Makes small projects under ~/.cache/blood-verify-run (or WORK), each twice, and does the same things to both:
 one with the real `dotnet`, one with the stand-in. Everything that can be seen has to be the same:
 standard output and standard error (or the terminal), the exit code, and what the program itself
 sees: arguments, folder, environment, signals and standard input. Says how the stand-in did each:
@@ -16,7 +16,7 @@ only = None
 if "--only" in sys.argv: only = sys.argv[sys.argv.index("--only") + 1]; args.remove(only)
 shim = os.path.abspath(args[0]); versions = args[1:] or ["11.0.101", "10.0.405"]
 real = next(p for p in (os.path.realpath(os.path.join(d, "dotnet")) for d in os.environ["PATH"].split(":")) if os.path.exists(os.path.join(os.path.dirname(p), "host")))
-base = os.path.expanduser("~/.cache/blood-verify-run")
+base = os.path.expanduser(os.environ.get("WORK", "~/.cache/blood-verify-run"))
 # what most logins start with; .NET raises it, for the program too
 resource.setrlimit(resource.RLIMIT_NOFILE, (1024, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
 

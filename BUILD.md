@@ -1,6 +1,6 @@
 # A fast `dotnet build`
 
-Status: 30 December 2026. **Milestones 1, 2 and 3 are built**: a stand-in for `dotnet` in [accel](accel/README.md) that records and replays `dotnet build`, lets a fresh worktree take over the build of another, and does [`dotnet run` and `dotnet test`](#2-dotnet-run-and-dotnet-test) with less than 50 ms on top of the program, except that VSTest is still run by the real command. The rest is a proposal, backed by throwaway experiments in [tools/build](tools/build/README.md). **What comes next was decided again on 29 December**: see [Next](#next-builds-that-are-not-edits).
+Status: 31 December 2026. **Milestones 1, 2 and 3 are built**: a stand-in for `dotnet` in [accel](accel/README.md) that records and replays `dotnet build`, lets a fresh worktree take over the build of another, also for `run` and `test`, and does [`dotnet run` and `dotnet test`](#2-dotnet-run-and-dotnet-test) with less than 50 ms on top of the program, except that VSTest is still run by the real command. The rest is a proposal, backed by throwaway experiments in [tools/build](tools/build/README.md). **What comes next was decided again on 29 December**: see [Next](#next-builds-that-are-not-edits).
 
 ## Milestone 1: the gate is met
 
@@ -278,7 +278,24 @@ In real repositories Kevlar.Tests (3,756 tests), LocalSqsSnsMessaging (344) and 
 - *Terminals we do not know*, and builds that cannot be replayed, such as those of GloSharp's tests.
 - *For VSTest:* a build with errors, or with warnings on a terminal; coverlet.msbuild.
 
-**Not taken over by other worktrees yet.** The shelf of milestone 2 is for `dotnet build` only, and so is replacing a build after a commit. The first `dotnet test` in a fresh worktree, or after a commit that is written into the assemblies, is recorded. `dotnet run` goes by the plan of `dotnet build`, so it profits if that was asked for first in the folder of the project.
+#### In a fresh worktree
+
+Built on 31 December. The first `test` or `run` in a worktree takes over a build, as `dotnet build` does, and so does the first after a commit that is written into the assemblies.
+
+| First command in a fresh worktree | `dotnet` | Stand-in | | The same command again |
+|---|---|---|---|---|
+| `run`, console program | 0.75 s | **0.03 s** | 25x | 0.02 s |
+| `test`, two small Microsoft.Testing.Platform projects | 2.24 s | **0.69 s** | 3.2x | 0.65 s |
+| `test`, two small VSTest projects | 2.23 s | **1.34 s** | 1.7x | 1.30 s |
+| `test`, JustSaying's unit tests (.NET 10.0.405) | 7.76 s | **2.61 s** | 3.0x | 1.92 s |
+| `test`, NodaMoney's smaller test project (VSTest) | 6.86 s | **2.43 s** | 2.8x | 2.48 s |
+
+Medians of 5, by turns, in new worktrees, on .NET 11.0.101 where nothing else is said, at a load of 9 to 16 on 16 cores. The two real repositories varied much with the load: `dotnet` took 5.4 to 10.6 s for JustSaying and 6.4 to 15.2 s for NodaMoney. In JustSaying one or two of the five assemblies are compiled every time; elsewhere none is.
+
+- **The programs are started by us at once.** How they are started is kept by recording and not by worktree, with the path of the checkout taken out. It also stays good when a source is added. Only a commit that changes a version made from git tags needs the real `--no-build` once more.
+- **`build`, `test` and `run` share what they compile.** Before, an edit was compiled once by each of them, and its warnings were repeated; and after a new source that one had taken in, the next one recorded. Now each looks at what the others compiled here, by what went into it.
+- **Compared** by [verify_mixed.py](accel/verify_mixed.py), a new check: 35 sequences in which the commands take turns with edits, commits, errors, lost and spoilt files. All are right with both runners on 10.0.405 and 11.0.101. `verify_shelf.py` and `verify_adopt.py` can now do `test` and `run` too, and are right with JustSaying, NodaMoney, minver and small projects.
+- **Found on the way, wrong without a word:** a project whose last source was deleted got attributes that MSBuild leaves out then, which is recorded now; and a copy of an assembly that something else had changed stayed so if the next build ended in an error and the source was then put back.
 
 **Different from the real one:**
 

@@ -19,7 +19,7 @@ only = None
 if "--only" in sys.argv: only = sys.argv[sys.argv.index("--only") + 1]; args.remove(only)
 shim = os.path.abspath(args[0]); versions = args[1:] or ["11.0.101", "10.0.405"]
 real = next(p for p in (os.path.realpath(os.path.join(d, "dotnet")) for d in os.environ["PATH"].split(":")) if os.path.exists(os.path.join(os.path.dirname(p), "host")))
-base = os.path.expanduser("~/.cache/blood-verify-test")
+base = os.path.expanduser(os.environ.get("WORK", "~/.cache/blood-verify-test"))
 
 SEE = '''static class Seen { public static void Write(string who) { if (System.Environment.GetEnvironmentVariable("SEEN") is not { } to) return;
     System.IO.File.WriteAllLines(to + "." + who + "." + System.Environment.Version.Major, new[] { "folder " + System.Environment.CurrentDirectory, "arguments " + string.Join("|", System.Environment.GetCommandLineArgs()) }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks taking over a build where the new checkout is not like the old one, and where something goes wrong.
 
-    accel/verify_shelf.py FOLDER CLONE WORK [build arguments]
+    accel/verify_shelf.py FOLDER CLONE WORK [build arguments | test ... | run ...]
 
 FOLDER holds the stand-in (accel/build.sh). WORK is made if need be. One worktree of CLONE is built with the stand-in,
 which puts the build on the shelf. For each scenario another worktree is changed in some way and built twice at the
@@ -170,10 +170,9 @@ def fresh(w):
 def again(w, now):
     """What the real `dotnet` still does after our build, which left the files `now`."""
     facts = place("facts") + os.path.basename(w)
-    code, _, _, _ = build(w, "off", f"-logger:Recorder,{recorder};{facts}")
-    ran = [l for l in open(facts, encoding="utf-8") if l.startswith("command\t") and l.split("\t")[2] == "Csc"]
+    _, _, ran = compiled_again(w, facts)
     later = tree(w)
-    bad = [f"dotnet compiled {len(ran)} projects again"] if ran else []
+    bad = [f"dotnet compiled {ran} projects again"] if ran else []
     return bad + ["dotnet then changed " + p for p in sorted(now.keys() | later.keys()) if now.get(p) != later.get(p) and not p.endswith(LEFT_OUT)]
 
 
@@ -184,6 +183,9 @@ def compare(truth, mine):
     if c != code:
         bad.append(f"exit {code} and {c}")
     x, y = lines(text), lines(said)
+    if verb == "test" and code:
+        # with VSTest the real one does it again after an error, and finds everything restored
+        x, y = ([l for l in z if not re.search(r"^  Restored |projects are up-to-date for restore", l)] for z in (x, y))
     # restoring says how long it took, and what was restored before is not restored again
     if x != y:
         bad += ["text: - " + l for l in x if l not in y][:3] + ["text: + " + l for l in y if l not in x][:3] or ["text: other counts"]
@@ -329,7 +331,7 @@ if "damaged" in faults:
 if "killed" in faults:
     for ms in (3, 8, 15, 25, 40, 60, 90, 130, 200):
         fresh(w)
-        q = subprocess.Popen(["dotnet", "build", *args], cwd=w, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        q = subprocess.Popen(["dotnet", verb, *args], cwd=w, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(ms / 1000)
         ended = q.poll() is not None
         q.kill()
@@ -355,7 +357,7 @@ if "killed at a commit" in faults:
         fresh(w)
         build(w, "explain")
         changes()
-        q = subprocess.Popen(["dotnet", "build", *args], cwd=w, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        q = subprocess.Popen(["dotnet", verb, *args], cwd=w, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(ms / 1000)
         ended = q.poll() is not None
         q.kill()

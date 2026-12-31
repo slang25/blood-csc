@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks that a checkout which takes over the build of another ends up as `dotnet build` would leave it.
 
-    accel/verify_adopt.py FOLDER CLONE WORK [build arguments]
+    accel/verify_adopt.py FOLDER CLONE WORK [build arguments | test ... | run ...]
 
 FOLDER holds the stand-in (accel/build.sh). WORK is made if need be, and holds two worktrees of CLONE,
 `one` and `other`, and a cache of their own. `one` is built with the stand-in, which puts the build on the
@@ -20,6 +20,7 @@ import glob, hashlib, json, os, re, subprocess, sys, time
 LEFT_OUT = (".AssemblyReference.cache", ".dswa.cache.json", ".GenerateResource.cache")
 
 tool, clone, work, *args = sys.argv[1:]
+verb = args.pop(0) if args and args[0] in ("test", "run") else "build"
 tool, clone, work = map(os.path.abspath, (tool, clone, work))
 a, b = work + "/one", os.environ.get("OTHER", work + "/other")
 os.makedirs(work, exist_ok=True)
@@ -36,9 +37,22 @@ def git(at, *what):
 
 def build(at, mode, *more):
     t = time.time()
-    r = subprocess.run(["dotnet", "build", *args, *more], cwd=at, env=dict(env, BLOOD_DOTNET=mode), text=True, capture_output=True)
+    r = subprocess.run(["dotnet", verb, *args, *more], cwd=at, env=dict(env, BLOOD_DOTNET=mode), text=True, capture_output=True, stdin=subprocess.DEVNULL)
     notes = [l for l in r.stderr.splitlines() if l.startswith("accel: ")]
     return r.returncode, r.stdout, notes, time.time() - t
+
+
+def compiled_again(at, facts):
+    """Has the real `dotnet` do it once more: its exit code, how long that took, and how many projects it compiled."""
+    if verb == "build":
+        c, _, _, t = build(at, "off", f"-logger:Recorder,{recorder};{facts}")
+        return c, t, len([l for l in open(facts, encoding="utf-8") if l.startswith("command\t") and l.split("\t")[2] == "Csc"])
+    # these take no logger of ours, but what is compiled is written anew
+    stamps = lambda: {p: os.stat(p).st_mtime_ns for p in glob.glob(glob.escape(at) + "/**/obj/**/*.dll", recursive=True) if "/ref/" not in p and "/refint/" not in p}
+    before = stamps()
+    c, _, _, t = build(at, "off")
+    after = stamps()
+    return c, t, sum(before.get(p) != after[p] for p in after)
 
 
 def tree(at):
@@ -52,7 +66,7 @@ def tree(at):
             files[os.path.relpath(d, at) + "/"] = "folder"
         for f in fs:
             p = os.path.relpath(d + "/" + f, at)
-            if p in known or p == ".git":
+            if p in known or p == ".git" or verb == "test" and "/TestResults/" in "/" + p:
                 continue
             files[p] = hashlib.sha256(open(at + "/" + p, "rb").read()).hexdigest() + oct(os.stat(at + "/" + p).st_mode)
     return files
@@ -60,6 +74,11 @@ def tree(at):
 
 def lines(text):
     text = re.sub(r"\(in [\d.]+ (ms|sec|min)\)", "(in N ms)", re.sub(r"Time Elapsed .*", "", text))
+    if verb != "build":
+        # two projects at once break each other's lines; how long tests take
+        text = re.sub(r"(pattern\.|ms|\))(?=A total|Passed!|Failed!)", r"\1\n", text)
+        text = re.sub(r"\d+(\.\d+)?m?s( \d+ms)?\b|< 1 ms|\d+(\.\d+)? (ms|s|sec|m)\b|\d\d:\d\d:\d\d(\.\d+)?", "TIME", text)
+        text = "\n".join(l for l in text.splitlines() if not l.startswith("MSBuild server unavailable"))
     return sorted(l for l in text.splitlines() if l.strip())
 
 
@@ -129,11 +148,9 @@ def check(b):
         x, y = lines(text), lines(said)
         print("  text differs:", *[l for l in x if l not in y][:5], "--", *[l for l in y if l not in x][:5], sep="\n    ")
 
-    facts = work + "/after"
-    c, _, _, t = build(b, "off", f"-logger:Recorder,{recorder};{facts}")
-    compiled = [l for l in open(facts, encoding="utf-8") if l.startswith("command\t") and l.split("\t")[2] == "Csc"]
-    print(f"  dotnet again: exit {c}, {t:.2f} s, {len(compiled)} compilations")
-    wrong += len(compiled) + (c != 0)
+    c, t, compiled = compiled_again(b, work + "/after")
+    print(f"  dotnet again: exit {c}, {t:.2f} s, {compiled} compilations")
+    wrong += compiled + (c != code)
     wrong += differ(mine, tree(b), "before and after dotnet again")
     print("  RIGHT" if wrong == 0 else f"  WRONG: {wrong}")
     return wrong, notes

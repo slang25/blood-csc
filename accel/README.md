@@ -46,10 +46,13 @@ On 10.0.4xx and 11.0.1xx we run the programs of Microsoft.Testing.Platform ourse
 real `dotnet test --no-build` does it while we look on, and only if it starts what we expected do we do it
 the next time. Results of several programs that version 11 would merge are left to the real command.
 
-Taking over the build of another worktree is for `dotnet build` only so far; the first `dotnet test` in a new
-one is recorded.
+How a program or its tests are started depends on nothing but what makes MSBuild do the build again. So it is
+kept for every worktree that takes over the build, and holds after a commit and with a new source too. After a commit
+that changes a version made from git tags, the real one does it once more.
 
-Both follow versions 10.0.1xx, 10.0.3xx, 10.0.4xx and 11.0.1xx of the SDK, in English only.
+The three commands can take turns in one checkout. What one of them compiled, the others leave as it is.
+
+`run` and `test` follow versions 10.0.1xx, 10.0.3xx, 10.0.4xx and 11.0.1xx of the SDK, in English only.
 
 A build is recorded again after
 
@@ -69,18 +72,22 @@ publishing, do not count.
 
 ## Taking over the build of another checkout
 
-After a build has been recorded, what it made goes on a shelf in the cache, in one file. When `dotnet build`
-is asked for in a checkout of the same repository that was never built, such as a new `git worktree`, the
+After a build has been recorded, what it made goes on a shelf in the cache, in one file. When the same `dotnet build`,
+`test` or `run` is asked for in a checkout of the repository where it was never done, such as a new `git worktree`, the
 stand-in takes the newest build that fits from the shelf, writes MSBuild's own files as they would be there,
 copies, and moves the assemblies to the new path, byte for byte as Roslyn would have written them. What cannot
 be moved is compiled. The other checkout is not needed any more by then: it can have been changed or deleted.
 
-A process of its own puts the build on the shelf, after `dotnet build` has returned. That takes up to a second or
-two. If anything was edited or built in the meantime, or if it is killed, nothing goes on the shelf. With `explain`
+A process of its own puts the build on the shelf, after `dotnet build` has returned, or beside the tests or the program.
+That takes up to a second or two. If anything was edited or built in the meantime, or if it is killed, nothing goes on the shelf. With `explain`
 the build waits for it, and says how it went. Up to 16 builds of a kind stay on the shelf, or 1 GiB of them, and
 always the last 4. One that was damaged is noticed and removed.
 
-It has to be the same `dotnet`, arguments, environment and build files. Sources can be different, and so can
+Another command may have built here already, such as `dotnet build` before the first `dotnet test`. What it compiled
+stays then, if this command would have compiled the same, and everything else that is there has to be what this command
+would have written. A list of sources that has changed since is no obstacle: what it is about is compiled.
+
+It has to be the same `dotnet`, command, arguments, environment and build files. Sources can be different, and so can
 the commit; what depends on them is compiled.
 
 ### New and removed sources
@@ -130,7 +137,7 @@ Not taken over:
 - a build that writes outside its checkout, or reads files next to it
 - a checkout with unusual letters in its path, or where a project file looks for something in paths that is
   only in one of the two
-- a checkout that the stand-in never built, where `bin` or `obj` hold something
+- a checkout where `bin` or `obj` hold what the stand-in did not make, unless it is only what `dotnet restore` leaves
 
 Assemblies that are always compiled: those with `<Deterministic>false`, those with a source that names the
 checkout, and, rarely, those where the name of a folder above the checkout is also something else in the debug
@@ -170,6 +177,7 @@ information. That happened with folders of one letter.
 | `movecheck.blood`, `movecheck.sh` | moves every assembly of one real build, and compares with another |
 | `verify_adopt.py` | takes over a build, and compares all that is there with a real one |
 | `verify_shelf.py` | takes over a build in worktrees that differ in 47 ways, commits in them, and damages, kills and races it |
+| `verify_mixed.py` | lets `build`, `test` and `run` take turns, with edits, commits and errors between them |
 | `verify_sources.py` | adds, renames and removes sources where that means more than one more file to compile |
 | `verify_copies.sh` | edits a file that is copied only if newer, after builds in which it was not copied |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
@@ -189,18 +197,24 @@ and the exit code.
 make small projects and do the same things to them with both: text on a pipe and on a terminal, exit
 codes, and what the program or the tests see. A program that prints times differs from itself in
 `verify.py`.
-    accel/verify_adopt.py ~/some/folder CLONE WORK [build arguments]
+    accel/verify_adopt.py ~/some/folder CLONE WORK [build arguments | test ... | run ...]
 
 builds a worktree with the stand-in, has another one take that over, and compares every file, its
 permissions, the text and the exit code with a real build in the same place. Then `dotnet build` has to find
 nothing to compile. `EDIT=file` puts the second worktree one commit further.
 
-    accel/verify_shelf.py ~/some/folder CLONE WORK [build arguments]
+    accel/verify_shelf.py ~/some/folder CLONE WORK [build arguments | test ... | run ...]
 
 changes worktrees in 47 ways before or after they take over a build, commits among them, and compares each with
 a real build at the same path, after which `dotnet build` has to find nothing to do. Then it damages what is on
 the shelf, kills take-overs, and has several made at once. `ONLY=name,name` limits it. Each build leaves
 processes behind; `MSBUILDDISABLENODEREUSE=1` keeps the memory down.
+
+    accel/verify_mixed.py ~/some/folder WORK [mtp|vstest] [NAME ...]
+
+goes through 35 sequences of `build`, `test` and `run`, with changes between them, in worktrees of a small repository.
+After every command the files, the text and the exit code have to be those of the real one, and the build has to be taken
+over, replayed or recorded as the sequence says. At the end `dotnet` must not make anything else of it.
 
     accel/verify_sources.py ~/some/folder WORK [NAME ...]
 
@@ -222,6 +236,8 @@ the build. `SDK` and `TFM` choose another SDK.
   to be set.
 - `dotnet test` prints nothing until the build has ended. The first time, that takes as long as a
   recording does. All projects are built before the first is tested, so VSTest's lines come in another order.
+- With VSTest the real command does it again when there are errors, as it tests the other projects all the same. In
+  a new checkout it then says that all projects are up to date for restore, instead of naming those it restored.
 - After SIGTERM to the whole process group, `dotnet run` of version 11 usually returns 0. The stand-in
   returns the program's own code, as version 10 does.
 - Where the SDK breaks down over what a test program says, the stand-in prints the error without the stack
