@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 20
+priv const FORMAT: u64 = 21
 
 /// The one reason after which a saved build can replace the one that is here.
 priv const OTHER_COMMIT: str = "another commit is checked out"
@@ -48,6 +48,9 @@ pub struct Plan {
     format: u64
     /// When it was made, which also says which state goes with it.
     made: i64
+    /// Which recording it comes from, however often it was changed or taken over since. How programs are started is kept
+    /// under this name, as nothing changes that but what makes MSBuild do the build again.
+    starts: str
     /// Why this build cannot be replayed; then only the project files are watched.
     refused: str
     files: Vec<str>
@@ -99,6 +102,7 @@ pub struct Plan {
 pub struct Watch {
     format: u64
     made: i64
+    starts: str
     refused: str
     /// Unique parent directories of all watched files.
     dirs: Vec<str>
@@ -266,7 +270,7 @@ priv enum Made {
 /// everything was made to run.
 priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool, whole: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks } {
     let filter = Filter { endings: [], names: [], every: false, web: false, homes: [] }
-    let plan = Plan { format: FORMAT, made: started, refused: "", files: [], roles: [], steps: [], moves: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], sdk: "", programs: r.programs.clone(), suites: r.suites.clone(), unrunnable: "", mentions: [], targets: [], newer: false }
+    let plan = Plan { format: FORMAT, made: started, starts: "", refused: "", files: [], roles: [], steps: [], moves: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], sdk: "", programs: r.programs.clone(), suites: r.suites.clone(), unrunnable: "", mentions: [], targets: [], newer: false }
     let m = Making { plan: move plan, index: Map.new<str, u32>() }
 
     // the project files, which matter even if the rest cannot be replayed
@@ -499,7 +503,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         let made = "${std.path.parent(m.plan.files[s.writes[0].to_u64()]) ?? "/"}/${leaf(s.project)}.FileListAbsolute.txt"
         for f in (std.sys.Fs.read_text(made) ?? "").lines() {
             // written by MSBuild when it compiles other files than before
-            if f.ends_with(".CoreCompileInputs.cache") { let _ = m.file(f, STILL) }
+            if f.ends_with(COMPILED_HASH) { let _ = m.file(f, STILL) }
             if f.ends_with(".cache") || f.ends_with(".Up2Date") || f.ends_with(".txt") || look(f).is_gone() { continue }
             let _ = m.file(f, THERE)
         }
@@ -856,7 +860,7 @@ priv fn watch_of(p: Plan) -> Watch {
     let step_frameworks: Vec<str> = []
     for s in p.steps { step_projects.push(s.project.clone()); step_frameworks.push(s.framework.clone()) }
     Watch {
-        format: p.format, made: p.made, refused: p.refused.clone(), dirs: move dirs, dir_present: move dir_present, dir_has_absent: move dir_has_absent, names: std.bytes.Bytes.into_str_lossy(move names),
+        format: p.format, made: p.made, starts: p.starts.clone(), refused: p.refused.clone(), dirs: move dirs, dir_present: move dir_present, dir_has_absent: move dir_has_absent, names: std.bytes.Bytes.into_str_lossy(move names),
         dir_from: move dir_from, entry_file: move entry_file, entry_role: move entry_role, name_ends: move name_ends, file_count: p.files.len().to_u32(),
         folders: p.folders.clone(), flat: p.flat, filter: p.filter.clone(), variables: p.variables.clone(), environment: p.environment.clone(),
         checkout: p.checkout.clone(), shared: p.shared.clone(), commit: p.commit.clone(), year: p.year,
@@ -1032,7 +1036,8 @@ priv fn check_item(w: Watch, seen: [Seen], dir_mod: [i64], dir_chg: [i64], folde
 /// Why the plan no longer holds, or nothing if it does. Brings `s` up to date with the disk,
 /// notes changed files in `changed`, sets `any_changed` if any file changed or is missing, and
 /// sets `state_dirty` if `s` was modified and needs saving. `moved`: the folders with other names in them, if all else
-/// holds; then the answer is `SOURCES`.
+/// holds; then the answer is `SOURCES`. MSBuild's hashes of what is compiled can have changed with them, if another command
+/// has seen it already: they are in `changed` too, but as they were in `s`.
 priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year: i32, mut changed: Vec<bool>, mut any_changed: bool, mut state_dirty: bool, mut moved: Vec<u64>) -> str needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
     if w.year != 0 && w.year != year { return "the year has changed" }
     if w.environment != relevant_pairs(env_pairs, w.variables) { return "the environment is different" }
@@ -1051,6 +1056,7 @@ priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year:
     state_dirty = false
     // sources that are not there any more
     let lost: Vec<str> = []
+    let relisted = ""
     let has_file_diffs = false
     for h in hits { if h.files.len() > 0 { has_file_diffs = true; break } }
     if has_file_diffs {
@@ -1088,6 +1094,7 @@ priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year:
                 let path = watch_path(w, f.d.to_u64(), f.k.to_u64())
                 now.digest = if role == NAMES { names_digest(path) } else { read_digest(path) }
                 if now.digest != was.digest {
+                    if role == STILL && path.ends_with(COMPILED_HASH) { relisted = path; changed[i] = true; continue }
                     if role == STILL || role == NAMES { return "$path has changed" }
                     changed[i] = true
                     any_changed = true
@@ -1119,7 +1126,7 @@ priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year:
         for i in moved { if w.folders[i] == at { found = true } }
         if !found { return "$f is gone" }
     }
-    if moved.len() > 0 { SOURCES } else { "" }
+    if moved.len() > 0 { SOURCES } else if relisted != "" { "$relisted has changed" } else { "" }
 }
 
 /// Whether anything in a new folder matters.

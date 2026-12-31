@@ -389,6 +389,15 @@ priv fn drift_of(p: Plan, was: Vec<Digest>, which: Vec<u64>, way: (str, str), co
     d
 }
 
+/// How the file is called where MSBuild keeps a hash of what a project compiles.
+priv const COMPILED_HASH: str = ".CoreCompileInputs.cache"
+
+/// That file for step `i` of `p`.
+priv fn hash_file(p: Plan, i: u64) -> str {
+    let x = p.steps[i]
+    "${std.path.parent(p.files[x.writes[0].to_u64()]) ?? "/"}/${leaf(x.project)}$COMPILED_HASH"
+}
+
 /// A list of sources that was changed: what MSBuild made a hash of before, and what it would now.
 priv struct Relisted { step: u32, cache: str, old: str, new: str }
 
@@ -453,6 +462,8 @@ priv fn grow(mut p: Plan, mut s: State, mut known: Sources, d: Drift, way: (str,
             if !f.starts_with("$home/") || !own.contains(w) || uses != 1 { fail Unfit { why: "${leaf(x.project)} names ${placed(f, way)}" } }
             own.retain { o => o != w }
         }
+        // MSBuild then leaves out the attributes for the framework as well
+        if own.len() == 0 && fresh.len() == 0 { fail Unfit { why: "$label: there are none left" } }
         for f in fresh {
             let w = f[home.len() + 1..].clone()
             let parts = w.split("/")
@@ -497,7 +508,7 @@ priv fn grow(mut p: Plan, mut s: State, mut known: Sources, d: Drift, way: (str,
         let new = "${std.text.join(list, "\u{2028}")}\u{2028}"
         // the settings that MSBuild makes for the compiler can have a part for a source
         for r in x.reads { let c = p.files[r.to_u64()]; if c.ends_with(".GeneratedMSBuildEditorConfig.editorconfig") && (std.sys.Fs.read_text(placed(c, way)) ?? "").contains(".cs]") { fail Unfit { why: "$label: some have settings of their own" } } }
-        let cache = "${std.path.parent(p.files[x.writes[0].to_u64()]) ?? "/"}/${leaf(x.project)}.CoreCompileInputs.cache"
+        let cache = hash_file(p, i)
         all.push(Relisted { step: i.to_u32(), cache, old: known.lists[i].clone(), new: new.clone() })
         known.lists[i] = new
         let reads: Vec<u32> = []

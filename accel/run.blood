@@ -11,6 +11,8 @@ extern service Calls {
     fn pidfd_open(number: i64, pid: i32, flags: u32) -> i64 = "syscall";
     @target(os = "linux")
     fn getppid() -> i32 = "getppid";
+    @target(os = "linux")
+    fn nice(by: i32) -> i32 = "nice";
     /// Two numbers in each: the limit that holds, and how far it may be raised.
     @target(os = "linux")
     fn prlimit(pid: i32, what: i32, @ptr to: Option<[u64]>, @ptr mut was: [u64]) -> i32 = "prlimit";
@@ -342,12 +344,64 @@ priv fn in_comment(text: str, at: u64) -> bool {
     false
 }
 
+/// Where it is kept how the programs of a build are started, for every checkout that has the build from the same
+/// recording. `root`: the checkout, for which `ROOT` stands there; or nothing if it is in no repository.
+@derive(bind.Pack)
+pub struct Starts { folder: str, root: str, commit: str }
+
+/// No argument can have this in it.
+priv const ROOT: str = "\0root"
+
+priv fn starts_of(kept: Kept, w: Watch, here: str) -> Starts needs { std.sys.Fs } {
+    let root = checkout_root(here)
+    if root == "/" || (repository(here)).1 == "" { root = "" }
+    Starts { folder: "${std.path.parent(kept.folder) ?? "/"}/starts/${w.starts}", root, commit: w.commit.clone() }
+}
+
+/// `s` as it is kept, or why it is of no use elsewhere.
+pub fn Starts.kept(k: Starts, s: str) -> str fails { Stuck } {
+    if k.root == "" { return s.clone() }
+    if k.commit.len() > 7 && s.contains(k.commit[0..7]) { fail Stuck { why: "the commit is in it" } }
+    (Way { from: k.root.clone(), to: ROOT }).text(s)?
+}
+
+pub fn Starts.all_kept(k: Starts, all: Vec<str>) -> Vec<str> fails { Stuck } {
+    let to: Vec<str> = []
+    for s in all { to.push(k.kept(s)?) }
+    to
+}
+
+pub fn Starts.kept_set(k: Starts, all: Vec<(str, str)>) -> Vec<(str, str)> fails { Stuck } {
+    let to: Vec<(str, str)> = []
+    for s in all { to.push((s.0.clone(), k.kept(s.1)?)) }
+    to
+}
+
+/// What was kept, for this checkout.
+pub fn Starts.here(k: Starts, s: str) -> str { s.replace(ROOT, k.root) }
+pub fn Starts.all_here(k: Starts, all: Vec<str>) -> Vec<str> { let to: Vec<str> = []; for s in all { to.push(k.here(s)) }; to }
+pub fn Starts.set_here(k: Starts, all: Vec<(str, str)>) -> Vec<(str, str)> { let to: Vec<(str, str)> = []; for s in all { to.push((s.0.clone(), k.here(s.1))) }; to }
+
+/// The file for what is started in the way that `signature` tells.
+pub fn Starts.place(k: Starts, kind: str, signature: str) -> str {
+    let id = digest(std.bytes.of_str(if k.root == "" { signature.clone() } else { signature.replace(k.root, ROOT) }))
+    "${k.folder}/$kind-${id.a}-${id.b}"
+}
+
+test "how programs are started in another checkout" {
+    let one = Starts { folder: "/c", root: "/w/one", commit: "0123456789abcdef" }
+    let two = Starts { folder: "/c", root: "/w/two", commit: "0123456789abcdef" }
+    assert two.here(one.kept("-x=/w/one/a.dll;/w/one-more/b")?) == "-x=/w/two/a.dll;/w/one-more/b"
+    assert (try one.kept("v0123456")) is .Err(_)
+    assert one.place("launch", "/w/one/P.csproj") == two.place("launch", "/w/two/P.csproj") && one.place("launch", "a") != one.place("tests", "a")
+    let none = Starts { folder: "/c", root: "", commit: "" }
+    assert none.here(none.kept("/w/one/a")?) == "/w/one/a"
+}
+
 /// How the program was started when the SDK did it.
 @derive(bind.Pack)
 priv struct Launch {
     format: u64
-    /// `made` of the plan.
-    plan: i64
     command: str
     /// What comes before the arguments that `run` was given.
     args: Vec<str>
@@ -361,7 +415,7 @@ priv struct Launch {
 @derive(bind.Pack)
 priv struct Errand {
     format: u64
-    plan: i64
+    starts: Starts
     command: str
     path: str
     here: str
@@ -402,6 +456,7 @@ priv fn run_program(given: Vec<str>, dotnet: str, log: str, here: str, home: str
     let notice = Notice { settings: "", building: false, project: project.clone(), framework: ask.framework.clone(), sets: ask.set.len() > 0, before: [], question: [], tests: .None }
     let sets: Vec<(str, str)> = []
     let signature = "$dotnet\n${ask.profiles}\n${ask.profile}\n${ask.profile_args}\n${ask.args.len() > 0}"
+    for v in SET_BY_SDK { signature.push("\n$v=${std.sys.Env.var(v) ?? ""}") }
     if profile is .Some(p) {
         if !ask.quiet { let d = shown_folder(ask.project, project); notice.settings = if d == "" { p.file[(std.path.parent(project) ?? "/").len() + 1..].clone() } else { "$d${p.file[(std.path.parent(project) ?? "/").len()..]}" } }
         notice.building = p.messages && ask.builds
@@ -422,7 +477,7 @@ priv fn run_program(given: Vec<str>, dotnet: str, log: str, here: str, home: str
         for a in ["msbuild", project.clone(), "-nologo", "-getProperty:NETCoreSdkVersion,TargetFrameworks", "-getItem:ProjectCapability"] { notice.question.push(a.clone()) }
         for p in ask.properties { notice.question.push("-p:$p") }
         if ask.framework != "" { notice.question.push("-p:TargetFramework=${ask.framework}") }
-        let code = build(kept, here, dotnet, home, env_pairs, Asked { quiet: true, restores: false, apart: false, run: .Some(notice.clone()) }, main, log, explain, t0)
+        let code = build(kept, here, dotnet, home, env_pairs, Asked { quiet: true, restores: false, apart: false, run: .Some(notice.clone()) }, like, main, log, explain, t0)
         if code is .None { std.sys.Fs.Lock.release(move guard); return .None }
         if code is .Some(c) && c != 0 {
             std.sys.Fs.Lock.release(move guard)
@@ -444,20 +499,19 @@ priv fn run_program(given: Vec<str>, dotnet: str, log: str, here: str, home: str
     let t1 = std.perf.now_ns()
 
     let command = ""
-    let made: i64 = 0
+    let starts = Starts { folder: "", root: "", commit: "" }
     let why = "there is no plan yet"
     if watch is .Some(w) {
-        made = w.made
+        starts = starts_of(kept, w, here)
         why = w.unrunnable.clone()
         command = w.command_of(project, ask.framework)
         if why == "" && command == "" { why = "it is not clear what it starts" }
     }
     // the SDK finds the `dotnet` that it runs in itself
     let path = if command == "dotnet" { dotnet.clone() } else { command.clone() }
-    let id = digest(std.bytes.of_str(signature))
-    let place = "${kept.folder}/launch-${id.a}-${id.b}"
+    let place = starts.place("launch", signature)
     if why == "" && plain_env() {
-        if kept_launch(place) is .Some(l) && l.plan == made && l.command == command && can_run(path) {
+        if kept_launch(place, starts) is .Some(l) && l.command == command && can_run(path) {
             if ask.builds { for v in left_by_build(sdk) { l.set.push((v.0.clone(), v.1.clone())) } }
             for s in sets { l.set.push((s.0.clone(), s.1.clone())) }
             for a in ask.args { l.args.push(a.clone()) }
@@ -479,7 +533,7 @@ priv fn run_program(given: Vec<str>, dotnet: str, log: str, here: str, home: str
     if command != "" && why == "it is the first time since the plan was made" {
         let set: Vec<(str, Digest)> = []
         for s in sets { set.push((s.0.clone(), digest(std.bytes.of_str(s.1)))) }
-        let witness = send(kept, Errand { format: FORMAT, plan: made, command: command.clone(), path: path.clone(), here: here.clone(), given: ask.args.clone(), set: move set, launch: place.clone(), explain })
+        let witness = send(kept, Errand { format: FORMAT, starts: starts.clone(), command: command.clone(), path: path.clone(), here: here.clone(), given: ask.args.clone(), set: move set, launch: place.clone(), explain })
         if witness != "" { argv.push("-p:RunCommand=$witness") }
     }
     if ask.args.len() > 0 { argv.push("--"); for a in ask.args { argv.push(a.clone()) } }
@@ -511,12 +565,12 @@ priv fn plain_env() -> bool needs { std.sys.Env } {
     true
 }
 
-priv fn kept_launch(place: str) -> Option<Launch> needs { std.sys.Fs } {
+priv fn kept_launch(place: str, k: Starts) -> Option<Launch> needs { std.sys.Fs } {
     let b = std.sys.Fs.read(place) ?? { return .None }
     try {
         let r = bind.reader(b)?
         let l: Launch = bind.Pack.unpack(b, mut r)?
-        if l.format == FORMAT { .Some(l) } else { .None }
+        if l.format == FORMAT { .Some(Launch { format: FORMAT, command: k.here(l.command), args: k.all_here(l.args), folder: k.here(l.folder), set: k.set_here(l.set) }) } else { .None }
     } catch { _ => .None }
 }
 
@@ -606,6 +660,7 @@ priv fn send(kept: Kept, e: Errand) -> str needs { std.sys.Fs, std.sys.Process, 
     let folder = "${kept.folder}/errand-${std.sys.Process.pid()}"
     let _ = try std.sys.Fs.remove_tree(folder)
     if (try std.sys.Fs.make_dir_all(folder)) is .Err(_) { return "" }
+    let _ = try std.sys.Fs.make_dir_all(e.starts.folder)
     let b: Vec<u8> = []
     e.pack(mut b.items)
     if (try std.sys.Fs.write_atomic("$folder/errand", b)) is .Err(_) { return "" }
@@ -642,7 +697,7 @@ priv fn witness(me: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, 
 priv fn launch_of(e: Errand, args: Vec<str>) -> std.Result<Launch, str> needs { std.sys.Fs, std.sys.Env, Calls } {
     if e.format != FORMAT { return .Err("it was asked by another version") }
     if args.len() < e.given.len() || args.view_of()[args.len() - e.given.len()..] != e.given.view_of() { return .Err("its arguments are not those that were given") }
-    let l = Launch { format: FORMAT, plan: e.plan, command: e.command.clone(), args: args.view_of()[0..args.len() - e.given.len()].to_vec(), folder: "", set: [] }
+    let l = Launch { format: FORMAT, command: e.command.clone(), args: args.view_of()[0..args.len() - e.given.len()].to_vec(), folder: "", set: [] }
     let at = std.sys.Fs.resolve(".") ?? { return .Err("its folder is gone") }
     if at != e.here { l.folder = at }
 
@@ -664,7 +719,7 @@ priv fn launch_of(e: Errand, args: Vec<str>) -> std.Result<Launch, str> needs { 
     }
     for left in before.keys_view() { return .Err("$left was taken away") }
     for left in want.keys_view() { return .Err("$left was not set") }
-    .Ok(l)
+    try { .Ok(Launch { format: FORMAT, command: e.starts.kept(l.command)?, args: e.starts.all_kept(l.args)?, folder: e.starts.kept(l.folder)?, set: e.starts.kept_set(l.set)? }) } catch { Stuck { why } => .Err(why) }
 }
 
 test "runs that we follow" {

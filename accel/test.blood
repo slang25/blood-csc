@@ -185,7 +185,7 @@ priv fn test_program(given: Vec<str>, dotnet: str, log: str, here: str, home: st
     let (before, main) = ask.commands(path, by, log)
     let notice = Notice { settings: "", building: false, project: path.clone(), framework: ask.framework.clone(), sets: ask.sets, before: move before, question: [], tests: by }
     // `quiet`: only warnings and errors
-    let code = build(kept, here, dotnet, home, env_pairs, Asked { quiet: by == Tests.Platform, restores: ask.restores && by == Tests.VSTest, apart: ask.framework != "", run: .Some(move notice) }, main, log, explain, t0)
+    let code = build(kept, here, dotnet, home, env_pairs, Asked { quiet: by == Tests.Platform, restores: ask.restores && by == Tests.VSTest, apart: ask.framework != "", run: .Some(move notice) }, like, main, log, explain, t0)
     let watch = kept.watch()
     std.sys.Fs.Lock.release(move guard)
     let .Some(c) = code else { return .None }
@@ -230,12 +230,13 @@ priv fn left_for_tests(by: Tests, restores: bool, sdk: str) -> Vec<(str, str)> n
 
 /// Has the real `dotnet` do what `dotnet test` does before the tests, and records it. Nothing if the
 /// real `dotnet test` should do it again, for what it prints.
-priv fn record_tests(kept: Kept, old: Option<Plan>, at: Where, args: Vec<str>, log: str, explain: bool, n: Notice, ask: Asked, t0: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, Zlib } {
+priv fn record_tests(kept: Kept, old: Option<Plan>, at: Where, like: Vec<str>, args: Vec<str>, log: str, explain: bool, n: Notice, ask: Asked, t0: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, Zlib } {
     let said = "${kept.folder}/said"
     let _ = try std.sys.Fs.write_atomic(said, "")
     let ended: Option<u8> = .Some(0)
+    let since = std.sys.Clock.wall().ns
     if n.before.len() > 0 { ended = run_real_into(at.dotnet, n.before, said) }
-    if ended is .Some(0) { ended = record(kept, old, at, args, log, explain, said) }
+    if ended is .Some(0) { ended = record(kept, old, at, like, args, log, explain, said, since) }
     let text = std.sys.Fs.read_text(said) ?? ""
     let _ = try std.sys.Fs.remove(said)
     if ended != .Some(0u8) { give_up(explain, "the build failed", t0); return .None }

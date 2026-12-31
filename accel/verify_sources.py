@@ -41,6 +41,7 @@ cases = {
     "several": (True, plain, [{"P/N.cs": code("N"), "P/m/a.cs": code("O"), "P/m/C_.cs": code("Q"), "P/m/Ca.cs": code("R"), "P/m-1/x.cs": code("S"), "P/m.x/x.cs": code("T")}]),
     "deep folder": (True, plain, [{"P/x/y/z/N.cs": code("N")}, {"P/x/y/z/N.cs": code("N", "int i;")}, {"P/x/y/z/N.cs": None}, {"P/x/y/z/N.cs": code("N")}]),
     "removed": (True, plain, [{"P/m/B.cs": None}]),
+    "all removed": (False, dict(plain, **{"P/P.csproj": project(extra="<ImplicitUsings>disable</ImplicitUsings>")}), [{"P/A.cs": None, "P/m/B.cs": None}, {"P/A.cs": code("A")}]),
     "renamed": (True, plain, [{"P/m/B.cs": "<P/m/C.cs"}, {"P/m/C.cs": "<P/other/B.cs"}, {"P/other/B.cs": "<P/m/B.cs"}]),
     "with an edit": (True, plain, [{"P/N.cs": code("N"), "P/A.cs": code("A", "N n;")}, {"P/N.cs": None, "P/A.cs": code("A")}]),
     "an error": (True, plain, [{"P/N.cs": "public class N { nowhere x; }\n"}, {"P/N.cs": code("N")}]),

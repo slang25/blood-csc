@@ -20,10 +20,12 @@ pub struct Work {
     /// The copies of each step's output.
     moves: Vec<Vec<u64>>
     ready: Vec<u32>
+    /// Whether each step and its copies are done.
+    is_done: Vec<bool>
 }
 
 priv fn work_of(p: Plan) -> Work {
-    let w = Work { waits: [], then: [], moves: [], ready: [] }
+    let w = Work { waits: [], then: [], moves: [], ready: [], is_done: Vec.filled(p.steps.len(), false) }
     let maker = Map.new<u32, u32>()
     for i in 0..p.steps.len() {
         w.waits.push(0)
@@ -99,6 +101,11 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, 
             let d = inputs_digest(p.steps[i.to_u64()], s.seen)
             let stale = d != s.done[i.to_u64()]
             for o in p.steps[i.to_u64()].writes { if changed[o.to_u64()] || s.seen[o.to_u64()].is_gone() { stale = true } }
+            if stale && hand.carried.len() > 0 && hand.carried[i.to_u64()] == d {
+                stale = false
+                s.done[i.to_u64()] = d
+                s.told[i.to_u64()] = hand.told[i.to_u64()].clone()
+            }
             if !stale { lost = w.finished(i, p, mut s, mut changed); out.after(p, i, mut said); continue }
             let bincore = std.path.parent(p.steps[i.to_u64()].csc) ?? "/"
             if !servers.contains(bincore) { servers.insert(bincore.clone(), compiler_hash(std.sys.Fs.read("$bincore/VBCSCompiler.dll") ?? Vec.new<u8>())) }
@@ -156,7 +163,12 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, 
     }
     Vec.drain_with(move calls) { move fd => std.sys.Fs.close_quiet(move fd) }
     if lost != "" { return .Lost { why: lost } }
-    if out.errors.len() > 0 { return .Failed }
+    if out.errors.len() > 0 {
+        // what we did not get to is not as it should be, which has to be seen next time
+        for i in 0..p.steps.len() { if !w.is_done[i] { for o in p.steps[i].writes { if changed[o.to_u64()] { s.seen[o.to_u64()] = NOTHING } } } }
+        for v in p.moves { if v.step != NONE && !w.is_done[v.step.to_u64()] && (changed[v.from.to_u64()] || changed[v.to.to_u64()]) { s.seen[v.to.to_u64()] = NOTHING } }
+        return .Failed
+    }
     for i in 0..p.said.len() { if !said[i] { out.said(p.said[i], .None) } }
     .Built
 }
@@ -203,6 +215,7 @@ pub fn Work.finished(mut w: Work, i: u32, p: Plan, mut s: State, mut changed: Ve
     for m in w.moves[i.to_u64()] {
         match try follow(p.moves[m], p, mut s, mut changed) { .Ok(_) => {}, .Err(e) => return "${e.path} could not be copied" }
     }
+    w.is_done[i.to_u64()] = true
     for n in w.then[i.to_u64()].clone() {
         w.waits[n.to_u64()] -= 1
         if w.waits[n.to_u64()] == 0 { w.ready.push(n) }
