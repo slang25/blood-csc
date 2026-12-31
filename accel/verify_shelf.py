@@ -163,7 +163,11 @@ def fresh(w):
         git(w, "checkout", "-qf", "--detach", head)
     # what the stand-in knows of this place
     for d in glob.glob(work + "/cache/blood-dotnet/*/plan"):
-        if (w + "/").encode() in open(d, "rb").read():
+        try:
+            mine = (w + "/").encode() in open(d, "rb").read()
+        except FileNotFoundError:
+            continue  # another case is at work in it, so it is not of this place
+        if mine:
             shutil.rmtree(os.path.dirname(d))
 
 

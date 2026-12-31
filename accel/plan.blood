@@ -3,10 +3,11 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 22
+priv const FORMAT: u64 = 23
 
 /// The one reason after which a saved build can replace the one that is here.
 priv const OTHER_COMMIT: str = "another commit is checked out"
+priv const OTHER_BRANCH: str = "another branch is checked out, which decides about the version"
 
 /// Not a step, not a file.
 priv const NONE: u32 = 0xFFFFFFFF
@@ -72,6 +73,8 @@ pub struct Plan {
     checkout: str
     shared: str
     commit: str
+    /// What was checked out there, a branch or a commit, if that matters to the version.
+    head: str
     /// What is said at the end of each project, and which step it waits for.
     said: Vec<str>
     said_after: Vec<u32>
@@ -131,6 +134,7 @@ pub struct Watch {
     checkout: str
     shared: str
     commit: str
+    head: str
     year: i32
     said: Vec<str>
     said_after: Vec<u32>
@@ -183,6 +187,8 @@ pub struct Where {
     /// Where this program keeps things, and which version of it this is.
     cache: str
     tool: str
+    /// The folder with the assemblies that belong to this program.
+    beside: str
 }
 
 /// Whether a file belongs to the SDK or to a package, which nobody edits.
@@ -275,7 +281,7 @@ priv enum Made {
 /// everything was made to run.
 priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool, whole: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks, Zlib } {
     let filter = Filter { endings: [], names: [], every: false, web: false, homes: [] }
-    let plan = Plan { format: FORMAT, made: started, starts: "", refused: "", files: [], roles: [], steps: [], moves: [], parcels: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], sdk: "", programs: r.programs.clone(), suites: r.suites.clone(), unrunnable: "", mentions: [], targets: [], newer: false }
+    let plan = Plan { format: FORMAT, made: started, starts: "", refused: "", files: [], roles: [], steps: [], moves: [], parcels: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", head: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], sdk: "", programs: r.programs.clone(), suites: r.suites.clone(), unrunnable: "", mentions: [], targets: [], newer: false }
     let m = Making { plan: move plan, index: Map.new<str, u32>() }
 
     // the project files, which matter even if the rest cannot be replayed
@@ -294,6 +300,9 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         m.plan.targets.sort()
     }
     let scan = Scan.new()
+    let versioned = is_versioned(r, at.packages)
+    let beginnings = projects.clone()
+    if versioned { for v in [services(), settings()] { for name in v { scan.variables.insert(name_hash(std.bytes.of_str(name))) } } }
     for t in m.plan.targets { scan.started.insert(t.clone()) }
     let sources = Sources { made: started, why: "", lists: [], whys: [], mentions: [] }
     let init_files = m.plan.files.clone()
@@ -327,8 +336,11 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
                 if !elsewhere { started_only = started_only.replace("$$(${f.0})", f.1) }
             }
         }
+        if versioned && p.starts_with("${at.packages}/nerdbank.gitversioning/3.") { started_only = without_stamps(started_only) }
         sources.take(started_only, p, if is_project(p) { p.clone() } else { "" }, if ours { Whose.User } else { Whose.Package })
         if ours && has_inputs(started_only) { m.refuse("$p has a target with inputs of its own") }
+        if ours && versioned && moves_version(s) { m.refuse("$p says where the version comes from") }
+        if ours && versioned && !is_project(p) && s.contains(HERE) { beginnings.push(p.clone()) }
     }
     m.plan.variables = scan.variables.items_view().to_vec()
     m.plan.variables.sort()
@@ -342,6 +354,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     let seen = false
     for k in r.kinds {
         if k.assembly.starts_with("${at.packages}/minver/") { continue }
+        if k.assembly.starts_with("${at.packages}/nerdbank.gitversioning/3.") && makes_version(k.name) { continue }
         if k.name == "Exec" || k.name.ends_with(".Exec") { execs = true; continue }
         if is_ours(k) { continue }
         if studied(k.name) == Studied.No { m.refuse("the task ${k.name} is not one we know (${k.assembly})") }
@@ -455,6 +468,10 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         let _ = m.file(g.path, STILL)
     }
     m.imports_of_protos(r)
+    // Microsoft.Testing.Platform looks for this by itself, and says nothing of it when it leaves the target out
+    if (m.plan.targets.any { t => t == "_generatetestingplatformconfigurationfilecore" }) {
+        for p in projects { if is_project(p) && !at.is_foreign(p) { m.either("${std.path.parent(p) ?? "/"}/testconfig.json") } }
+    }
     let moved = Set.new<str>()
     for v in m.plan.moves { moved.insert(m.plan.files[v.from.to_u64()].clone()) }
     // each of them is named, copied or not
@@ -504,7 +521,10 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         let _ = m.file(refs, if look(refs).is_gone() { ABSENT } else { STILL })
         m.tags("$common/refs/tags")
     }
-    if id != "" && (versions || m.writes_commit(id)) {
+    if versioned {
+        if id == "" { m.refuse("there is no commit to make a version of") } else { m.versions(beginnings, at, mine, common) }
+    }
+    if id != "" && (versions || versioned || m.writes_commit(id)) {
         m.plan.checkout = move mine
         m.plan.shared = common.clone()
         m.plan.commit = id.clone()
@@ -601,6 +621,7 @@ pub fn Plan.keep_only_projects(mut p: Plan, n: u64) {
     p.folders.clear()
     p.flat = false
     p.commit = ""
+    p.head = ""
     p.said.clear()
     p.said_after.clear()
 }
@@ -704,6 +725,16 @@ priv fn empty_files(from: str, into: Set<str>) -> Vec<(str, str)> needs { std.sy
 pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut owner: Map<u32, u32>) needs { std.sys.Fs } {
     let all: Vec<(str, str)> = []
     let newer: Vec<(str, str)> = []
+    // what one task copies to the same place again, over the one before: which target it was in, and what it copied last
+    let last = Map.new<str, (str, str)>()
+    for c in r.copied {
+        if copied_paths(c.text) is .Some((f, t)) {
+            let of = "${c.project} ${c.target}"
+            let to = absolute(c.dir, t)
+            let before = last.lookup(to)
+            last.insert(to, (if before is .Some(b) { if b.0 == of { of } else { "" } } else { of }, absolute(c.dir, f)))
+        }
+    }
     for s in m.plan.steps {
         for w in s.writes {
             let f = m.plan.files[w.to_u64()].clone()
@@ -716,10 +747,18 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
         let from = absolute(c.dir, f)
         let to = absolute(c.dir, t)
         if from == to { continue }
+        // the source with the version in it: it is made like the others that MSBuild writes
+        if is_stamp(leaf(to)) && from == "$to.new" { continue }
         if c.target == "_CopyOutOfDateSourceItemsToOutputDirectory" {
             // only those that were out of date are named
             newer.push((from.clone(), to.clone()))
-        } else { all.push((from.clone(), to.clone())) }
+        } else {
+            if last.lookup(to) is .Some(l) && l.0 != "" && l.1 != from {
+                // it is only there for a moment, and what is there afterwards does not depend on it
+                if read_digest(l.1) == read_digest(to) { continue }
+            }
+            all.push((from.clone(), to.clone()))
+        }
     }
     for k in r.skipped {
         if k.target != "CopyEmptyFilesIncremental" { continue }
@@ -905,7 +944,7 @@ priv fn watch_of(p: Plan) -> Watch {
         format: p.format, made: p.made, starts: p.starts.clone(), refused: p.refused.clone(), dirs: move dirs, dir_present: move dir_present, dir_has_absent: move dir_has_absent, names: std.bytes.Bytes.into_str_lossy(move names),
         dir_from: move dir_from, entry_file: move entry_file, entry_role: move entry_role, name_ends: move name_ends, file_count: p.files.len().to_u32(),
         folders: p.folders.clone(), flat: p.flat, filter: p.filter.clone(), variables: p.variables.clone(), environment: p.environment.clone(),
-        checkout: p.checkout.clone(), shared: p.shared.clone(), commit: p.commit.clone(), year: p.year,
+        checkout: p.checkout.clone(), shared: p.shared.clone(), commit: p.commit.clone(), head: p.head.clone(), year: p.year,
         said: p.said.clone(), said_after: p.said_after.clone(), warnings: p.warnings.clone(), warned_by: p.warned_by.clone(),
         step_projects: move step_projects, step_frameworks: move step_frameworks,
         sdk: p.sdk.clone(), programs: p.programs.clone(), suites: p.suites.clone(), unrunnable: p.unrunnable.clone(), mentions: p.mentions.clone(),
@@ -1091,6 +1130,7 @@ priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year:
     if w.year != 0 && w.year != year { return "the year has changed" }
     if w.environment != relevant_pairs(env_pairs, w.variables) { return "the environment is different" }
     if w.commit != "" && commit(w.checkout, w.shared) != w.commit { return OTHER_COMMIT }
+    if w.head != "" && head_of(w.checkout) != w.head { return OTHER_BRANCH }
     let total = w.dirs.len() + w.folders.len()
     let ids: Vec<u64> = Vec.with_capacity(total)
     for idx in 0..total { ids.push(idx) }

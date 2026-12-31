@@ -59,6 +59,7 @@ Also tried, on one or two repositories each, and right:
 - another file system, without reflinks, at a path that sorts elsewhere
 - an edit after taking over
 - killed after 5 to 300 ms, then built again. This left unfinished copies behind, which are now removed
+- killed while something was being compiled, then built again at once. The compiler server goes on for a moment, so the next build could copy an assembly that was half written and take it for whole ever after. Now each copy is read again, and made again if need be
 - edited, built again, or killed while the build was being put on the shelf: then nothing goes on it
 
 **Another commit** was compared with a real build on all ten, and an edit in the core library on four: NodaMoney, Polly, FusionCache and EfficientDynamoDb. FusionCache then has 24 of 33 to compile and gives 2.7x to 2.9x, Polly 16 of 45 and 2.8x, both on a busy machine.
@@ -81,14 +82,13 @@ On 30 December we tried 25 other repositories (a 26th needs a private feed). **N
 
 | Why not | Repositories |
 |---|---|
-| Nerdbank.GitVersioning | Humanizer, MSBuildStructuredLog, WoofWare.PawPrint |
-| Tasks that change or read what was compiled, WebAssembly | Kevlar, spectreconsole-playground |
+| Tasks that change or read what was compiled, WebAssembly | Kevlar, MSBuildStructuredLog, spectreconsole-playground |
 | A build that writes into its own sources | aws-dotnet-messaging, LocalSqsSnsMessaging |
 | Runs `dotnet` or other programs | glosharp, csharpc |
 | Hard links instead of copies | Brighter, with 265 projects |
 | Other tasks of packages or of its own | cake, extensions, OpenTelemetry, Shouldly, TUnit, Verify |
 
-**F# and gRPC are no longer reasons,** since 31 December. That adds curb and mutato, and takes one reason away from Kevlar, OpenTelemetry, spectreconsole-playground, TUnit, Verify and WoofWare.PawPrint, which all have others.
+**F# and gRPC are no longer reasons,** since 31 December. That adds curb and mutato, and takes one reason away from Kevlar, OpenTelemetry, spectreconsole-playground, TUnit, Verify and WoofWare.PawPrint, which all had others.
 
 - F#'s compiler is a step of its own. Run alone with the arguments that MSBuild gave it, it writes the same bytes. In another worktree F# is compiled, never moved.
 - What `protoc` makes stays while the `.proto` files and their imports do. An edit to one is recorded.
@@ -101,7 +101,7 @@ On 30 December we tried 25 other repositories (a 26th needs a private feed). **N
 
 Medians of five with other work on the machine; one run each for fresh worktrees. Mutato gains little there, because its test projects have to be compiled: they have methods that hold the path, beside lambdas. [verify_fsharp.py](accel/verify_fsharp.py) and [verify_protos.py](accel/verify_protos.py) compare small repositories on SDK 10.0.405 and 11.0.101, and [verify.py](accel/verify.py) found the same files on both of these. An edit to a `.proto` file in mutato takes longer than with `dotnet`, 8 to 13 s against 4 to 5 on a busy machine: one of its files is copied only if newer, so everything is recorded.
 
-**Nor are packages made with every build,** since 31 December. That adds goa and lunr-core, and leaves MSBuildStructuredLog with Nerdbank.GitVersioning as its reason. We make the package ourselves, of what NuGet put into the one that was recorded, and byte for byte as NuGet would have at that moment. Each is first made again from its parts when the build is recorded, all 28 of goa's among them.
+**Nor are packages made with every build,** since 31 December. That adds goa and lunr-core. We make the package ourselves, of what NuGet put into the one that was recorded, and byte for byte as NuGet would have at that moment. Each is first made again from its parts when the build is recorded, all 28 of goa's among them.
 
 | `dotnet` / stand-in | lunr-core (12 compilations) | goa (46 compilations, 28 packages) |
 |---|---|---|
@@ -110,6 +110,28 @@ Medians of five with other work on the machine; one run each for fresh worktrees
 | Fresh worktree | 7.39 s / 0.10 s | 13.8 s / 0.72 s |
 
 Medians of five by turns, and of three for fresh worktrees, after the first, in which generators are tried. **The machine was busy,** with a load of 20 to 30, and single runs of `dotnet` differ by up to six times, so only the size of the gap is of use. [verify_packages.py](accel/verify_packages.py) is right on SDK 10.0.405 and 11.0.101, [verify.py](accel/verify.py) on both repositories, and `verify_shelf.py` on lunr-core. One assembly of goa, `Goa.Functions.Core.dll`, is not always the same with `dotnet` alone either: one of six builds of the same sources gave another. It is compiled in every worktree, never moved.
+
+**Nor is Nerdbank.GitVersioning,** since 31 December. That adds Humanizer, and WoofWare.PawPrint for all but take-overs: Myriad, which writes some of its F# sources, goes by the times of files, so it has to run in every worktree. MSBuildStructuredLog has a reason of its own left: Avalonia's tasks write into the assemblies that were compiled. At another commit the package itself is asked for the versions, by a small program, and we swap them where they stand.
+
+| `dotnet` / stand-in | Humanizer (22 compilations) |
+|---|---|
+| Nothing changed | 1.68 s / 9 ms |
+| An edit in the analyzers | 1.89 s / 0.13 s |
+| An edit in the library | 22.7 s / 23.3 s |
+| A commit, in the same checkout | 50 s / 33 s |
+| Fresh worktree | 23.6 s / 20.8 s |
+
+Medians of five by turns, of three for the commit and of four for fresh worktrees. **The machine was busy,** with a load of about 20, and single runs of the same thing differ by up to two times.
+
+Humanizer gains little where its library has to be compiled, and that is nearly always. The generator in it does not always write the same, so the library, and what refers to it, is not the same twice with `dotnet` alone either. Where [verify.py](accel/verify.py) and [verify_adopt.py](accel/verify_adopt.py) still find differences in Humanizer, it is in those assemblies only. Its projects are therefore moved only if the generator made the same in two checkouts, 3 to 16 of the 22 assemblies in our runs. In one of the four take-overs of that check the stand-in was slower than `dotnet`, 37 s against 31 s.
+
+- **The file version changes with every commit,** as its fourth number is made of the commit. It is in the assembly twice: as text, and as numbers in the block that Windows shows. C# and F# count those numbers from the text in two different ways.
+- If that number gets a digit more or less, the assemblies that hold it are compiled. By the odds that is about one commit in four.
+- The date of a commit is a number in the code, not a text.
+- Humanizer writes the first three numbers down by themselves, and asks whether the version is for the public. That is allowed as long as neither is another at the new commit.
+- F# counts the bytes that fill a text up to four in the block that Windows shows, and C# does not. That only shows when a version gets longer, as from 0.18.99 to 0.18.100.
+- Roslyn compresses the debug information inside an assembly in pieces, and the names of local variables in pieces of 4096 bytes. We had missed that, because no assembly before had so many.
+- [verify_versions.py](accel/verify_versions.py) is right with version 3.10.94 of the package on SDK 10.0.405 and 11.0.101, and with 3.7.115 and 3.8.38-alpha on 10.0.405. With 3.7.115 the F# of SDK 11 does not compile, with `dotnet` alone either.
 
 **With SDK 11.0.101 goa stays out of the shelf as it is.** For Hot Reload that SDK makes a private key in `obj` of every web project, one for each checkout. We do not copy it, so no Debug build with a web project in it can be taken over. The numbers for fresh worktrees are with `EnableHotReloadInRuntimeConfigDevFile=false`. In the same checkout nothing changes. Making a new key ourselves would mean a new hash in several of the SDK's lists; that is left for later.
 
@@ -210,11 +232,11 @@ Otherwise the build is recorded, and `explain` says why. A new, edited, renamed 
 
 Keep this, and use it every day behind `BLOOD_DOTNET=explain` before anything is built on it. Next, in this order:
 
-1. **More builds that can be replayed at all:** Nerdbank.GitVersioning in the way of MinVer, which three of the 25 need, then hard links, and a key of our own for web projects on SDK 11.0.101.
+1. **More builds that can be replayed at all:** hard links, then a key of our own for web projects on SDK 11.0.101.
 2. **Projects that build with their own generator,** the only ones below 3x. Their first take-over compiles to see whether the generator can be believed. That could be done ahead of time, when nobody waits.
 3. **A version of another length** without compiling, or at least once and not at every commit: save a build that was taken over, if much of it was compiled.
 
-Done since the first version of this list: new and removed source files; builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; plans over 16 MiB are read, though we have not had one to try it on; and F#, gRPC and packages made with every build.
+Done since the first version of this list: new and removed source files; builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; plans over 16 MiB are read, though we have not had one to try it on; F#, gRPC and packages made with every build; and versions from Nerdbank.GitVersioning.
 
 ## Next: builds that are not edits
 
@@ -297,6 +319,8 @@ Two differences are left, both accidents of version 11:
 | A test program that says anything we tell it to, also nonsense: failures, retries, crashes, broken messages, Ctrl-C. Output compared line by line, with colours and links on a terminal | 156 on a pipe and 156 on a terminal for each | 10.0.405, 11.0.101 |
 | xUnit and MSTest on the Platform, several projects and frameworks, edits, failing builds, launch settings, reports | 49 to 51 on a pipe for each; the same on a terminal for 10.0.405 and 11.0.101 | 10.0.111, 10.0.301, 10.0.404, 10.0.405, 11.0.100, 11.0.101 |
 | VSTest | 58 for each | 10.0.405, 11.0.101 |
+
+One thing depends on the moment: the line of a running program is drawn anew every half second. If `dotnet test` is ended by a signal right after a test, that line sometimes does not count the test yet, where the real one does. We found that on 31 December, in 5 of 988 runs on a busy machine.
 
 In real repositories Kevlar.Tests (3,756 tests), LocalSqsSnsMessaging (344) and two projects of JustSaying gave the same output through our runner. Polly.Core and GloSharp gave the same too, with the tests left to the real command.
 

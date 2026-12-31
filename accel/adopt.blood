@@ -60,6 +60,11 @@ pub struct Donor {
     /// whether this was one.
     misled: bool
     linked: bool
+    /// What Nerdbank.GitVersioning said of the versions, and the folder it is in.
+    stamps: Vec<Stamp>
+    asker: str
+    /// A project file uses a part of the version, see `Way.restamp`.
+    parted: bool
 }
 
 /// Whether `git worktree` made the checkout `root`.
@@ -93,10 +98,15 @@ priv fn is_plain_path(p: str) -> bool {
 
 /// A place that is not there, to try moving things to. Its length and its letters are unlike those of any real one.
 /// `commit`: the one that is written into what is built, if it is.
-priv fn nowhere(root: str, commit: str, versions: Vec<Version>) -> Way {
+priv fn nowhere(root: str, commit: str, versions: Vec<Version>, stamps: Vec<Stamp>) -> Way {
     let all: Vec<(str, str)> = []
     for v in versions { all.push((v.said.clone(), unreal(v.said))) }
-    Way { versions: move all, from: root.clone(), to: "/Blood/no.such-place/${leaf(root).len()}/a+b", old: commit.clone(), new: if commit == "" { "" } else { hex(std.crypto.sha1(std.bytes.of_str(commit))) } }
+    let way = Way { versions: move all, from: root.clone(), to: "/Blood/no.such-place/${leaf(root).len()}/a+b", old: commit.clone(), new: if commit == "" { "" } else { hex(std.crypto.sha1(std.bytes.of_str(commit))) } }
+    let others: Vec<Stamp> = []
+    for s in stamps { others.push(s.unreal()) }
+    // they were found to go together
+    let _ = try way.restamp(stamps, others, false)
+    way
 }
 
 /// A version like `v`, with other numbers after the first hyphen.
@@ -193,8 +203,15 @@ priv fn unseen_by(x: Step, debug: [u8], way: Way) -> Vec<(str, str)> needs { std
     if debug.len() == 0 { return all }
     let once = Set.new<str>()
     let blank_versions: Vec<(str, str)> = []
-    for v in way.versions { let k = next(v.0, "-", 0); blank_versions.push((v.0.clone(), "${v.0[0..k]}${"-".repeat(v.0.len() - k)}")) }
-    let blank = Way { from: way.from.clone(), to: way.from.clone(), old: way.old.clone(), new: "0".repeat(way.old.len()), versions: blank_versions }
+    for v in way.versions {
+        let k = std.num.min(next(v.0, "-", 0), next(v.0, "+", 0))
+        // a version of four numbers, of which the first two stay
+        if k == v.0.len() { k = std.num.min(next(v.0, ".", next(v.0, ".", 0) + 1) + 1, k) }
+        blank_versions.push((v.0.clone(), "${v.0[0..k]}${"-".repeat(v.0.len() - k)}"))
+    }
+    let blank_marks: Vec<Mark> = []
+    for m in way.marks { if is_date(m.name) { blank_marks.push(Mark { of: m.of.clone(), to: m.of.clone(), name: m.name.clone(), old: m.old.clone(), new: "0".repeat(m.old.len()) }) } }
+    let blank = Way { from: way.from.clone(), to: way.from.clone(), old: way.old.clone(), new: "0".repeat(way.old.len()), versions: blank_versions, marks: blank_marks }
     let into = option_of(x.args, "/generatedfilesout:")
     if into != "" { into = absolute(std.path.parent(x.project) ?? "/", into) }
     for n in documents(debug)? {
@@ -350,7 +367,7 @@ priv fn Named.current(n: Named, text: str) -> Option<str> {
 }
 
 /// The `*.deps.json` that were not written in this recording, by name.
-priv fn kept_versions(p: Plan, r: Recording, versions: Vec<Version>) -> Map<str, Named> needs { std.sys.Fs } {
+priv fn kept_versions(p: Plan, r: Recording, versions: Vec<Version>, stamps: Vec<Stamp>) -> Map<str, Named> needs { std.sys.Fs } {
     let all = Map.new<str, Named>()
     for k in r.skipped {
         if k.target != "GenerateBuildDependencyFile" { continue }
@@ -371,6 +388,8 @@ priv fn kept_versions(p: Plan, r: Recording, versions: Vec<Version>) -> Map<str,
                 for v in versions { if v.said == said { minver = said.clone() } }
                 others.push(move said)
             }
+            let stamped = std.sys.Fs.read_text("${std.path.parent(made) ?? "/"}/$name.Version.${if is_fsharp(x.csc) { "fs" } else { "cs" }}") ?? ""
+            if stamp_in(stamped, stamps) is .Some(s) { minver = s.package.clone() } else { for v in packages_of(stamped) { others.push(v.clone()) } }
             // a project can call itself something else there; NuGet has its version too
             for f in p.files {
                 if minver != "" || leaf(f) != "project.assets.json" { continue }
@@ -429,7 +448,7 @@ priv fn there_now(p: Plan, folder: str) -> Vec<str> needs { std.sys.Fs } {
 
 /// The files that a build made beside those of the plan's steps and copies, not yet looked into; or why
 /// they cannot all be told. `there`: what was in the folders that it wrote into when it ended.
-priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, there: Set<str>, emitted: Map<str, Vec<Good>>, versions: Vec<Version>, kept: Map<str, Named>) -> (Vec<Good>, Vec<str>, str) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, there: Set<str>, emitted: Map<str, Vec<Good>>, versions: Vec<Version>, stamps: Vec<Stamp>, kept: Map<str, Named>) -> (Vec<Good>, Vec<str>, str) needs { std.sys.Fs, std.tasks.Tasks } {
     let ours = Set.new<str>()
     let read = Set.new<str>()
     for i in 0..p.files.len() { if p.roles[i] == OURS { ours.insert(p.files[i].clone()) } else if p.roles[i] == INPUT { read.insert(p.files[i].clone()) } }
@@ -518,7 +537,7 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, there
     let assets = by_cache(r.assets)
     let specs = Map.new<str, str>()
     for g in all { if g.path.ends_with(".nuget.dgspec.json") { let d = std.path.parent(g.path) ?? "/"; specs.insert(d.clone(), if specs.contains(d) { "" } else { std.text.from_utf8_lossy(g.data) }) } }
-    let way = nowhere(root, p.commit, versions)
+    let way = nowhere(root, p.commit, versions, stamps)
     let done = std.tasks.par_map_dynamic(all, 8) { g =>
         let x = g.clone()
         let d = std.path.parent(x.path) ?? "/"
@@ -556,13 +575,17 @@ priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, start
     let emitted = emitted_of(p, started)
     let bound = ""
     let versions = try { versions_of(p, r, at)? } catch { Unfit { why } => { bound = why.clone(); Vec.new<Version>() } }
-    let kept = kept_versions(p, r, versions)
-    let (goods, empty, why) = goods_of(p, s, r, root, started, there, emitted, versions, kept)
-    if why != "" && versions.len() > 0 {
+    let asker = ""
+    let parted = false
+    let stamps = try { stamps_of(p, at, root, mut asker, mut parted)? } catch { Unfit { why } => { bound = why.clone(); Vec.new<Stamp>() } }
+    let kept = kept_versions(p, r, versions, stamps)
+    let (goods, empty, why) = goods_of(p, s, r, root, started, there, emitted, versions, stamps, kept)
+    if why != "" && (versions.len() > 0 || stamps.len() > 0) {
         // it may still do for the same commit
         bound = why.clone()
         versions = []
-        let again = goods_of(p, s, r, root, started, there, emitted, versions, kept)
+        stamps = []
+        let again = goods_of(p, s, r, root, started, there, emitted, versions, stamps, kept)
         goods = again.0.clone()
         empty = again.1.clone()
         why = again.2.clone()
@@ -600,7 +623,10 @@ priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, start
             for m in p.moves { if m.from == x.writes[0] && !p.files[m.to.to_u64()].contains("/obj/") { once.push("Copying EmptyFiles to ${std.path.parent(p.files[m.to.to_u64()]) ?? "/"}/EmptyFiles") } }
         }
     }
-    let way = nowhere(root, p.commit, versions)
+    let way = nowhere(root, p.commit, versions, stamps)
+    // what may have a short form of the commit in it
+    let shorts: Vec<str> = []
+    for x in stamps { shorts.push(x.info.clone()); shorts.push(x.package.clone()); shorts.push(x.bare()) }
     let found = Map.new<str, Vec<str>>()
     for x in p.steps { if !found.contains(x.csc) { found.insert(x.csc.clone(), libraries(at.root, x.csc)) } }
     let written = Map.new<str, u64>()
@@ -634,21 +660,26 @@ priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, start
             for e in k.entries { if e.file == NONE { texts.push(e.text.clone()) } }
             for t in texts {
                 if bound != "" { break }
-                if p.commit != "" && has_short(t, p.commit) { bound = "a package has a short form of the commit in it" }
+                if p.commit != "" && has_short(t, p.commit, shorts) { bound = "a package has a short form of the commit in it" }
                 for v in versions { if has_part(t, v.said) || p.files[k.path.to_u64()].contains(v.said) { bound = "a package is named after the version" } }
+                for v in stamps { if std.text.from_utf8_lossy(t).contains(v.package) || p.files[k.path.to_u64()].contains(v.package) { bound = "a package is named after the version" } }
             }
         }
     }
-    if p.commit != "" && bound == "" { for g in goods { if has_short(g.data, p.commit) { bound = "${leaf(g.path)} has a short form of the commit in it" } } }
+    if p.commit != "" && bound == "" { for g in goods { if has_short(g.data, p.commit, shorts) { bound = "${leaf(g.path)} has a short form of the commit in it" } } }
     // a part of the version alone could be anything
     for v in versions {
         for g in goods {
             if bound == "" && (has_part(g.data, v.said) || g.path.contains(v.said)) { bound = "${leaf(g.path)} has a part of the version in it" }
         }
     }
+    for v in stamps {
+        let whole = v.info[0..next(v.info, "+", 0)].clone()
+        for g in goods { if bound == "" && (g.path.contains(whole) || whole.contains("-") && has_part(g.data, whole)) { bound = "${leaf(g.path)} has a part of the version in it" } }
+    }
     let misled = false
     for f in p.files { if f.starts_with("${at.packages}/microsoft.build.tasks.git/1.0.") { misled = true; break } }
-    (.Some(Donor { misled, linked: is_linked(root), versions: move versions, format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), sources: sources.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, unseen: move unseen, libraries: move used, restored: move restored, once: move once, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }), "")
+    (.Some(Donor { misled, stamps: move stamps, asker: move asker, parted, linked: is_linked(root), versions: move versions, format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), sources: sources.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, unseen: move unseen, libraries: move used, restored: move restored, once: move once, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }), "")
 }
 
 /// Stands for all of `b`. In pieces, because a build can be hundreds of megabytes.
@@ -720,6 +751,47 @@ priv fn versions_of(p: Plan, r: Recording, at: Where) -> Vec<Version> needs { st
         for f in p.files { if f.starts_with("${at.packages}/") && f.contains("/${said[i]}/") { fail Unfit { why: "a package has the same version" } } }
         all.push(Version { line: lines[i].clone(), said: said[i].clone() })
     }
+    all
+}
+
+/// What Nerdbank.GitVersioning said for this build: it is asked again, and has to say what is written in the sources that
+/// it made. Fails if that is not so, or if the versions could have been taken apart. `asker`: where the package is.
+/// `parted`: see `Donor`.
+priv fn stamps_of(p: Plan, at: Where, root: str, mut asker: str, mut parted: bool) -> Vec<Stamp> needs { std.sys.Fs, std.sys.Process } fails { Unfit } {
+    if p.head == "" { return [] }
+    let home = "${at.packages}/nerdbank.gitversioning/"
+    let folders = Set.new<str>()
+    let texts: Vec<str> = []
+    for i in 0..p.files.len() {
+        let f = p.files[i].clone()
+        if p.roles[i] == STILL && f.starts_with(home) {
+            let of = "${f[0..next(f, "/", home.len())]}/build/MSBuildCore"
+            if asker != "" && asker != of { fail Unfit { why: "there are two versions of Nerdbank.GitVersioning" } }
+            asker = of
+            continue
+        }
+        if is_stamp(leaf(f)) && f.contains("/obj/") && !f.ends_with(".new") { texts.push(std.sys.Fs.read_text(f) ?? ""); continue }
+        if p.roles[i] != STILL || f.starts_with("${at.root}/") || !(is_project(f) || f.ends_with(".props") || f.ends_with(".targets")) { continue }
+        let text = std.sys.Fs.read_text(f) ?? ""
+        if takes_stamp_apart(text) { fail Unfit { why: "${leaf(f)} makes something else of the version" } }
+        if parts_stamp(text) { parted = true }
+        if f.starts_with("$root/") && (is_project(f) && !f.contains("/obj/") || text.contains(HERE)) { folders.insert(std.path.parent(f) ?? "/") }
+    }
+    if asker == "" || texts.len() == 0 { fail Unfit { why: "it is not known where its version is written" } }
+    let every = stamps_for(at, asker, folders.items_view().to_vec())?
+    let all: Vec<Stamp> = []
+    for t in texts {
+        let .Some(s) = stamp_in(t, every) else { fail Unfit { why: "its version is not what Nerdbank.GitVersioning says" } }
+        if !all.contains(s) { all.push(s) }
+    }
+    for s in all {
+        for f in p.files { if f.starts_with("${at.packages}/") && f.contains("/${s.package}/") { fail Unfit { why: "a package has the same version" } } }
+    }
+    // tried here, as nobody hears of it later
+    let there: Vec<Stamp> = []
+    for s in all { there.push(s.unreal()) }
+    let way = Way { from: "/", to: "/" }
+    way.restamp(all, there, false)?
     all
 }
 
@@ -844,7 +916,7 @@ fn Hand.is_same(mut h: Hand, f: u32, p: Plan) -> bool needs { std.sys.Fs } {
         let now = std.sys.Fs.read(p.files[f.to_u64()]) ?? Vec.new<u8>()
         if now == d.goods[g].data { ok = true }
         else if d.goods[g].path.ends_with(".dll") || d.goods[g].path.ends_with(".exe") {
-            ok = try { let same = shape(h.way.recommitted(d.goods[g].data)?)? == shape(now)?; if same { h.ids.ids.insert(identity(d.goods[g].data)?, identity(now)?) }; same } catch { _ => false }
+            ok = try { let same = shape(h.way.program(d.goods[g].data)?)? == shape(now)?; if same { h.ids.ids.insert(identity(d.goods[g].data)?, identity(now)?) }; same } catch { _ => false }
         }
     }
     h.same[f.to_u64()] = if ok { 1 } else { 2 }
@@ -937,7 +1009,7 @@ fn Hand.outcome(h: Hand, i: u32, p: Plan, mut ids: Vec<(Vec<u8>, Vec<u8>)>) -> V
 
 /// Moves the output of every step that is ready and can be moved, and of those that then become ready. Leaves
 /// the others for the compiler. Says what went wrong, if anything.
-fn Hand.wave(mut h: Hand, mut w: Work, p: Plan, mut s: State, mut changed: Vec<bool>, mut said: Vec<bool>, mut out: Console) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Zlib } {
+fn Hand.wave(mut h: Hand, mut w: Work, p: Plan, mut s: State, mut changed: Vec<bool>, mut said: Vec<bool>, mut out: Console) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Zlib } {
     if h.donor is .None { return "" }
     while true {
         let now: Vec<u32> = []
@@ -1106,7 +1178,7 @@ priv fn same_lines(a: [u8], b: [u8]) -> bool {
 /// The plan of `d` for the checkout `shelf` is for, and what is to be written there. Nothing is written yet. `old`: the
 /// plan of what was built here before, if it is to be replaced. `near`: what other commands built here; if there is
 /// anything of theirs, all of it has to be what this build would make as well. `silent`: nothing is said of restoring.
-priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, old: Option<Plan>, near: Vec<Near>, silent: bool) -> Taken needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { Unfit, Stuck } {
+priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, old: Option<Plan>, near: Vec<Near>, silent: bool, mut asked: Map<str, Vec<Stamp>>) -> Taken needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { Unfit, Stuck } {
     let d = saved
     let other = d.plan.commit != "" && d.plan.commit != shelf.commit
     let stays = d.root == shelf.root
@@ -1119,6 +1191,17 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
     if other && d.bound != "" { fail Unfit { why: "it is of another commit, and ${d.bound}" } }
     if other && shelf.commit.len() != d.plan.commit.len() { fail Unfit { why: "it is of another commit, and there is none here" } }
     if other { way.versions = new_versions(d, shelf.root)? }
+    let head = if d.plan.head == "" { "" } else { head_of((repository(shelf.root)).0) }
+    if other && d.plan.head != "" || head != d.plan.head {
+        if d.bound != "" { fail Unfit { why: "another branch is checked out, and ${d.bound}" } }
+        let folders: Vec<str> = []
+        for s in d.stamps { folders.push("${shelf.root}${s.folder[d.root.len()..]}") }
+        let what = "${d.asker} ${std.text.join(folders, " ")}"
+        if !asked.contains(what) { asked.insert(what.clone(), stamps_for(at, d.asker, folders)?) }
+        way.restamp(d.stamps, asked.lookup(what) ?? Vec.new<Stamp>(), d.parted)?
+        // the rest goes as if it were another commit
+        if way.versions.len() > 0 && !other { other = true; way.old = d.plan.commit.clone(); way.new = d.plan.commit.clone() }
+    }
     for l in d.literals {
         let small = l.lower()
         if small == "" || way.from.lower().contains(small) != way.to.lower().contains(small) { fail Unfit { why: "a project file looks for \"$l\" in a path" } }
@@ -1189,6 +1272,7 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
     for x in mut p.mentions { x.1 = way.text(x.1)? }
     p.unrunnable = way.text(p.unrunnable)?
     if other { p.commit = shelf.commit.clone() }
+    p.head = move head
     if p.checkout != "" { p.checkout = (repository(shelf.root)).0 }
     // the order of files in a command line comes from sorting their paths, mostly
     for i in 0..p.steps.len() { keeps_order(std.bytes.of_str(std.text.join(d.plan.steps[i].args, "\n")), std.bytes.of_str(std.text.join(p.steps[i].args, "\n")), "\n", true)? }
@@ -1228,6 +1312,15 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
     for i in 0..p.steps.len() {
         if fixed[i] != "" || longer.len() == 0 { continue }
         for w in p.steps[i].writes { if good.lookup(w) is .Some(g) { for l in longer { if std.bytes.find(d.goods[g].data, 0, d.goods[g].data.len(), l) < d.goods[g].data.len() { fixed[i] = "its version is of another length" } } } }
+    }
+
+    // whether it is for the public is a constant, which cannot be told from others that are the same
+    for g in 0..d.goods.len() {
+        if d.goods[g].kind != STAMP { continue }
+        let text = std.text.from_utf8_lossy(d.goods[g].data)
+        if !(way.marks.any { m => m.name == "IsPublicRelease" && m.old != m.new && text.contains("\"${m.of}\"") }) { continue }
+        let .Some(i) = index.lookup("${shelf.root}${d.goods[g].path[d.root.len()..]}") else { continue }
+        for k in 0..p.steps.len() { if fixed[k] == "" && p.steps[k].reads.contains(i) { fixed[k] = "its version is for the public in only one of the two" } }
     }
 
     // what is here has to be what was there
@@ -1344,8 +1437,14 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
             inputs.push((f.clone(), (std.sys.Fs.read(f) ?? Vec.new<u8>()) == g.moved(way)?))
             written.insert(f)
         }
+        // the projects that are compiled only matter to their own
+        let compiled = Map.new<str, i64>()
+        for x in p.steps { compiled.insert(x.project.clone(), 0) }
         let last: i64 = 0
-        for i in 0..files.len() { if (is_project(files[i]) || files[i].ends_with(".props") || files[i].ends_with(".targets")) && !written.contains(files[i]) && now[i].modified > last { last = now[i].modified } }
+        for i in 0..files.len() {
+            if !(is_project(files[i]) || files[i].ends_with(".props") || files[i].ends_with(".targets")) || written.contains(files[i]) { continue }
+            if compiled.contains(files[i]) { compiled.insert(files[i].clone(), now[i].modified) } else if now[i].modified > last { last = now[i].modified }
+        }
         for g in d.goods {
             let f = way.text(g.path)?
             if !f.ends_with(".deps.json") { continue }
@@ -1353,8 +1452,13 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
             if b == g.moved(way)? { continue }
             let from = ""
             let name = f[0..f.len() - 10].clone()
-            for v in p.moves { if v.step != NONE && (files[v.to.to_u64()] == "$name.dll" || files[v.to.to_u64()] == "$name.exe") { from = "${std.path.parent(files[p.steps[v.step.to_u64()].writes[0].to_u64()]) ?? "/"}/" } }
-            let kept = from != "" && look(f).modified >= last
+            let own: i64 = 0
+            for v in p.moves {
+                if v.step == NONE || files[v.to.to_u64()] != "$name.dll" && files[v.to.to_u64()] != "$name.exe" { continue }
+                from = "${std.path.parent(files[p.steps[v.step.to_u64()].writes[0].to_u64()]) ?? "/"}/"
+                own = compiled.lookup(p.steps[v.step.to_u64()].project) ?? 0
+            }
+            let kept = from != "" && look(f).modified >= last && look(f).modified >= own
             for x in inputs { if from.starts_with("${std.path.parent(x.0) ?? "/"}/") && !(x.1 && look(x.0).modified <= look(f).modified) { kept = false } }
             if !kept { fail Unfit { why: "$f may have to be written again" } }
             leave.insert(f)
@@ -1447,8 +1551,9 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
 priv fn outline_in(d: [u8], way: Way) -> Digest fails { Stuck, metadata.BadImage } {
     let info = version_info(d)
     let none = Way { from: "", to: "" }
-    if none.version_info(info)? != info.to_vec() { fail Stuck { why: "its version is written in another way" } }
-    outline_with(d, way.version_info(info)?)?
+    let sharp = is_sharp(d)
+    if none.version_info(info, sharp)? != info.to_vec() { fail Stuck { why: "its version is written in another way" } }
+    outline_with(d, way.version_info(info, sharp)?)?
 }
 
 /// Writes a file that is not there yet.
@@ -1601,6 +1706,7 @@ priv fn take_over(kept: Kept, old: Option<Plan>, near: Vec<Near>, at: Where, ask
     // those of the same commit first
     names.sort_by { (a: str, b: str) -> Ordering => b.starts_with(shelf.commit).cmp(a.starts_with(shelf.commit)) }
     let refused = ""
+    let asked = Map.new<str, Vec<Stamp>>()
     // when it is likely that none fits, do not look at all of them
     if old is .Some(_) { names.truncate(AGAIN) }
     for n in names {
@@ -1615,7 +1721,7 @@ priv fn take_over(kept: Kept, old: Option<Plan>, near: Vec<Near>, at: Where, ask
         let t = try {
             let r = bind.reader_with_limit(b, b.len())?
             let d: Donor = bind.Pack.unpack(b, mut r)?
-            fit(move d, shelf, at, year(), notes, old, near, ask.quiet || !ask.restores)?
+            fit(move d, shelf, at, year(), notes, old, near, ask.quiet || !ask.restores, mut asked)?
         } catch {
             Unfit { why } => { if refused == "" { refused = why.clone() }; continue }
             Stuck { why } => { if refused == "" { refused = why.clone() }; continue }
@@ -1697,6 +1803,12 @@ test "other versions" {
     append(mut b, std.bytes.of_str("1.2.3-alpha.0.9+${"0123456789".repeat(3)}abcd"))
     b.push(0)
     assert w.recommitted(b)?.len() == b.len()
+    // so does the one after it
+    let two = wide("1.2.3-alpha.0.9")
+    two.push('P')
+    append(mut two, wide("55"))
+    assert w.recommitted(two)?.len() == two.len()
+    assert (try w.recommitted(wide("1.2.3-alpha.0.9P"))) is .Err(_)
     let x = Way { from: "/a", to: "/a", old: "0123456789", new: "9876543210", versions: [("1.2.3-alpha.0.9", "1.2.3-alpha.0.10")].to_vec() }
     assert x.recommitted(std.bytes.of_str("v1.2.3-alpha.0.9 "))? == std.bytes.of_str("v1.2.3-alpha.0.10 ")
     assert (try x.recommitted(b)) is .Err(_)
