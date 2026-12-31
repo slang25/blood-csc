@@ -41,16 +41,19 @@ def commit():
         subprocess.run(["git", "-C", repo, "-c", "user.name=v", "-c", "user.email=v@localhost", *a], check=True, capture_output=True)
 
 
-def verify(jobs):
-    """Each of `jobs` is a script, what it is given after the clone, and variables for it."""
+def verify(jobs, remote=""):
+    """Each of `jobs` is a script, what it is given after the clone, and variables for it. `remote`: where the clones say they are from."""
     def do(name):
         script, args, variables = jobs[name]
         clone = work + "/" + "".join(c for c in name if c.isalnum())
         subprocess.run(["git", "clone", "-q", repo, clone], check=True)
+        if remote: subprocess.run(["git", "-C", clone, "remote", "set-url", "origin", remote], check=True)
         between = [clone + ".w"] if script == "verify_adopt.py" else []
         with open(clone + ".txt", "w") as out:
             code = subprocess.run([sys.executable, "-u", f"{here}/{script}", tool, clone, *between, *args], stdout=out, stderr=subprocess.STDOUT,
                 env=dict(os.environ, NuGetAudit="false", WORK=work, **variables)).returncode
+        # left to MSBuild it is always right
+        if any(s in open(clone + ".txt").read() for s in ("left to MSBuild", "cannot be replayed")): code = code or 1
         return name, code, clone + ".txt"
 
     bad = 0

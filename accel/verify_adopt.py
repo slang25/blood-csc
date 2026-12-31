@@ -15,6 +15,7 @@ file is `-`. An assembly of a project that says
 `<Deterministic>false` is another every time, and is left out.
 """
 import glob, hashlib, json, os, re, subprocess, sys, time
+from verify_zip import contents
 
 # they hold the times of files; MSBuild makes them again when it next runs
 LEFT_OUT = (".AssemblyReference.cache", ".dswa.cache.json", ".GenerateResource.cache")
@@ -68,7 +69,7 @@ def tree(at):
             p = os.path.relpath(d + "/" + f, at)
             if p in known or p == ".git" or verb == "test" and "/TestResults/" in "/" + p:
                 continue
-            files[p] = hashlib.sha256(open(at + "/" + p, "rb").read()).hexdigest() + oct(os.stat(at + "/" + p).st_mode)
+            files[p] = hashlib.sha256(contents(at + "/" + p)).hexdigest() + oct(os.stat(at + "/" + p).st_mode)
     return files
 
 

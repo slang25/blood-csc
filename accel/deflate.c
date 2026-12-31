@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct { const uint8_t *in; uint8_t *out; const char *message; void *state; uint32_t in_left, out_left; } stream;
 
@@ -60,4 +61,11 @@ int64_t accel_inflate(const uint8_t *path, size_t path_n, const uint8_t *d, size
     int32_t r = step(&s, 4);
     end(&s);
     return r == 1 && s.out_left == 0 ? (int64_t)room : -1;
+}
+
+/* How many seconds local time was ahead of UTC at `at`, by `TZ` or the settings of the computer, as .NET has it. */
+int64_t accel_offset(int64_t at) {
+    time_t t = (time_t)at;
+    struct tm l;
+    return localtime_r(&t, &l) ? (int64_t)l.tm_gmtoff : 0;
 }

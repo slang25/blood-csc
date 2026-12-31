@@ -56,7 +56,14 @@ pub struct Donor {
     literals: Vec<str>
     /// The versions that were made from the commit and the tags before it.
     versions: Vec<Version>
+    /// SourceLink 1.0.0 was used, which takes the root of a checkout that `git worktree` made for another folder, and
+    /// whether this was one.
+    misled: bool
+    linked: bool
 }
+
+/// Whether `git worktree` made the checkout `root`.
+priv fn is_linked(root: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("$root/.git") ?? "") != "" }
 
 /// What MinVer said: the command, and the version that came out.
 @derive(bind.Pack)
@@ -460,6 +467,8 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, there
         if inside.len() == 0 { empty.push(d.clone()) }
         for e in inside {
             let f = "$d/${e.name}"
+            // the SDK makes a key for each checkout, which must not get around
+            if e.name.starts_with("browser-tools-key.") { return ([], [], "$d has a key in it that is meant for this checkout alone") }
             if e.kind == std.sys.FileKind.Dir {
                 if made.contains(f) || emitted.contains(f) { continue }
                 if look(f).changed >= started { made.insert(f.clone()); folders.push(f) }
@@ -488,11 +497,14 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, there
         if ours.contains(n) { continue }
         let kind = kind_of(n) ?? if generated.contains(n) { SAME } else { COPIED }
         if kind == LEFT_OUT { continue }
+        if leaf(n).starts_with("browser-tools-key.") { return ([], [], "$n is a key that is meant for this checkout alone") }
         let g = Good { path: n.clone(), kind, data: std.sys.Fs.read(n) ?? { return ([], [], "$n could not be read") }, from: [] }
         if n.ends_with(".deps.json") && kept.lookup(leaf(n)) is .Some(x) {
             let .Some(now) = x.current(std.text.from_utf8_lossy(g.data)) else { return ([], [], "$n is from an earlier build, and may have the version of that") }
             g.data = std.bytes.of_str(now)
         }
+        // there is nothing in it that could be of another checkout
+        if kind == COPIED && g.data.len() == 0 { g.kind = SAME; kind = SAME }
         if kind == COPIED {
             let mine = digest(g.data)
             // any of those that are the same may be what it is a copy of
@@ -616,6 +628,17 @@ priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, start
         }
     }
     for e in emitted.values_view() { for g in e { if !g.path.starts_with(within) { continue }; goods.push(g.clone()); times.push(0); modes.push((std.sys.Fs.stat(g.path) ?? { return (.None, "${g.path} is gone") }).mode & 0o777) } }
+    for x in p.parcels {
+        for k in x.packages {
+            let texts = [k.listing.clone()].to_vec()
+            for e in k.entries { if e.file == NONE { texts.push(e.text.clone()) } }
+            for t in texts {
+                if bound != "" { break }
+                if p.commit != "" && has_short(t, p.commit) { bound = "a package has a short form of the commit in it" }
+                for v in versions { if has_part(t, v.said) || p.files[k.path.to_u64()].contains(v.said) { bound = "a package is named after the version" } }
+            }
+        }
+    }
     if p.commit != "" && bound == "" { for g in goods { if has_short(g.data, p.commit) { bound = "${leaf(g.path)} has a short form of the commit in it" } } }
     // a part of the version alone could be anything
     for v in versions {
@@ -623,7 +646,9 @@ priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, start
             if bound == "" && (has_part(g.data, v.said) || g.path.contains(v.said)) { bound = "${leaf(g.path)} has a part of the version in it" }
         }
     }
-    (.Some(Donor { versions: move versions, format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), sources: sources.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, unseen: move unseen, libraries: move used, restored: move restored, once: move once, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }), "")
+    let misled = false
+    for f in p.files { if f.starts_with("${at.packages}/microsoft.build.tasks.git/1.0.") { misled = true; break } }
+    (.Some(Donor { misled, linked: is_linked(root), versions: move versions, format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), sources: sources.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, unseen: move unseen, libraries: move used, restored: move restored, once: move once, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }), "")
 }
 
 /// Stands for all of `b`. In pieces, because a build can be hundreds of megabytes.
@@ -800,10 +825,12 @@ pub struct Hand {
     carried: Vec<Digest>
     /// What the compiler said then.
     told: Vec<str>
+    /// For each parcel that another command sent from here, what was in it. Otherwise `GONE`.
+    packed: Vec<Digest>
 }
 
 /// For a plan of this checkout's own.
-pub fn Hand.none() -> Hand { Hand { donor: .None, way: Way { from: "", to: "" }, ids: Moved.new(), same: [], good: Map.new<u32, u64>(), source: Map.new<u32, u32>(), fixed: [], learn: [], moved: 0, carried: [], told: [] } }
+pub fn Hand.none() -> Hand { Hand { donor: .None, way: Way { from: "", to: "" }, ids: Moved.new(), same: [], good: Map.new<u32, u64>(), source: Map.new<u32, u32>(), fixed: [], learn: [], moved: 0, carried: [], told: [], packed: [] } }
 
 /// Whether the file `f` is the same as in the other checkout, but for the path.
 fn Hand.is_same(mut h: Hand, f: u32, p: Plan) -> bool needs { std.sys.Fs } {
@@ -1035,7 +1062,27 @@ priv fn shared_hand(p: Plan, s: State, near: Vec<Near>) -> Hand needs { std.sys.
         h.carried.push(if c is .Some(x) { x.0 } else { GONE })
         h.told.push(if c is .Some(x) { x.1.clone() } else { "" })
     }
+    for x in p.parcels { h.packed.push(sent_by(x, p, near)) }
     h
+}
+
+/// What was in the packages of `x` when another command last made them here, if they are still there.
+priv fn sent_by(x: Parcel, p: Plan, near: Vec<Near>) -> Digest needs { std.sys.Fs } {
+    let mine = x.leaves()
+    for n in near {
+        for j in 0..n.plan.parcels.len() {
+            let y = n.plan.parcels[j]
+            let its = y.leaves()
+            if y.project != x.project || its.len() != mine.len() || n.state.packed.len() != n.plan.parcels.len() { continue }
+            let same = true
+            for k in 0..mine.len() {
+                let f = p.files[mine[k].to_u64()]
+                if f != n.plan.files[its[k].to_u64()] || !look(f).same_stamp(n.state.seen[its[k].to_u64()]) { same = false; break }
+            }
+            if same { return n.state.packed[j] }
+        }
+    }
+    GONE
 }
 
 /// How many steps did not have to be done, as another command had.
@@ -1076,6 +1123,8 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
         let small = l.lower()
         if small == "" || way.from.lower().contains(small) != way.to.lower().contains(small) { fail Unfit { why: "a project file looks for \"$l\" in a path" } }
     }
+    if d.misled && is_linked(shelf.root) != d.linked { fail Unfit { why: "one of the two checkouts is a git worktree, where this version of SourceLink makes something else" } }
+    for x in d.plan.parcels { if x.naming == NO_NAME && branch_at(shelf.root) != "" { fail Unfit { why: "no branch was checked out, so it is not known whether packages name it" } } }
     if above_of(shelf.root, d.looks_up) != d.above { fail Unfit { why: "there are other files above this checkout" } }
 
     // sources that only one of the two has
@@ -1124,6 +1173,15 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
     for f in mut p.filter.homes { f = way.text(f)? }
     for f in mut p.said { f = way.text(f)? }
     for f in mut p.warnings { f = way.text(f)? }
+    for x in mut p.parcels {
+        x.project = way.text(x.project)?
+        for f in mut x.warnings { f = way.text(f)? }
+        for f in mut x.remarks { f = way.text(f)? }
+        for k in mut x.packages {
+            k.listing = way.bytes(k.listing)?
+            for e in mut k.entries { if e.file == NONE { e.text = way.bytes(e.text)? } }
+        }
+    }
     let sources = d.sources.moved(d.root, shelf.root, made)
     // what `dotnet run` starts, as that goes by the plan of `dotnet build`
     for x in mut p.programs { x.project = way.text(x.project)?; x.command = way.text(x.command)? }
@@ -1342,7 +1400,8 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
     let told: Vec<str> = []
     for t in d.state.told { told.push(way.text(t)?) }
     let none: Vec<Digest> = Vec.filled(whole.steps.len(), GONE)
-    let s = State { plan: made, seen: move now, dir_modified: [], dir_changed: [], folder_stamps: move stamps, folder_digests: d.state.folder_digests.clone(), done: move none, outlines: move outlines, told: move told, clean: false }
+    let unsent: Vec<Digest> = Vec.filled(whole.parcels.len(), GONE)
+    let s = State { packed: unsent.clone(), offered: move unsent, plan: made, seen: move now, dir_modified: [], dir_changed: [], folder_stamps: move stamps, folder_digests: d.state.folder_digests.clone(), done: move none, outlines: move outlines, told: move told, clean: false }
     for i in 0..whole.files.len() { if whole.roles[i] == OURS { s.seen[i] = NOTHING } }
     let carried: Vec<Digest> = Vec.filled(whole.steps.len(), GONE)
     let carried_told: Vec<str> = Vec.filled(whole.steps.len(), "")
@@ -1360,6 +1419,12 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
             carried_told[i] = c.1.clone()
             for k in 0..c.2.len() { s.seen[whole.steps[i].writes[k].to_u64()] = c.2[k] }
         }
+        for i in 0..whole.parcels.len() {
+            let sent = sent_by(whole.parcels[i], whole, near)
+            if sent == GONE { continue }
+            s.packed[i] = sent
+            for f in whole.parcels[i].leaves() { s.seen[f.to_u64()] = look(whole.files[f.to_u64()]) }
+        }
     }
     let learn: Vec<u32> = []
     for i in 0..fixed.len() {
@@ -1375,7 +1440,7 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
             if fixed[i] == "" && look("$notes/${g.1}.same").is_gone() { fixed[i] = "we have not yet seen what ${g.0} makes in two checkouts"; learn.push(i.to_u32()) }
         }
     }
-    Taken { plan: move whole, state: move s, sources: move sources, hand: Hand { donor: .Some(move d), fixed: move fixed, learn: move learn, way, ids: Moved.new(), same: move same, good: move good, source: move source, moved: 0, carried: move carried, told: move carried_told }, missing: move missing, written: move written, newest, over: old is .Some(_) || beside, anew, stale: move stale, leave: move leave, restores }
+    Taken { plan: move whole, state: move s, sources: move sources, hand: Hand { donor: .Some(move d), fixed: move fixed, learn: move learn, way, ids: Moved.new(), same: move same, good: move good, source: move source, moved: 0, carried: move carried, told: move carried_told, packed: [] }, missing: move missing, written: move written, newest, over: old is .Some(_) || beside, anew, stale: move stale, leave: move leave, restores }
 }
 
 /// What MSBuild will see of the assembly `d` when it has been compiled at the other commit.

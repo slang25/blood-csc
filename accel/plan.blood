@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 21
+priv const FORMAT: u64 = 22
 
 /// The one reason after which a saved build can replace the one that is here.
 priv const OTHER_COMMIT: str = "another commit is checked out"
@@ -58,6 +58,8 @@ pub struct Plan {
     steps: Vec<Step>
     /// In the order in which they are to be done.
     moves: Vec<Move>
+    /// The packages, which are made last.
+    parcels: Vec<Parcel>
     folders: Vec<str>
     /// The last of `folders` is watched for its own files only: nobody has looked at the folders in it.
     flat: bool
@@ -161,6 +163,9 @@ pub struct State {
     outlines: Vec<Digest>
     /// What the compiler said of each step when it last ran, or `?` if we have not seen that.
     told: Vec<str>
+    /// What was in the packages when they were last made, and what their assemblies offered.
+    packed: Vec<Digest>
+    offered: Vec<Digest>
     /// True iff the last build succeeded cleanly with all steps and copies up to date.
     clean: bool
 }
@@ -268,9 +273,9 @@ priv enum Made {
 /// Makes a plan of the recording `r`. `old` is the plan before it, if any: MSBuild does not compile
 /// a project that has not changed, so its command is taken from there. `started`: when the build did. `whole`: whether
 /// everything was made to run.
-priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool, whole: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool, whole: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks, Zlib } {
     let filter = Filter { endings: [], names: [], every: false, web: false, homes: [] }
-    let plan = Plan { format: FORMAT, made: started, starts: "", refused: "", files: [], roles: [], steps: [], moves: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], sdk: "", programs: r.programs.clone(), suites: r.suites.clone(), unrunnable: "", mentions: [], targets: [], newer: false }
+    let plan = Plan { format: FORMAT, made: started, starts: "", refused: "", files: [], roles: [], steps: [], moves: [], parcels: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], sdk: "", programs: r.programs.clone(), suites: r.suites.clone(), unrunnable: "", mentions: [], targets: [], newer: false }
     let m = Making { plan: move plan, index: Map.new<str, u32>() }
 
     // the project files, which matter even if the rest cannot be replayed
@@ -506,6 +511,9 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         let _ = m.file("$common/config", STILL)
     }
 
+    let unpacked = m.parcels(r, old, at, id, whole)
+    if unpacked != "" { return .Incomplete { why: unpacked } }
+
     // what MSBuild made that we do not
     for s in m.plan.steps.clone() {
         let made = "${std.path.parent(m.plan.files[s.writes[0].to_u64()]) ?? "/"}/${leaf(s.project)}.FileListAbsolute.txt"
@@ -532,6 +540,11 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         m.plan.said_after.push(step_of.lookup(s.project) ?? NONE)
     }
 
+    // where the compiler writes what generators made, which a project may list again among its files
+    let emitted: Vec<str> = []
+    for x in m.plan.steps { let to = option_of(x.args, "/generatedfilesout:"); if to != "" { emitted.push(absolute(std.path.parent(x.project) ?? "/", to)) } }
+    let copied = Set.new<u32>()
+    if emitted.len() > 0 { for v in m.plan.moves { copied.insert(v.from) } }
     for i in 0..m.plan.files.len() {
         let role = m.plan.roles[i]
         let f = m.plan.files[i].clone()
@@ -539,6 +552,8 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         let s = look(f)
         if s.modified < started && s.changed < started { continue }
         if is_unpacked(f, s, at.packages) { continue }
+        // the compiler did, and nothing else read it
+        if role == STILL && f.ends_with(".cs") && !f.contains("/wwwroot/") && !copied.contains(i.to_u32()) && (emitted.any { d => f.starts_with("$d/") }) { continue }
         // someone saved a file while it was built; if it keeps happening, the build does it itself
         if patient { return .Incomplete { why: "$f changed during the build" } }
         m.refuse("$f changes during the build")
@@ -582,6 +597,7 @@ pub fn Plan.keep_only_projects(mut p: Plan, n: u64) {
     for i in 0..keep { p.roles[i] = STILL }
     p.steps.clear()
     p.moves.clear()
+    p.parcels.clear()
     p.folders.clear()
     p.flat = false
     p.commit = ""
@@ -903,6 +919,10 @@ priv fn state_of(p: Plan, w: Watch, at: Where) -> State needs { std.sys.Fs, std.
         for o in x.writes { read[o.to_u64()] = true }
         for r in x.reads { if p.roles[r.to_u64()] == OURS { read[r.to_u64()] = true } }
     }
+    for x in p.parcels {
+        for f in x.leaves() { read[f.to_u64()] = true }
+        for k in x.packages { for e in k.entries { if e.file != NONE { read[e.file.to_u64()] = true } } }
+    }
     let root_prefix = "${at.root}/"
     let pkg_prefix = "${at.packages}/"
     let files = p.files.view_of()
@@ -938,7 +958,10 @@ priv fn state_of(p: Plan, w: Watch, at: Where) -> State needs { std.sys.Fs, std.
         main_outputs.push(p.files[x.writes[0].to_u64()].clone())
     }
     let outlines = std.tasks.par_map_dynamic(main_outputs, 1) { path => outline_digest(path) }
-    State { plan: p.made, seen: move seen, dir_modified: move dir_modified, dir_changed: move dir_changed, folder_stamps: move folder_stamps, folder_digests: move folder_digests, done: move done, outlines: move outlines, told: [], clean: true }
+    let packed: Vec<Digest> = []
+    let offered: Vec<Digest> = []
+    for x in p.parcels { packed.push(x.contents(seen)); offered.push(x.offer(p, seen)) }
+    State { packed: move packed, offered: move offered, plan: p.made, seen: move seen, dir_modified: move dir_modified, dir_changed: move dir_changed, folder_stamps: move folder_stamps, folder_digests: move folder_digests, done: move done, outlines: move outlines, told: [], clean: true }
 }
 
 /// Every name in a folder.

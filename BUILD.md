@@ -28,7 +28,7 @@ Medians on a shared machine with other work going on, so trust the ratios more t
 
 **What is not faster:** the first build, an added or removed file, and a project or settings edit. (A new commit or branch was not either; see [below](#a-commit-in-the-same-worktree).) Those are recorded again, which costs a little more than `dotnet build`: up to 35% in two repositories measured on a quiet machine, and two or three times as long in some runs on the busy one. Milestones 2 and 5 are about them.
 
-**What is refused:** of 23 repositories tried, 10 are the ones above, 2 did not restore and 11 are left to MSBuild. Their reasons: running other programs, F# (until 31 December), packing during the build, rewriting their own sources, and packages with tasks we do not know (MarkdownSnippets, Grpc.Tools, BenchmarkDotNet, IgnoresAccessChecksToGenerator).
+**What is refused:** of 23 repositories tried, 10 are the ones above, 2 did not restore and 11 are left to MSBuild. Their reasons: running other programs, F# and packing during the build (both until 31 December), rewriting their own sources, and packages with tasks we do not know (MarkdownSnippets, Grpc.Tools, BenchmarkDotNet, IgnoresAccessChecksToGenerator).
 
 ## Milestone 2: a fresh worktree takes over a build
 
@@ -81,7 +81,6 @@ On 30 December we tried 25 other repositories (a 26th needs a private feed). **N
 
 | Why not | Repositories |
 |---|---|
-| A NuGet package with every build | goa, lunr-core, MSBuildStructuredLog |
 | Nerdbank.GitVersioning | Humanizer, MSBuildStructuredLog, WoofWare.PawPrint |
 | Tasks that change or read what was compiled, WebAssembly | Kevlar, spectreconsole-playground |
 | A build that writes into its own sources | aws-dotnet-messaging, LocalSqsSnsMessaging |
@@ -101,6 +100,24 @@ On 30 December we tried 25 other repositories (a 26th needs a private feed). **N
 | Fresh worktree | 4.92 s / 2.56 s | 7.09 s / 5.62 s |
 
 Medians of five with other work on the machine; one run each for fresh worktrees. Mutato gains little there, because its test projects have to be compiled: they have methods that hold the path, beside lambdas. [verify_fsharp.py](accel/verify_fsharp.py) and [verify_protos.py](accel/verify_protos.py) compare small repositories on SDK 10.0.405 and 11.0.101, and [verify.py](accel/verify.py) found the same files on both of these. An edit to a `.proto` file in mutato takes longer than with `dotnet`, 8 to 13 s against 4 to 5 on a busy machine: one of its files is copied only if newer, so everything is recorded.
+
+**Nor are packages made with every build,** since 31 December. That adds goa and lunr-core, and leaves MSBuildStructuredLog with Nerdbank.GitVersioning as its reason. We make the package ourselves, of what NuGet put into the one that was recorded, and byte for byte as NuGet would have at that moment. Each is first made again from its parts when the build is recorded, all 28 of goa's among them.
+
+| `dotnet` / stand-in | lunr-core (12 compilations) | goa (46 compilations, 28 packages) |
+|---|---|---|
+| Nothing changed | 1.79 s / 5 ms | 3.29 s / 7 ms |
+| One edit | 2.28 s / 0.22 s | 5.28 s / 0.04 s |
+| Fresh worktree | 7.39 s / 0.10 s | 13.8 s / 0.72 s |
+
+Medians of five by turns, and of three for fresh worktrees, after the first, in which generators are tried. **The machine was busy,** with a load of 20 to 30, and single runs of `dotnet` differ by up to six times, so only the size of the gap is of use. [verify_packages.py](accel/verify_packages.py) is right on SDK 10.0.405 and 11.0.101, [verify.py](accel/verify.py) on both repositories, and `verify_shelf.py` on lunr-core. One assembly of goa, `Goa.Functions.Core.dll`, is not always the same with `dotnet` alone either: one of six builds of the same sources gave another. It is compiled in every worktree, never moved.
+
+**With SDK 11.0.101 goa stays out of the shelf as it is.** For Hot Reload that SDK makes a private key in `obj` of every web project, one for each checkout. We do not copy it, so no Debug build with a web project in it can be taken over. The numbers for fresh worktrees are with `EnableHotReloadInRuntimeConfigDevFile=false`. In the same checkout nothing changes. Making a new key ourselves would mean a new hash in several of the SDK's lists; that is left for later.
+
+**What packages found:**
+
+- **Wrong without a word, in a take-over:** version 1.0.0 of SourceLink takes the root of a `git worktree` for its `.git` folder. A worktree that took over the build of a clone got the right links, where `dotnet` writes wrong ones, so that `dotnet` compiled everything again. And since that version embeds every source there, a new one was missing from the debug file. Such builds now only go to checkouts of the same kind, and a new source is recorded. Versions 1.1.1 and 8.0.0 and the SDK's own do not do this.
+- An empty file under `obj` was taken for a copy of any other empty one, and kept the build of a web project from being taken over.
+- What the compiler writes into the project's folder for generators counted as an edit during the build. After the first change to a project file, goa was left to MSBuild for good.
 
 Several have more than one reason. The first build of cli failed once, on a machine that was short of memory, and then succeeded three times; we do not know why. A build of dotnet-outdated once ended after the restore with exit code 1 and no message. That one is explained: SDK 11 builds in a server that all sessions of a user share, and another session ended and took it along. Plain `dotnet build` does exactly the same when its server is killed, and the build after it is right on both sides. `DOTNET_CLI_USE_MSBUILD_SERVER=0` avoids it. Playwright does not build without steps of its own.
 
@@ -193,11 +210,11 @@ Otherwise the build is recorded, and `explain` says why. A new, edited, renamed 
 
 Keep this, and use it every day behind `BLOOD_DOTNET=explain` before anything is built on it. Next, in this order:
 
-1. **More builds that can be replayed at all:** hard links, packages made with every build, and Nerdbank.GitVersioning in the way of MinVer. Packages first: they are the only reason in two repositories, goa and lunr-core.
+1. **More builds that can be replayed at all:** Nerdbank.GitVersioning in the way of MinVer, which three of the 25 need, then hard links, and a key of our own for web projects on SDK 11.0.101.
 2. **Projects that build with their own generator,** the only ones below 3x. Their first take-over compiles to see whether the generator can be believed. That could be done ahead of time, when nobody waits.
 3. **A version of another length** without compiling, or at least once and not at every commit: save a build that was taken over, if much of it was compiled.
 
-Done since the first version of this list: new and removed source files; builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; and plans over 16 MiB are read, though we have not had one to try it on.
+Done since the first version of this list: new and removed source files; builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; plans over 16 MiB are read, though we have not had one to try it on; and F#, gRPC and packages made with every build.
 
 ## Next: builds that are not edits
 

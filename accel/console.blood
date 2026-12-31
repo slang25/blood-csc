@@ -19,6 +19,8 @@ pub struct Console {
     pending: Map<str, Vec<str>>
     /// Held back until something has been done, since until then MSBuild may have to take over.
     held: str
+    /// Hold back everything, as MSBuild may have to take over until the end.
+    patient: bool
     open: bool
     /// For `dotnet run`, which only passes on warnings and errors, after what it says itself.
     run: Option<Notice>
@@ -37,7 +39,7 @@ priv const BOLD: str = "\u{1B}[1m"
 priv const PLAIN: str = "\u{1B}[m"
 
 pub fn Console.new(quiet: bool, restores: bool, terminal: bool, folder: str, started: u64) -> Console {
-    Console { quiet, restores, restored: [], terminal, folder: folder.clone(), started, warnings: [], errors: [], pending: Map.new<str, Vec<str>>(), held: "", open: false, run: .None, sdk: "", keys: "", warned: [] }
+    Console { quiet, restores, restored: [], terminal, folder: folder.clone(), started, warnings: [], errors: [], pending: Map.new<str, Vec<str>>(), held: "", patient: false, open: false, run: .None, sdk: "", keys: "", warned: [] }
 }
 
 /// Whether `dotnet build` would print for a terminal.
@@ -58,7 +60,7 @@ pub fn Console.line(mut c: Console, text: str) needs { std.sys.Stdio } {
 /// Writes what was held back, and from now on writes at once.
 pub fn Console.flush(mut c: Console) needs { std.sys.Stdio } {
     // the real `dotnet test` may have to do it all again
-    if !c.open && c.for_tests() { return }
+    if !c.open && (c.for_tests() || c.patient) { return }
     if !c.open && c.run is .Some(n) { let _ = try std.sys.Stdio.write_out(c.keys); n.say(c.sdk) }
     c.open = true
     if c.held != "" { let _ = try std.sys.Stdio.write_out(c.held) }
@@ -118,7 +120,7 @@ pub fn Console.warn(mut c: Console, p: Plan, i: u32) needs { std.sys.Stdio } {
     }
 }
 
-priv fn Console.indent(c: Console) -> str { if c.run is .Some(_) { "" } else { "    " } }
+pub fn Console.indent(c: Console) -> str { if c.run is .Some(_) { "" } else { "    " } }
 
 /// What .NET writes to a terminal of this kind before anything else, so that it sends the arrow keys
 /// as programs expect them.
