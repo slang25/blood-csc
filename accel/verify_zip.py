@@ -19,14 +19,15 @@ def contents(path):
 
 def linked(root, files, known=()):
     """`files`, which are given by their paths in `root`, with a note of which are names of one file, and which have
-    another name outside of it. `known`: other files in `root`, which are only looked at for being the same as these."""
+    another name outside of it, where its number says which that is: it is the same for every build, as it is a file of a
+    package. `known`: other files in `root`, which are only looked at for being the same as these."""
     names = {}
     for p in sorted({*files, *known}):
         if not os.path.isfile(f"{root}/{p}") or os.path.islink(f"{root}/{p}"): continue
         s = os.stat(f"{root}/{p}")
         if s.st_nlink > 1: names.setdefault((s.st_dev, s.st_ino), (s.st_nlink, []))[1].append(p)
-    for count, same in names.values():
-        also = same[:1] * (len(same) > 1) + ["one elsewhere"] * (count > len(same))
+    for (_, number), (count, same) in names.items():
+        also = same * (len(same) > 1) + [f"{number} elsewhere"] * (count > len(same))
         for p in same:
             if p in files: files[p] += " is " + " and ".join(also)
     return files

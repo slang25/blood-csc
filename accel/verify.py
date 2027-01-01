@@ -26,22 +26,45 @@ environment = {k: v for k, v in os.environ.items() if k not in ("BLOOD_DOTNET", 
 
 
 def names(at):
-    """For every file below `at` that has several names there: what they are."""
+    """Of the files below `at` that have several names: for each what those are there, and the number of those that have
+    one elsewhere."""
     found = {}
     for d, ds, fs in os.walk(at):
         if d == at and ".git" in ds: ds.remove(".git")
         for f in fs:
             s = os.lstat(os.path.join(d, f))
-            if s.st_nlink > 1: found.setdefault((s.st_dev, s.st_ino), set()).add(os.path.relpath(os.path.join(d, f), at))
-    return {p: same for same in found.values() if len(same) > 1 for p in same}
+            if s.st_nlink > 1: found.setdefault((s.st_ino, s.st_nlink), set()).add(os.path.relpath(os.path.join(d, f), at))
+    return {p: same for same in found.values() if len(same) > 1 for p in same}, {p: n for (n, count), same in found.items() if count > len(same) for p in same}
+
+
+def packaged(number):
+    """The file in a package that has this number."""
+    if not packages:
+        for d, _, _ in os.walk(environment.get("NUGET_PACKAGES") or os.path.expanduser("~/.nuget/packages")):
+            for e in os.scandir(d): packages[e.inode()] = e.path
+    return packages.get(number) or sys.exit(f"there is no file {number} in the packages to link to")
+
+
+packages, elsewhere = {}, {}
 
 
 def sync(a, b):
+    """Makes the folder `b` like `a`. One of them is the repository; for the other we note what is linked to packages."""
+    within, beyond = names(a)
+    to_repo = b == repo + "/"
+    if to_repo: beyond = elsewhere[a]
+    else: elsewhere[b] = beyond
     # rsync makes links, but leaves those that are there and should not be
-    want = names(a)
-    for p, same in names(b).items():
-        if want.get(p) != same: os.remove(os.path.join(b, p))
+    was_within, was_beyond = names(b)
+    for p in was_within.keys() | was_beyond.keys():
+        if was_within.get(p) != within.get(p) or was_beyond.get(p) != beyond.get(p): os.remove(os.path.join(b, p))
     subprocess.run(["rsync", "-aH", "--modify-window=-1", "--delete", "--exclude=/.git", a, b], check=True)
+    if not to_repo: return
+    there = names(b)[1]
+    for p, number in beyond.items():
+        if there.get(p) != number:
+            os.remove(os.path.join(b, p))
+            os.link(packaged(number), os.path.join(b, p))
 
 
 def tree():

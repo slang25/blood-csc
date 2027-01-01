@@ -77,15 +77,19 @@ priv fn link_exactly(to: str, want: Digest) -> Seen needs { std.sys.Fs, std.sys.
 priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let f = v.from.to_u64()
     let t = v.to.to_u64()
-    // the compiler wrote it anew, though the same, and that of F# as another file
-    let again = v.linked && s.seen[t].modified != s.seen[f].modified
+    // the compiler wrote it anew, though the same, and that of F# as another file. MSBuild goes by the time, but for
+    // reference assemblies
+    let again = s.seen[t].modified != s.seen[f].modified && !p.files[f].contains("/refint/")
     if !changed[f] && !changed[t] && !s.seen[t].is_gone() && !again { return "" }
     let from = p.files[f].clone()
     let to = p.files[t].clone()
     // one that is not to be made any more stays, for as long as the source is the same file
     let is_link = is_same_file(from, to)
     let want = if s.seen[f].digest == UNREAD { read_digest(from) } else { s.seen[f].digest }
-    let have = if s.seen[t].digest == UNREAD { read_digest(to) } else { s.seen[t].digest }
+    // how it looked before it was read, so that a later change shows
+    let now = s.seen[t]
+    if now.digest == UNREAD { now = look(to); now.digest = read_digest(to) }
+    let have = now.digest
     // MSBuild copies a reference assembly only if it has another id. That of F# stands for less than all that is in it
     if want != have && v.step != NONE && is_fsharp(p.steps[v.step.to_u64()].csc) && from.contains("/refint/") {
         let old = std.sys.Fs.read(to) ?? Vec.new<u8>()
@@ -95,12 +99,11 @@ priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) -> str ne
             return ""
         }
     }
-    let now = NOTHING
     if want != have || again {
         std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
         if v.linked { is_link = link(from, to) }
         if is_link { now = link_exactly(to, want) }
-        if if is_link { now.is_gone() } else { !copy_exactly(from, to, want)? } {
+        if !(if is_link { !now.is_gone() } else { copy_exactly(from, to, want)? }) {
             // the compiler has to run again, whoever starts it: this is newer than all that it is made of
             if v.step != NONE { std.sys.Fs.remove(from)? }
             return "$from is being written by another"
@@ -108,11 +111,12 @@ priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) -> str ne
         if !is_link {
             let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: s.seen[f].modified } }
             std.sys.Fs.set_times(to, time, time)?
+            now = look(to)
+            now.digest = want
         }
     }
     // a link has changed along with its source, before anyone could look at it
     if want != have || (v.linked || is_link) && changed[f] { changed[t] = true }
-    if now.is_gone() { now = look(to); now.digest = want }
     s.seen[t] = now
     ""
 }

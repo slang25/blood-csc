@@ -16,12 +16,16 @@ from verify_made import EARLY, LATE, commit, new, proj, put, refer, take, verify
 
 OWN = "<CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>true</CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>"
 ALL = OWN + "<CreateHardLinksForCopyLocalIfPossible>true</CreateHardLinksForCopyLocalIfPossible><CreateHardLinksForAdditionalFilesIfPossible>true</CreateHardLinksForAdditionalFilesIfPossible>"
+# an assembly that is linked once more, and one that is copied before another task would link it
+MAY = 'UseHardlinksIfPossible="$(CreateHardLinksForCopyFilesToOutputDirectoryIfPossible)"'
+COPY = '<Copy SourceFiles="@(IntermediateAssembly->\'%(FullPath)\')" DestinationFiles="$(OutDir)twice/{}.dll" SkipUnchangedFiles="true" {} />'
+TWICE = f'<Target Name="Twice" AfterTargets="CopyFilesToOutputDirectory">{COPY.format("linked", MAY)}{COPY.format("copied", "")}{COPY.format("copied", MAY)}</Target>'
 # turned off: what is linked stays so until it is copied again, and the first edit after that is still recorded
 OFF = "project,after project,environment,body in environment,body again there,lost output there,environment back"
 COMMITS = LATE[LATE.index("commit,"):]
 for d, properties in (("Own", OWN), ("All", ALL)):
     put(f"{d}/Directory.Build.props", f"<Project><PropertyGroup Condition=\"'$(Product)' != 'Other'\">{properties}</PropertyGroup></Project>\n")
-    put(f"{d}/Core/Core.csproj", proj(f"{new};netstandard2.0", "<LangVersion>latest</LangVersion><GenerateDocumentationFile>true</GenerateDocumentationFile>", '<None Include="note.txt;empty.txt;alike.txt" CopyToOutputDirectory="PreserveNewest" /><Content Include="always.txt" CopyToOutputDirectory="Always" />'))
+    put(f"{d}/Core/Core.csproj", proj(f"{new};netstandard2.0", "<LangVersion>latest</LangVersion><GenerateDocumentationFile>true</GenerateDocumentationFile>", '<None Include="note.txt;empty.txt;alike.txt" CopyToOutputDirectory="PreserveNewest" /><Content Include="always.txt" CopyToOutputDirectory="Always" />').replace("</Project>", TWICE + "</Project>"))
     put(f"{d}/Core/note.txt", "note\n")
     put(f"{d}/Core/alike.txt", "note\n")
     put(f"{d}/Core/empty.txt", "")
