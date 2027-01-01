@@ -250,6 +250,7 @@ public sealed class Recorder : ILogger
             if (!exists.TryGetValue(path, out var there)) exists[path] = there = File.Exists(path);
             if (!there) continue;
             SayOnce("given", task, p.ParameterName ?? p.ItemType ?? "", path, later ? "copied" : "");
+            if (later) Say("later", (c?.ProjectContextId ?? -1).ToString(), i.GetMetadata("TargetPath"), path);
         }
     }
 }

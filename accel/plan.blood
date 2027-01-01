@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 27
+priv const FORMAT: u64 = 28
 
 /// The one reason after which a saved build can replace the one that is here.
 priv const OTHER_COMMIT: str = "another commit is checked out"
@@ -497,6 +497,12 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     if m.plan.newer && !whole { return .Incomplete { why: "a file that we make is copied only if newer, and this was not a whole build" } }
     for p in copied_later.items_view() { if !moved.contains(p) { let _ = m.file(p, STILL) } }
     for p in embedded.items_view() { if m.role(p) != INPUT { let _ = m.file(p, STILL) } }
+    // where they are copied to, also when they were not now
+    for x in r.later {
+        let .Some((folder, out)) = r.output_of(x.project) else { m.refuse("we cannot tell where ${x.from} is copied to"); break }
+        let to = absolute(folder, "$out${x.to}".replace("\\", "/"))
+        if x.to != "" && to != x.from && !look(to).is_gone() { let _ = m.file(to, THERE) }
+    }
 
     // a source that something else is given could mean more than we know
     let source_of = Map.new<str, u64>()
@@ -767,6 +773,13 @@ priv fn Ties.note(mut t: Ties, from: str, to: str, links: bool, text: str) {
 /// Where a link was wanted and could not be made, it is for the next one to try again.
 priv fn Ties.is_link(t: Ties, from: str, to: str) -> bool { (t.wanted.lookup("$from\n$to") ?? false) && (t.copied.lookup(to) ?? from) == from }
 
+/// The file that `f` is a copy of, or a copy of a copy, by what each is copied from.
+priv fn origin(source: Map<str, str>, f: str) -> str {
+    let at = f.clone()
+    for _ in 0..source.len() { if source.lookup(at) is .Some(from) { at = from.clone() } else { break } }
+    at
+}
+
 /// The copies, those of compiled files after the step that makes them. Gives back those that are links, with one other name
 /// of each file.
 pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut owner: Map<u32, u32>) -> Map<str, str> needs { std.sys.Fs } {
@@ -850,13 +863,25 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
     // a copy of a copy comes after it
     let source = Map.new<str, str>()
     let waiting: Vec<(str, str)> = []
+    // a target, and two files that are copied there
+    let twice: Vec<(str, str, str)> = []
     for x in all {
         if source.lookup(x.1) is .Some(before) {
             if before != x.0 && read_digest(before) != read_digest(x.0) { m.refuse("${x.1} is copied from both $before and ${x.0}") }
+            if before != x.0 { twice.push((x.1.clone(), before.clone(), x.0.clone())) }
             continue
         }
         source.insert(x.1.clone(), x.0.clone())
         waiting.push((x.0.clone(), x.1.clone()))
+    }
+    for x in newer { if source.lookup(x.1) is .Some(before) && before != x.0 { twice.push((x.1.clone(), before.clone(), x.0.clone())) } }
+    for (to, one, other) in twice {
+        let (a, b) = (origin(source, one), origin(source, other))
+        if a == b { continue }
+        // they are the same now; which is there when one of them changes is for MSBuild to say
+        for f in [a.clone(), b.clone()] {
+            if m.index.lookup(f) is .Some(i) && owner.contains(i) { m.refuse("$to is copied from both $one and $other, and $f is compiled") } else { let _ = m.file(f, STILL) }
+        }
     }
     while waiting.len() > 0 {
         let pending = Set.new<str>()
@@ -1297,6 +1322,17 @@ test "copies say what they did" {
     let q = copied_paths("Creating hard link to copy \"a\" to \"b\".") ?? ("", "")
     assert q.0 == "a" && q.1 == "b"
     assert copied_paths("Creating symbolic link to copy \"a\" to \"b\".") is .None
+}
+
+test "what a copy of a copy comes from" {
+    let m = Map.new<str, str>()
+    m.insert("c", "b")
+    m.insert("b", "a")
+    m.insert("x", "y")
+    m.insert("y", "x")
+    assert origin(m, "c") == "a" && origin(m, "a") == "a"
+    // that goes round, and is refused later
+    let _ = origin(m, "x")
 }
 
 test "which copies are links" {

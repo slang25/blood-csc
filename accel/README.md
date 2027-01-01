@@ -245,7 +245,7 @@ A worktree that takes over a build does not repeat what `protoc` warned of in it
 | `verify_shelf.py` | takes over a build in worktrees that differ in 47 ways, commits in them, and damages, kills and races it |
 | `verify_mixed.py` | lets `build`, `test` and `run` take turns, with edits, commits and errors between them |
 | `verify_sources.py` | adds, renames and removes sources where that means more than one more file to compile |
-| `verify_copies.sh` | edits a file that is copied only if newer, after builds in which it was not copied |
+| `verify_copies.sh` | edits a file that is copied only if newer, and loses its copy, after builds in which it was not copied; edits each of two files that are copied to one place |
 | `verify_fsharp.py`, `verify_protos.py` | run `verify.py` and `verify_adopt.py` on a small repository with F#, and on one with gRPC |
 | `verify_packages.py`, `verify_versions.py`, `verify_links.py` | the same with packages made with every build, with versions from Nerdbank.GitVersioning, and with hard links |
 | `verify_made.py` | what those five share |
