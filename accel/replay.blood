@@ -62,6 +62,17 @@ priv fn copy_exactly(from: str, to: str, want: Digest) -> bool needs { std.sys.F
     false
 }
 
+/// Looks at the link `to` until it is `want`, for as long as `copy_exactly` would: another may be writing it under its other
+/// name. Nothing if it does not get there. How it looked is from before it was read, so that a later change shows.
+priv fn link_exactly(to: str, want: Digest) -> Seen needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..COPY_TRIES {
+        if i > 0 { std.sys.Clock.sleep(std.time.Duration { ns: COPY_AGAIN }) }
+        let now = look(to)
+        if read_digest(to) == want { now.digest = want; return now }
+    }
+    NOTHING
+}
+
 /// Makes the target of a copy the same as its source, if either has changed. Says what went wrong, if anything.
 priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let f = v.from.to_u64()
@@ -71,6 +82,8 @@ priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) -> str ne
     if !changed[f] && !changed[t] && !s.seen[t].is_gone() && !again { return "" }
     let from = p.files[f].clone()
     let to = p.files[t].clone()
+    // one that is not to be made any more stays, for as long as the source is the same file
+    let is_link = is_same_file(from, to)
     let want = if s.seen[f].digest == UNREAD { read_digest(from) } else { s.seen[f].digest }
     let have = if s.seen[t].digest == UNREAD { read_digest(to) } else { s.seen[t].digest }
     // MSBuild copies a reference assembly only if it has another id. That of F# stands for less than all that is in it
@@ -82,22 +95,24 @@ priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) -> str ne
             return ""
         }
     }
+    let now = NOTHING
     if want != have || again {
         std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
-        if !(v.linked && link(from, to)) {
-            if !copy_exactly(from, to, want)? {
-                // the compiler has to run again, whoever starts it: this is newer than all that it is made of
-                if v.step != NONE { std.sys.Fs.remove(from)? }
-                return "$from is being written by another"
-            }
+        if v.linked { is_link = link(from, to) }
+        if is_link { now = link_exactly(to, want) }
+        if if is_link { now.is_gone() } else { !copy_exactly(from, to, want)? } {
+            // the compiler has to run again, whoever starts it: this is newer than all that it is made of
+            if v.step != NONE { std.sys.Fs.remove(from)? }
+            return "$from is being written by another"
+        }
+        if !is_link {
             let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: s.seen[f].modified } }
             std.sys.Fs.set_times(to, time, time)?
         }
     }
     // a link has changed along with its source, before anyone could look at it
-    if want != have || v.linked && changed[f] { changed[t] = true }
-    let now = look(to)
-    now.digest = want
+    if want != have || (v.linked || is_link) && changed[f] { changed[t] = true }
+    if now.is_gone() { now = look(to); now.digest = want }
     s.seen[t] = now
     ""
 }
@@ -362,6 +377,35 @@ test "a copy of what is being written" {
         // as far as a compiler had got
         std.sys.Fs.write_atomic(from, "all")?
         assert !copy_exactly(from, to, whole)?
+    }
+}
+
+test "a link to what is being written" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("accel")?
+        defer { let _ = try std.r#test.TempDir.close(move d) }
+        let (from, to) = ("${d.path()}/from", "${d.path()}/to")
+        std.sys.Fs.write_atomic(from, "all of it")?
+        let whole = read_digest(from)
+        assert link(from, to) && link_exactly(to, whole).digest == whole
+        // under its other name, as the compiler server writes it
+        let fd = std.sys.Fs.open(from, .Truncate)?
+        let wrote = try std.sys.Fs.write_all(fd, b"all")
+        std.sys.Fs.close(move fd)?
+        assert wrote is .Ok(_)
+        assert is_same_file(from, to) && link_exactly(to, whole).is_gone()
+    }
+}
+
+test "a symbolic link is not another name" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("accel")?
+        defer { let _ = try std.r#test.TempDir.close(move d) }
+        let (from, to) = ("${d.path()}/from", "${d.path()}/to")
+        std.sys.Fs.write_atomic(from, "it")?
+        std.sys.Fs.symlink(from, to)?
+        assert !is_same_file(from, to)
+        assert link(from, to) && is_same_file(from, to)
     }
 }
 

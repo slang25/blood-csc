@@ -6,20 +6,25 @@
 FOLDER holds the stand-in (accel/build.sh). In WORK, which must not exist yet, a repository is made: a library for two
 frameworks, one that refers to it and to a package, one in F#, and a program. In `Own` only what a project makes is linked
 into its output folder, as Brighter has it; in `All` what it refers to as well, so that one file has a name in many
-folders, and the package's own file too. Then these run at the same time, each on a clone of its own: `verify.py` with
-edits, commits and branches, and `verify_adopt.py`, once more one commit further, and once with the packages on another file
-system (OTHER, /dev/shm), to which nothing can be linked. The checkers compare which files are one. See verify_made.py for
-SDK and WORKERS.
+folders, and the package's own file too. The step `environment` of `verify.py` turns that off. Then these run at the same
+time, each on a clone of its own: `verify.py` with edits, commits and branches, and `verify_adopt.py`, once more one commit
+further, and once with the packages on another file system (OTHER, /dev/shm), to which nothing can be linked. The checkers
+compare which files are one. See verify_made.py for SDK and WORKERS.
 """
 import os, shutil, tempfile
 from verify_made import EARLY, LATE, commit, new, proj, put, refer, take, verify
 
 OWN = "<CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>true</CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>"
 ALL = OWN + "<CreateHardLinksForCopyLocalIfPossible>true</CreateHardLinksForCopyLocalIfPossible><CreateHardLinksForAdditionalFilesIfPossible>true</CreateHardLinksForAdditionalFilesIfPossible>"
+# turned off: what is linked stays so until it is copied again, and the first edit after that is still recorded
+OFF = "project,after project,environment,body in environment,body again there,lost output there,environment back"
+COMMITS = LATE[LATE.index("commit,"):]
 for d, properties in (("Own", OWN), ("All", ALL)):
-    put(f"{d}/Directory.Build.props", f"<Project><PropertyGroup>{properties}</PropertyGroup></Project>\n")
-    put(f"{d}/Core/Core.csproj", proj(f"{new};netstandard2.0", "<LangVersion>latest</LangVersion><GenerateDocumentationFile>true</GenerateDocumentationFile>", '<None Include="note.txt" CopyToOutputDirectory="PreserveNewest" /><Content Include="always.txt" CopyToOutputDirectory="Always" />'))
+    put(f"{d}/Directory.Build.props", f"<Project><PropertyGroup Condition=\"'$(Product)' != 'Other'\">{properties}</PropertyGroup></Project>\n")
+    put(f"{d}/Core/Core.csproj", proj(f"{new};netstandard2.0", "<LangVersion>latest</LangVersion><GenerateDocumentationFile>true</GenerateDocumentationFile>", '<None Include="note.txt;empty.txt;alike.txt" CopyToOutputDirectory="PreserveNewest" /><Content Include="always.txt" CopyToOutputDirectory="Always" />'))
     put(f"{d}/Core/note.txt", "note\n")
+    put(f"{d}/Core/alike.txt", "note\n")
+    put(f"{d}/Core/empty.txt", "")
     put(f"{d}/Core/always.txt", "always\n")
     put(f"{d}/Core/Sum.cs", "namespace Core;\n/// <summary>Sum</summary>\npublic static class Sum\n{\n    /// <summary>Of</summary>\n    public static int Of(int a, int b) => a + b;\n}\n")
     put(f"{d}/Use/Use.csproj", proj(new, "", refer("Core/Core.csproj") + '<PackageReference Include="Newtonsoft.Json" Version="13.0.4" />'))
@@ -31,13 +36,16 @@ for d, properties in (("Own", OWN), ("All", ALL)):
     put(f"{d}.slnx", "<Solution>" + "".join(f'<Project Path="{d}/{p}/{p}.{"fs" if p == "Sharp" else "cs"}proj" />' for p in ("App", "Core", "Sharp", "Use")) + "</Solution>\n")
 commit()
 
-other = tempfile.mkdtemp(prefix="verify-links", dir=os.environ.get("OTHER", "/dev/shm"))
+other = tempfile.mkdtemp(prefix="verify-links", dir=os.environ.pop("OTHER", "/dev/shm"))
 try:
     verify({
         "edits where some is linked": ("verify.py", ["Own/Core/Sum.cs", "Own.slnx"], {"STEPS": EARLY}),
         "edits where all is linked": ("verify.py", ["All/Core/Sum.cs", "All.slnx"], {"STEPS": EARLY}),
-        "commits where some is linked": ("verify.py", ["Own/Core/Sum.cs", "Own.slnx"], {"STEPS": LATE}),
-        "commits where all is linked": ("verify.py", ["All/Core/Sum.cs", "All.slnx"], {"STEPS": LATE}),
+        "no links where some was": ("verify.py", ["Own/Core/Sum.cs", "Own.slnx"], {"STEPS": OFF}),
+        "no links where all was": ("verify.py", ["All/Core/Sum.cs", "All.slnx"], {"STEPS": OFF}),
+        "no links in F#": ("verify.py", ["All/Sharp/Math.fs", "All.slnx"], {"STEPS": OFF}),
+        "commits where some is linked": ("verify.py", ["Own/Core/Sum.cs", "Own.slnx"], {"STEPS": COMMITS}),
+        "commits where all is linked": ("verify.py", ["All/Core/Sum.cs", "All.slnx"], {"STEPS": COMMITS}),
         "edits of F#": ("verify.py", ["All/Sharp/Math.fs", "All.slnx"], {"STEPS": "nothing,body,public,error,mended,lost output,commit,body after commit"}),
         "build where some is linked": ("verify_adopt.py", ["Own.slnx"], {}),
         "build": ("verify_adopt.py", ["All.slnx"], {}),

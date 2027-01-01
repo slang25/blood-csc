@@ -17,15 +17,16 @@ def contents(path):
     return bytes(data)
 
 
-def linked(root, files, outside=False):
-    """`files`, which are given by their paths in `root`, with a note of which are names of one file. `outside`: also of
-    those that have another name elsewhere."""
+def linked(root, files, known=()):
+    """`files`, which are given by their paths in `root`, with a note of which are names of one file, and which have
+    another name outside of it. `known`: other files in `root`, which are only looked at for being the same as these."""
     names = {}
-    for p in sorted(files):
-        if p.endswith("/") or os.path.islink(f"{root}/{p}"): continue
+    for p in sorted({*files, *known}):
+        if not os.path.isfile(f"{root}/{p}") or os.path.islink(f"{root}/{p}"): continue
         s = os.stat(f"{root}/{p}")
         if s.st_nlink > 1: names.setdefault((s.st_dev, s.st_ino), (s.st_nlink, []))[1].append(p)
     for count, same in names.values():
-        note = (f" is {same[0]}" if len(same) > 1 else "") + (" and more" if outside and count > len(same) else "")
-        for p in same: files[p] += note
+        also = same[:1] * (len(same) > 1) + ["one elsewhere"] * (count > len(same))
+        for p in same:
+            if p in files: files[p] += " is " + " and ".join(also)
     return files

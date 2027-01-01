@@ -25,7 +25,23 @@ is_git = os.path.exists(repo + "/.git")
 environment = {k: v for k, v in os.environ.items() if k not in ("BLOOD_DOTNET", "STEPS")}
 
 
-def sync(a, b): subprocess.run(["rsync", "-aH", "--modify-window=-1", "--delete", "--exclude=/.git", a, b], check=True)
+def names(at):
+    """For every file below `at` that has several names there: what they are."""
+    found = {}
+    for d, ds, fs in os.walk(at):
+        if d == at and ".git" in ds: ds.remove(".git")
+        for f in fs:
+            s = os.lstat(os.path.join(d, f))
+            if s.st_nlink > 1: found.setdefault((s.st_dev, s.st_ino), set()).add(os.path.relpath(os.path.join(d, f), at))
+    return {p: same for same in found.values() if len(same) > 1 for p in same}
+
+
+def sync(a, b):
+    # rsync makes links, but leaves those that are there and should not be
+    want = names(a)
+    for p, same in names(b).items():
+        if want.get(p) != same: os.remove(os.path.join(b, p))
+    subprocess.run(["rsync", "-aH", "--modify-window=-1", "--delete", "--exclude=/.git", a, b], check=True)
 
 
 def tree():
@@ -115,7 +131,7 @@ steps = [
     ("error again", lambda: None), ("mended", lambda: write(body(3))), ("lost output", drop_output), ("new file", lambda: write(NEW, extra, "utf-8")),
     ("edit new file", lambda: write(NEWER, extra, "utf-8")), ("file gone", lambda: os.remove(extra)),
     ("settings", settings), ("project", edit_project), ("after project", lambda: write(body(4))),
-    ("environment", lambda: environment.update(Product="Other")), ("environment back", lambda: environment.pop("Product")),
+    ("environment", lambda: environment.update(Product="Other")), ("body in environment", lambda: write(body(6))), ("body again there", lambda: write(body(7))), ("lost output there", drop_output), ("environment back", lambda: environment.pop("Product")),
     *([("commit", commit), ("body after commit", lambda: write(body(5))), ("branch", branch), ("switch back", lambda: git("checkout", "-q", "-"))] if is_git else []),
     ("as it was", lambda: write(source)),
 ]

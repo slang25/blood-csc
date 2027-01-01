@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 25
+priv const FORMAT: u64 = 26
 
 /// The one reason after which a saved build can replace the one that is here.
 priv const OTHER_COMMIT: str = "another commit is checked out"
@@ -746,7 +746,8 @@ priv fn empty_files(from: str, into: Set<str>) -> Vec<(str, str)> needs { std.sy
 pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut owner: Map<u32, u32>) -> Map<str, str> needs { std.sys.Fs } {
     let all: Vec<(str, str)> = []
     let newer: Vec<(str, str)> = []
-    let linked = Set.new<str>()
+    // what the last task that made something of it was to link there
+    let linked = Map.new<str, str>()
     let links = Map.new<str, str>()
     // what one task copies to the same place again, over the one before: which target it was in, and what it copied last
     let last = Map.new<str, (str, str)>()
@@ -771,8 +772,13 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
         let from = absolute(c.dir, f)
         let to = absolute(c.dir, t)
         if from == to { continue }
-        // of what was there already it does not say what it is
-        if c.text.starts_with(LINKS) || c.text.starts_with("Did not") && is_same_file(from, to) { linked.insert(to.clone()); links.insert(from.clone(), to.clone()) }
+        if c.links == "symbolic" { m.refuse("${to} is to be a symbolic link"); continue }
+        // what was there already may be what the task before it made
+        if !c.text.starts_with("Did not") { let _ = linked.remove(to) }
+        if c.links == "hard" {
+            if !linked.contains(to) { linked.insert(to.clone(), from.clone()) }
+            if is_same_file(from, to) { links.insert(from.clone(), to.clone()) }
+        }
         // the source with the version in it: it is made like the others that MSBuild writes
         if is_stamp(leaf(to)) && from == "$to.new" { continue }
         if c.target == "_CopyOutOfDateSourceItemsToOutputDirectory" {
@@ -841,7 +847,7 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
             let step = owner.lookup(from) ?? NONE
             if step != NONE { derived.insert(to); owner.insert(to, step) }
             if look(x.1).is_gone() { m.refuse("${x.1} should have been copied") }
-            m.plan.moves.push(Move { from, to, step, linked: linked.contains(x.1) })
+            m.plan.moves.push(Move { from, to, step, linked: (linked.lookup(x.1) ?? "") == x.0 })
         }
         if later.len() == before { m.refuse("copies go round in a circle"); return links }
         waiting = move later
@@ -1002,7 +1008,9 @@ priv fn state_of(p: Plan, w: Watch, at: Where) -> State needs { std.sys.Fs, std.
         let v = look(f)
         if role == NAMES { v.digest = names_digest(f) }
         let foreign = f.starts_with(root_prefix) || f.starts_with(pkg_prefix)
-        if v.digest == UNREAD && ((role == INPUT || role == STILL) && !foreign || read_v[i]) { v.digest = read_digest(f) }
+        // not even what is in a package is believed by its time if MSBuild reads it: these are few and small, and are edited by hand
+        let imported = role == STILL && f.starts_with(pkg_prefix) && (f.ends_with(".props") || f.ends_with(".targets"))
+        if v.digest == UNREAD && ((role == INPUT || role == STILL) && !foreign || imported || read_v[i]) { v.digest = read_digest(f) }
         v
     }
     let dir_looks = look_at_all(w.dirs)

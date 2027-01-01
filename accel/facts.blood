@@ -4,8 +4,9 @@ namespace accel
 /// A compiler or other tool that ran, for the project instance `project`.
 priv struct Ran { project: u64, task: str, line: str }
 
-/// What the `Copy` task said about one file, in the directory `dir` and the target `target`.
-priv struct Copied { project: u64, target: str, dir: str, text: str }
+/// What the `Copy` task said about one file, in the directory `dir` and the target `target`. `links`: which it is to make
+/// instead, `hard` or `symbolic`, or nothing.
+priv struct Copied { project: u64, target: str, dir: str, text: str, links: str }
 
 /// A target left out because its outputs were newer than its inputs, and the file that defines it.
 priv struct Skipped { project: u64, target: str, file: str }
@@ -129,8 +130,8 @@ priv fn recording_bytes(data: [u8]) -> Recording {
             'g' if n == 5 && std.slice.eq(tag, "given") => {
                 r.given.push(Given { task: unescaped_bytes(data[starts[1]..ends[1]]), parameter: unescaped_bytes(data[starts[2]..ends[2]]), path: unescaped_bytes(data[starts[3]..ends[3]]), copied: std.slice.eq(data[starts[4]..ends[4]], "copied") })
             }
-            'c' if n == 5 && std.slice.eq(tag, "copy") => {
-                r.copied.push(Copied { project: number_bytes(data[starts[1]..ends[1]]), target: unescaped_bytes(data[starts[2]..ends[2]]), dir: unescaped_bytes(data[starts[3]..ends[3]]), text: unescaped_bytes(data[starts[4]..ends[4]]) })
+            'c' if n == 6 && std.slice.eq(tag, "copy") => {
+                r.copied.push(Copied { project: number_bytes(data[starts[1]..ends[1]]), target: unescaped_bytes(data[starts[2]..ends[2]]), dir: unescaped_bytes(data[starts[3]..ends[3]]), text: unescaped_bytes(data[starts[4]..ends[4]]), links: unescaped_bytes(data[starts[5]..ends[5]]) })
             }
             'c' if n == 4 && std.slice.eq(tag, "command") => {
                 r.ran.push(Ran { project: number_bytes(data[starts[1]..ends[1]]), task: unescaped_bytes(data[starts[2]..ends[2]]), line: unescaped_bytes(data[starts[3]..ends[3]]) })
@@ -223,10 +224,10 @@ priv fn with_project(text: str, project: str, framework: str) -> str {
 }
 
 test "facts" {
-    let r = recording("user\tme\nproject\t7\t/a/b.csproj\tnet8.0\t1\ncopy\t7\tT\t/a\tC \\\"x\\ty\\\\z\nwarning\t7\tCsc\tno\t/a/b.csproj\t\nwarning\t7\tX\tyes\t/a/b.csproj\t\nwarning\t9\tX\ttoo\t\tearly\nwarning\t7\tX\t/p : warning\t/p\t\nwarning\t9\tX\t/p(1): warning\t/p\t\nfinished\tyes\n")
+    let r = recording("user\tme\nproject\t7\t/a/b.csproj\tnet8.0\t1\ncopy\t7\tT\t/a\tC \\\"x\\ty\\\\z\thard\nwarning\t7\tCsc\tno\t/a/b.csproj\t\nwarning\t7\tX\tyes\t/a/b.csproj\t\nwarning\t9\tX\ttoo\t\tearly\nwarning\t7\tX\t/p : warning\t/p\t\nwarning\t9\tX\t/p(1): warning\t/p\t\nfinished\tyes\n")
     assert r.succeeded && r.user == "me"
     assert (r.projects.get(7)?).framework == "net8.0"
-    assert r.copied[0].text == "C \"x\ty\\z"
+    assert r.copied[0].text == "C \"x\ty\\z" && r.copied[0].links == "hard"
     assert r.compiler_warned.get(7)? == "no\n"
     assert r.warned == [7u64, NOWHERE, 7, 9].to_vec()
     assert r.warnings == ["yes [/a/b.csproj::TargetFramework=net8.0]", "too", "/p : warning [TargetFramework=net8.0]", "/p(1): warning"].to_vec()

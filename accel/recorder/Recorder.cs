@@ -22,6 +22,8 @@ public sealed class Recorder : ILogger
     readonly Dictionary<(int, int), string> targets = new();
     readonly Dictionary<(int, int), string> tasks = new();
     readonly Dictionary<string, bool> exists = new();
+    /// <summary>The `Copy` tasks that are to make links, and of which kind.</summary>
+    readonly Dictionary<(int, int), string> links = new();
     /// <summary>F# compilations that have not said their command yet.</summary>
     readonly HashSet<(int, int)> unsaid = new();
     /// <summary>The projects that have what they refer to: an error in one of those stops MSBuild before this.</summary>
@@ -77,6 +79,7 @@ public sealed class Recorder : ILogger
 
     string ProjectDir(BuildEventContext? c) => c != null && projectDirs.TryGetValue(c.ProjectContextId, out var d) ? d : "";
     string Task(BuildEventContext? c) => c != null && tasks.TryGetValue((c.NodeId, c.TaskId), out var t) ? t : "";
+    string Links(BuildEventContext? c) => c != null && links.TryGetValue((c.NodeId, c.TaskId), out var l) ? l : "";
     string Target(BuildEventContext? c) => c != null && targets.TryGetValue((c.NodeId, c.TargetId), out var t) ? t : "";
 
     void Take(BuildEventArgs e)
@@ -126,7 +129,7 @@ public sealed class Recorder : ILogger
             case BuildWarningEventArgs w: Say("warning", id, Task(c), Text(w), w.ProjectFile ?? "", c != null && referencesDone.Contains(c.ProjectContextId) ? "" : "early"); break;
             case BuildMessageEventArgs m:
                 var task = Task(c);
-                if (task == "Copy") Say("copy", id, Target(c), ProjectDir(c), m.Message ?? "");
+                if (task == "Copy") Say("copy", id, Target(c), ProjectDir(c), m.Message ?? "", Links(c));
                 // F#'s task says its command as a message like any other, one argument a line
                 else if (task == "Fsc" && m.Message is { } f && f.Contains("fsc.dll\"") && f.IndexOf('\n') > 0)
                 {
@@ -228,6 +231,9 @@ public sealed class Recorder : ILogger
         if (p.Kind != TaskParameterMessageKind.TaskInput && !later || p.Items == null) return;
         var task = later ? "AddItem" : Task(c);
         var dir = ProjectDir(c);
+        // `Copy` does not say this of what was there already. If it may make both kinds, that is for MSBuild to do
+        if (task == "Copy" && p.ParameterName is "UseHardlinksIfPossible" or "UseSymboliclinksIfPossible" && Links(c) != "symbolic" && Joined(p, false).StartsWith("true", StringComparison.OrdinalIgnoreCase))
+            links[(c!.NodeId, c.TaskId)] = p.ParameterName == "UseSymboliclinksIfPossible" ? "symbolic" : "hard";
         // what MSBuild's caches are hashes of: whole, as the order and the spelling count
         if (task == "Hash" && p.ParameterName == "ItemsToHash") Say("hash", (c?.ProjectContextId ?? -1).ToString(), Joined(p, false));
         if (task == "ResolvePackageAssets") Say("asset", $"{c!.NodeId}:{c.TaskId}", p.ParameterName ?? "", Joined(p, true));
