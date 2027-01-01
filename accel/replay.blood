@@ -62,19 +62,36 @@ priv fn copy_exactly(from: str, to: str, want: Digest) -> bool needs { std.sys.F
     false
 }
 
+/// Looks at the link `to` until it is `want`, for as long as `copy_exactly` would: another may be writing it under its other
+/// name. Nothing if it does not get there. How it looked is from before it was read, so that a later change shows.
+priv fn link_exactly(to: str, want: Digest) -> Seen needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..COPY_TRIES {
+        if i > 0 { std.sys.Clock.sleep(std.time.Duration { ns: COPY_AGAIN }) }
+        let now = look(to)
+        if read_digest(to) == want { now.digest = want; return now }
+    }
+    NOTHING
+}
+
 /// Makes the target of a copy the same as its source, if either has changed. Says what went wrong, if anything.
 priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let f = v.from.to_u64()
     let t = v.to.to_u64()
-    // the compiler wrote it anew, though the same, and that of F# as another file
-    let again = v.linked && s.seen[t].modified != s.seen[f].modified
+    // the compiler wrote it anew, though the same, and that of F# as another file. `Copy` goes by the time, and only the task
+    // for reference assemblies by what is in them
+    let again = s.seen[t].modified != s.seen[f].modified && !v.by_id
     if !changed[f] && !changed[t] && !s.seen[t].is_gone() && !again { return "" }
     let from = p.files[f].clone()
     let to = p.files[t].clone()
+    // one that is not to be made any more stays, for as long as the source is the same file
+    let is_link = is_same_file(from, to)
     let want = if s.seen[f].digest == UNREAD { read_digest(from) } else { s.seen[f].digest }
-    let have = if s.seen[t].digest == UNREAD { read_digest(to) } else { s.seen[t].digest }
+    // how it looked before it was read, so that a later change shows
+    let now = s.seen[t]
+    if now.digest == UNREAD { now = look(to); now.digest = read_digest(to) }
+    let have = now.digest
     // MSBuild copies a reference assembly only if it has another id. That of F# stands for less than all that is in it
-    if want != have && v.step != NONE && is_fsharp(p.steps[v.step.to_u64()].csc) && from.contains("/refint/") {
+    if want != have && v.step != NONE && is_fsharp(p.steps[v.step.to_u64()].csc) && v.by_id {
         let old = std.sys.Fs.read(to) ?? Vec.new<u8>()
         if old.len() > 0 && (try { module_id(old)? == module_id(std.sys.Fs.read(from)?)? } catch { _ => false }) {
             s.seen[t] = look(to)
@@ -84,20 +101,22 @@ priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) -> str ne
     }
     if want != have || again {
         std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
-        if !(v.linked && link(from, to)) {
-            if !copy_exactly(from, to, want)? {
-                // the compiler has to run again, whoever starts it: this is newer than all that it is made of
-                if v.step != NONE { std.sys.Fs.remove(from)? }
-                return "$from is being written by another"
-            }
+        if v.linked { is_link = link(from, to) }
+        if is_link { now = link_exactly(to, want) }
+        if !(if is_link { !now.is_gone() } else { copy_exactly(from, to, want)? }) {
+            // the compiler has to run again, whoever starts it: this is newer than all that it is made of
+            if v.step != NONE { std.sys.Fs.remove(from)? }
+            return "$from is being written by another"
+        }
+        if !is_link {
             let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: s.seen[f].modified } }
             std.sys.Fs.set_times(to, time, time)?
+            now = look(to)
+            now.digest = want
         }
     }
     // a link has changed along with its source, before anyone could look at it
-    if want != have || v.linked && changed[f] { changed[t] = true }
-    let now = look(to)
-    now.digest = want
+    if want != have || (v.linked || is_link) && changed[f] { changed[t] = true }
     s.seen[t] = now
     ""
 }
@@ -365,6 +384,35 @@ test "a copy of what is being written" {
     }
 }
 
+test "a link to what is being written" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("accel")?
+        defer { let _ = try std.r#test.TempDir.close(move d) }
+        let (from, to) = ("${d.path()}/from", "${d.path()}/to")
+        std.sys.Fs.write_atomic(from, "all of it")?
+        let whole = read_digest(from)
+        assert link(from, to) && link_exactly(to, whole).digest == whole
+        // under its other name, as the compiler server writes it
+        let fd = std.sys.Fs.open(from, .Truncate)?
+        let wrote = try std.sys.Fs.write_all(fd, b"all")
+        std.sys.Fs.close(move fd)?
+        assert wrote is .Ok(_)
+        assert is_same_file(from, to) && link_exactly(to, whole).is_gone()
+    }
+}
+
+test "a symbolic link is not another name" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("accel")?
+        defer { let _ = try std.r#test.TempDir.close(move d) }
+        let (from, to) = ("${d.path()}/from", "${d.path()}/to")
+        std.sys.Fs.write_atomic(from, "it")?
+        std.sys.Fs.symlink(from, to)?
+        assert !is_same_file(from, to)
+        assert link(from, to) && is_same_file(from, to)
+    }
+}
+
 test "a copy takes the place of a link" {
     provide { std.sys.Host } {
         let d = std.r#test.TempDir.with_prefix("accel")?
@@ -376,5 +424,32 @@ test "a copy takes the place of a link" {
         assert link(package, to) && is_same_file(package, to)
         assert copy_exactly(next, to, read_digest(next))?
         assert read_digest(package) == was && !is_same_file(package, to)
+    }
+}
+
+test "a reference assembly written anew, though the same" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("accel")?
+        defer { let _ = try std.r#test.TempDir.close(move d) }
+        let at = d.path().clone()
+        for x in ["refint", "ref", "bin"] { std.sys.Fs.make_dir_all("$at/$x")? }
+        let files = ["$at/refint/a.dll", "$at/ref/a.dll", "$at/bin/a.dll"].to_vec()
+        let before = std.sys.FileTime.At { value: std.time.Timestamp { ns: 1_000_000_000_000_000_000 } }
+        for f in files { std.sys.Fs.write_atomic(f, "it")?; std.sys.Fs.set_times(f, before, before)? }
+        std.sys.Fs.write_atomic(files[0], "it")?
+        let seen: Vec<Seen> = []
+        for f in files { let now = look(f); now.digest = read_digest(f); seen.push(now) }
+        let moves = [Move { from: 0, to: 1, step: NONE, linked: false, by_id: true }, Move { from: 0, to: 2, step: NONE, linked: false, by_id: false }].to_vec()
+        let filter = Filter { endings: [], names: [], every: false, web: false, homes: [] }
+        let p = Plan { format: FORMAT, made: 0, starts: "", refused: "", files: files.clone(), roles: [], steps: [], moves: moves.clone(), parcels: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", head: "", said: [], said_after: [], warnings: [], warned_by: [], user: "", year: 0, server_hashes: [], sdk: "", programs: [], suites: [], unrunnable: "", mentions: [], targets: [], newer: false }
+        let s = State { packed: [], offered: [], plan: 0, seen: move seen, dir_modified: [], dir_changed: [], folder_stamps: [], folder_digests: [], done: [], outlines: [], told: [], clean: true }
+        let changed = [false, false, false].to_vec()
+        for v in moves { assert follow(v, p, mut s, mut changed)? == "" }
+        // the task for reference assemblies leaves its copy, and `Copy` makes another
+        assert look(files[1]).modified == 1_000_000_000_000_000_000
+        assert look(files[2]).modified == look(files[0]).modified && look(files[2]).modified != look(files[1]).modified
+        // unless a `Copy` goes to the same place after it
+        assert follow(Move { from: 0, to: 1, step: NONE, linked: false, by_id: false }, p, mut s, mut changed)? == ""
+        assert look(files[1]).modified == look(files[0]).modified
     }
 }

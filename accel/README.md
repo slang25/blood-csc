@@ -82,10 +82,12 @@ publishing, do not count.
 
 Where MSBuild makes hard links instead of copies (`CreateHardLinksForCopyFilesToOutputDirectoryIfPossible` and the like), so
 do we, and we copy where the file system cannot. An assembly in `bin` is then the one in `obj` under another name, and the
-compiler changes both at once. `Copy` does not say what a file is that was there already, so we look at the disk.
+compiler changes both at once. `Copy` does not say what a file is that was there already, so the recorder notes which tasks
+are to make links. Once that is turned off, a link from before stays until its source is another file, as it does with MSBuild.
 
 A new link changes a time of the file it is made of, although nobody has edited that. If a file is in a package, we
-compare that time with the marker that NuGet leaves when it unpacks one.
+compare that time with the marker that NuGet leaves when it unpacks one. An edit there that keeps both the size and the time
+of the file is only seen in `.props` and `.targets`, of which we compare the contents.
 
 ### Packages made with every build
 
@@ -254,7 +256,7 @@ A worktree that takes over a build does not repeat what `protoc` warned of in it
 
     accel/verify.py ~/some/folder CLONE src/A/B.cs|B.fs|B.proto|B.md [build arguments | run ... | test ...]
 
-makes 23 kinds of change to a clone, one after another: edits, an error and its repair, lost output,
+makes 26 kinds of change to a clone, one after another: edits, an error and its repair, lost output,
 files that come and go, settings, project files, the environment, commits and branches. After each it
 builds the same tree with `dotnet` and with the stand-in, and compares every file, the text printed
 and the exit code.
