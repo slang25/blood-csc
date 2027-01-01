@@ -35,5 +35,5 @@ host/aot/build.py out project.rsp       # optional, takes minutes: its analyzers
 
 The folders are for people: a file's `namespace` does not follow from where it is.
 
-Written with Blood 0.0.25. `syntax/kinds.blood`, `syntax/nodes.blood`, `emit/opcodes.blood` and `report/errors.blood` are generated from the sources of
+Written with Blood 0.0.29, which `package.blood` pins. `syntax/kinds.blood`, `syntax/nodes.blood`, `emit/opcodes.blood` and `report/errors.blood` are generated from the sources of
 [Roslyn](https://github.com/dotnet/roslyn) (MIT, .NET Foundation and contributors), whose behaviour the rest follows.
