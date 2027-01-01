@@ -79,7 +79,7 @@ priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) -> str ne
     let t = v.to.to_u64()
     // the compiler wrote it anew, though the same, and that of F# as another file. `Copy` goes by the time, and only the task
     // for reference assemblies by what is in them
-    let again = s.seen[t].modified != s.seen[f].modified && p.files[t] != reference_of(p.files[f])
+    let again = s.seen[t].modified != s.seen[f].modified && !v.by_id
     if !changed[f] && !changed[t] && !s.seen[t].is_gone() && !again { return "" }
     let from = p.files[f].clone()
     let to = p.files[t].clone()
@@ -91,7 +91,7 @@ priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) -> str ne
     if now.digest == UNREAD { now = look(to); now.digest = read_digest(to) }
     let have = now.digest
     // MSBuild copies a reference assembly only if it has another id. That of F# stands for less than all that is in it
-    if want != have && v.step != NONE && is_fsharp(p.steps[v.step.to_u64()].csc) && to == reference_of(from) {
+    if want != have && v.step != NONE && is_fsharp(p.steps[v.step.to_u64()].csc) && v.by_id {
         let old = std.sys.Fs.read(to) ?? Vec.new<u8>()
         if old.len() > 0 && (try { module_id(old)? == module_id(std.sys.Fs.read(from)?)? } catch { _ => false }) {
             s.seen[t] = look(to)
@@ -439,7 +439,7 @@ test "a reference assembly written anew, though the same" {
         std.sys.Fs.write_atomic(files[0], "it")?
         let seen: Vec<Seen> = []
         for f in files { let now = look(f); now.digest = read_digest(f); seen.push(now) }
-        let moves = [Move { from: 0, to: 1, step: NONE, linked: false }, Move { from: 0, to: 2, step: NONE, linked: false }].to_vec()
+        let moves = [Move { from: 0, to: 1, step: NONE, linked: false, by_id: true }, Move { from: 0, to: 2, step: NONE, linked: false, by_id: false }].to_vec()
         let filter = Filter { endings: [], names: [], every: false, web: false, homes: [] }
         let p = Plan { format: FORMAT, made: 0, starts: "", refused: "", files: files.clone(), roles: [], steps: [], moves: moves.clone(), parcels: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", head: "", said: [], said_after: [], warnings: [], warned_by: [], user: "", year: 0, server_hashes: [], sdk: "", programs: [], suites: [], unrunnable: "", mentions: [], targets: [], newer: false }
         let s = State { packed: [], offered: [], plan: 0, seen: move seen, dir_modified: [], dir_changed: [], folder_stamps: [], folder_digests: [], done: [], outlines: [], told: [], clean: true }
@@ -448,5 +448,8 @@ test "a reference assembly written anew, though the same" {
         // the task for reference assemblies leaves its copy, and `Copy` makes another
         assert look(files[1]).modified == 1_000_000_000_000_000_000
         assert look(files[2]).modified == look(files[0]).modified && look(files[2]).modified != look(files[1]).modified
+        // unless a `Copy` goes to the same place after it
+        assert follow(Move { from: 0, to: 1, step: NONE, linked: false, by_id: false }, p, mut s, mut changed)? == ""
+        assert look(files[1]).modified == look(files[0]).modified
     }
 }

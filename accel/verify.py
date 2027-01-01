@@ -9,7 +9,7 @@ that the stand-in left, so that a mistake of it would be built upon. Compared ar
 if its own two results differ in that file too, it does not count. REPOSITORY is changed: give it a clone. FILE is a source file
 in it that others depend on.
 """
-import atexit, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+import atexit, filecmp, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 from verify_zip import contents, linked
 
 shim, repo, file, args = os.path.abspath(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3], sys.argv[4:]
@@ -37,21 +37,34 @@ def names(at):
     return {p: same for same in found.values() if len(same) > 1 for p in same}, {p: n for (n, count), same in found.items() if count > len(same) for p in same}
 
 
-# a name of our own for each file elsewhere that one in the repository is linked to, so that it can be linked to again
-# wherever it is; they have to be on the file system of the repository, and outside of it
-anchors, elsewhere = tempfile.mkdtemp(prefix=".verify", dir=os.path.dirname(repo)), {}
-atexit.register(shutil.rmtree, anchors, ignore_errors=True)
+elsewhere, anchors = {}, []
+
+
+def anchor(number):
+    """Where we keep a name of our own for the file with this number, which is elsewhere and has a link in the repository, so
+    that it can be linked to again wherever it is. It has to be on the same file system, and where nobody looks: in .git, or
+    beside a repository that has no such folder."""
+    if not anchors:
+        anchors.append(tempfile.mkdtemp(prefix="verify", dir=repo + "/.git" if os.path.isdir(repo + "/.git") else os.path.dirname(repo)))
+        atexit.register(shutil.rmtree, anchors[0], ignore_errors=True)
+    return f"{anchors[0]}/{number}"
 
 
 def sync(a, b):
     """Makes the folder `b` like `a`. One of them is the repository; for the other we note what is linked to files elsewhere."""
     within, beyond = names(a)
     to_repo = b == repo + "/"
-    if to_repo: beyond = elsewhere[a]
+    if to_repo:
+        beyond = elsewhere[a]
+        for p, number in beyond.items():
+            # it is not ours to put back
+            was, now = os.stat(os.path.join(a, p)), os.stat(anchor(number))
+            if was.st_mtime_ns != now.st_mtime_ns or not filecmp.cmp(os.path.join(a, p), anchor(number), shallow=False):
+                sys.exit(f"a build wrote to a file outside of the repository, through its link {p}: what was there cannot be put back")
     else:
         elsewhere[b] = beyond
         for p, number in beyond.items():
-            if not os.path.exists(f"{anchors}/{number}"): os.link(os.path.join(a, p), f"{anchors}/{number}")
+            if not os.path.exists(anchor(number)): os.link(os.path.join(a, p), anchor(number))
     # rsync makes links, but leaves those that are there and should not be
     was_within, was_beyond = names(b)
     for p in was_within.keys() | was_beyond.keys():
@@ -62,7 +75,7 @@ def sync(a, b):
     for p, number in beyond.items():
         if there.get(p) != number:
             os.remove(os.path.join(b, p))
-            os.link(f"{anchors}/{number}", os.path.join(b, p))
+            os.link(anchor(number), os.path.join(b, p))
 
 
 def tree():

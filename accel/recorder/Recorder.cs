@@ -24,6 +24,8 @@ public sealed class Recorder : ILogger
     readonly Dictionary<string, bool> exists = new();
     /// <summary>The `Copy` tasks that are to make links, and of which kind.</summary>
     readonly Dictionary<(int, int), string> links = new();
+    /// <summary>Whether tasks that are not told otherwise make symbolic links. Those that are told not to go by this too, as MSBuild can do them all.</summary>
+    readonly bool symbolic = Environment.GetEnvironmentVariable("MSBuildUseSymboliclinksIfPossible") != null;
     /// <summary>F# compilations that have not said their command yet.</summary>
     readonly HashSet<(int, int)> unsaid = new();
     /// <summary>The projects that have what they refer to: an error in one of those stops MSBuild before this.</summary>
@@ -79,7 +81,7 @@ public sealed class Recorder : ILogger
 
     string ProjectDir(BuildEventContext? c) => c != null && projectDirs.TryGetValue(c.ProjectContextId, out var d) ? d : "";
     string Task(BuildEventContext? c) => c != null && tasks.TryGetValue((c.NodeId, c.TaskId), out var t) ? t : "";
-    string Links(BuildEventContext? c) => c != null && links.TryGetValue((c.NodeId, c.TaskId), out var l) ? l : "";
+    string Links(BuildEventContext? c) => symbolic ? "symbolic" : c != null && links.TryGetValue((c.NodeId, c.TaskId), out var l) ? l : "";
     string Target(BuildEventContext? c) => c != null && targets.TryGetValue((c.NodeId, c.TargetId), out var t) ? t : "";
 
     void Take(BuildEventArgs e)
