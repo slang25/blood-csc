@@ -9,7 +9,7 @@ that the stand-in left, so that a mistake of it would be built upon. Compared ar
 if its own two results differ in that file too, it does not count. REPOSITORY is changed: give it a clone. FILE is a source file
 in it that others depend on.
 """
-import hashlib, json, os, re, subprocess, sys, tempfile, time
+import atexit, filecmp, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 from verify_zip import contents, linked
 
 shim, repo, file, args = os.path.abspath(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3], sys.argv[4:]
@@ -25,7 +25,57 @@ is_git = os.path.exists(repo + "/.git")
 environment = {k: v for k, v in os.environ.items() if k not in ("BLOOD_DOTNET", "STEPS")}
 
 
-def sync(a, b): subprocess.run(["rsync", "-aH", "--modify-window=-1", "--delete", "--exclude=/.git", a, b], check=True)
+def names(at):
+    """Of the files below `at` that have several names: for each what those are there, and the number of those that have
+    one elsewhere."""
+    found = {}
+    for d, ds, fs in os.walk(at):
+        if d == at and ".git" in ds: ds.remove(".git")
+        for f in fs:
+            s = os.lstat(os.path.join(d, f))
+            if s.st_nlink > 1: found.setdefault((s.st_ino, s.st_nlink), set()).add(os.path.relpath(os.path.join(d, f), at))
+    return {p: same for same in found.values() if len(same) > 1 for p in same}, {p: n for (n, count), same in found.items() if count > len(same) for p in same}
+
+
+elsewhere, anchors = {}, []
+
+
+def anchor(number):
+    """Where we keep a name of our own for the file with this number, which is elsewhere and has a link in the repository, so
+    that it can be linked to again wherever it is. It has to be on the same file system, and where nobody looks: in .git, or
+    beside a repository that has no such folder."""
+    if not anchors:
+        anchors.append(tempfile.mkdtemp(prefix="verify", dir=repo + "/.git" if os.path.isdir(repo + "/.git") else os.path.dirname(repo)))
+        atexit.register(shutil.rmtree, anchors[0], ignore_errors=True)
+    return f"{anchors[0]}/{number}"
+
+
+def sync(a, b):
+    """Makes the folder `b` like `a`. One of them is the repository; for the other we note what is linked to files elsewhere."""
+    within, beyond = names(a)
+    to_repo = b == repo + "/"
+    if to_repo:
+        beyond = elsewhere[a]
+        for p, number in beyond.items():
+            # it is not ours to put back
+            was, now = os.stat(os.path.join(a, p)), os.stat(anchor(number))
+            if was.st_mtime_ns != now.st_mtime_ns or not filecmp.cmp(os.path.join(a, p), anchor(number), shallow=False):
+                sys.exit(f"a build wrote to a file outside of the repository, through its link {p}: what was there cannot be put back")
+    else:
+        elsewhere[b] = beyond
+        for p, number in beyond.items():
+            if not os.path.exists(anchor(number)): os.link(os.path.join(a, p), anchor(number))
+    # rsync makes links, but leaves those that are there and should not be
+    was_within, was_beyond = names(b)
+    for p in was_within.keys() | was_beyond.keys():
+        if was_within.get(p) != within.get(p) or was_beyond.get(p) != beyond.get(p): os.remove(os.path.join(b, p))
+    subprocess.run(["rsync", "-aH", "--modify-window=-1", "--delete", "--exclude=/.git", a, b], check=True)
+    if not to_repo: return
+    there = names(b)[1]
+    for p, number in beyond.items():
+        if there.get(p) != number:
+            os.remove(os.path.join(b, p))
+            os.link(anchor(number), os.path.join(b, p))
 
 
 def tree():
@@ -116,7 +166,7 @@ steps = [
     ("error again", lambda: None), ("mended", lambda: write(body(3))), ("lost output", drop_output), ("new file", lambda: write(NEW, extra, "utf-8")),
     ("edit new file", lambda: write(NEWER, extra, "utf-8")), ("file gone", lambda: os.remove(extra)),
     ("settings", settings), ("project", edit_project), ("after project", lambda: write(body(4))),
-    ("environment", lambda: environment.update(Product="Other")), ("environment back", lambda: environment.pop("Product")),
+    ("environment", lambda: environment.update(Product="Other")), ("body in environment", lambda: write(body(6))), ("body again there", lambda: write(body(7))), ("lost output there", drop_output), ("environment back", lambda: environment.pop("Product")),
     *([("commit", commit), ("body after commit", lambda: write(body(5))), ("branch", branch), ("switch back", lambda: git("checkout", "-q", "-"))] if is_git else []),
     ("as it was", lambda: write(source)),
 ]

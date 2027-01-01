@@ -93,7 +93,7 @@ def tree(at, contents=contents):
             if p in known or p == ".git" or verb == "test" and "/TestResults/" in "/" + p:
                 continue
             files[p] = hashlib.sha256(contents(at + "/" + p)).hexdigest() + oct(os.stat(at + "/" + p).st_mode)
-    return linked(at, files, outside=True)
+    return linked(at, files, known - {""})
 
 
 def lines(text):

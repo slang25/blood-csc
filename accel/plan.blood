@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 26
+priv const FORMAT: u64 = 29
 
 /// The one reason after which a saved build can replace the one that is here.
 priv const OTHER_COMMIT: str = "another commit is checked out"
@@ -41,9 +41,9 @@ pub struct Step {
 }
 
 /// A file that is to be the same as another. `step`: the one whose output it is, or `NONE`. `linked`: it is another name
-/// of the same file, if the file system allows it.
+/// of the same file, if the file system allows it. `by_id`: a reference assembly, which is copied only if it has another id.
 @derive(bind.Pack, Copy)
-pub struct Move { from: u32, to: u32, step: u32, linked: bool }
+pub struct Move { from: u32, to: u32, step: u32, linked: bool, by_id: bool }
 
 @derive(bind.Pack)
 pub struct Plan {
@@ -272,6 +272,9 @@ priv fn copied_paths(text: str) -> Option<(str, str)> {
 
 priv fn is_project(path: str) -> bool { ending(path).ends_with("proj") }
 
+/// Where the task `CopyRefAssembly` puts the reference assembly `f` that a compiler wrote.
+priv fn reference_of(f: str) -> str { f.replace("/refint/", "/ref/") }
+
 /// What making a plan comes to.
 priv enum Made {
     Done { plan: Plan, sources: Sources }
@@ -494,6 +497,12 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     if m.plan.newer && !whole { return .Incomplete { why: "a file that we make is copied only if newer, and this was not a whole build" } }
     for p in copied_later.items_view() { if !moved.contains(p) { let _ = m.file(p, STILL) } }
     for p in embedded.items_view() { if m.role(p) != INPUT { let _ = m.file(p, STILL) } }
+    // where they are copied to, also when they were not now
+    for x in r.later {
+        let .Some((folder, out)) = r.output_of(x.project) else { m.refuse("we cannot tell where ${x.from} is copied to"); break }
+        let to = absolute(folder, "$out${x.to}".replace("\\", "/"))
+        if x.to != "" && to != x.from && !look(to).is_gone() { let _ = m.file(to, THERE) }
+    }
 
     // a source that something else is given could mean more than we know
     let source_of = Map.new<str, u64>()
@@ -741,13 +750,45 @@ priv fn empty_files(from: str, into: Set<str>) -> Vec<(str, str)> needs { std.sy
     all
 }
 
+/// Which copies are to be links, from what the tasks said of them one after another.
+priv struct Ties {
+    /// For a source and a target, whether the last task that had something to do makes links. If none had, the first one that
+    /// names both: when the source has changed that one does it, and those after it find it done.
+    wanted: Map<str, bool>
+    /// The targets that were a real copy in the end, whatever was linked there before, and of what.
+    copied: Map<str, str>
+}
+
+priv fn Ties.none() -> Ties { Ties { wanted: Map.new<str, bool>(), copied: Map.new<str, str>() } }
+
+/// `links`: what the task is to make. `text`: what it said, which is that it made a link, a copy because there cannot be a
+/// link or is not to be one, or nothing as it was there already.
+priv fn Ties.note(mut t: Ties, from: str, to: str, links: bool, text: str) {
+    let both = "$from\n$to"
+    let is_done = !text.starts_with("Did not")
+    if is_done || !t.wanted.contains(both) { t.wanted.insert(both, links) }
+    if is_done { if text.starts_with(LINKS) { let _ = t.copied.remove(to) } else { t.copied.insert(to.clone(), from.clone()) } }
+}
+
+/// Where a link was wanted and could not be made, it is for the next one to try again.
+priv fn Ties.is_link(t: Ties, from: str, to: str) -> bool { (t.wanted.lookup("$from\n$to") ?? false) && (t.copied.lookup(to) ?? from) == from }
+
+/// The file that `f` is a copy of, or a copy of a copy, by what each is copied from.
+priv fn origin(source: Map<str, str>, f: str) -> str {
+    let at = f.clone()
+    for _ in 0..source.len() { if source.lookup(at) is .Some(from) { at = from.clone() } else { break } }
+    at
+}
+
 /// The copies, those of compiled files after the step that makes them. Gives back those that are links, with one other name
 /// of each file.
 pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut owner: Map<u32, u32>) -> Map<str, str> needs { std.sys.Fs } {
     let all: Vec<(str, str)> = []
     let newer: Vec<(str, str)> = []
-    let linked = Set.new<str>()
+    let ties = Ties.none()
     let links = Map.new<str, str>()
+    // from and to, of what the task `Copy` does
+    let ordinary = Set.new<str>()
     // what one task copies to the same place again, over the one before: which target it was in, and what it copied last
     let last = Map.new<str, (str, str)>()
     for c in r.copied {
@@ -761,7 +802,7 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
     for s in m.plan.steps {
         for w in s.writes {
             let f = m.plan.files[w.to_u64()].clone()
-            if f.contains("/refint/") { all.push((f.clone(), f.replace("/refint/", "/ref/"))) }
+            if f.contains("/refint/") { all.push((f.clone(), reference_of(f))) }
         }
     }
     for c in r.copied {
@@ -771,8 +812,10 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
         let from = absolute(c.dir, f)
         let to = absolute(c.dir, t)
         if from == to { continue }
-        // of what was there already it does not say what it is
-        if c.text.starts_with(LINKS) || c.text.starts_with("Did not") && is_same_file(from, to) { linked.insert(to.clone()); links.insert(from.clone(), to.clone()) }
+        if c.links == "symbolic" { m.refuse("${to} is to be a symbolic link"); continue }
+        let _ = ordinary.insert("$from\n$to")
+        ties.note(from, to, c.links == "hard", c.text)
+        if c.links == "hard" && is_same_file(from, to) { links.insert(from.clone(), to.clone()) }
         // the source with the version in it: it is made like the others that MSBuild writes
         if is_stamp(leaf(to)) && from == "$to.new" { continue }
         if c.target == "_CopyOutOfDateSourceItemsToOutputDirectory" {
@@ -820,13 +863,25 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
     // a copy of a copy comes after it
     let source = Map.new<str, str>()
     let waiting: Vec<(str, str)> = []
+    // a target, and two files that are copied there
+    let twice: Vec<(str, str, str)> = []
     for x in all {
         if source.lookup(x.1) is .Some(before) {
             if before != x.0 && read_digest(before) != read_digest(x.0) { m.refuse("${x.1} is copied from both $before and ${x.0}") }
+            if before != x.0 { twice.push((x.1.clone(), before.clone(), x.0.clone())) }
             continue
         }
         source.insert(x.1.clone(), x.0.clone())
         waiting.push((x.0.clone(), x.1.clone()))
+    }
+    for x in newer { if source.lookup(x.1) is .Some(before) && before != x.0 { twice.push((x.1.clone(), before.clone(), x.0.clone())) } }
+    for (to, one, other) in twice {
+        let (a, b) = (origin(source, one), origin(source, other))
+        if a == b { continue }
+        // they are the same now; which is there when one of them changes is for MSBuild to say
+        for f in [a.clone(), b.clone()] {
+            if m.index.lookup(f) is .Some(i) && owner.contains(i) { m.refuse("$to is copied from both $one and $other, and $f is compiled") } else { let _ = m.file(f, STILL) }
+        }
     }
     while waiting.len() > 0 {
         let pending = Set.new<str>()
@@ -841,7 +896,7 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
             let step = owner.lookup(from) ?? NONE
             if step != NONE { derived.insert(to); owner.insert(to, step) }
             if look(x.1).is_gone() { m.refuse("${x.1} should have been copied") }
-            m.plan.moves.push(Move { from, to, step, linked: linked.contains(x.1) })
+            m.plan.moves.push(Move { from, to, step, linked: ties.is_link(x.0, x.1), by_id: x.0 != x.1 && x.1 == reference_of(x.0) && !ordinary.contains("${x.0}\n${x.1}") })
         }
         if later.len() == before { m.refuse("copies go round in a circle"); return links }
         waiting = move later
@@ -978,6 +1033,9 @@ priv fn watch_of(p: Plan) -> Watch {
     }
 }
 
+/// Whether `f` has the name of a file that projects import, which MSBuild takes in any case.
+priv fn is_imported(f: str) -> bool { let e = ending(f).lower(); e == ".props" || e == ".targets" }
+
 /// What is on the disk now, just after the build that `p` was made from.
 priv fn state_of(p: Plan, w: Watch, at: Where) -> State needs { std.sys.Fs, std.tasks.Tasks } {
     let read: Vec<bool> = Vec.filled(p.files.len(), false)
@@ -1002,7 +1060,9 @@ priv fn state_of(p: Plan, w: Watch, at: Where) -> State needs { std.sys.Fs, std.
         let v = look(f)
         if role == NAMES { v.digest = names_digest(f) }
         let foreign = f.starts_with(root_prefix) || f.starts_with(pkg_prefix)
-        if v.digest == UNREAD && ((role == INPUT || role == STILL) && !foreign || read_v[i]) { v.digest = read_digest(f) }
+        // not even what is in a package is believed by its time if MSBuild reads it: these are few and small, and are edited by hand
+        let imported = role == STILL && f.starts_with(pkg_prefix) && is_imported(f)
+        if v.digest == UNREAD && ((role == INPUT || role == STILL) && !foreign || imported || read_v[i]) { v.digest = read_digest(f) }
         v
     }
     let dir_looks = look_at_all(w.dirs)
@@ -1268,6 +1328,57 @@ test "copies say what they did" {
     assert q.0 == "a" && q.1 == "b"
     assert copied_paths("Creating symbolic link to copy \"a\" to \"b\".") is .None
 }
+
+test "what a copy of a copy comes from" {
+    let m = Map.new<str, str>()
+    m.insert("c", "b")
+    m.insert("b", "a")
+    m.insert("x", "y")
+    m.insert("y", "x")
+    assert origin(m, "c") == "a" && origin(m, "a") == "a"
+    // that goes round, and is refused later
+    let _ = origin(m, "x")
+}
+
+test "which copies are links" {
+    let (link, copy, not) = ("Creating hard link to copy \"", "Copying file from \"", "Did not copy from file \"")
+    let a = Ties.none()
+    a.note("a", "t", true, link)
+    assert a.is_link("a", "t") && !a.is_link("b", "t") && !a.is_link("a", "u")
+    // a copy, which the next task would have linked
+    let b = Ties.none()
+    b.note("a", "t", false, copy)
+    b.note("a", "t", true, not)
+    assert !b.is_link("a", "t")
+    // the same when neither had anything to do
+    let c = Ties.none()
+    c.note("a", "t", false, not)
+    c.note("a", "t", true, not)
+    assert !c.is_link("a", "t")
+    // the next task links it whether it is there or not, as it does not say that it is to skip what is unchanged
+    for first in [copy.clone(), not.clone()] {
+        let e = Ties.none()
+        e.note("a", "t", false, first)
+        e.note("a", "t", true, link)
+        assert e.is_link("a", "t")
+    }
+    // a link to one, and then another that is the same
+    let d = Ties.none()
+    d.note("a", "t", true, link)
+    d.note("b", "t", true, not)
+    assert d.is_link("a", "t") && d.is_link("b", "t")
+    // a copy in place of a link, and the other way round
+    d.note("c", "t", false, copy)
+    assert !d.is_link("a", "t") && !d.is_link("c", "t")
+    d.note("a", "t", true, link)
+    assert d.is_link("a", "t") && !d.is_link("c", "t")
+    // one that cannot be linked from where it is takes the place of a link; it may be possible the next time
+    d.note("b", "t", true, link)
+    d.note("b", "t", true, copy)
+    assert !d.is_link("a", "t") && d.is_link("b", "t")
+}
+
+test "what projects import" { assert is_imported("/p/A.props") && is_imported("/p/a.TARGETS") && !is_imported("/p/a.dll") }
 
 test "which variables matter" {
     let v: Vec<u64> = [name_hash("foo"), name_hash("bar")].to_vec()
