@@ -1,6 +1,6 @@
 """Builds the same edits with the stand-in and with `dotnet`, and compares all that they leave.
 
-    accel/verify.py SHIM_FOLDER REPOSITORY FILE.cs|FILE.fs|FILE.proto|FILE.md [build arguments | run ... | test ...]
+    accel/verify.py SHIM_FOLDER REPOSITORY FILE.cs|FILE.fs|FILE.proto|FILE.css|FILE.md [build arguments | run ... | test ...]
 
 For every step the edit is made, and both build from exactly the same tree at the same path: first
 `dotnet`, then, with the tree put back as it was, the stand-in. The next step goes on from the tree
@@ -72,7 +72,8 @@ BODY, PUBLIC, ERROR, NEW, NEWER = {
             "module BloodProbe =\n    let p () : int = nothing\n", "module BloodProbeExtra\n", "module BloodProbeExtra\nlet a = 1\n"),
     ".proto": ("// %d\n", "message BloodProbe { int32 p%d = 1; }\n", "message BloodProbe { Nothing p = 1; }\n",
                'syntax = "proto3";\n', 'syntax = "proto3";\nmessage BloodProbeExtra { int32 a = 1; }\n'),
-    # a text that is packed, in which nothing is a mistake
+    # texts that are served or packed, in which nothing is a mistake
+    ".css": ("/* %d */\n", ".probe%d { margin: 0; }\n", "nothing\n", "p { margin: 0; }\n", "p { margin: 1px; }\n"),
     ".md": ("%d\n", "# %d\n", "nothing\n", "new\n", "newer\n"),
 }[ending]
 
