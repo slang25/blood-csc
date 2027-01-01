@@ -31,7 +31,8 @@ put("Shop/Pages/Index.cshtml.css", "h1 { color: red; }\n")
 put("Shop/Pages/Index.cshtml.cs", "using Microsoft.AspNetCore.Mvc.RazorPages;\nnamespace Shop.Pages;\npublic class IndexModel : PageModel\n{\n    public string Title => Parts.Words.Hello();\n}\n")
 put("Shop/wwwroot/css/site.css", "h1 { font-size: 2em; }\n")
 # longer than what is compressed at once
-put("Shop/wwwroot/js/long.js", "".join(f"export const n{i} = {i * 7919 % 100003};\n" for i in range(9000)))
+# compressed in pieces, and not the same if they were of another size
+put("Shop/wwwroot/js/long.js", "export const n = `\n" + "".join(f"{i * 7919 % 100003} {i ** 5 % 99991} {i ** 7 % 8191}\n" for i in range(15000)) + "`;\n")
 put("Shop/wwwroot/data+more/a b.txt", "text\n")
 put("Shop/wwwroot/empty.txt", "")
 put("Shop/appsettings.json", "{}\n")
