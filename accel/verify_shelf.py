@@ -6,8 +6,10 @@
 FOLDER holds the stand-in (accel/build.sh). WORK is made if need be. One worktree of CLONE is built with the stand-in,
 which puts the build on the shelf. For each scenario another worktree is changed in some way and built twice at the
 same path, by the real `dotnet` and by the stand-in: files, permissions, text and exit code have to be the same,
-whether or not anything was taken over, and `dotnet` has to find nothing to do afterwards. Then builds on the shelf are damaged, take-overs are killed, and several are
-made at once. SOURCE=file is the source to edit, or else the longest one of a project that others refer to;
+whether or not anything was taken over, and `dotnet` has to find nothing to do afterwards. Then builds on the shelf are
+damaged, take-overs are killed, and several are made at once. Web projects are compared as in verify_adopt.py, with the
+same keys and without the times in the SDK's lists. SOURCE=file is the source to edit, or else the longest one of a
+project that others refer to;
 ONLY=name,name limits the scenarios, and WORKERS (3) says how many run at the same time.
 """
 import concurrent.futures, glob, os, random, re, shutil, subprocess, sys, time
@@ -156,11 +158,18 @@ def place(name):
     return f"{work}/s/{name.replace(' ', '-')}"
 
 
+# the keys that were first made in each place for its web projects. They are random, so both have to build with the same
+first_keys = {}
+
+
 def fresh(w):
     if os.path.exists(w):
+        if not first_keys.get(w):
+            first_keys[w] = keys(w)
         git(w, "reset", "-q", "--hard")
         git(w, "clean", "-xdfq")
         git(w, "checkout", "-qf", "--detach", head)
+        plant(w, first_keys[w])
     # what the stand-in knows of this place
     for d in glob.glob(work + "/cache/blood-dotnet/*/plan"):
         try:
@@ -171,8 +180,9 @@ def fresh(w):
             shutil.rmtree(os.path.dirname(d))
 
 
-def again(w, now):
-    """What the real `dotnet` still does after our build, which left the files `now`."""
+def again(w):
+    """What the real `dotnet` still does after our build."""
+    now = tree(w)
     facts = place("facts") + os.path.basename(w)
     _, _, ran = compiled_again(w, facts)
     later = tree(w)
@@ -220,7 +230,7 @@ def run(name):
     for step in steps:
         step(w)
         code, text, _, slow = build(w, "off")
-    truth = code, text, tree(w)
+    truth = code, text, tree(w, timeless)
     lists = file_lists(w)
     fresh(w)
     before(w)
@@ -231,14 +241,14 @@ def run(name):
         code, text, notes, fast = build(w, "explain")
     if steps and not took:
         notes = ["accel: nothing was taken over"] + notes
-    mine = tree(w)
+    mine = tree(w, timeless)
     bad = compare(truth, (code, text, mine))
     if name == "error then fixed":
         # MSBuild puts first what it wrote before the error, and we were not there to see the order
         ours = file_lists(w)
         bad = [x for x in bad if not (x.startswith("different: ") and x[11:] in lists and lists[x[11:]] == ours.get(x[11:]))]
     if not code:
-        bad += again(w, mine)
+        bad += again(w)
     said = next((n for n in notes if "took over" in n), None) or (notes[0] if notes else "replayed")
     said = said.replace(work, "").replace("accel: ", "")
     return name, bad, f"{slow:.2f} s, {fast:.2f} s: {said[:230]}"
@@ -278,7 +288,7 @@ if faults:
     w = f"{work}/s/f1"
     fresh(w)
     code, text, _, _ = build(w, "off")
-    truth = code, text, tree(w)
+    truth = code, text, tree(w, timeless)
 
 if "second hand" in faults:
     # `f2` takes over, goes its own way and is recorded again; `f3`, at its commit, takes over from it alone
@@ -297,7 +307,7 @@ if "second hand" in faults:
         fresh(third)
         git(third, "checkout", "-q", "--detach", there)
         code, text, notes, _ = build(third, mode)
-        got.append((code, text, tree(third)))
+        got.append((code, text, tree(third, timeless)))
     wrong += report("second hand", compare(*got), "the edit does not compile here, so there was nothing to take over" if failed else (notes[0] if any("took over" in n for n in notes) else saved[-1]).replace(work, "")[7:230])
     for p in aside:
         os.rename(work + "/aside-" + os.path.basename(p), p)
@@ -323,7 +333,7 @@ if "damaged" in faults:
             open(p, "wb").write(b)
         fresh(w)
         code, text, notes, t = build(w, "explain")
-        bad = compare(truth, (code, text, tree(w)))
+        bad = compare(truth, (code, text, tree(w, timeless)))
         if any("took over" in n for n in notes):
             bad.append("a damaged build was taken over")
         wrong += report(f"damaged, {how}", bad, notes[0][-120:])
@@ -342,7 +352,7 @@ if "killed" in faults:
         q.wait()
         code, text, notes, t = build(w, "explain")
         # what was restored or compiled before it was killed is not told again
-        bad = [x for x in compare(truth, (code, text, tree(w))) if not x.startswith("text")]
+        bad = [x for x in compare(truth, (code, text, tree(w, timeless))) if not x.startswith("text")]
         # seen once, on a very busy machine: a reference assembly that differed
         for x in bad:
             if x.startswith("different: "):
@@ -356,7 +366,7 @@ if "killed at a commit" in faults:
     build(w, "off")
     changes()
     code, text, _, _ = build(w, "off")
-    truth = code, text, tree(w)
+    truth = code, text, tree(w, timeless)
     for ms in (3, 10, 20, 35, 50, 80, 120, 200):
         fresh(w)
         build(w, "explain")
@@ -367,8 +377,8 @@ if "killed at a commit" in faults:
         q.kill()
         q.wait()
         code, text, notes, t = build(w, "explain")
-        mine = tree(w)
-        bad = [x for x in compare(truth, (code, text, mine)) if not x.startswith("text")] + again(w, mine)
+        mine = tree(w, timeless)
+        bad = [x for x in compare(truth, (code, text, mine)) if not x.startswith("text")] + again(w)
         wrong += report(f"killed {ms} ms after a commit{' (it had ended)' if ended else ''}", bad, f"{t:.2f} s: {(notes or ['replayed'])[0].replace(work, '')[-150:]}")
 
 if "at once" in faults:
@@ -377,14 +387,14 @@ if "at once" in faults:
     for p in places:
         fresh(p)
         c, t, _, _ = build(p, "off")
-        truths.append((c, t, tree(p)))
+        truths.append((c, t, tree(p, timeless)))
     for p in places:
         fresh(p)
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         # two in each place
         got = list(pool.map(lambda p: build(p, "explain"), places + places))
     for p, t in zip(places, truths):
-        bad = [x for x in compare(t, (got[places.index(p)][0], "", tree(p))) if not x.startswith("text")]
+        bad = [x for x in compare(t, (got[places.index(p)][0], "", tree(p, timeless))) if not x.startswith("text")]
         wrong += report("at once, " + os.path.basename(p), bad, " and ".join((got[i][2] or ["replayed"])[0][7:100] for i in (places.index(p), places.index(p) + 4)))
 
 print("RIGHT" if not wrong else f"WRONG: {wrong}")
