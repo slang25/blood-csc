@@ -74,9 +74,18 @@ A build is recorded again after
 - code that makes an assembly refer to an assembly it did not refer to before, or gives it another version
 
 A build is left to MSBuild altogether if it runs a task that is not in `tasks.blood`, another program, or a
-target with inputs of its own, or if it copies by hard links. `explain` names the reason. One such project is
+target with inputs of its own, or if it copies by symbolic links. `explain` names the reason. One such project is
 enough for a whole solution, and that is common: translated resources do it. Targets that are never started, such as those for
 publishing, do not count.
+
+### Hard links
+
+Where MSBuild makes hard links instead of copies (`CreateHardLinksForCopyFilesToOutputDirectoryIfPossible` and the like), so
+do we, and we copy where the file system cannot. An assembly in `bin` is then the one in `obj` under another name, and the
+compiler changes both at once. `Copy` does not say what a file is that was there already, so we look at the disk.
+
+A new link changes a time of the file it is made of, although nobody has edited that. If a file is in a package, we
+compare that time with the marker that NuGet leaves when it unpacks one.
 
 ### Packages made with every build
 
@@ -236,8 +245,8 @@ A worktree that takes over a build does not repeat what `protoc` warned of in it
 | `verify_sources.py` | adds, renames and removes sources where that means more than one more file to compile |
 | `verify_copies.sh` | edits a file that is copied only if newer, after builds in which it was not copied |
 | `verify_fsharp.py`, `verify_protos.py` | run `verify.py` and `verify_adopt.py` on a small repository with F#, and on one with gRPC |
-| `verify_packages.py`, `verify_versions.py` | the same with packages made with every build, and with versions from Nerdbank.GitVersioning |
-| `verify_made.py` | what those four share |
+| `verify_packages.py`, `verify_versions.py`, `verify_links.py` | the same with packages made with every build, with versions from Nerdbank.GitVersioning, and with hard links |
+| `verify_made.py` | what those five share |
 | `verify_zip.py` | what is in a package but for the times, for the others to compare |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
 

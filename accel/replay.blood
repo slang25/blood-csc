@@ -66,7 +66,9 @@ priv fn copy_exactly(from: str, to: str, want: Digest) -> bool needs { std.sys.F
 priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let f = v.from.to_u64()
     let t = v.to.to_u64()
-    if !changed[f] && !changed[t] && !s.seen[t].is_gone() { return "" }
+    // the compiler wrote it anew, though the same, and that of F# as another file
+    let again = v.linked && s.seen[t].modified != s.seen[f].modified
+    if !changed[f] && !changed[t] && !s.seen[t].is_gone() && !again { return "" }
     let from = p.files[f].clone()
     let to = p.files[t].clone()
     let want = if s.seen[f].digest == UNREAD { read_digest(from) } else { s.seen[f].digest }
@@ -80,17 +82,20 @@ priv fn follow(v: Move, p: Plan, mut s: State, mut changed: Vec<bool>) -> str ne
             return ""
         }
     }
-    if want != have {
+    if want != have || again {
         std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
-        if !copy_exactly(from, to, want)? {
-            // the compiler has to run again, whoever starts it: this is newer than all that it is made of
-            if v.step != NONE { std.sys.Fs.remove(from)? }
-            return "$from is being written by another"
+        if !(v.linked && link(from, to)) {
+            if !copy_exactly(from, to, want)? {
+                // the compiler has to run again, whoever starts it: this is newer than all that it is made of
+                if v.step != NONE { std.sys.Fs.remove(from)? }
+                return "$from is being written by another"
+            }
+            let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: s.seen[f].modified } }
+            std.sys.Fs.set_times(to, time, time)?
         }
-        let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: s.seen[f].modified } }
-        std.sys.Fs.set_times(to, time, time)?
-        changed[t] = true
     }
+    // a link has changed along with its source, before anyone could look at it
+    if want != have || v.linked && changed[f] { changed[t] = true }
     let now = look(to)
     now.digest = want
     s.seen[t] = now
@@ -357,5 +362,19 @@ test "a copy of what is being written" {
         // as far as a compiler had got
         std.sys.Fs.write_atomic(from, "all")?
         assert !copy_exactly(from, to, whole)?
+    }
+}
+
+test "a copy takes the place of a link" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("accel")?
+        defer { let _ = try std.r#test.TempDir.close(move d) }
+        let (package, next, to) = ("${d.path()}/package", "${d.path()}/next", "${d.path()}/to")
+        std.sys.Fs.write_atomic(package, "old")?
+        std.sys.Fs.write_atomic(next, "new")?
+        let was = read_digest(package)
+        assert link(package, to) && is_same_file(package, to)
+        assert copy_exactly(next, to, read_digest(next))?
+        assert read_digest(package) == was && !is_same_file(package, to)
     }
 }

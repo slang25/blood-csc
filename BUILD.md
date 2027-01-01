@@ -85,7 +85,6 @@ On 30 December we tried 25 other repositories (a 26th needs a private feed). **N
 | Tasks that change or read what was compiled, WebAssembly | Kevlar, MSBuildStructuredLog, spectreconsole-playground |
 | A build that writes into its own sources | aws-dotnet-messaging, LocalSqsSnsMessaging |
 | Runs `dotnet` or other programs | glosharp, csharpc |
-| Hard links instead of copies | Brighter, with 265 projects |
 | Other tasks of packages or of its own | cake, extensions, OpenTelemetry, Shouldly, TUnit, Verify |
 
 **F# and gRPC are no longer reasons,** since 31 December. That adds curb and mutato, and takes one reason away from Kevlar, OpenTelemetry, spectreconsole-playground, TUnit, Verify and WoofWare.PawPrint, which all had others.
@@ -132,6 +131,26 @@ Humanizer gains little where its library has to be compiled, and that is nearly 
 - F# counts the bytes that fill a text up to four in the block that Windows shows, and C# does not. That only shows when a version gets longer, as from 0.18.99 to 0.18.100.
 - Roslyn compresses the debug information inside an assembly in pieces, and the names of local variables in pieces of 4096 bytes. We had missed that, because no assembly before had so many.
 - [verify_versions.py](accel/verify_versions.py) is right with version 3.10.94 of the package on SDK 10.0.405 and 11.0.101, and with 3.7.115 and 3.8.38-alpha on 10.0.405. With 3.7.115 the F# of SDK 11 does not compile, with `dotnet` alone either.
+
+**Nor are hard links instead of copies,** since 31 December. That adds Brighter, the largest so far: 262 projects, 471 compilations and 29,356 copies.
+
+| Brighter | `dotnet` | Stand-in |
+|---|---|---|
+| The whole solution, first build | 97.0 s, 109.4 s | 61.2 s, 74.5 s |
+| Nothing changed | 29.3 s | 0.71 s |
+| A new internal class in a library that most others use | 49.6 s | 23.0 s |
+| A method body there | 23.5 s | 2.5 s |
+| Its core tests (20 compilations), in a fresh worktree | 22.8 s | 6.1 s |
+| The same, one commit further | 17.0 s | 9.6 s |
+
+Single runs, on a busy machine. The stand-in always built second, with files and servers warm; a first build is not really faster, as MSBuild does it. A worktree cannot take over the whole solution yet, because of the keys of its web projects (see below) and of other files that only web projects have. The core tests have none of those. The edits were checked with the same switch as goa's.
+
+**Brighter's own assemblies cannot be compared:** 75 of them are not the same twice with `dotnet` alone either. All else that the edits left was the same. In the core tests it is three assemblies and the copies of them, which are all that [verify_adopt.py](accel/verify_adopt.py) finds to differ. We looked at the one that the others refer to: what was moved differs from where it came from in its id, in its debug information, and in what follows from the length of that.
+
+- **A linked `bin` changes while the compiler writes `obj`.** We compared files in `bin` with what they had been and saw nothing new, so the copies made of them stayed old. Now what is a link counts as changed when its source is.
+- A link changes a time of the file it is made of. So the files of a package, which we do not read, looked edited to every repository that uses it, as soon as one repository made links of them.
+- F#'s compiler replaces its debug file, where C#'s writes into it. The link has to be made again then.
+- [verify_links.py](accel/verify_links.py) is right on SDK 10.0.405 and 11.0.101, with only what a project makes linked, with everything linked, and with the packages on another file system. All checkers now compare which files are one.
 
 **With SDK 11.0.101 goa stays out of the shelf as it is.** For Hot Reload that SDK makes a private key in `obj` of every web project, one for each checkout. We do not copy it, so no Debug build with a web project in it can be taken over. The numbers for fresh worktrees are with `EnableHotReloadInRuntimeConfigDevFile=false`. In the same checkout nothing changes. Making a new key ourselves would mean a new hash in several of the SDK's lists; that is left for later.
 
@@ -232,11 +251,11 @@ Otherwise the build is recorded, and `explain` says why. A new, edited, renamed 
 
 Keep this, and use it every day behind `BLOOD_DOTNET=explain` before anything is built on it. Next, in this order:
 
-1. **More builds that can be replayed at all:** hard links, then a key of our own for web projects on SDK 11.0.101.
+1. **More builds that can be replayed at all:** a key of our own for web projects on SDK 11.0.101, which Brighter and goa need for take-overs.
 2. **Projects that build with their own generator,** the only ones below 3x. Their first take-over compiles to see whether the generator can be believed. That could be done ahead of time, when nobody waits.
 3. **A version of another length** without compiling, or at least once and not at every commit: save a build that was taken over, if much of it was compiled.
 
-Done since the first version of this list: new and removed source files; builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; plans over 16 MiB are read, though we have not had one to try it on; F#, gRPC and packages made with every build; and versions from Nerdbank.GitVersioning.
+Done since the first version of this list: new and removed source files; builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; plans over 16 MiB are read, though we have not had one to try it on; F#, gRPC and packages made with every build; versions from Nerdbank.GitVersioning; and hard links.
 
 ## Next: builds that are not edits
 
