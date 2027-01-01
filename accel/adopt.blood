@@ -1869,8 +1869,15 @@ priv fn take_over(kept: Kept, old: Option<Plan>, near: Vec<Near>, at: Where, ask
         out.begin(plan)
         if anew && hand.donor is .Some(d) { for x in d.once { out.said(x.replace(hand.way.from, hand.way.to), .None) } }
         let changed: Vec<bool> = Vec.filled(plan.files.len(), false)
-        // whether copies are of what is there now has to be seen
-        if over { for v in plan.moves { if !state.seen[v.to.to_u64()].is_gone() { changed[v.to.to_u64()] = true } } }
+        // whether copies are of what is there now has to be seen, but for those that `lay_out` made or compared
+        if over {
+            let targets = Map.new<u32, u32>()
+            for v in plan.moves { targets.insert(v.to, (targets.lookup(v.to) ?? 0) + 1) }
+            for v in plan.moves {
+                if v.step == NONE && !targets.contains(v.from) && targets.lookup(v.to) == .Some(1) { continue }
+                if !state.seen[v.to.to_u64()].is_gone() { changed[v.to.to_u64()] = true }
+            }
+        }
         let ended = try { replay(plan, mut state, mut changed, mut out, mut hand)? } catch { e => Ended.Lost { why: "${e.path}: ${e.kind.message()}" } }
         if ended is .Lost { why: l } { undo(marker); refused = l.clone(); break }
         state.clean = ended is .Built

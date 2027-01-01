@@ -143,7 +143,7 @@ Humanizer gains little where its library has to be compiled, and that is nearly 
 | Its core tests (20 compilations), in a fresh worktree | 22.8 s | 6.1 s |
 | The same, one commit further | 17.0 s | 9.6 s |
 
-Single runs, on a busy machine. The stand-in always built second, with files and servers warm; a first build is not really faster, as MSBuild does it. A worktree cannot take over the whole solution yet, because of the keys of its web projects (see below) and of other files that only web projects have. The core tests have none of those. The edits were checked with the same switch as goa's.
+Single runs, on a busy machine. The stand-in always built second, with files and servers warm; a first build is not really faster, as MSBuild does it. For a worktree that takes over the whole solution, see web projects below. The edits were checked with `EnableHotReloadInRuntimeConfigDevFile=false`, as goa's were.
 
 **Brighter's own assemblies cannot be compared:** 75 of them are not the same twice with `dotnet` alone either. All else that the edits left was the same. In the core tests it is three assemblies and the copies of them, which are all that [verify_adopt.py](accel/verify_adopt.py) finds to differ. We looked at the one that the others refer to: what was moved differs from where it came from in its id, in its debug information, and in what follows from the length of that.
 
@@ -152,7 +152,27 @@ Single runs, on a busy machine. The stand-in always built second, with files and
 - F#'s compiler replaces its debug file, where C#'s writes into it. The link has to be made again then.
 - [verify_links.py](accel/verify_links.py) is right on SDK 10.0.405 and 11.0.101, with only what a project makes linked, with everything linked, and with the packages on another file system. All checkers now compare which files are one.
 
-**With SDK 11.0.101 goa stays out of the shelf as it is.** For Hot Reload that SDK makes a private key in `obj` of every web project, one for each checkout. We do not copy it, so no Debug build with a web project in it can be taken over. The numbers for fresh worktrees are with `EnableHotReloadInRuntimeConfigDevFile=false`. In the same checkout nothing changes. Making a new key ourselves would mean a new hash in several of the SDK's lists; that is left for later.
+**Nor are web projects, in a take-over,** since 1 January. The SDK keeps lists of a web project's static files, with the path, hash, length and time of each, and the addresses that they are served at. SDK 11 also makes a private key in `obj` of every web project for Hot Reload, another one in each checkout. So no Debug build with a web project in it could be taken over there. Now a new checkout gets a key of its own, made by .NET's library as the SDK would, and everything that follows from it is worked out again: the script that has the public half in it, its compressed copy, their names, and the lists. The private half never leaves its checkout.
+
+| A fresh worktree, default settings, SDK 11.0.101 | `dotnet` | Stand-in |
+|---|---|---|
+| goa (46 compilations, 1 key), the first, in which generators are tried | 32.6 s | 37.4 s |
+| goa, the next | 24.6 s | 3.8 s |
+| Brighter (471 compilations, 16 keys), the first, in which generators are tried | 112.6 s | 138.0 s |
+| Brighter, the next | 36.8 s, 39.9 s | 26.5 s, 28.8 s |
+
+Single runs, all but the last row on a busy machine. Making a key takes 50 to 400 ms, and once took 1.4 s. goa's first compiled 31 assemblies and its next 9. In the next, `Goa.Functions.Core.dll` and its copies differ, which is the one that `dotnet` alone does not always make the same.
+
+**Brighter gains least:** 396 of its assemblies are moved and 75 compiled, and those are its tests, the slowest of all. 74 of them have a method with the path in it, beside locals or lambdas. After a take-over 775 files were not what a real build had made, all of them assemblies. Another real build in the same place differed in 787, and all of the 775 were among them.
+
+- **.NET compresses in pieces of 131072 bytes.** `Stream.CopyTo` asks for a buffer of 81920 and uses all of the larger one that it gets. We had cut at 81920, which gave the same for our own test file, and for all but 8 of Brighter's 102 compressed files.
+- **A build taken over on top of an old one read all copies twice,** one after the other, once they had been made or compared. In Brighter that is 29,000 files and took 24 s, so that a take-over in a checkout that had its keys already was slower than `dotnet`: 48 to 54 s, and 26.7 s now. A commit in the same worktree goes the same way.
+- **With styles of components or Razor pages, the first change to a project file left everything to MSBuild** from then on. It skips two targets then that we had not read. Both are made only of what we watch.
+- **A static file that is written again with the same in it** was replayed with the old time in the lists. Now that is recorded.
+- A take-over that was killed also took the key that had been there before. Nothing was wrong with the new one, but the old one should have stayed.
+- After a commit, MSBuild leaves `*.deps.json` with the version of the one before. If a take-over is killed while it writes there, the next build puts the new version in, as `dotnet` does when it has to compile again. That was so before, and is left.
+- [verify_web.py](accel/verify_web.py) is right on SDK 10.0.405 and 11.0.101, and so is `verify_shelf.py` on the same projects, with damage, kills and races.
+- Jobs that share MSBuild's processes take each other down when one ends, and the real `dotnet` fails then. `MSBUILDNODEHANDSHAKESALT` gives each its own.
 
 **What packages found:**
 
@@ -251,11 +271,11 @@ Otherwise the build is recorded, and `explain` says why. A new, edited, renamed 
 
 Keep this, and use it every day behind `BLOOD_DOTNET=explain` before anything is built on it. Next, in this order:
 
-1. **More builds that can be replayed at all:** a key of our own for web projects on SDK 11.0.101, which Brighter and goa need for take-overs.
-2. **Projects that build with their own generator,** the only ones below 3x. Their first take-over compiles to see whether the generator can be believed. That could be done ahead of time, when nobody waits.
+1. **Projects that build with their own generator,** the only ones below 3x. Their first take-over compiles to see whether the generator can be believed. That could be done ahead of time, when nobody waits.
+2. **A method that holds the path, beside locals or lambdas.** Such an assembly is compiled in every worktree. In Brighter they are 74 of 75, and nearly all of the time.
 3. **A version of another length** without compiling, or at least once and not at every commit: save a build that was taken over, if much of it was compiled.
 
-Done since the first version of this list: new and removed source files; builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; plans over 16 MiB are read, though we have not had one to try it on; F#, gRPC and packages made with every build; versions from Nerdbank.GitVersioning; and hard links.
+Done since the first version of this list: new and removed source files; builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; plans over 16 MiB are read, though we have not had one to try it on; F#, gRPC and packages made with every build; versions from Nerdbank.GitVersioning; hard links; and web projects, with a key of their own.
 
 ## Next: builds that are not edits
 
