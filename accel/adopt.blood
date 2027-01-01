@@ -529,6 +529,7 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, there
             // any of those that are the same may be what it is a copy of
             for f in by_length.lookup(g.data.len()) ?? Vec.new<str>() { if f != n && read_digest(f) == mine { g.from.push(f.clone()) } }
             if g.from.len() == 0 { return ([], [], "$n is of a kind that we do not know") }
+            for f in g.from { if is_same_file(f, n) { g.kind = LINKED; g.from = [f.clone()].to_vec(); break } }
         }
         all.push(move g)
     }
@@ -647,7 +648,9 @@ priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, start
         let to = option_of(p.steps[i].args, "/generatedfilesout:")
         if to == "" || fixed[i] != "" { continue }
         // files of an earlier build may lie beside those of the last one
-        if look(p.files[p.steps[i].writes[0].to_u64()]).changed < started { fixed[i] = "it was not compiled in the build that was recorded, so we cannot tell which files its generators wrote"; continue }
+        let made = look(p.files[p.steps[i].writes[0].to_u64()])
+        // a copy that is a link changes it too, though not what is in it
+        if made.changed < started || made.modified < started { fixed[i] = "it was not compiled in the build that was recorded, so we cannot tell which files its generators wrote"; continue }
         for g in emitted.lookup(absolute(std.path.parent(p.steps[i].project) ?? "/", to)) ?? Vec.new<Good>() {
             if !g.path.starts_with(within) { return (.None, "it makes ${g.path}, which is outside the checkout") }
             if way.is_in(g.data) || has_file_local(g.data) || way.is_dated(g.data) { fixed[i] = "its generators write files that know their place" }
@@ -1328,6 +1331,7 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
     let ids: Vec<u64> = []
     for i in 0..p.files.len() { ids.push(i) }
     let was = d.state.seen.view_of()
+    let plan_made = d.state.plan
     let files = p.files.view_of()
     let roles = p.roles.clone()
     let own_v = is_own.view_of()
@@ -1335,7 +1339,7 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
         let v = look(files[i])
         if v.is_gone() || roles[i] == THERE || roles[i] == ABSENT || roles[i] == OURS { return v }
         if roles[i] == NAMES { v.digest = names_digest(files[i]) }
-        else if !own_v[i] && v.same_stamp(was[i]) { v.digest = was[i].digest }
+        else if !own_v[i] && (v.same_stamp(was[i]) || is_renamed(files[i], was[i], v, plan_made)) { v.digest = was[i].digest }
         else { v.digest = read_digest(files[i]) }
         v
     }
@@ -1372,7 +1376,7 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
     }
     if newest >= made { fail Unfit { why: "there are files here from the future" } }
     for g in d.goods {
-        if g.kind != COPIED { continue }
+        if g.kind != COPIED && g.kind != LINKED { continue }
         for x in g.from {
             let from = way.text(x)?
             let differs = if index.lookup(from) is .Some(i) { same[i.to_u64()] == 2 } else { read_digest(from) != digest(g.data) }
@@ -1575,12 +1579,13 @@ priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks } fails 
     let index = Map.new<str, u32>()
     for i in 0..t.plan.files.len() { index.insert(t.plan.files[i].clone(), i.to_u32()) }
     let order: Vec<(i64, u64)> = []
+    let names: Vec<u64> = []
     let folders = Set.new<str>()
     for g in 0..d.goods.len() {
         // what is there already, or will be written by the compiler
         if d.goods[g].kind == EMITTED && !t.missing.contains(g) { continue }
         folders.insert(std.path.parent(way.text(d.goods[g].path)?) ?? "/")
-        if d.goods[g].kind != COMPILED { order.push((d.times[g], g)) }
+        if d.goods[g].kind == LINKED { names.push(g) } else if d.goods[g].kind != COMPILED { order.push((d.times[g], g)) }
     }
     order.sort_by { (a: (i64, u64), b: (i64, u64)) -> Ordering => a.0.cmp(b.0) }
     for f in folders.items_view() { std.sys.Fs.make_dir_all(f)? }
@@ -1639,6 +1644,23 @@ priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks } fails 
         t.state.seen[l.file.to_u64()] = l.now
         t.hand.same[l.file.to_u64()] = if l.same { 1 } else { 2 }
     }
+    // other names, once all that they are names of is there
+    for k in names {
+        let g = d.goods[k]
+        let to = way.text(g.path)?
+        if !over || (try std.sys.Fs.read(to)) is .Err(_) || read_digest(to) != digest(g.data) {
+            let from = way.text(g.from[0])?
+            if !link(from, to) {
+                let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: look(from).modified } }
+                let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
+                std.sys.Fs.set_times(to, time, time)?
+            }
+        }
+        let .Some(i) = index.lookup(to) else { continue }
+        t.state.seen[i.to_u64()] = look(to)
+        t.state.seen[i.to_u64()].digest = digest(g.data)
+        t.hand.same[i.to_u64()] = 1
+    }
 
     let targets = Set.new<u32>()
     for v in t.plan.moves { targets.insert(v.to) }
@@ -1660,9 +1682,11 @@ priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks } fails 
                 let now = look(to)
                 if !now.is_gone() && now.len == was.len && now.modified == was.modified && read_digest(to) == read_digest(files[v.from.to_u64()]) { now.digest = was.digest; return Laid { file: v.to, now, same: true, why: "" } }
             }
-            let _ = std.sys.Fs.copy_file_with(files[v.from.to_u64()], to, std.sys.CopyOptions {})?
-            let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: was.modified } }
-            std.sys.Fs.set_times(to, at, at)?
+            if !(v.linked && link(files[v.from.to_u64()], to)) {
+                let _ = std.sys.Fs.copy_file_with(files[v.from.to_u64()], to, std.sys.CopyOptions {})?
+                let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: was.modified } }
+                std.sys.Fs.set_times(to, at, at)?
+            }
             let now = look(to)
             now.digest = was.digest
             Laid { file: v.to, now, same: true, why: "" }

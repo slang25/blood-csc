@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 23
+priv const FORMAT: u64 = 24
 
 /// The one reason after which a saved build can replace the one that is here.
 priv const OTHER_COMMIT: str = "another commit is checked out"
@@ -40,9 +40,10 @@ pub struct Step {
     writes: Vec<u32>
 }
 
-/// A file that is to be the same as another. `step`: the one whose output it is, or `NONE`.
+/// A file that is to be the same as another. `step`: the one whose output it is, or `NONE`. `linked`: it is another name
+/// of the same file, if the file system allows it.
 @derive(bind.Pack, Copy)
-pub struct Move { from: u32, to: u32, step: u32 }
+pub struct Move { from: u32, to: u32, step: u32, linked: bool }
 
 @derive(bind.Pack)
 pub struct Plan {
@@ -258,9 +259,12 @@ pub fn Making.refuse(mut m: Making, why: str) {
     else if !m.plan.refused.contains(why) && m.plan.refused.len() < 1000 { m.plan.refused.push("; $why") }
 }
 
+/// How `Copy` begins to say that it makes a link instead.
+priv const LINKS: str = "Creating hard link to copy \""
+
 /// The two paths in what `Copy` says of a file; nothing if it says something we do not know.
 priv fn copied_paths(text: str) -> Option<(str, str)> {
-    if !text.starts_with("Copying file from \"") && !text.starts_with("Did not copy from file \"") { return .None }
+    if !text.starts_with("Copying file from \"") && !text.starts_with("Did not copy from file \"") && !text.starts_with(LINKS) { return .None }
     let parts = text.split("\"")
     if parts.len() < 5 { return .None }
     .Some((parts[1].clone(), parts[3].clone()))
@@ -441,7 +445,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     for s in m.plan.steps { for w in s.writes { derived.insert(w) } }
     let owner = Map.new<u32, u32>()
     for i in 0..m.plan.steps.len() { for w in m.plan.steps[i].writes { owner.insert(w, i.to_u32()) } }
-    m.copies(r, mut derived, mut owner)
+    let links = m.copies(r, mut derived, mut owner)
 
     // what other tasks were given
     let copied_later = Set.new<str>()
@@ -571,7 +575,9 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         if role != INPUT && role != STILL || f.contains("/obj/") || f.contains("/bin/") || f.contains("/artifacts/") { continue }
         let s = look(f)
         if s.modified < started && s.changed < started { continue }
-        if is_unpacked(f, s, at.packages) { continue }
+        if is_unpacked(f, s, at.packages, started) { continue }
+        // another name for a file counts as a change of it. What this build gave a name to is what it has read
+        if s.modified < started && links.lookup(f) is .Some(to) && is_same_file(f, to) { continue }
         // the compiler did, and nothing else read it
         if role == STILL && f.ends_with(".cs") && !f.contains("/wwwroot/") && !copied.contains(i.to_u32()) && (emitted.any { d => f.starts_with("$d/") }) { continue }
         // someone saved a file while it was built; if it keeps happening, the build does it itself
@@ -598,14 +604,28 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
 }
 
 /// Whether nothing has touched the file `f` of a package, seen as `s`, since NuGet unpacked it. NuGet writes the marker
-/// when all else that a build reads of a package is there, and nothing uses a package before that.
-priv fn is_unpacked(f: str, s: Seen, packages: str) -> bool needs { std.sys.Fs } {
+/// when all else that a build reads of a package is there, and nothing uses a package before that. If it was there before the
+/// build `started`, only what is in the file counts: any checkout may give it another name at any time.
+priv fn is_unpacked(f: str, s: Seen, packages: str, started: i64) -> bool needs { std.sys.Fs } {
     if !f.starts_with("$packages/") { return false }
     let id = next(f, "/", packages.len() + 1)
     let version = next(f, "/", id + 1)
     if version >= f.len() { return false }
     let marker = look("${f[0..version]}/.nupkg.metadata")
-    !s.is_gone() && !marker.is_gone() && s.changed <= marker.changed
+    !s.is_gone() && !marker.is_gone() && (s.changed <= marker.changed || marker.changed < started && s.modified < started)
+}
+
+/// Whether the file `f`, seen as `was` when the plan `made` was made and as `now`, only got or lost another name since. That
+/// is known of files in packages, which we do not read: NuGet would have written the marker again with them.
+priv fn is_renamed(f: str, was: Seen, now: Seen, made: i64) -> bool needs { std.sys.Fs } {
+    if was.digest != UNREAD || was.modified != now.modified || was.len != now.len { return false }
+    let at = std.path.parent(f) ?? "/"
+    while at != "/" {
+        let marker = look("$at/.nupkg.metadata")
+        if !marker.is_gone() { return marker.changed < made }
+        at = std.path.parent(at) ?? "/"
+    }
+    false
 }
 
 /// Of a plan that cannot be replayed, keeps what could change that: the first `n` files at most,
@@ -721,10 +741,13 @@ priv fn empty_files(from: str, into: Set<str>) -> Vec<(str, str)> needs { std.sy
     all
 }
 
-/// The copies, those of compiled files after the step that makes them.
-pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut owner: Map<u32, u32>) needs { std.sys.Fs } {
+/// The copies, those of compiled files after the step that makes them. Gives back those that are links, with one other name
+/// of each file.
+pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut owner: Map<u32, u32>) -> Map<str, str> needs { std.sys.Fs } {
     let all: Vec<(str, str)> = []
     let newer: Vec<(str, str)> = []
+    let linked = Set.new<str>()
+    let links = Map.new<str, str>()
     // what one task copies to the same place again, over the one before: which target it was in, and what it copied last
     let last = Map.new<str, (str, str)>()
     for c in r.copied {
@@ -742,11 +765,14 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
         }
     }
     for c in r.copied {
-        if c.text.starts_with("Creating directory") { continue }
+        // where a link cannot be made it says that it copies next
+        if c.text.starts_with("Creating directory") || c.text.starts_with("Could not use a link to copy \"") { continue }
         let .Some((f, t)) = copied_paths(c.text) else { m.refuse("Copy said something new: ${c.text}"); continue }
         let from = absolute(c.dir, f)
         let to = absolute(c.dir, t)
         if from == to { continue }
+        // of what was there already it does not say what it is
+        if c.text.starts_with(LINKS) || c.text.starts_with("Did not") && is_same_file(from, to) { linked.insert(to.clone()); links.insert(from.clone(), to.clone()) }
         // the source with the version in it: it is made like the others that MSBuild writes
         if is_stamp(leaf(to)) && from == "$to.new" { continue }
         if c.target == "_CopyOutOfDateSourceItemsToOutputDirectory" {
@@ -815,11 +841,12 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
             let step = owner.lookup(from) ?? NONE
             if step != NONE { derived.insert(to); owner.insert(to, step) }
             if look(x.1).is_gone() { m.refuse("${x.1} should have been copied") }
-            m.plan.moves.push(Move { from, to, step })
+            m.plan.moves.push(Move { from, to, step, linked: linked.contains(x.1) })
         }
-        if later.len() == before { m.refuse("copies go round in a circle"); return }
+        if later.len() == before { m.refuse("copies go round in a circle"); return links }
         waiting = move later
     }
+    links
 }
 
 /// Files that must not turn up around the projects, and those that must stay.
@@ -1181,6 +1208,7 @@ priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year:
                 }
                 if role == THERE { s.seen[i] = now; state_dirty = true; continue }
                 let path = watch_path(w, f.d.to_u64(), f.k.to_u64())
+                if role != NAMES && is_renamed(path, was, now, s.plan) { now.digest = UNREAD; s.seen[i] = now; state_dirty = true; continue }
                 now.digest = if role == NAMES { names_digest(path) } else { read_digest(path) }
                 if now.digest != was.digest {
                     if role == STILL && path.ends_with(COMPILED_HASH) { relisted = path; changed[i] = true; continue }
@@ -1231,7 +1259,9 @@ priv fn matters_below(folder: str, f: Filter) -> bool needs { std.sys.Fs } {
 test "copies say what they did" {
     let p = copied_paths("Did not copy from file \"/a b/x.dll\" to file \"bin/x.dll\" because the \"SkipUnchangedFiles\" parameter was set") ?? ("", "")
     assert p.0 == "/a b/x.dll" && p.1 == "bin/x.dll"
-    assert copied_paths("Creating hard link to copy \"a\" to \"b\".") is .None
+    let q = copied_paths("Creating hard link to copy \"a\" to \"b\".") ?? ("", "")
+    assert q.0 == "a" && q.1 == "b"
+    assert copied_paths("Creating symbolic link to copy \"a\" to \"b\".") is .None
 }
 
 test "which variables matter" {

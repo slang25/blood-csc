@@ -10,7 +10,7 @@ if its own two results differ in that file too, it does not count. REPOSITORY is
 in it that others depend on.
 """
 import hashlib, json, os, re, subprocess, sys, tempfile, time
-from verify_zip import contents
+from verify_zip import contents, linked
 
 shim, repo, file, args = os.path.abspath(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3], sys.argv[4:]
 if not os.path.exists(shim + "/dotnet") or not any(f.startswith("Recorder.") for f in os.listdir(shim)): sys.exit(f"there is no stand-in in {shim}")
@@ -25,7 +25,7 @@ is_git = os.path.exists(repo + "/.git")
 environment = {k: v for k, v in os.environ.items() if k not in ("BLOOD_DOTNET", "STEPS")}
 
 
-def sync(a, b): subprocess.run(["rsync", "-a", "--modify-window=-1", "--delete", "--exclude=/.git", a, b], check=True)
+def sync(a, b): subprocess.run(["rsync", "-aH", "--modify-window=-1", "--delete", "--exclude=/.git", a, b], check=True)
 
 
 def tree():
@@ -37,7 +37,7 @@ def tree():
             if f.endswith((".dswa.cache.json", ".AssemblyReference.cache", ".GenerateResource.cache")): continue
             p = os.path.join(d, f)
             r[p[len(repo) + 1:]] = os.readlink(p) if os.path.islink(p) else hashlib.sha1(contents(p)).hexdigest()
-    return r
+    return linked(repo, r)
 
 
 def build(ours):
@@ -150,8 +150,12 @@ for name, do in steps:
         sync(temp + "/ours/", repo + "/")
         differ = [k for k in differ if k not in unsteady]
     if differ: print(f"    {len(differ)} of {len(a)} files differ: {differ[:5]}")
+    for k in differ[:5]:
+        x, y = ((t.get(k) or "not there").partition(" is ") for t in (a, b))
+        if x[0] == y[0]: print(f"      {k} is the same file as {x[2] or 'no other'} with dotnet, and as {y[2] or 'no other'} with ours")
     if c0 != c1: print(f"    exit codes differ: {c0}, {c1}")
-    lost = [l for l in told(o0) if l not in told(o1)]; more = [l for l in told(o1) if l not in told(o0)]
+    x, y = told(o0), told(o1); lines_x, lines_y = set(x), set(y)
+    lost = [l for l in x if l not in lines_y]; more = [l for l in y if l not in lines_x]
     # nor pack again what is in no way new
     if name == "touch" and lost and not more and all("Successfully created package" in l for l in lost): o1 = o0
     # what was taken over and did not do is cleared away, and restored once more
