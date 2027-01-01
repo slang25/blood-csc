@@ -67,6 +67,7 @@ A build is recorded again after
 - a change to a project file, or to anything it imports or reads
 - a source file that was added or removed, if it is not certain [what MSBuild would do with it](#new-and-removed-sources)
 - a change to a file that is copied as it is, such as `appsettings.json`
+- a static file of a web project that was written again, even with the same in it, as its time is in the SDK's lists
 - a change to a `.proto` file, or to one that it imports
 - another value of an environment variable that a project file mentions
 - a commit or a switch of branch that comes with any of these. Otherwise a saved build is
@@ -183,6 +184,12 @@ time that a build is taken over, projects with an unknown generator are compiled
 with what moving would have given. If it is the same, that generator is trusted for that project until either
 the generator or the compiler changes.
 
+**Web projects:** the SDK keeps lists of their static files with the path, hash, length and time of each, and with the addresses they are
+served at. They are worked out again from the files in the new checkout. SDK 11 also makes a key for each web project in
+each checkout, for Hot Reload, and its public half is in a script that the project serves. A new checkout gets a new key, by .NET's
+own library. So that script, its compressed copy, their names and the lists are different there, as they would be after a real build. The private half is never
+put on the shelf. A key that is there already is kept, as the SDK does it.
+
 Not taken over:
 
 - a build of another commit, if a short form of the commit is written somewhere
@@ -192,8 +199,9 @@ Not taken over:
   the version, or if a project file makes something else of it
 - a build that writes outside its checkout, or reads files next to it
 - a build in which Myriad writes sources, as it goes by the times of files
-- a Debug build of a web project with SDK 11.0.100 or 11.0.101. For Hot Reload these make a private key in `obj`, one for each project and
-  checkout, and a key must not get around. `EnableHotReloadInRuntimeConfigDevFile=false` turns that off
+- a web project whose static files are of a kind, or in an order, that we cannot make again, such as a Blazor WebAssembly program, or
+  where the key of SDK 11 (see below) is damaged or only half there
+- a build in which the private half of such a key got into something else, such as an assembly, or two web projects have the same key
 - with version 1.0.0 of the SourceLink packages, the build of a clone in a `git worktree` or the other way round, as that
   version takes the root of a worktree for another folder
 - a checkout with unusual letters in its path, or where a project file looks for something in paths that is
@@ -238,6 +246,8 @@ A worktree that takes over a build does not repeat what `protoc` warned of in it
 | `relocate.blood` | moves an assembly and its debug file |
 | `heaps.blood` | the texts inside an assembly that knows its path |
 | `points.blood` | columns of statements that come after a path |
+| `assets.blood` | the SDK's lists of static web assets, made again |
+| `keys.blood`, `key.c` | a key for each web project, made by .NET's own library |
 | `compress.blood`, `deflate.c` | .NET's own compressor |
 | `sign.blood` | strong names |
 | `movecheck.blood`, `movecheck.sh` | moves every assembly of one real build, and compares with another |
@@ -248,13 +258,14 @@ A worktree that takes over a build does not repeat what `protoc` warned of in it
 | `verify_copies.sh` | edits a file that is copied only if newer, and loses its copy, after builds in which it was not copied; edits each of two files that are copied to one place |
 | `verify_fsharp.py`, `verify_protos.py` | run `verify.py` and `verify_adopt.py` on a small repository with F#, and on one with gRPC |
 | `verify_packages.py`, `verify_versions.py`, `verify_links.py` | the same with packages made with every build, with versions from Nerdbank.GitVersioning, and with hard links |
-| `verify_made.py` | what those five share |
+| `verify_web.py` | the same with web projects that have static files, and a library of components |
+| `verify_made.py` | what those six share |
 | `verify_zip.py` | what is in a package but for the times, for the others to compare |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
 
 ## Checking it
 
-    accel/verify.py ~/some/folder CLONE src/A/B.cs|B.fs|B.proto|B.md [build arguments | run ... | test ...]
+    accel/verify.py ~/some/folder CLONE src/A/B.cs|B.fs|B.proto|B.css|B.md [build arguments | run ... | test ...]
 
 makes 26 kinds of change to a clone, one after another: edits, an error and its repair, lost output,
 files that come and go, settings, project files, the environment, commits and branches. After each it
@@ -269,9 +280,9 @@ codes, and what the program or the tests see. A program that prints times differ
 `verify.py`.
     accel/verify_adopt.py ~/some/folder CLONE WORK [build arguments | test ... | run ...]
 
-builds a worktree with the stand-in, has another one take that over, and compares every file, its
-permissions, the text and the exit code with a real build in the same place. Then `dotnet build` has to find
-nothing to compile. `EDIT=file` puts the second worktree one commit further.
+builds a worktree with the stand-in, has another one take that over, after which `dotnet build` has to find nothing
+to compile. Then it compares every file, its permissions, the text and the exit code with a real build in the same place. That one is given
+the keys that we made for web projects, and the times of files in the SDK's lists are not compared. `EDIT=file` puts the second worktree one commit further.
 
     accel/verify_shelf.py ~/some/folder CLONE WORK [build arguments | test ... | run ...]
 

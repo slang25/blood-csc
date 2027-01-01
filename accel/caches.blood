@@ -39,17 +39,39 @@ priv const SLASHED: u8 = 12
 /// The source in which Nerdbank.GitVersioning writes down the version, and the one it compares that with.
 priv const STAMP: u8 = 13
 
+/// The public half of the key of a web project, and the private one, of which nothing is kept.
+priv const OPEN_HALF: u8 = 15
+priv const SECRET_HALF: u8 = 16
+/// A static web asset, compressed.
+priv const PRESSED: u8 = 17
+/// The SDK's list of static web assets, the hash of it that stands beside it, and the addresses in it that are served.
+priv const LISTING: u8 = 18
+priv const LISTING_HASH: u8 = 19
+priv const SERVED: u8 = 20
+/// What the package of a library would say of its static web assets, with the time of each.
+priv const DATED: u8 = 21
+
 /// The kind of the file at `path`; nothing if we do not know it.
 priv fn kind_of(path: str) -> Option<u8> {
     let name = leaf(path)
     for e in [".AssemblyReference.cache", ".dswa.cache.json", ".GenerateResource.cache"] { if name.ends_with(e) { return .Some(LEFT_OUT) } }
     for e in [".GeneratedMSBuildEditorConfig.editorconfig", ".globalconfig", ".sourcelink.json", ".FileListAbsolute.txt", ".nuget.g.props", ".nuget.g.targets", ".nuget.dgspec.json", ".ProjectMetadata.g.cs", ".AssemblyInfo.fs"] { if name.ends_with(e) { return .Some(PATHS) } }
-    for e in [".CoreCompileInputs.cache", ".AssemblyInfoInputs.cache", ".genruntimeconfig.cache", ".xUnit.v3.EntryPoint.cache", "inputcache.cache"] { if name.ends_with(e) { return .Some(HASH) } }
+    for e in [".CoreCompileInputs.cache", ".AssemblyInfoInputs.cache", ".genruntimeconfig.cache", ".xUnit.v3.EntryPoint.cache", "inputcache.cache", ".RazorAssemblyInfo.cache", ".RazorTargetAssemblyInfo.cache"] { if name.ends_with(e) { return .Some(HASH) } }
     for e in [DEPENDENCIES, ".AssemblyAttributes.cs", ".AssemblyAttributes.fs", ".GlobalUsings.g.cs", ".Up2Date", ".deps.json", ".runtimeconfig.json", ".runtimeconfig.dev.json", ".dll.config", ".exe.config", ".resources", ".SuggestedBindingRedirects.cache", ".MvcApplicationPartsAssemblyInfo.cs", ".MvcApplicationPartsAssemblyInfo.cache", "swae.build.ex.cache"] { if name.ends_with(e) { return .Some(SAME) } }
+    // only where there are no assets in it, see `as_listed`
+    if name == "staticwebassets.development.json" || name == "staticwebassets.pack.json" { return .Some(PATHS) }
     if name.starts_with("staticwebassets.") { return .Some(SAME) }
+    if path.contains("/obj/") && path.contains("/compressed/") && name.ends_with(".gz") { return .Some(PRESSED) }
+    if path.contains("/obj/") && (name == "EmbeddedAttribute.cs" || name == "ValidatableTypeAttribute.cs" || path.contains("/jsmodules/") && name.ends_with(".manifest.json") || path.contains("/scopedcss/") && (name.ends_with(".css") || name == "scopedcss.cache")) { return .Some(SAME) }
+    if path.contains("/obj/") && path.contains("/HotReload/") {
+        if name == OPEN_KEY { return .Some(OPEN_HALF) }
+        if name == SECRET_KEY { return .Some(SECRET_HALF) }
+        if name.ends_with(".BrowserTools.Config.js") { return .Some(PATHS) }
+        if name.ends_with(".lib.module.js") { return .Some(SAME) }
+    }
     if name.starts_with(".msCoverageSourceRootsMapping_") || name.starts_with(".msCoverageExtensionSourceRootsMapping_") || name.starts_with("CoverletSourceRootsMapping_") { return .Some(WIDE) }
     if name.ends_with(".assets.cache") { return .Some(ASSETS) }
-    if name.ends_with(".AssemblyInfo.cs") || name == "Verify.Attributes.cs" || name == "VerifyXunit.Attributes.cs" { return .Some(FRAGMENT) }
+    if name.ends_with(".AssemblyInfo.cs") || name.ends_with(".RazorAssemblyInfo.cs") || name.ends_with(".RazorTargetAssemblyInfo.cs") || name == "Verify.Attributes.cs" || name == "VerifyXunit.Attributes.cs" { return .Some(FRAGMENT) }
     match name {
         "apphost" | "SelfRegisteredExtensions.cs" | "SelfRegisteredExtensions.fs" | "MicrosoftTestingPlatformEntryPoint.cs" | "MicrosoftTestingPlatformEntryPoint.fs" | "ILLink.Substitutions.xml" | "EmptyFiles.copied" => .Some(SAME)
         "project.assets.json" => .Some(PATHS)
@@ -81,9 +103,11 @@ pub struct Good {
 /// What is in the file after a build in the other checkout.
 pub fn Good.moved(g: Good, way: Way) -> Vec<u8> fails { Stuck } {
     match g.kind {
-        SAME => { if way.is_in(g.data) { fail Stuck { why: "the path is in it" } }; if g.data.view_of().starts_with(b"MZ") { way.program(g.data)? } else { way.recommitted(g.data)? } }
+        SAME => { if way.is_in(g.data) { fail Stuck { why: "the path is in it" } }; if g.path.contains("/staticwebassets") && is_dated_list(g.data) { fail Stuck { why: "the times of files are in it" } }; if g.data.view_of().starts_with(b"MZ") { way.program(g.data)? } else { way.recommitted(g.data)? } }
         STAMP => { if way.is_in(g.data) { fail Stuck { why: "the path is in it" } }; way.marked(g.data)? }
-        COPIED | LINKED | EMITTED => g.data.clone()
+        COPIED | LINKED | EMITTED | SECRET_HALF => g.data.clone()
+        OPEN_HALF => open_text(std.text.from_utf8_lossy(way.renamed(std.bytes.of_str(open_in(g.data)?))))
+        PRESSED => { if g.from.len() != 1 { fail Stuck { why: "what is compressed in it is different there" } }; g.data.clone() }
         PATHS => way.lines(g.data)?
         WIDE => way.wide_bytes(g.data)?
         SLASHED => way.slashed_bytes(g.data)?
@@ -151,8 +175,8 @@ pub fn Good.studied(mut g: Good, way: Way, hashes: Map<str, (str, bool)>, assets
     let nowhere = Way { from: way.from.clone(), to: way.from.clone() }
     if g.moved(nowhere)? != g.data { fail Stuck { why: "it cannot be made again as it is" } }
     let there = Good { path: "", kind: g.kind, data: g.moved(way)?, from: [] }
-    if g.kind != COPIED && g.kind != LINKED && (way.is_in(there.data) || way.old != "" && (Way { from: way.old.clone(), to: "" }).is_in(there.data) || way.is_dated(there.data)) { fail Stuck { why: "it still has the old place in it" } }
-    if g.kind == PATHS || g.kind == WIDE || g.kind == SLASHED || g.kind == FRAGMENT || g.kind == STAMP { if there.moved(way.back())? != g.data { fail Stuck { why: "it is not the same after moving it away and back" } } }
+    if g.kind != COPIED && g.kind != LINKED && (way.is_in(there.data) || way.old != "" && (Way { from: way.old.clone(), to: "" }).is_in(there.data) || way.is_dated(there.data)) || way.is_named(there.data) { fail Stuck { why: "it still has the old place in it" } }
+    if g.kind == PATHS || g.kind == OPEN_HALF || g.kind == WIDE || g.kind == SLASHED || g.kind == FRAGMENT || g.kind == STAMP { if there.moved(way.back())? != g.data { fail Stuck { why: "it is not the same after moving it away and back" } } }
 }
 
 /// `d` with the paths replaced. If that changes the order of two lines that follow each other the file may

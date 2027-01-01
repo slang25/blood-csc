@@ -1,0 +1,599 @@
+/// The lists that the SDK makes of a web project's static files: where each is, with its hash, its length and the time
+/// it was written, and the addresses it is served at. All of that can be different in another checkout.
+///
+/// Each list is worked out again from the files it is of. That has to give the one that the SDK wrote, byte for byte,
+/// before a build goes on the shelf.
+namespace accel
+
+/// JSON without spaces between things. Texts and numbers are kept as they are written.
+priv enum Json { Plain { raw: str }, List { all: Vec<Json> }, Object { all: Vec<(str, Json)> } }
+
+priv struct Reading { d: str, at: u64 }
+
+priv fn unreadable() -> Stuck { Stuck { why: "a list of static web assets that is written in another way" } }
+
+priv fn json_of(d: [u8]) -> Json fails { Stuck } {
+    for c in d { if c >= 0x7F || c < ' ' { fail unreadable() } }
+    let r = Reading { d: std.text.from_utf8_lossy(d), at: 0 }
+    let j = r.json()?
+    if r.at != r.d.len() { fail unreadable() }
+    j
+}
+
+priv fn Reading.peek(r: Reading) -> u8 { if r.at < r.d.len() { r.d.byte(r.at) } else { 0 } }
+
+/// A text with its quotes.
+priv fn Reading.quoted(mut r: Reading) -> str fails { Stuck } {
+    if r.peek() != '"' { fail unreadable() }
+    let from = r.at
+    r.at += 1
+    while r.peek() != '"' {
+        if r.at >= r.d.len() { fail unreadable() }
+        if r.peek() == '\\' {
+            r.at += 1
+            if r.peek() != '"' && r.peek() != '\\' { fail unreadable() }
+        }
+        r.at += 1
+    }
+    r.at += 1
+    r.d[from..r.at].clone()
+}
+
+priv fn Reading.json(mut r: Reading) -> Json fails { Stuck } {
+    match r.peek() {
+        '"' => .Plain { raw: r.quoted()? }
+        '[' => {
+            let all: Vec<Json> = []
+            r.at += 1
+            if r.peek() == ']' { r.at += 1; return .List { all } }
+            while true {
+                all.push(r.json()?)
+                let c = r.peek()
+                r.at += 1
+                if c == ']' { break }
+                if c != ',' { fail unreadable() }
+            }
+            .List { all: move all }
+        }
+        '{' => {
+            let all: Vec<(str, Json)> = []
+            r.at += 1
+            if r.peek() == '}' { r.at += 1; return .Object { all } }
+            while true {
+                let name = r.quoted()?
+                if r.peek() != ':' { fail unreadable() }
+                r.at += 1
+                all.push((name[1..name.len() - 1].clone(), r.json()?))
+                let c = r.peek()
+                r.at += 1
+                if c == '}' { break }
+                if c != ',' { fail unreadable() }
+            }
+            .Object { all: move all }
+        }
+        _ => {
+            let from = r.at
+            while is_word(r.peek()) || r.peek() == '.' || r.peek() == '-' { r.at += 1 }
+            if r.at == from { fail unreadable() }
+            .Plain { raw: r.d[from..r.at].clone() }
+        }
+    }
+}
+
+/// Writes it as it was. `strict`: as the SDK does for a hash, where it trusts fewer letters, except in a time.
+priv fn Json.write(j: Json, mut b: std.bytes.Bytes, strict: bool) {
+    match j {
+        .Plain { raw } => if strict { push_strict(mut b, raw) } else { b.push_str(raw) }
+        .List { all } => {
+            b.push_byte('[')
+            for i in 0..all.len() { if i > 0 { b.push_byte(',') }; all[i].write(mut b, strict) }
+            b.push_byte(']')
+        }
+        .Object { all } => {
+            b.push_byte('{')
+            for i in 0..all.len() {
+                if i > 0 { b.push_byte(',') }
+                b.push_byte('"')
+                b.push_str(all[i].0)
+                b.push_str("\":")
+                all[i].1.write(mut b, strict && all[i].0 != "LastWriteTime")
+            }
+            b.push_byte('}')
+        }
+    }
+}
+
+priv fn push_strict(mut b: std.bytes.Bytes, raw: str) {
+    let d = std.bytes.of_str(raw)
+    for i in 0..d.len() {
+        let c = d[i]
+        if c == '\\' && d[i + 1] == '"' { continue }
+        let bare = c == '"' && (i == 0 || i + 1 == d.len())
+        if !bare && (c == '"' || c == '&' || c == '\'' || c == '+' || c == '<' || c == '>' || c == '`') { b.push_str("\\u00${hex([c]).upper()}") } else { b.push_byte(c) }
+    }
+}
+
+priv fn Json.bytes(j: Json) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    j.write(mut b, false)
+    b.into_vec()
+}
+
+/// What `name` is, if it is a text or a number: without quotes.
+priv fn Json.at(j: Json, name: str) -> str {
+    let raw = j.raw(name)
+    if raw.starts_with("\"") { raw[1..raw.len() - 1].clone() } else { raw }
+}
+
+priv fn Json.raw(j: Json, name: str) -> str {
+    if j is .Object { all } { for x in all { if x.0 == name && x.1 is .Plain { raw } { return raw.clone() } } }
+    ""
+}
+
+/// The things in the list `name`.
+priv fn Json.list(j: Json, name: str) -> Vec<Json> {
+    if j is .Object { all } { for x in all { if x.0 == name && x.1 is .List { all: list } { return list.clone() } } }
+    []
+}
+
+priv fn Json.with(j: Json, name: str, move value: Json) -> Json {
+    let out: Vec<(str, Json)> = []
+    if j is .Object { all } { for x in all { if x.0 == name { out.push((name.clone(), value.clone())) } else { out.push(x.clone()) } } }
+    .Object { all: move out }
+}
+
+priv fn Json.text(j: Json, name: str, value: str) -> Json { j.with(name, .Plain { raw: "\"$value\"" }) }
+
+/// What a list says of a file. `time`: in seconds.
+@derive(Eq)
+priv struct Fact { fingerprint: str, integrity: str, len: u64, time: i64 }
+
+/// Of a file with `d` in it.
+priv fn fact_of(d: [u8], time: i64) -> Fact {
+    let h = std.crypto.sha256(d)
+    Fact { fingerprint: fingerprint_of(h), integrity: base64(h), len: d.len(), time }
+}
+
+/// The ten letters that stand for a file in its address: its hash, of which the first nine bytes count, as a number
+/// with a sign and the lowest byte first.
+priv fn fingerprint_of(hash: [u8]) -> str {
+    let n = hash[0..9].to_vec()
+    if n[8] >= 0x80 {
+        let carry: u64 = 1
+        for i in 0..9u64 { let x = (n[i] ^ 0xFF).to_u64() + carry; n[i] = (x & 0xFF).to_u8(); carry = x >> 8 }
+    }
+    let b = std.bytes.Bytes.new()
+    for _ in 0..10u64 {
+        let rest: u64 = 0
+        let i: u64 = 9
+        while i > 0 { i -= 1; let x = rest << 8 | n[i].to_u64(); n[i] = (x / 36).to_u8(); rest = x % 36 }
+        b.push_byte(if rest < 10 { '0' + rest.to_u8() } else { 'a' + (rest - 10).to_u8() })
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn digits_of(n: u64, len: u64) -> str { let s = "$n"; if s.len() < len { "${"0".repeat(len - s.len())}$s" } else { s } }
+
+/// A time as the list of files has it.
+priv fn written_at(time: i64) -> str {
+    let d = std.time.civil_from_days(floor_div(time, 86400))
+    let left = (time - floor_div(time, 86400) * 86400).to_u64()
+    "${digits_of(d.year.to_u64(), 4)}-${digits_of(d.month.to_u64(), 2)}-${digits_of(d.day.to_u64(), 2)}T${clock(left)}+00:00"
+}
+
+/// The same time as a server says it.
+priv fn modified_at(time: i64) -> str {
+    let days = floor_div(time, 86400)
+    let d = std.time.civil_from_days(days)
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let week = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+    "${week[(days - floor_div(days, 7) * 7).to_u64()]}, ${digits_of(d.day.to_u64(), 2)} ${names[d.month.to_u64() - 1]} ${digits_of(d.year.to_u64(), 4)} ${clock((time - days * 86400).to_u64())} GMT"
+}
+
+priv fn clock(left: u64) -> str { "${digits_of(left / 3600, 2)}:${digits_of(left / 60 % 60, 2)}:${digits_of(left % 60, 2)}" }
+
+/// How much a server prefers a compressed file of `len` bytes: `1 / (len + 1)`, with twelve places.
+priv fn quality_of(len: u64) -> str {
+    let one: u64 = 1_000_000_000_000
+    let by = len + 1
+    let q = one / by
+    let twice = one % by * 2
+    if twice > by || twice == by && q % 2 == 1 { q += 1 }
+    "${q / one}.${digits_of(q % one, 12)}"
+}
+
+/// A list of files with its addresses, made again. `order`: for each address, which of the old ones it is.
+priv struct Listed { json: Json, hash: str, order: Vec<u64>, facts: Map<str, Fact> }
+
+/// What `staticwebassets.build.json` is at the other end of `w`, if it is `old` here. `facts`: of each file, by its path
+/// there. Like the SDK, it goes by path, and for addresses by the address and then by the path.
+priv fn Way.listed(w: Way, old: Json, facts: Map<str, Fact>) -> Listed fails { Stuck } {
+    let whole = Map.new<str, str>()
+    let assets: Vec<(str, Json)> = []
+    for a in old.list("Assets") {
+        let x = w.named(a)?
+        let path = x.at("Identity")
+        let f = facts.lookup(path) ?? { fail Stuck { why: "it is not known what is in $path" } }
+        // the same file twice is the same there too
+        let was = a.at("Integrity")
+        if whole.lookup(was) is .Some(y) && y != f.integrity { fail Stuck { why: "two static web assets were the same, and are not any more" } }
+        whole.insert(was, f.integrity.clone())
+        if a.raw("FileLength") == "" || a.raw("LastWriteTime") == "" { fail unreadable() }
+        assets.push((path, x.text("Fingerprint", f.fingerprint).text("Integrity", f.integrity).with("FileLength", .Plain { raw: "${f.len}" }).text("LastWriteTime", written_at(f.time))))
+    }
+    assets.sort_by { (a: (str, Json), b: (str, Json)) -> Ordering => a.0.cmp(b.0) }
+    let addresses: Vec<(str, str, u64, Json)> = []
+    for e in old.list("Endpoints") {
+        let x = w.named(e)?
+        let path = x.at("AssetFile")
+        let f = facts.lookup(path) ?? { fail Stuck { why: "it is not known what is in $path" } }
+        let selectors: Vec<Json> = []
+        for s in x.list("Selectors") { selectors.push(s.text("Quality", quality_of(f.len))) }
+        let headers: Vec<Json> = []
+        for h in x.list("ResponseHeaders") {
+            headers.push(match h.at("Name") { "Content-Length" => h.text("Value", "${f.len}"), "Last-Modified" => h.text("Value", modified_at(f.time)), _ => hashed_anew(h, whole)? })
+        }
+        let properties: Vec<Json> = []
+        for p in x.list("EndpointProperties") { properties.push(hashed_anew(p, whole)?) }
+        addresses.push((x.at("Route"), path, addresses.len(), x.with("Selectors", .List { all: move selectors }).with("ResponseHeaders", .List { all: move headers }).with("EndpointProperties", .List { all: move properties })))
+    }
+    addresses.sort_by { (a: (str, str, u64, Json), b: (str, str, u64, Json)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    let list: Vec<Json> = []
+    for a in assets { list.push(a.1.clone()) }
+    let order: Vec<u64> = []
+    let all: Vec<Json> = []
+    for a in addresses { order.push(a.2); all.push(a.3.clone()) }
+    let out: Vec<(str, Json)> = []
+    let b = std.bytes.Bytes.new()
+    let .Object { all: parts } = old else { fail unreadable() }
+    for p in parts {
+        let value = match p.0 { "Assets" => Json.List { all: list.clone() }, "Endpoints" => Json.List { all: all.clone() }, _ => w.named(p.1)? }
+        if p.0 != "Version" && p.0 != "Hash" { if b.len() > 0 { b.push_byte(',') }; value.write(mut b, true) }
+        out.push((p.0.clone(), move value))
+    }
+    let hash = base64(std.crypto.sha256(b.view_of()))
+    let json = Json.Object { all: move out }
+    Listed { json: json.text("Hash", hash), hash, order: move order, facts: facts.clone() }
+}
+
+/// Every text in `j` with the other place in it, and the other names of files.
+priv fn Way.named(w: Way, j: Json) -> Json fails { Stuck } {
+    match j {
+        .Plain { raw } => .Plain { raw: w.place(raw)? }
+        .List { all } => { let out: Vec<Json> = []; for x in all { out.push(w.named(x)?) }; .List { all: move out } }
+        .Object { all } => { let out: Vec<(str, Json)> = []; for x in all { out.push((x.0.clone(), w.named(x.1)?)) }; .Object { all: move out } }
+    }
+}
+
+/// `h`, a name and a value, with the other hash, if the value is one. `whole`: the other hashes.
+priv fn hashed_anew(h: Json, whole: Map<str, str>) -> Json fails { Stuck } {
+    let value = h.at("Value")
+    for (before, after) in [("\\\"", "\\\""), ("W/\\\"", "\\\""), ("sha256-", "")] {
+        if !value.starts_with(before) || !value.ends_with(after) || value.len() != before.len() + 44 + after.len() { continue }
+        let was = value[before.len()..before.len() + 44].clone()
+        return h.text("Value", "$before${whole.lookup(was) ?? { fail Stuck { why: "it is not known which static web asset has the hash $was" } }}$after")
+    }
+    h.clone()
+}
+
+/// What `staticwebassets.build.endpoints.json` is there: some of the addresses in the list of files, in the same order, and with the
+/// place that each file is copied to for its path. `d`: what it is here.
+priv fn Way.served(w: Way, d: [u8], old: Json, new: Listed) -> Vec<u8> fails { Stuck } {
+    let mine = json_of(d)?
+    let places = Map.new<str, u64>()
+    let from = old.list("Endpoints")
+    for i in 0..from.len() {
+        // which of two it would be cannot be told
+        let key = std.text.from_utf8_lossy((from[i].text("AssetFile", "")).bytes())
+        places.insert(key.clone(), if places.contains(key) { from.len() } else { i })
+    }
+    let file_of = Map.new<u64, str>()
+    for e in mine.list("Endpoints") {
+        let .Some(i) = places.lookup(std.text.from_utf8_lossy((e.text("AssetFile", "")).bytes())) else { fail Stuck { why: "it has an address that the list of files has not" } }
+        if i == from.len() || file_of.contains(i) { fail Stuck { why: "it cannot be told which file an address is for" } }
+        file_of.insert(i, e.at("AssetFile"))
+    }
+    let all: Vec<Json> = []
+    let list = new.json.list("Endpoints")
+    for k in 0..list.len() { if file_of.lookup(new.order[k]) is .Some(f) { all.push(list[k].text("AssetFile", w.place(f)?)) } }
+    (mine.with("Endpoints", .List { all: move all })).bytes()
+}
+
+/// What belongs together of a build: where each of its files is among the goods, by path, and what each copy is a copy of.
+priv struct Scene { names: Map<str, u64>, copies: Map<str, str> }
+
+priv fn scene_of(goods: Vec<Good>, p: Plan) -> Scene {
+    let s = Scene { names: Map.new<str, u64>(), copies: Map.new<str, str>() }
+    for v in p.moves { if v.step == NONE { s.copies.insert(p.files[v.to.to_u64()].clone(), p.files[v.from.to_u64()].clone()) } }
+    for i in 0..goods.len() {
+        s.names.insert(goods[i].path.clone(), i)
+        if (goods[i].kind == COPIED || goods[i].kind == LINKED) && goods[i].from.len() > 0 { s.copies.insert(goods[i].path.clone(), goods[i].from[0].clone()) }
+    }
+    s
+}
+
+/// What the file `f` is a copy of in the end, which has the same in it and the same time.
+priv fn Scene.origin(s: Scene, f: str) -> str {
+    let at = f.clone()
+    for _ in 0..8u64 { at = s.copies.lookup(at) ?? { return at } }
+    at
+}
+
+/// Whether `g` is a copy of another of the goods.
+fn Scene.is_copy(s: Scene, g: Good) -> bool { (g.kind == COPIED || g.kind == LINKED) && s.names.contains(s.origin(g.path)) }
+
+priv fn listing_beside(path: str) -> str {
+    let d = std.path.parent(path) ?? "/"
+    if leaf(d) == "staticwebassets" { "$d.build.json" } else { "$d/staticwebassets.build.json" }
+}
+
+/// What comes before the time of a file, and what ends it.
+priv const BEFORE_TIMES: [(str, u8); 3] = [("\"LastWriteTime\":\"", '"'), ("\"Last-Modified\",\"Value\":\"", '"'), ("<LastWriteTime>", '<')]
+priv const BEFORE_HASHES: [str; 4] = ["\"Integrity\":\"", "<Integrity>", "\"ETag\",\"Value\":\"\\\"", "\"ETag\",\"Value\":\"\\u0022"]
+
+priv fn is_dated_list(d: [u8]) -> bool {
+    for (mark, _) in BEFORE_TIMES { if std.bytes.find(d, 0, d.len(), std.bytes.of_str(mark)) < d.len() { return true } }
+    false
+}
+
+/// `d`, in which every time of a file comes after the file's hash, with the other times in it. `old`: the list of files.
+priv fn Way.dated(w: Way, d: [u8], old: Json, facts: Map<str, Fact>) -> Vec<u8> fails { Stuck } {
+    for c in d { if c >= 0x80 && c != 0xEF && c != 0xBB && c != 0xBF { fail unreadable() } }
+    if w.is_named(d) { fail Stuck { why: "the address of a file in it is another" } }
+    let times = Map.new<str, i64>()
+    for a in old.list("Assets") {
+        let at = a.at("LastWriteTime")
+        let was = (try { std.time.parse_rfc3339(at)? } catch { _ => { fail unreadable() } }).ns / 1_000_000_000
+        let now = (facts.lookup(w.place(a.at("Identity"))?) ?? { fail unreadable() }).time
+        for said in [at, modified_at(was)] {
+            let key = "${a.at("Integrity")} $said"
+            // two files with the same in them
+            if times.lookup(key) is .Some(x) && x != now { fail Stuck { why: "it cannot be told which of two files it has the time of" } }
+            times.insert(key, now)
+        }
+    }
+    let text = std.text.from_utf8_lossy(w.bytes(d)?)
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+    let at: u64 = 0
+    while true {
+        let from = text.len()
+        let end: u8 = 0
+        for (mark, last) in BEFORE_TIMES { let i = next(text, mark, at); if i < text.len() && i + mark.len() < from { from = i + mark.len(); end = last } }
+        if from >= text.len() { break }
+        let hash = from
+        for mark in BEFORE_HASHES {
+            let i = next(text, mark, at)
+            while i < from { let k = i + mark.len(); if hash == from || k > hash { hash = k }; i = next(text, mark, k) }
+        }
+        let to = next(text, if end == '"' { "\"" } else { "<" }, from)
+        let whole = text[hash..from].clone().replace("\\u002B", "+")
+        if whole.len() < 44 { fail Stuck { why: "a time in it is not beside a hash" } }
+        let said = text[from..to].clone()
+        let now = times.lookup("${whole[0..44]} $said") ?? { fail Stuck { why: "it is not known which file it has the time of" } }
+        out.push_str(text[at..from])
+        out.push_str(if said.contains(",") { modified_at(now) } else { written_at(now) })
+        at = to
+    }
+    out.push_str(text[at..])
+    out.into_vec()
+}
+
+/// Gives the lists in which there are static web assets their kind, and the files beside them that go with them.
+priv fn as_listed(mut goods: Vec<Good>) {
+    let lists = Set.new<str>()
+    for g in mut goods {
+        if leaf(g.path) != "staticwebassets.build.json" || std.bytes.find(g.data, 0, g.data.len(), b"\"Identity\":") == g.data.len() { continue }
+        g.kind = LISTING
+        lists.insert(g.path.clone())
+    }
+    for g in mut goods {
+        if !lists.contains(listing_beside(g.path)) { continue }
+        if leaf(g.path) == "staticwebassets.build.json.cache" { g.kind = LISTING_HASH }
+        if leaf(g.path) == "staticwebassets.build.endpoints.json" { g.kind = SERVED }
+        if leaf(std.path.parent(g.path) ?? "/") == "staticwebassets" && is_dated_list(g.data) { g.kind = DATED }
+    }
+}
+
+/// Adds the other names of the static web assets that have something else in them at the other end of `way`. Those that are
+/// compressed are not called after what is in them.
+fn Way.follow(mut way: Way, goods: Vec<Good>, scene: Scene) fails { Stuck } {
+    let known = Set.new<u64>()
+    let before = way.clone()
+    let other: Vec<(u64, Vec<u8>)> = []
+    for l in goods {
+        if l.kind != LISTING { continue }
+        for a in json_of(l.data)?.list("Assets") {
+            let .Some(i) = scene.names.lookup(scene.origin(a.at("Identity"))) else { continue }
+            if goods[i].kind == PRESSED || !known.insert(i) { continue }
+            let new = goods[i].moved(before)?
+            if new == goods[i].data { continue }
+            let (old, now) = ((fact_of(goods[i].data, 0)).fingerprint, (fact_of(new, 0)).fingerprint)
+            if (way.names.any { n => n.0 == old && n.1 != now }) { fail Stuck { why: "two static web assets were the same, and are not any more" } }
+            way.names.push((old, now))
+            other.push((i, move new))
+        }
+    }
+    for x in other { if goods[x.0].moved(way)? != x.1 { fail Stuck { why: "${goods[x.0].path} has the address of another static web asset in it" } } }
+}
+
+/// What is known here of the files in the list `old` of the other checkout: when each was written, and what is in those that
+/// the build made. All others have been found to be the same.
+priv fn Way.facts(w: Way, old: Json, goods: Vec<Good>, scene: Scene) -> Map<str, Fact> needs { std.sys.Fs } fails { Stuck } {
+    let all = Map.new<str, Fact>()
+    for a in old.list("Assets") {
+        let path = a.at("Identity")
+        let from = scene.origin(path)
+        let to = w.place(from)?
+        let s = look(to)
+        if s.is_gone() { fail Stuck { why: "$to is not here" } }
+        let time = floor_div(s.modified, 1_000_000_000)
+        let f = if scene.names.contains(from) { fact_of(std.sys.Fs.read(to) ?? { fail Stuck { why: "$to could not be read" } }, time) } else { Fact { fingerprint: a.at("Fingerprint"), integrity: a.at("Integrity"), len: s.len, time } }
+        if !scene.names.contains(from) && "${s.len}" != a.at("FileLength") { fail Stuck { why: "$to is different" } }
+        all.insert(w.place(path)?, move f)
+    }
+    all
+}
+
+/// What is in the file after a build in the other checkout, also if that depends on other files there, which have to be
+/// there already.
+fn Good.remade(g: Good, goods: Vec<Good>, scene: Scene, way: Way) -> Vec<u8> needs { std.sys.Fs, Zlib } fails { Stuck } {
+    if g.kind == PRESSED && g.from.len() == 3 { return pressed(way.bytes(std.bytes.of_str(g.from[2]))?, g.from[1])? }
+    if scene.is_copy(g) { return (goods[scene.names.lookup(scene.origin(g.path)) ?? { fail unreadable() }].clone()).remade(goods, scene, way)? }
+    if !is_listing(g.kind) { return g.moved(way)? }
+    let list = goods[scene.names.lookup(listing_beside(g.path)) ?? { fail unreadable() }].clone()
+    let old = json_of(list.data)?
+    let new = way.listed(old, way.facts(old, goods, scene)?)?
+    way.of_kind(g, old, new)?
+}
+
+/// What `g` is at the other end of the way, where the list of files is `new`.
+priv fn Way.of_kind(w: Way, g: Good, old: Json, new: Listed) -> Vec<u8> fails { Stuck } {
+    match g.kind {
+        LISTING => (new.json).bytes()
+        LISTING_HASH => std.bytes.of_str(new.hash)
+        DATED => w.dated(g.data, old, new.facts)?
+        _ => w.served(g.data, old, new)?
+    }
+}
+
+/// Whether what is in it depends on when other files were written.
+priv fn is_listing(kind: u8) -> bool { kind == LISTING || kind == LISTING_HASH || kind == SERVED || kind == DATED }
+
+/// `d` as the SDK compresses it: a `GZipStream` that is given as much at once as `Stream.CopyTo` reads.
+/// That asks for a buffer of 81920 bytes, and uses all of the larger one that it gets.
+priv fn pressed(d: [u8], library: str) -> Vec<u8> needs { Zlib } fails { Stuck } {
+    let cuts: Vec<u32> = []
+    let at: u64 = 0
+    while at < d.len() { at = std.num.min(at + 131072, d.len()); cuts.push(at.to_u32()) }
+    let all: Vec<u8> = [0x1Fu8, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3].to_vec()
+    append(mut all, deflated(library, d, cuts)?)
+    all.push_u32_le(crc32(d))
+    all.push_u32_le(d.len().to_u32())
+    all
+}
+
+/// Finds out of what every compressed file was made, and that we can make it. `libraries`: the compressors it can have been.
+priv fn know_pressed(mut goods: Vec<Good>, scene: Scene, way: Way, libraries: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks, Zlib } {
+    let source = Map.new<str, str>()
+    for g in goods {
+        if g.kind != LISTING { continue }
+        let j = try { json_of(g.data)? } catch { Stuck { why } => return "${g.path}: $why" }
+        for a in j.list("Assets") { if a.at("RelatedAsset") != "" { source.insert(a.at("Identity"), a.at("RelatedAsset")) } }
+    }
+    let ids: Vec<u64> = []
+    for i in 0..goods.len() { if goods[i].kind == PRESSED { ids.push(i) } }
+    let done = std.tasks.par_map_dynamic(ids, 4) { i =>
+        try {
+            let of = source.lookup(goods[i].path) ?? { fail Stuck { why: "it is not known what is compressed in it" } }
+            let from = scene.origin(of)
+            let d = std.sys.Fs.read(of) ?? { fail Stuck { why: "$of could not be read" } }
+            let by = ""
+            for l in libraries { if (try pressed(d, l)) is .Ok(x) && x == goods[i].data { by = l.clone(); break } }
+            // before .NET 11 nothing comes out if nothing goes in
+            if by == "" && !(d.len() == 0 && goods[i].data.len() == 0) { fail Stuck { why: "it is compressed in another way" } }
+            let all = [of.clone()].to_vec()
+            if scene.names.lookup(from) is .Some(k) && goods[k].moved(way)? != goods[k].data {
+                if way.bytes(d)? != goods[k].moved(way)? { fail Stuck { why: "what is compressed in it is different in another place" } }
+                all.push(by)
+                all.push(std.text.from_utf8_lossy(d))
+                if std.bytes.of_str(all[2]) != d { fail Stuck { why: "what is compressed in it is no text" } }
+            }
+            (move all, "")
+        } catch { Stuck { why } => (Vec.new<str>(), "${goods[i].path}: $why") }
+    }
+    for k in 0..ids.len() {
+        if done[k].1 != "" { return done[k].1.clone() }
+        goods[ids[k]].from = done[k].0.clone()
+    }
+    ""
+}
+
+/// Why the lists of static web assets among `goods` cannot be made again, or nothing. `way`: to a place that is not there.
+/// `watched`: the files that a replay looks at.
+priv fn unlisted(goods: Vec<Good>, scene: Scene, way: Way, watched: Set<str>) -> str needs { std.sys.Fs, std.tasks.Tasks, Zlib } {
+    let ids: Vec<u64> = []
+    for i in 0..goods.len() { if goods[i].kind == LISTING { ids.push(i) } }
+    let here = Way { from: way.from.clone(), to: way.from.clone() }
+    let why = std.tasks.par_map_dynamic(ids, 1) { i =>
+        let list = goods[i]
+        try {
+            let old = json_of(list.data)?
+            let now = Map.new<str, Fact>()
+            let then = Map.new<str, Fact>()
+            for a in old.list("Assets") {
+                let path = a.at("Identity")
+                let from = scene.origin(path)
+                let s = look(path)
+                let d = std.sys.Fs.read(path) ?? { fail Stuck { why: "$path could not be read" } }
+                let time = floor_div(s.modified, 1_000_000_000)
+                if floor_div(look(from).modified, 1_000_000_000) != time { fail Stuck { why: "$path is newer than what it is a copy of" } }
+                if !scene.names.contains(from) && from.starts_with("${way.from}/") && !watched.contains(from) { fail Stuck { why: "$from could change, and nobody would see it" } }
+                now.insert(path.clone(), fact_of(d, time))
+                let there: Vec<u8> = if scene.names.lookup(from) is .Some(k) { goods[k].remade(goods, scene, way)? } else { d }
+                // a month and a bit later
+                then.insert(way.place(path)?, fact_of(there, time + 2_745_296))
+            }
+            let same = here.listed(old, now)?
+            let other = way.listed(old, then)?
+            let there = json_of((other.json).bytes())?
+            let back = (way.back()).listed(there, now)?
+            for g in goods {
+                if !is_listing(g.kind) || listing_beside(g.path) != list.path { continue }
+                if here.of_kind(g, old, same)? != g.data { fail Stuck { why: "${leaf(g.path)} cannot be made again as it is" } }
+                let moved = Good { path: g.path.clone(), kind: g.kind, data: way.of_kind(g, old, other)?, from: [] }
+                if way.is_in(moved.data) || way.is_dated(moved.data) || way.is_named(moved.data) { fail Stuck { why: "${leaf(g.path)} still has the old place in it" } }
+                if (way.back()).of_kind(moved, there, back)? != g.data { fail Stuck { why: "${leaf(g.path)} is not the same after moving it away and back" } }
+            }
+            ""
+        } catch { Stuck { why } => "${list.path}: $why" }
+    }
+    for w in why { if w != "" { return w.clone() } }
+    ""
+}
+
+test "what is said of a file" {
+    let f = fact_of(b"", 1798797669)
+    assert f.integrity == "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+    assert written_at(f.time) == "2027-01-01T10:01:09+00:00" && modified_at(f.time) == "Fri, 01 Jan 2027 10:01:09 GMT"
+    assert quality_of(920) == "0.001085776330" && quality_of(101) == "0.009803921569" && quality_of(0) == "1.000000000000"
+    assert fingerprint_of([0, 0, 0, 0, 0, 0, 0, 0, 0]) == "0000000000" && fingerprint_of([37, 0, 0, 0, 0, 0, 0, 0, 0]) == "1100000000"
+    // -1
+    assert fingerprint_of([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]) == "1000000000"
+}
+
+test "a list of files that is written again" {
+    let text = "{\"A\":[1,null,\"x\\\"y+\",{}],\"LastWriteTime\":\"+\",\"B\":[],\"C\":{\"D\":false}}"
+    let j = json_of(std.bytes.of_str(text))?
+    assert j.bytes() == std.bytes.of_str(text)
+    let b = std.bytes.Bytes.new()
+    j.write(mut b, true)
+    assert std.text.from_utf8_lossy(b.view_of()) == "{\"A\":[1,null,\"x\\u0022y\\u002B\",{}],\"LastWriteTime\":\"+\",\"B\":[],\"C\":{\"D\":false}}"
+    for bad in ["", "{", "[1,]", "{\"a\" :1}", "\"\\u0041\"", "\"é\"", "[1] "] { assert (try json_of(std.bytes.of_str(bad))) is .Err(_) }
+}
+
+// what the next test is about
+priv fn a_list(root: str, name: str, f: Fact, first: str) -> str { "{\"Version\":1,\"Hash\":\"\",\"Source\":\"X\",\"Assets\":[{\"Identity\":\"$root/$name.js\",\"Fingerprint\":\"${f.fingerprint}\",\"Integrity\":\"${f.integrity}\",\"FileLength\":${f.len},\"LastWriteTime\":\"${written_at(f.time)}\"}],\"Endpoints\":[$first]}" }
+priv fn an_address(root: str, name: str, f: Fact, file: str) -> str { "{\"Route\":\"$name.js\",\"AssetFile\":\"$file\",\"Selectors\":[],\"ResponseHeaders\":[{\"Name\":\"Content-Length\",\"Value\":\"${f.len}\"},{\"Name\":\"ETag\",\"Value\":\"\\\"${f.integrity}\\\"\"},{\"Name\":\"Last-Modified\",\"Value\":\"${modified_at(f.time)}\"}],\"EndpointProperties\":[{\"Name\":\"integrity\",\"Value\":\"sha256-${f.integrity}\"}]}" }
+priv fn a_note(f: Fact, t: i64) -> str { "<Integrity>${f.integrity}</Integrity>\n<LastWriteTime>${modified_at(t)}</LastWriteTime>\n" }
+
+test "a list of files in another place" {
+    let w = Way { from: "/a", to: "/z", names: [("0000000000", "1111111111")].to_vec() }
+    let (one, two) = (fact_of(b"1", 1798797669), fact_of(b"22", 1798797000))
+    let old = json_of(std.bytes.of_str(a_list("/a", "0000000000", one, an_address("/a", "0000000000", one, "/a/0000000000.js"))))?
+    let facts = Map.new<str, Fact>()
+    assert (try w.listed(old, facts)) is .Err(_)
+    facts.insert("/z/1111111111.js", two.clone())
+    let new = w.listed(old, facts)?
+    let want = json_of(std.bytes.of_str(a_list("/z", "1111111111", two, an_address("/z", "1111111111", two, "/z/1111111111.js"))))?
+    assert new.json.at("Hash") == new.hash && new.hash.len() == 44
+    assert (new.json.text("Hash", "")).bytes() == want.bytes()
+    // what is served has another path
+    let served = std.bytes.of_str("{\"Endpoints\":[${an_address("", "0000000000", one, "x/0000000000.js")}]}")
+    assert std.text.from_utf8_lossy(w.served(served, old, new)?) == "{\"Endpoints\":[${an_address("", "1111111111", two, "x/1111111111.js")}]}"
+    // and a package only the times, which have to be those of the list
+    let same = Way { from: "/a", to: "/z" }
+    let now = Map.new<str, Fact>()
+    now.insert("/z/0000000000.js", Fact { time: two.time, ..one.clone() })
+    assert std.text.from_utf8_lossy(same.dated(std.bytes.of_str(a_note(one, one.time)), old, now)?) == a_note(one, two.time)
+    assert (try same.dated(std.bytes.of_str(a_note(one, one.time + 1)), old, now)) is .Err(_)
+}

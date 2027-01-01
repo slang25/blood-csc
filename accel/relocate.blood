@@ -12,8 +12,9 @@ pub struct Stuck { why: str }
 
 /// From one checkout to another: absolute paths without a slash at the end. And from one commit to another,
 /// in full, where the commit is written into what is built; nothing if it stays the same. With the commit,
-/// versions that are made from it can change, and what a source says of them.
-pub struct Way { from: str, to: str, old: str = "", new: str = "", versions: Vec<(str, str)> = Vec.new<(str, str)>(), marks: Vec<Mark> = Vec.new<Mark>() }
+/// versions that are made from it can change, and what a source says of them. `names`: of web projects, the public half of a
+/// key, and what stands for a file in its address, which is made of what is in it.
+pub struct Way { from: str, to: str, old: str = "", new: str = "", versions: Vec<(str, str)> = Vec.new<(str, str)>(), marks: Vec<Mark> = Vec.new<Mark>(), names: Vec<(str, str)> = Vec.new<(str, str)>() }
 
 /// What a source with the version `of` in it says after `NAME = `, there and here, where the version is `to`.
 @derive(Eq)
@@ -25,7 +26,9 @@ pub fn Way.back(w: Way) -> Way {
     for v in w.versions { versions.push((v.1.clone(), v.0.clone())) }
     let marks: Vec<Mark> = []
     for m in w.marks { marks.push(Mark { of: m.to.clone(), to: m.of.clone(), name: m.name.clone(), old: m.new.clone(), new: m.old.clone() }) }
-    Way { from: w.to.clone(), to: w.from.clone(), old: w.new.clone(), new: w.old.clone(), versions, marks }
+    let names: Vec<(str, str)> = []
+    for n in w.names { names.push((n.1.clone(), n.0.clone())) }
+    Way { from: w.to.clone(), to: w.from.clone(), old: w.new.clone(), new: w.old.clone(), versions, marks, names }
 }
 
 /// Only the change of commit.
@@ -316,7 +319,37 @@ priv fn wide(s: str) -> Vec<u8> {
 }
 
 /// `d` with every mention of the one folder made one of the other.
-pub fn Way.bytes(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } { w.recommitted(w.replaced(d, std.bytes.of_str(w.from), std.bytes.of_str(w.to), 1)?)? }
+pub fn Way.bytes(w: Way, d: [u8]) -> Vec<u8> fails { Stuck } { w.renamed(w.recommitted(w.replaced(d, std.bytes.of_str(w.from), std.bytes.of_str(w.to), 1)?)?) }
+
+/// `d` with the other names in it.
+fn Way.renamed(w: Way, move d: Vec<u8>) -> Vec<u8> {
+    let out = d
+    for n in w.names {
+        let old = std.bytes.of_str(n.0)
+        let i = std.bytes.find(out, 0, out.len(), old)
+        if i == out.len() { continue }
+        let b = std.bytes.Bytes.with_capacity(out.len() + 64)
+        let at: u64 = 0
+        while i < out.len() {
+            b.push_bytes(out.view_of()[at..i])
+            b.push_str(n.1)
+            at = i + old.len()
+            i = std.bytes.find(out, at, out.len(), old)
+        }
+        b.push_bytes(out.view_of()[at..])
+        out = b.into_vec()
+    }
+    out
+}
+
+/// Whether one of the old names is in `d`.
+pub fn Way.is_named(w: Way, d: [u8]) -> bool { w.names.any { n => std.bytes.find(d, 0, d.len(), std.bytes.of_str(n.0)) < d.len() } }
+
+/// The path `s`, or what a list of static web assets says, at the other end: there a file can have another name too.
+pub fn Way.place(w: Way, s: str) -> str fails { Stuck } {
+    let there = w.text(s)?
+    if w.is_named(std.bytes.of_str(there)) { std.text.from_utf8_lossy(w.renamed(std.bytes.of_str(there))) } else { there }
+}
 
 priv fn Way.replaced(w: Way, d: [u8], from: [u8], to: [u8], unit: u64) -> Vec<u8> fails { Stuck } {
     let i = w.next(d, 0, from, unit)?

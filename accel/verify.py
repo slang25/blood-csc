@@ -1,6 +1,6 @@
 """Builds the same edits with the stand-in and with `dotnet`, and compares all that they leave.
 
-    accel/verify.py SHIM_FOLDER REPOSITORY FILE.cs|FILE.fs|FILE.proto|FILE.md [build arguments | run ... | test ...]
+    accel/verify.py SHIM_FOLDER REPOSITORY FILE.cs|FILE.fs|FILE.proto|FILE.css|FILE.md [build arguments | run ... | test ...]
 
 For every step the edit is made, and both build from exactly the same tree at the same path: first
 `dotnet`, then, with the tree put back as it was, the stand-in. The next step goes on from the tree
@@ -9,7 +9,7 @@ that the stand-in left, so that a mistake of it would be built upon. Compared ar
 if its own two results differ in that file too, it does not count. REPOSITORY is changed: give it a clone. FILE is a source file
 in it that others depend on.
 """
-import atexit, filecmp, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+import atexit, filecmp, glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 from verify_zip import contents, linked
 
 shim, repo, file, args = os.path.abspath(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3], sys.argv[4:]
@@ -122,7 +122,8 @@ BODY, PUBLIC, ERROR, NEW, NEWER = {
             "module BloodProbe =\n    let p () : int = nothing\n", "module BloodProbeExtra\n", "module BloodProbeExtra\nlet a = 1\n"),
     ".proto": ("// %d\n", "message BloodProbe { int32 p%d = 1; }\n", "message BloodProbe { Nothing p = 1; }\n",
                'syntax = "proto3";\n', 'syntax = "proto3";\nmessage BloodProbeExtra { int32 a = 1; }\n'),
-    # a text that is packed, in which nothing is a mistake
+    # texts that are served or packed, in which nothing is a mistake
+    ".css": ("/* %d */\n", ".probe%d { margin: 0; }\n", "nothing\n", "p { margin: 0; }\n", "p { margin: 1px; }\n"),
     ".md": ("%d\n", "# %d\n", "nothing\n", "new\n", "newer\n"),
 }[ending]
 
@@ -159,6 +160,14 @@ def commit(): git("commit", "-qam", "probe", "--allow-empty")
 def branch(): git("checkout", "-q", "-b", "probe-%d" % time.time()); write(body(9)); git("commit", "-qam", "on a branch")
 
 
+def listed():
+    """The times of the file that the SDK's lists of static web assets have, if it is in any. Those of other files are of each build."""
+    times = []
+    for p in sorted(glob.glob(glob.escape(os.path.dirname(project)) + "/obj/**/staticwebassets.build.json", recursive=True)):
+        times += [(a["Identity"], a["LastWriteTime"]) for a in json.load(open(p))["Assets"] if a["Identity"] == file]
+    return times
+
+
 steps = [
     ("first build", lambda: None), ("nothing", lambda: None), ("body", lambda: write(body(1))), ("body again", lambda: write(body(2))),
     ("public", lambda: write(public(1))), ("touch", lambda: os.utime(file)), ("error", lambda: write(source + "\n" + ERROR)),
@@ -178,15 +187,18 @@ for name, do in steps:
     if only and name not in only and name != "first build": continue
     sync(repo + "/", kept)
     t0, c0, o0, _ = build(False)
-    a = tree()
+    a, x = tree(), listed()
     sync(kept, repo + "/")
     t1, c1, o1, said = build(True)
-    b = tree()
+    b, y = tree(), listed()
     how = "; ".join(l[7:] for l in said.split("\n") if l.startswith("accel: ")).replace(repo, "")
     how = re.sub(r"/\S*/(?=[^/\s]+\.(dll|props|targets))", "", how)
     differ = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k) and k not in unsteady)
     print(f"{name:18} {t0:7.2f}s {t1:7.3f}s  {how[:300]}", flush=True)
     times.append((name, t0, t1, how))
+    if x != y:
+        wrong += 1
+        print(f"  the lists of static web assets have another time: {x} and {y}")
     if differ:
         # is it us, or does `dotnet` not make the same twice either?
         sync(repo + "/", temp + "/ours/")

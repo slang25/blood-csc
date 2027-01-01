@@ -140,8 +140,6 @@ def build(w, ours, cache, *more, wait=0):
 
 def run(name):
     replays, files, changes = cases[name]
-    # static web assets are not taken over
-    if TAKEN and name == "web": replays = False
     w = f"{work}/{re.sub('[^a-z0-9]+', '-', name)}"
     cache = w + ".cache"
     results = []

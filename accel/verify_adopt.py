@@ -5,11 +5,13 @@
 
 FOLDER holds the stand-in (accel/build.sh). WORK is made if need be, and holds two worktrees of CLONE,
 `one` and `other`, and a cache of their own. `one` is built with the stand-in, which puts the build on the
-shelf. `other` is built with the real `dotnet`, cleaned, and built with the stand-in at the same path. Then every file, the
-text printed and the exit code are compared, and the real `dotnet` builds `other` once more: it should find
-nothing to compile, and change nothing. If there were generators that had not been seen in two checkouts, the
+shelf. `other` is built with the stand-in, and then once more with the real `dotnet`, which should find nothing to compile,
+and change nothing. Then `other` is cleaned, and built with the real `dotnet` alone, and every file, the text printed and
+the exit code are compared. Of web projects with SDK 11 the keys that the stand-in made are put back before that, as the SDK
+uses those that are there if they are good; and the times of files, which the lists of static web assets have in them, are
+not compared. If there were generators that had not been seen in two checkouts, the
 same is done in a third, where what they made is moved. Set KEEP_TRUTH=1 to use the real build of `other` of an
-earlier run, and OTHER=path to have it somewhere else. With EDIT=file, `other`
+earlier run, if the keys that it was made with are still there, and OTHER=path to have it somewhere else. With EDIT=file, `other`
 is one commit further than `one`, and that commit adds a line to the file, or changes nothing if the
 file is `-`. An assembly of a project that says
 `<Deterministic>false` is another every time, and is left out.
@@ -56,7 +58,43 @@ def compiled_again(at, facts):
     return c, t, sum(before.get(p) != after[p] for p in after)
 
 
-def tree(at):
+def keys(at):
+    """The files with the keys of web projects."""
+    return {os.path.relpath(p, at): open(p, "rb").read() for p in glob.glob(glob.escape(at) + "/**/obj/**/browser-tools-key.*.json", recursive=True)}
+
+
+def ids(files):
+    """What tells these keys from others, and gives none of them away."""
+    return {p: hashlib.sha256(data).hexdigest() for p, data in files.items()}
+
+
+def private(made):
+    """What is private in the keys `made`, by file, as it is and as the SDK writes it."""
+    found = {}
+    for p, data in made.items():
+        numbers = json.loads(data).get("parameters", {})
+        for n in filter(None, (numbers.get(x) for x in "dpq")):
+            found.setdefault(p, set()).update((n, n.replace("+", "\\u002B")))
+    return found
+
+
+def plant(at, files):
+    for p, data in files.items():
+        os.makedirs(os.path.dirname(f"{at}/{p}"), exist_ok=True)
+        open(f"{at}/{p}", "wb").write(data)
+
+
+def timeless(path):
+    """What is in a file, without the times of other files."""
+    data = contents(path)
+    name = os.path.basename(path)
+    if "/staticwebassets" not in path and ".staticwebassets." not in name: return data
+    if name == "staticwebassets.build.json.cache":
+        return b"right" if json.load(open(path[:-6]))["Hash"].encode() == data else data
+    return re.sub(rb'("LastWriteTime":"|<LastWriteTime>|"Name":"Last-Modified","Value":"|^{"Version":1,"Hash":")[^"<]*', rb"\1", data)
+
+
+def tree(at, contents=contents):
     """Every file that git does not know, and every empty folder."""
     files = {}
     known = set(subprocess.run(["git", "-C", at, "ls-files", "-z"], capture_output=True, text=True).stdout.split("\0"))
@@ -124,22 +162,40 @@ def check(b):
     print(f"  in {b}:")
     wrong = 0
     saved = work + "/truth-" + (b + (edit or "")).replace("/", "_") + ".json"
-    if os.environ.get("KEEP_TRUTH") and os.path.exists(saved):
-        code, text, t_real, truth = json.load(open(saved))
-    else:
-        git(b, "clean", "-xdfq")
-        code, text, _, t_real = build(b, "off")
-        truth = tree(b)
-        json.dump([code, text, t_real, truth], open(saved, "w"))
-    print(f"  dotnet: exit {code}, {t_real:.2f} s")
+    known = json.load(open(saved)) if os.environ.get("KEEP_TRUTH") and os.path.exists(saved) else None
+    before = keys(b)
+    # of another form, or made with other keys
+    if not isinstance(known, dict) or known["keys"] != ids(before): known = None
 
     git(b, "clean", "-xdfq")
+    if known: plant(b, before)
     c, said, notes, t = build(b, "explain")
-    print(f"  adopted: exit {c}, {t:.2f} s, {t_real / t:.1f} times as fast", *notes, sep="\n    ")
+    print(f"  adopted: exit {c}, {t:.2f} s", *notes, sep="\n    ")
     if not any("took over" in n for n in notes):
         print("  WRONG: nothing was taken over")
         return 1, notes
-    mine = tree(b)
+    mine, left, made = tree(b, timeless), tree(b), keys(b)
+    code_again, t_again, compiled = compiled_again(b, work + "/after")
+    print(f"  dotnet again: exit {code_again}, {t_again:.2f} s, {compiled} compilations")
+    wrong += compiled + (code_again != c)
+    wrong += differ(left, tree(b), "before and after dotnet again")
+    for p, forms in private(made).items():
+        # nobody else has them
+        others = [a, work + "/cache", *glob.glob(glob.escape(work) + "/truth-*")]
+        if subprocess.run(["grep", "-rlF", "-f", "-", *others], input="\n".join(forms).encode(), capture_output=True).stdout:
+            wrong += 1
+            print(f"  WRONG: {p} is somewhere else too")
+    if made: print(f"  {len(made) // 2} keys")
+
+    if known:
+        code, text, t_real, truth = (known[x] for x in ("code", "text", "time", "files"))
+    else:
+        git(b, "clean", "-xdfq")
+        plant(b, made)
+        code, text, _, t_real = build(b, "off")
+        truth = tree(b, timeless)
+        json.dump({"code": code, "text": text, "time": t_real, "files": truth, "keys": ids(made)}, open(saved, "w"))
+    print(f"  dotnet: exit {code}, {t_real:.2f} s, so that this was {t_real / t:.1f} times as fast")
     wrong += differ(truth, mine, "after dotnet, and after taking over")
     if c != code:
         wrong += 1
@@ -149,11 +205,6 @@ def check(b):
         x, y = lines(text), lines(said)
         lines_x, lines_y = set(x), set(y)
         print("  text differs:", *[l for l in x if l not in lines_y][:5], "--", *[l for l in y if l not in lines_x][:5], sep="\n    ")
-
-    c, t, compiled = compiled_again(b, work + "/after")
-    print(f"  dotnet again: exit {c}, {t:.2f} s, {compiled} compilations")
-    wrong += compiled + (c != code)
-    wrong += differ(mine, tree(b), "before and after dotnet again")
     print("  RIGHT" if wrong == 0 else f"  WRONG: {wrong}")
     return wrong, notes
 

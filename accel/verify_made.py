@@ -2,7 +2,7 @@
 
 For the scripts `accel/verify_*.py FOLDER WORK` that check one kind of project. FOLDER holds the stand-in
 (accel/build.sh), and WORK must not exist yet. SDK chooses the version (11.0.101), and WORKERS (8) how many run
-at the same time.
+at the same time. ONLY: the names of the checks to run instead of all, with semicolons between them, as in `ONLY="build; build, a commit further"`.
 """
 import concurrent.futures, os, subprocess, sys
 
@@ -43,6 +43,10 @@ def commit():
 
 def verify(jobs, remote=""):
     """Each of `jobs` is a script, what it is given after the clone, and variables for it. `remote`: where the clones say they are from."""
+    if only := [x.strip() for x in os.environ.get("ONLY", "").split(";") if x.strip()]:
+        if unknown := [x for x in only if x not in jobs]: sys.exit(f"ONLY names no check of ours: {'; '.join(unknown)}. There are: {'; '.join(jobs)}")
+        jobs = {k: v for k, v in jobs.items() if k in only}
+
     def do(name):
         script, args, variables = jobs[name]
         clone = work + "/" + "".join(c for c in name if c.isalnum())
