@@ -14,6 +14,9 @@ priv struct Skipped { project: u64, target: str, file: str }
 /// The file `path`, given to the task `task`. `copied`: an item that is to end up beside the output.
 priv struct Given { task: str, parameter: str, path: str, copied: bool }
 
+/// The file `from`, which the project instance `project` copies to `to` in its output folder when it is newer than what is there.
+priv struct Later { project: u64, to: str, from: str }
+
 /// A kind of task that ran, and the assembly it is in.
 priv struct Kind { name: str, assembly: str }
 
@@ -47,6 +50,7 @@ pub struct Recording {
     targets: Set<str>
     skipped: Vec<Skipped>
     given: Vec<Given>
+    later: Vec<Later>
     said: Vec<Said>
     /// Warnings of tasks other than the compiler, which MSBuild repeats in every build.
     warnings: Vec<str>
@@ -98,10 +102,17 @@ priv fn number_bytes(b: [u8]) -> u64 {
     v
 }
 
+/// The folder of the project instance `id`, and its output folder as MSBuild has it.
+pub fn Recording.output_of(r: Recording, id: u64) -> Option<(str, str)> {
+    let .Some(x) = r.projects.lookup(id) else { return .None }
+    for v in r.places.lookup(x.evaluation) ?? Vec.new<(str, str)>() { if v.0.lower() == "outdir" && v.1 != "" { return .Some((std.path.parent(x.file) ?? "/", v.1.clone())) } }
+    .None
+}
+
 priv fn recording(text: str) -> Recording { recording_bytes(std.bytes.of_str(text)) }
 
 priv fn recording_bytes(data: [u8]) -> Recording {
-    let r = Recording { programs: [], suites: [], user: "", succeeded: false, projects: Map.new<u64, Project>(), imports: [], unimported: [], kinds: [], ran: [], copied: [], targets: Set.new<str>(), skipped: [], given: [], said: [], warnings: [], pack_warnings: [], pack_warned: [], packing: Map.new<u64, Map<str, str>>(), packed: [], warned: [], compiler_warned: Map.new<u64, str>(), hashed: [], hashed_for: [], places: Map.new<u64, Vec<(str, str)>>(), assets: Map.new<str, Map<str, str>>() }
+    let r = Recording { programs: [], suites: [], user: "", succeeded: false, projects: Map.new<u64, Project>(), imports: [], unimported: [], kinds: [], ran: [], copied: [], targets: Set.new<str>(), skipped: [], given: [], later: [], said: [], warnings: [], pack_warnings: [], pack_warned: [], packing: Map.new<u64, Map<str, str>>(), packed: [], warned: [], compiler_warned: Map.new<u64, str>(), hashed: [], hashed_for: [], places: Map.new<u64, Vec<(str, str)>>(), assets: Map.new<str, Map<str, str>>() }
     let pos: u64 = 0
     let len = data.len()
     let starts: [u64; 8] = [0u64; 8]
@@ -139,6 +150,7 @@ priv fn recording_bytes(data: [u8]) -> Recording {
             'i' if n == 2 && std.slice.eq(tag, "import") => {
                 r.imports.push(unescaped_bytes(data[starts[1]..ends[1]]))
             }
+            'l' if n == 4 && std.slice.eq(tag, "later") => r.later.push(Later { project: number_bytes(data[starts[1]..ends[1]]), to: unescaped_bytes(data[starts[2]..ends[2]]), from: unescaped_bytes(data[starts[3]..ends[3]]) })
             'n' if n == 2 && std.slice.eq(tag, "noimport") => {
                 r.unimported.push(unescaped_bytes(data[starts[1]..ends[1]]))
             }
@@ -231,4 +243,12 @@ test "facts" {
     assert r.compiler_warned.get(7)? == "no\n"
     assert r.warned == [7u64, NOWHERE, 7, 9].to_vec()
     assert r.warnings == ["yes [/a/b.csproj::TargetFramework=net8.0]", "too", "/p : warning [TargetFramework=net8.0]", "/p(1): warning"].to_vec()
+}
+
+test "where files are copied to" {
+    let r = recording("project\t7\t/a/b.csproj\tnet8.0\t1\nproject\t8\t/c/d.csproj\t\t2\nplace\t1\tOutputPath\tx/\nplace\t1\tOutDir\tbin/Debug/\nlater\t7\td/x.txt\t/a/data/x.txt\n")
+    assert r.later.len() == 1 && r.later[0].project == 7 && r.later[0].to == "d/x.txt" && r.later[0].from == "/a/data/x.txt"
+    let of = r.output_of(7) ?? ("", "")
+    assert of.0 == "/a" && of.1 == "bin/Debug/"
+    assert r.output_of(8) is .None && r.output_of(9) is .None
 }
