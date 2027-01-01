@@ -272,6 +272,9 @@ priv fn copied_paths(text: str) -> Option<(str, str)> {
 
 priv fn is_project(path: str) -> bool { ending(path).ends_with("proj") }
 
+/// Where the task `CopyRefAssembly` puts the reference assembly `f` that a compiler wrote.
+priv fn reference_of(f: str) -> str { f.replace("/refint/", "/ref/") }
+
 /// What making a plan comes to.
 priv enum Made {
     Done { plan: Plan, sources: Sources }
@@ -743,23 +746,26 @@ priv fn empty_files(from: str, into: Set<str>) -> Vec<(str, str)> needs { std.sy
 
 /// Which copies are to be links, from what the tasks said of them one after another.
 priv struct Ties {
-    /// For a source and a target, whether the first task that names both makes links. When the source has changed that is the
-    /// one with something to do, and those after it find it done.
-    first: Map<str, bool>
-    /// The targets that were a real copy in the end, whatever was linked there before.
-    copied: Set<str>
+    /// For a source and a target, whether the last task that had something to do makes links. If none had, the first one that
+    /// names both: when the source has changed that one does it, and those after it find it done.
+    wanted: Map<str, bool>
+    /// The targets that were a real copy in the end, whatever was linked there before, and of what.
+    copied: Map<str, str>
 }
 
-priv fn Ties.none() -> Ties { Ties { first: Map.new<str, bool>(), copied: Set.new<str>() } }
+priv fn Ties.none() -> Ties { Ties { wanted: Map.new<str, bool>(), copied: Map.new<str, str>() } }
 
-/// `is_done`: it was not there already.
-priv fn Ties.note(mut t: Ties, from: str, to: str, links: bool, is_done: bool) {
+/// `links`: what the task is to make. `text`: what it said, which is that it made a link, a copy because there cannot be a
+/// link or is not to be one, or nothing as it was there already.
+priv fn Ties.note(mut t: Ties, from: str, to: str, links: bool, text: str) {
     let both = "$from\n$to"
-    if !t.first.contains(both) { t.first.insert(both, links) }
-    if is_done { if links { let _ = t.copied.remove(to) } else { let _ = t.copied.insert(to.clone()) } }
+    let is_done = !text.starts_with("Did not")
+    if is_done || !t.wanted.contains(both) { t.wanted.insert(both, links) }
+    if is_done { if text.starts_with(LINKS) { let _ = t.copied.remove(to) } else { t.copied.insert(to.clone(), from.clone()) } }
 }
 
-priv fn Ties.is_link(t: Ties, from: str, to: str) -> bool { (t.first.lookup("$from\n$to") ?? false) && !t.copied.contains(to) }
+/// Where a link was wanted and could not be made, it is for the next one to try again.
+priv fn Ties.is_link(t: Ties, from: str, to: str) -> bool { (t.wanted.lookup("$from\n$to") ?? false) && (t.copied.lookup(to) ?? from) == from }
 
 /// The copies, those of compiled files after the step that makes them. Gives back those that are links, with one other name
 /// of each file.
@@ -781,7 +787,7 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
     for s in m.plan.steps {
         for w in s.writes {
             let f = m.plan.files[w.to_u64()].clone()
-            if f.contains("/refint/") { all.push((f.clone(), f.replace("/refint/", "/ref/"))) }
+            if f.contains("/refint/") { all.push((f.clone(), reference_of(f))) }
         }
     }
     for c in r.copied {
@@ -792,7 +798,7 @@ pub fn Making.copies(mut m: Making, r: Recording, mut derived: Set<u32>, mut own
         let to = absolute(c.dir, t)
         if from == to { continue }
         if c.links == "symbolic" { m.refuse("${to} is to be a symbolic link"); continue }
-        ties.note(from, to, c.links == "hard", !c.text.starts_with("Did not"))
+        ties.note(from, to, c.links == "hard", c.text)
         if c.links == "hard" && is_same_file(from, to) { links.insert(from.clone(), to.clone()) }
         // the source with the version in it: it is made like the others that MSBuild writes
         if is_stamp(leaf(to)) && from == "$to.new" { continue }
@@ -1291,29 +1297,41 @@ test "copies say what they did" {
 }
 
 test "which copies are links" {
+    let (link, copy, not) = ("Creating hard link to copy \"", "Copying file from \"", "Did not copy from file \"")
     let a = Ties.none()
-    a.note("a", "t", true, true)
+    a.note("a", "t", true, link)
     assert a.is_link("a", "t") && !a.is_link("b", "t") && !a.is_link("a", "u")
     // a copy, which the next task would have linked
     let b = Ties.none()
-    b.note("a", "t", false, true)
-    b.note("a", "t", true, false)
+    b.note("a", "t", false, copy)
+    b.note("a", "t", true, not)
     assert !b.is_link("a", "t")
     // the same when neither had anything to do
     let c = Ties.none()
-    c.note("a", "t", false, false)
-    c.note("a", "t", true, false)
+    c.note("a", "t", false, not)
+    c.note("a", "t", true, not)
     assert !c.is_link("a", "t")
+    // the next task links it whether it is there or not, as it does not say that it is to skip what is unchanged
+    for first in [copy.clone(), not.clone()] {
+        let e = Ties.none()
+        e.note("a", "t", false, first)
+        e.note("a", "t", true, link)
+        assert e.is_link("a", "t")
+    }
     // a link to one, and then another that is the same
     let d = Ties.none()
-    d.note("a", "t", true, true)
-    d.note("b", "t", true, false)
+    d.note("a", "t", true, link)
+    d.note("b", "t", true, not)
     assert d.is_link("a", "t") && d.is_link("b", "t")
     // a copy in place of a link, and the other way round
-    d.note("c", "t", false, true)
+    d.note("c", "t", false, copy)
     assert !d.is_link("a", "t") && !d.is_link("c", "t")
-    d.note("a", "t", true, true)
+    d.note("a", "t", true, link)
     assert d.is_link("a", "t") && !d.is_link("c", "t")
+    // one that cannot be linked from where it is takes the place of a link; it may be possible the next time
+    d.note("b", "t", true, link)
+    d.note("b", "t", true, copy)
+    assert !d.is_link("a", "t") && d.is_link("b", "t")
 }
 
 test "what projects import" { assert is_imported("/p/A.props") && is_imported("/p/a.TARGETS") && !is_imported("/p/a.dll") }

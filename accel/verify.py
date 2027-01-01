@@ -9,7 +9,7 @@ that the stand-in left, so that a mistake of it would be built upon. Compared ar
 if its own two results differ in that file too, it does not count. REPOSITORY is changed: give it a clone. FILE is a source file
 in it that others depend on.
 """
-import hashlib, json, os, re, subprocess, sys, tempfile, time
+import atexit, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 from verify_zip import contents, linked
 
 shim, repo, file, args = os.path.abspath(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3], sys.argv[4:]
@@ -37,23 +37,21 @@ def names(at):
     return {p: same for same in found.values() if len(same) > 1 for p in same}, {p: n for (n, count), same in found.items() if count > len(same) for p in same}
 
 
-def packaged(number):
-    """The file in a package that has this number."""
-    if not packages:
-        for d, _, _ in os.walk(environment.get("NUGET_PACKAGES") or os.path.expanduser("~/.nuget/packages")):
-            for e in os.scandir(d): packages[e.inode()] = e.path
-    return packages.get(number) or sys.exit(f"there is no file {number} in the packages to link to")
-
-
-packages, elsewhere = {}, {}
+# a name of our own for each file elsewhere that one in the repository is linked to, so that it can be linked to again
+# wherever it is; they have to be on the file system of the repository, and outside of it
+anchors, elsewhere = tempfile.mkdtemp(prefix=".verify", dir=os.path.dirname(repo)), {}
+atexit.register(shutil.rmtree, anchors, ignore_errors=True)
 
 
 def sync(a, b):
-    """Makes the folder `b` like `a`. One of them is the repository; for the other we note what is linked to packages."""
+    """Makes the folder `b` like `a`. One of them is the repository; for the other we note what is linked to files elsewhere."""
     within, beyond = names(a)
     to_repo = b == repo + "/"
     if to_repo: beyond = elsewhere[a]
-    else: elsewhere[b] = beyond
+    else:
+        elsewhere[b] = beyond
+        for p, number in beyond.items():
+            if not os.path.exists(f"{anchors}/{number}"): os.link(os.path.join(a, p), f"{anchors}/{number}")
     # rsync makes links, but leaves those that are there and should not be
     was_within, was_beyond = names(b)
     for p in was_within.keys() | was_beyond.keys():
@@ -64,7 +62,7 @@ def sync(a, b):
     for p, number in beyond.items():
         if there.get(p) != number:
             os.remove(os.path.join(b, p))
-            os.link(packaged(number), os.path.join(b, p))
+            os.link(f"{anchors}/{number}", os.path.join(b, p))
 
 
 def tree():

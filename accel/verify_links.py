@@ -16,10 +16,13 @@ from verify_made import EARLY, LATE, commit, new, proj, put, refer, take, verify
 
 OWN = "<CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>true</CreateHardLinksForCopyFilesToOutputDirectoryIfPossible>"
 ALL = OWN + "<CreateHardLinksForCopyLocalIfPossible>true</CreateHardLinksForCopyLocalIfPossible><CreateHardLinksForAdditionalFilesIfPossible>true</CreateHardLinksForAdditionalFilesIfPossible>"
-# an assembly that is linked once more, and one that is copied before another task would link it
+# an assembly that is linked once more, one that is copied before another task would link it, and one that is linked then
+# all the same
 MAY = 'UseHardlinksIfPossible="$(CreateHardLinksForCopyFilesToOutputDirectoryIfPossible)"'
 COPY = '<Copy SourceFiles="@(IntermediateAssembly->\'%(FullPath)\')" DestinationFiles="$(OutDir)twice/{}.dll" SkipUnchangedFiles="true" {} />'
-TWICE = f'<Target Name="Twice" AfterTargets="CopyFilesToOutputDirectory">{COPY.format("linked", MAY)}{COPY.format("copied", "")}{COPY.format("copied", MAY)}</Target>'
+TWICE = f'<Target Name="Twice" AfterTargets="CopyFilesToOutputDirectory">{COPY.format("linked", MAY)}{COPY.format("copied", "")}{COPY.format("copied", MAY)}{COPY.format("relinked", "")}{COPY.format("relinked", MAY).replace("true", "false")}</Target>'
+# the reference assembly as any other file
+REFERENCE = f'<Target Name="Reference" AfterTargets="CopyFilesToOutputDirectory">{COPY.format("reference", MAY).replace("@(IntermediateAssembly", "@(IntermediateRefAssembly")}</Target>'
 # turned off: what is linked stays so until it is copied again, and the first edit after that is still recorded
 OFF = "project,after project,environment,body in environment,body again there,lost output there,environment back"
 COMMITS = LATE[LATE.index("commit,"):]
@@ -33,7 +36,7 @@ for d, properties in (("Own", OWN), ("All", ALL)):
     put(f"{d}/Core/Sum.cs", "namespace Core;\n/// <summary>Sum</summary>\npublic static class Sum\n{\n    /// <summary>Of</summary>\n    public static int Of(int a, int b) => a + b;\n}\n")
     put(f"{d}/Use/Use.csproj", proj(new, "", refer("Core/Core.csproj") + '<PackageReference Include="Newtonsoft.Json" Version="13.0.4" />'))
     put(f"{d}/Use/Twice.cs", "namespace Use;\npublic static class Twice\n{\n    public static string Of(int a) => Newtonsoft.Json.JsonConvert.SerializeObject(Core.Sum.Of(a, a));\n}\n")
-    put(f"{d}/Sharp/Sharp.fsproj", proj(new, "", take("Math.fs") + refer("Core/Core.csproj")))
+    put(f"{d}/Sharp/Sharp.fsproj", proj(new, "", take("Math.fs") + refer("Core/Core.csproj")).replace("</Project>", REFERENCE + "</Project>"))
     put(f"{d}/Sharp/Math.fs", "module Sharp.Math\nlet four () = Core.Sum.Of(2, 2)\n")
     put(f"{d}/App/App.csproj", proj(new, "<OutputType>Exe</OutputType>", refer("Use/Use.csproj", "Sharp/Sharp.fsproj")))
     put(f"{d}/App/Program.cs", "System.Console.WriteLine(Use.Twice.Of(2) + Sharp.Math.four());\n")
