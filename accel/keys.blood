@@ -118,7 +118,8 @@ priv fn open_in(d: [u8]) -> str fails { Stuck } {
     open
 }
 
-/// Whether `secret` is the SDK's file with the other half of `open`: if not, it makes another key.
+/// Whether `secret` is the SDK's file with the other half of `open`, and all its numbers belong together: if not, it makes
+/// another key.
 priv fn is_pair(open: str, secret: [u8]) -> bool {
     let text = std.text.from_utf8_lossy(secret)
     let values: Vec<Vec<u8>> = []
@@ -127,7 +128,57 @@ priv fn is_pair(open: str, secret: [u8]) -> bool {
         if v.len() != size { return false }
         values.push(v)
     }
-    open_half(values[0]) == open && secret_text(open, values) == secret.to_vec() && multiplied(values[3], values[4]) == values[0]
+    open_half(values[0]) == open && secret_text(open, values) == secret.to_vec() && is_key(values)
+}
+
+/// Whether these are the numbers of one RSA key.
+priv fn is_key(values: Vec<Vec<u8>>) -> bool {
+    let (e, d, p, q) = (values[1].clone(), values[2].clone(), values[3].clone(), values[4].clone())
+    if e != AFTER_MODULUS[2..].to_vec() || multiplied(p, q) != values[0] { return false }
+    let (p1, q1) = (one_less(p), one_less(q))
+    // what undoes `e` for each of the two, and `q` for `p`
+    is_one(rest_of(multiplied(e, values[5]), p1)) && is_one(rest_of(multiplied(e, values[6]), q1)) && is_one(rest_of(multiplied(q, values[7]), p))
+        && rest_of(d, p1) == values[5] && rest_of(d, q1) == values[6]
+}
+
+priv fn is_one(a: [u8]) -> bool {
+    for i in 0..a.len() { if a[i] != (if i + 1 == a.len() { 1u8 } else { 0u8 }) { return false } }
+    a.len() > 0
+}
+
+priv fn one_less(a: [u8]) -> Vec<u8> {
+    let all = a.to_vec()
+    let i = all.len()
+    while i > 0 { i -= 1; if all[i] > 0 { all[i] = all[i] - 1; break }; all[i] = 255 }
+    all
+}
+
+/// What is left of `a` when it is divided by `m`, in as many bytes as `m` has; nothing if `m` is nought.
+priv fn rest_of(a: [u8], m: [u8]) -> Vec<u8> {
+    if !(m.any { x => x != 0 }) { return [] }
+    // with room for one bit more
+    let by: Vec<u8> = [0u8].to_vec()
+    append(mut by, m)
+    let left: Vec<u8> = Vec.filled(by.len(), 0u8)
+    for c in a {
+        for k in 0..8u64 {
+            let carry = c >> (7 - k).to_u8() & 1
+            let i = left.len()
+            while i > 0 { i -= 1; let x = left[i]; left[i] = (x & 0x7F) << 1 | carry; carry = x >> 7 }
+            let i: u64 = 0
+            while i < left.len() && left[i] == by[i] { i += 1 }
+            if i < left.len() && left[i] < by[i] { continue }
+            let owed: u16 = 0
+            let i = left.len()
+            while i > 0 {
+                i -= 1
+                let x = 256 + left[i].to_u16() - by[i].to_u16() - owed
+                left[i] = (x & 0xFF).to_u8()
+                owed = if x < 256 { 1 } else { 0 }
+            }
+        }
+    }
+    left[1..].to_vec()
 }
 
 /// The bytes that `base64` makes `s` of.
@@ -163,13 +214,49 @@ priv fn unreal_half(open: str) -> str {
     base64(all)[0..open.len()].clone()
 }
 
-/// Whether the number that makes the key in `secret` private is in `d`, as it is or as the SDK writes it.
-priv fn holds(d: [u8], secret: [u8]) -> bool {
-    let text = std.text.from_utf8_lossy(secret)
-    for name in ["d", "p", "q"] {
-        let n = said_in(text, name)
-        if n == "" { continue }
-        for x in [std.bytes.of_str(n), std.bytes.of_str(in_json(n)), unbase64(n) ?? std.bytes.of_str(n)] { if std.bytes.find(d, 0, d.len(), x) < d.len() { return true } }
+/// What makes keys private, in each way that a file could have it. `first`: for the first two bytes of each, which of them it
+/// is, counted from 1; `next`: another one that starts the same.
+priv struct Forms { all: Vec<Vec<u8>>, first: Vec<u32>, next: Vec<u32> }
+
+/// Of the SDK's files `secrets`: the numbers themselves, and as text, as they are or as JSON has them, in one or two bytes a letter.
+priv fn forms_of(secrets: Vec<Vec<u8>>) -> Forms {
+    let f = Forms { all: [], first: Vec.filled(65536, 0u32), next: [] }
+    for s in secrets {
+        let text = std.text.from_utf8_lossy(s)
+        for name in ["d", "p", "q"] {
+            let n = said_in(text, name)
+            if n.len() < 8 { continue }
+            if unbase64(n) is .Some(b) { f.add(b) }
+            let ways = if n.contains("+") { [n.clone(), in_json(n)].to_vec() } else { [n.clone()].to_vec() }
+            for x in ways {
+                f.add(std.bytes.of_str(x))
+                let wide: Vec<u8> = []
+                for c in std.bytes.of_str(x) { wide.push(c); wide.push(0) }
+                f.add(wide)
+            }
+        }
+    }
+    f
+}
+
+priv fn Forms.add(mut f: Forms, move x: Vec<u8>) {
+    let k = x[0].to_u64() << 8 | x[1].to_u64()
+    f.next.push(f.first[k])
+    f.all.push(x)
+    f.first[k] = f.all.len().to_u32()
+}
+
+/// Whether any of them is in `d`. They are looked for all at once, as there can be a gigabyte to look through.
+fn Forms.are_in(f: Forms, d: [u8]) -> bool {
+    if d.len() < 2 { return false }
+    let first = f.first.view_of()
+    for i in 0..d.len() - 1 {
+        let n = first[d[i].to_u64() << 8 | d[i + 1].to_u64()]
+        while n != 0 {
+            let x = f.all[n.to_u64() - 1].view_of()
+            if x.len() <= d.len() - i && std.slice.eq(d[i..i + x.len()], x) { return true }
+            n = f.next[n.to_u64() - 1]
+        }
     }
     false
 }
@@ -180,18 +267,49 @@ test "products and letters for bytes" {
     assert unbase64("YQ") is .None && unbase64("Y-I=") is .None
 }
 
-test "two halves of a key" {
-    // small numbers, each as long as it is in a real one
+/// A key of small numbers, each as long as it is in a real one.
+priv fn small_key() -> Vec<Vec<u8>> {
     let values: Vec<Vec<u8>> = []
     for (_, size) in NUMBERS { values.push(Vec.filled(size, 0u8)) }
-    values[3][127] = 7
-    values[4][127] = 5
     values[0][255] = 35
+    values[1] = AFTER_MODULUS[2..].to_vec()
+    values[2][255] = 5
+    for (i, n) in [(3u64, 7u8), (4, 5), (5, 5), (6, 1), (7, 3)] { values[i][127] = n }
+    values
+}
+
+test "two halves of a key" {
+    let values = small_key()
     let open = open_half(values[0])
     assert open.len() == 392 && open_in(open_text(open))? == open
     assert is_pair(open, secret_text(open, values))
-    values[4][127] = 6
-    assert !is_pair(open, secret_text(open, values))
+    // none of them can be another
+    for i in 0..values.len() {
+        let bad = values.clone()
+        let end = bad[i].len() - 1
+        bad[i][end] = bad[i][end] + 2
+        assert !is_key(bad) && !is_pair(open, secret_text(open, bad))
+    }
     assert !is_pair(unreal_half(open), secret_text(open, values)) && unreal_half(open).len() == 392
     assert !is_pair(open, []) && (try open_in(b"{}")) is .Err(_)
+}
+
+test "what is left of a number" {
+    assert rest_of([1, 0, 1], [0, 10]) == [0u8, 7].to_vec()
+    assert rest_of([0xFF, 0xFF, 0xFF], [0xFF, 0xFE]) == [0x01u8, 0xFF].to_vec()
+    assert rest_of([5], [7]) == [5u8].to_vec() && rest_of([5], [0]).len() == 0
+    assert one_less([1, 0, 0]) == [0u8, 255, 255].to_vec()
+}
+
+test "a private half in something else" {
+    let values = small_key()
+    for i in 0..256u64 { values[2][i] = ((i * 7 + 251) & 255).to_u8() }
+    let secret = secret_text("", values)
+    let forms = forms_of([secret.clone()].to_vec())
+    let d = base64(values[2])
+    assert d.contains("+")
+    let wide: Vec<u8> = []
+    for c in std.bytes.of_str("(${in_json(d)})") { wide.push(c); wide.push(0) }
+    for x in [secret, std.bytes.of_str("a $d b"), values[2].clone(), wide] { assert forms.are_in(x) }
+    assert !forms.are_in(std.bytes.of_str(d[1..])) && !forms.are_in([]) && !forms.are_in([1])
 }

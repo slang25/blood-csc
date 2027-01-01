@@ -201,6 +201,7 @@ Not taken over:
 - a build in which Myriad writes sources, as it goes by the times of files
 - a web project whose static files are of a kind, or in an order, that we cannot make again, such as a Blazor WebAssembly program, or
   where the key of SDK 11 (see below) is damaged or only half there
+- a build in which the private half of such a key got into something else, such as an assembly, or two web projects have the same key
 - with version 1.0.0 of the SourceLink packages, the build of a clone in a `git worktree` or the other way round, as that
   version takes the root of a worktree for another folder
 - a checkout with unusual letters in its path, or where a project file looks for something in paths that is

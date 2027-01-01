@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 29
+priv const FORMAT: u64 = 30
 
 /// The one reason after which a saved build can replace the one that is here.
 priv const OTHER_COMMIT: str = "another commit is checked out"
@@ -287,7 +287,7 @@ priv enum Made {
 /// a project that has not changed, so its command is taken from there. `started`: when the build did. `whole`: whether
 /// everything was made to run.
 priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool, whole: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks, Zlib } {
-    let filter = Filter { endings: [], names: [], every: false, web: false, homes: [] }
+    let filter = Filter { endings: [], names: [], every: false, web: false, homes: [], served: [] }
     let plan = Plan { format: FORMAT, made: started, starts: "", refused: "", files: [], roles: [], steps: [], moves: [], parcels: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", head: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], sdk: "", programs: r.programs.clone(), suites: r.suites.clone(), unrunnable: "", mentions: [], targets: [], newer: false }
     let m = Making { plan: move plan, index: Map.new<str, u32>() }
 
@@ -454,10 +454,13 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     let copied_later = Set.new<str>()
     let embedded = Set.new<str>()
     let web = false
+    let served = Set.new<str>()
     for g in r.given {
         // of what a project refers to, only the names of types can matter to its texts
         let what = if g.task == "GenerateResource" && g.parameter == "References" { Studied.Assemblies } else { studied(g.task) }
         if g.task == "DefineStaticWebAssets" { web = true }
+        // all of them, wherever they are; what is made in `obj` is not watched for its time
+        if g.task == "GenerateStaticWebAssetsManifest" && g.parameter == "Assets" && !is_served(g.path) && !at.is_foreign(g.path) { served.insert(g.path.clone()) }
         if g.copied { copied_later.insert(g.path.clone()) }
         if g.task == "AssignCulture" { embedded.insert(g.path.clone()) }
         if g.task == "CreateCSharpManifestResourceName" {
@@ -518,6 +521,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     m.plan.filter.names = scan.names.items_view().to_vec()
     m.plan.filter.every = scan.every
     m.plan.filter.web = web
+    for f in served.items_view() { if m.role(f) == STILL || m.role(f) == INPUT { m.plan.filter.served.push(f.clone()) } }
     m.surroundings(scan, at, r)
     let digests: Vec<Digest> = []
     for h in m.plan.filter.homes.clone() { folders_below(h, m.plan.filter, mut m.plan.folders, mut digests) }
@@ -1275,7 +1279,7 @@ priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year:
                     if role == STILL || role == NAMES { return "$path has changed" }
                     changed[i] = true
                     any_changed = true
-                } else if role == STILL && w.filter.web && is_served(path) && floor_div(was.modified, 1_000_000_000) != floor_div(now.modified, 1_000_000_000) {
+                } else if role == STILL && w.filter.web && (is_served(path) || w.filter.served.contains(path)) && floor_div(was.modified, 1_000_000_000) != floor_div(now.modified, 1_000_000_000) {
                     return "$path was written again, and the list of static web assets has the time of it"
                 }
                 s.seen[i] = now
@@ -1308,7 +1312,7 @@ priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year:
     if moved.len() > 0 { SOURCES } else if relisted != "" { "$relisted has changed" } else { "" }
 }
 
-/// Whether the SDK takes the file `path` for a static web asset, if nobody tells it otherwise.
+/// Whether the SDK takes the file `path` for a static web asset, if nobody tells it otherwise. Others are in `Filter.served`.
 priv fn is_served(path: str) -> bool { path.contains("/wwwroot/") || path.ends_with(".css") || path.ends_with(".js") }
 
 /// Whether anything in a new folder matters.

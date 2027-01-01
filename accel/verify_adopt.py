@@ -11,12 +11,12 @@ the exit code are compared. Of web projects with SDK 11 the keys that the stand-
 uses those that are there if they are good; and the times of files, which the lists of static web assets have in them, are
 not compared. If there were generators that had not been seen in two checkouts, the
 same is done in a third, where what they made is moved. Set KEEP_TRUTH=1 to use the real build of `other` of an
-earlier run, and OTHER=path to have it somewhere else. With EDIT=file, `other`
+earlier run, if the keys that it was made with are still there, and OTHER=path to have it somewhere else. With EDIT=file, `other`
 is one commit further than `one`, and that commit adds a line to the file, or changes nothing if the
 file is `-`. An assembly of a project that says
 `<Deterministic>false` is another every time, and is left out.
 """
-import base64, glob, hashlib, json, os, re, subprocess, sys, time
+import glob, hashlib, json, os, re, subprocess, sys, time
 from verify_zip import contents, linked
 
 # they hold the times of files; MSBuild makes them again when it next runs
@@ -61,6 +61,21 @@ def compiled_again(at, facts):
 def keys(at):
     """The files with the keys of web projects."""
     return {os.path.relpath(p, at): open(p, "rb").read() for p in glob.glob(glob.escape(at) + "/**/obj/**/browser-tools-key.*.json", recursive=True)}
+
+
+def ids(files):
+    """What tells these keys from others, and gives none of them away."""
+    return {p: hashlib.sha256(data).hexdigest() for p, data in files.items()}
+
+
+def private(made):
+    """What is private in the keys `made`, by file, as it is and as the SDK writes it."""
+    found = {}
+    for p, data in made.items():
+        numbers = json.loads(data).get("parameters", {})
+        for n in filter(None, (numbers.get(x) for x in "dpq")):
+            found.setdefault(p, set()).update((n, n.replace("+", "\\u002B")))
+    return found
 
 
 def plant(at, files):
@@ -148,9 +163,12 @@ def check(b):
     wrong = 0
     saved = work + "/truth-" + (b + (edit or "")).replace("/", "_") + ".json"
     known = json.load(open(saved)) if os.environ.get("KEEP_TRUTH") and os.path.exists(saved) else None
+    before = keys(b)
+    # of another form, or made with other keys
+    if not isinstance(known, dict) or known["keys"] != ids(before): known = None
 
     git(b, "clean", "-xdfq")
-    if known: plant(b, {p: base64.b64decode(k) for p, k in known[4].items()})
+    if known: plant(b, before)
     c, said, notes, t = build(b, "explain")
     print(f"  adopted: exit {c}, {t:.2f} s", *notes, sep="\n    ")
     if not any("took over" in n for n in notes):
@@ -161,22 +179,22 @@ def check(b):
     print(f"  dotnet again: exit {code_again}, {t_again:.2f} s, {compiled} compilations")
     wrong += compiled + (code_again != c)
     wrong += differ(left, tree(b), "before and after dotnet again")
-    for p, k in made.items():
+    for p, forms in private(made).items():
         # nobody else has them
-        secret = json.loads(k).get("parameters", {}).get("d", "")
-        if secret and subprocess.run(["grep", "-rlF", secret.encode("utf-8"), a, work + "/cache"], capture_output=True).stdout:
+        others = [a, work + "/cache", *glob.glob(glob.escape(work) + "/truth-*")]
+        if subprocess.run(["grep", "-rlF", "-f", "-", *others], input="\n".join(forms).encode(), capture_output=True).stdout:
             wrong += 1
             print(f"  WRONG: {p} is somewhere else too")
     if made: print(f"  {len(made) // 2} keys")
 
     if known:
-        code, text, t_real, truth, _ = known
+        code, text, t_real, truth = (known[x] for x in ("code", "text", "time", "files"))
     else:
         git(b, "clean", "-xdfq")
         plant(b, made)
         code, text, _, t_real = build(b, "off")
         truth = tree(b, timeless)
-        json.dump([code, text, t_real, truth, {p: base64.b64encode(k).decode() for p, k in made.items()}], open(saved, "w"))
+        json.dump({"code": code, "text": text, "time": t_real, "files": truth, "keys": ids(made)}, open(saved, "w"))
     print(f"  dotnet: exit {code}, {t_real:.2f} s, so that this was {t_real / t:.1f} times as fast")
     wrong += differ(truth, mine, "after dotnet, and after taking over")
     if c != code:

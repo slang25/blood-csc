@@ -185,20 +185,45 @@ priv fn note_literals(text: str, mut to: Vec<str>) {
 priv const GENERATORS: [str; 6] = ["PolySharp.SourceGenerators", "CsvHelper.Generators", "Microsoft.Extensions.Logging.Generators", "MemoryPack.Generator", "InterfaceStubGeneratorV2", "Microsoft.AspNetCore.App.SourceGenerators"]
 
 /// The generator that made the source `name` in a debug file, if one did and we do not know it. `into`: where
-/// the project has its generators write files, or nothing. `analyzers`: the names of the assemblies that they can be in.
-priv fn unstudied(name: str, root: str, into: str, analyzers: Set<str>) -> str needs { std.sys.Fs } {
+/// the project has its generators write files, or nothing. `base`: what the compiler puts before the names of what they make.
+/// `analyzers`: the names of the assemblies that they can be in.
+priv fn unstudied(name: str, root: str, into: str, base: str, analyzers: Set<str>) -> str needs { std.sys.Fs } {
     let path = if name.starts_with("/_/") { "$root/${name[3..]}" } else { name.clone() }
     if (into == "" || !path.starts_with("$into/")) && !look(path).is_gone() { return "" }
-    let parts = path.split("/")
-    if parts.len() < 3 { return name.clone() }
-    // the assembly, the generator in it, and the name of the source, which can have slashes in it
-    let i = parts.len() - 2
-    while i > 0 {
-        i -= 1
-        for k in GENERATORS { if k == parts[i] { return "" } }
-        if analyzers.contains(parts[i]) { return parts[i].clone() }
+    if path.split("/").len() < 3 { return name.clone() }
+    let g = generator_of(path, base, analyzers)
+    for k in GENERATORS { if k == g { return "" } }
+    g
+}
+
+/// The assembly with the generator that made `path`. The name is the assembly, the generator in it, and what that calls
+/// the source, which can have slashes in it, and anything between them.
+priv fn generator_of(path: str, base: str, analyzers: Set<str>) -> str {
+    let rest = if base != "" && path.starts_with("$base/") { path[base.len() + 1..].clone() } else if path.starts_with("/") { "" } else { path.clone() }
+    let parts = rest.split("/")
+    if parts.len() >= 3 { return parts[0].clone() }
+    // it is not known where the name starts: one that we do not know comes first
+    parts = path.split("/")
+    let known = ""
+    for i in 0..parts.len() - 2 {
+        if (GENERATORS.any { k => k == parts[i] }) { known = parts[i].clone() } else if analyzers.contains(parts[i]) { return parts[i].clone() }
     }
-    parts[parts.len() - 3].clone()
+    if known != "" { known } else { parts[parts.len() - 3].clone() }
+}
+
+test "which generator made a source" {
+    let known = "Microsoft.AspNetCore.App.SourceGenerators"
+    let analyzers = Set.new<str>()
+    for x in ["Unknown", known.clone()] { analyzers.insert(x.clone()) }
+    assert generator_of("/r/obj/$known/G/File.cs", "/r/obj", analyzers) == known
+    // another one that calls its source so
+    assert generator_of("/r/obj/Unknown/G/$known/Sub/File.cs", "/r/obj", analyzers) == "Unknown"
+    assert generator_of("Unknown/G/$known/Sub/File.cs", "/r/obj", analyzers) == "Unknown"
+    assert generator_of("/elsewhere/Unknown/G/$known/Sub/File.cs", "/r/obj", analyzers) == "Unknown"
+    assert generator_of("/elsewhere/$known/G/Sub/File.cs", "/r/obj", analyzers) == known
+    // one that is not among the analyzers by that name
+    assert generator_of("/r/obj/Other/G/$known/Sub/File.cs", "/r/obj", analyzers) == "Other"
+    assert generator_of("/elsewhere/Other/G/File.cs", "/r/obj", analyzers) == "Other"
 }
 
 /// The generators of step `x` that we do not know, each with a name for our notes: which generator it is, in
@@ -219,10 +244,11 @@ priv fn unseen_by(x: Step, debug: [u8], way: Way) -> Vec<(str, str)> needs { std
     let blank = Way { from: way.from.clone(), to: way.from.clone(), old: way.old.clone(), new: "0".repeat(way.old.len()), versions: blank_versions, marks: blank_marks }
     let into = option_of(x.args, "/generatedfilesout:")
     if into != "" { into = absolute(std.path.parent(x.project) ?? "/", into) }
+    let base = if into != "" { into.clone() } else { std.path.parent(absolute(std.path.parent(x.project) ?? "/", option_of(x.args, "/out:"))) ?? "" }
     let analyzers = Set.new<str>()
     for a in x.args { if a.lower().starts_with("/analyzer:") && a.replace("\"", "").ends_with(".dll") { let f = leaf(a.replace("\"", "")); analyzers.insert(f[0..f.len() - 4].clone()) } }
     for n in documents(debug)? {
-        let g = unstudied(n, way.from, into, analyzers)
+        let g = unstudied(n, way.from, into, base, analyzers)
         if g == "" || once.contains(g) { continue }
         once.insert(g.clone())
         let from = ""
@@ -551,12 +577,12 @@ priv fn goods_of(p: Plan, s: State, r: Recording, root: str, started: i64, there
     for g in all { if g.path.ends_with(".nuget.dgspec.json") { let d = std.path.parent(g.path) ?? "/"; specs.insert(d.clone(), if specs.contains(d) { "" } else { std.text.from_utf8_lossy(g.data) }) } }
     let way = nowhere(root, p.commit, versions, stamps)
     as_listed(mut all)
-    for g in all { for x in secrets.values_view() { if holds(g.data, x) { return ([], [], "${g.path} has the private half of a key in it") } } }
     for g in all {
         if g.kind != OPEN_HALF { continue }
         let secret = secrets.remove("${std.path.parent(g.path) ?? "/"}/$SECRET_KEY") ?? Vec.new<u8>()
         let why = try {
             let open = open_in(g.data)?
+            if way.is_named(std.bytes.of_str(open)) { fail Stuck { why: "another web project has the same key" } }
             way.names.push((open.clone(), unreal_half(open)))
             if is_pair(open, secret) { "" } else { "${g.path} is not one half of a key whose other half is beside it" }
         } catch { Stuck { why } => "${g.path}: $why" }
@@ -717,9 +743,29 @@ priv fn donor_of(shelf: Shelf, at: Where, r: Recording, p: Plan, s: State, start
         let whole = v.info[0..next(v.info, "+", 0)].clone()
         for g in goods { if bound == "" && (g.path.contains(whole) || whole.contains("-") && has_part(g.data, whole)) { bound = "${leaf(g.path)} has a part of the version in it" } }
     }
+    let why = leak_in(goods, p)
+    if why != "" { return (.None, why) }
     let misled = false
     for f in p.files { if f.starts_with("${at.packages}/microsoft.build.tasks.git/1.0.") { misled = true; break } }
     (.Some(Donor { misled, stamps: move stamps, asker: move asker, parted, linked: is_linked(root), versions: move versions, format: FORMAT, bound, root, commit: shelf.commit.clone(), plan: p.clone(), state: s.clone(), sources: sources.clone(), goods: move goods, times: move times, modes: move modes, fixed: move fixed, unseen: move unseen, libraries: move used, restored: move restored, once: move once, empty: move empty, above: above_of(shelf.root, looks_up), looks_up, literals: move literals }), "")
+}
+
+/// Which of the files and texts that are to go on the shelf has the private half of a key in it, if one has: a project can
+/// have its key put into the assembly. `goods`: all of them.
+priv fn leak_in(goods: Vec<Good>, p: Plan) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let secrets: Vec<Vec<u8>> = []
+    for g in goods { if g.kind == SECRET_HALF { secrets.push(std.sys.Fs.read(g.path) ?? { return "${g.path} could not be read" }) } }
+    if secrets.len() == 0 { return "" }
+    let forms = forms_of(secrets)
+    let found = std.tasks.par_map_dynamic(goods, 1) { g => if forms.are_in(g.data) { g.path.clone() } else { "" } }
+    for f in found { if f != "" { return "$f has the private half of a key in it" } }
+    for x in p.parcels {
+        for k in x.packages {
+            if forms.are_in(k.listing) { return "a package has the private half of a key in it" }
+            for e in k.entries { if forms.are_in(e.text) { return "a package has the private half of a key in it" } }
+        }
+    }
+    ""
 }
 
 /// Stands for all of `b`. In pieces, because a build can be hundreds of megabytes.
@@ -1302,6 +1348,7 @@ priv fn fit(move saved: Donor, shelf: Shelf, at: Where, year: i32, notes: str, o
     }
     for f in mut p.folders { f = way.text(f)? }
     for f in mut p.filter.homes { f = way.text(f)? }
+    for f in mut p.filter.served { f = way.text(f)? }
     for f in mut p.said { f = way.text(f)? }
     for f in mut p.warnings { f = way.text(f)? }
     for x in mut p.parcels {
@@ -1609,10 +1656,13 @@ priv fn keys_here(d: Donor, mut way: Way, root: str, mut pairs: Map<str, Pair>) 
     let secrets = Map.new<str, Vec<u8>>()
     let wanted: Vec<str> = []
     let folders: Vec<(str, str)> = []
+    let before = Set.new<str>()
     for g in d.goods {
         if g.kind != OPEN_HALF { continue }
         let folder = std.path.parent(way.text(g.path)?) ?? "/"
         let old = open_in(g.data)?
+        if before.contains(old) { fail Unfit { why: "two web projects have the same key" } }
+        before.insert(old.clone())
         let open = try std.sys.Fs.read("$folder/$OPEN_KEY")
         let secret = try std.sys.Fs.read("$folder/$SECRET_KEY")
         if open is .Err(_) && secret is .Err(_) {
@@ -1638,6 +1688,12 @@ priv fn keys_here(d: Donor, mut way: Way, root: str, mut pairs: Map<str, Pair>) 
         let x = pairs.lookup(folder) ?? { fail Unfit { why: "no key could be made for a web project" } }
         way.names.push((old.clone(), x.open.clone()))
         secrets.insert("$folder/$SECRET_KEY", x.secret.clone())
+    }
+    // each is put in place of another by what it is, whichever project it is for
+    let after = Set.new<str>()
+    for n in way.names {
+        if before.contains(n.1) || after.contains(n.1) { fail Unfit { why: "two web projects have the same key" } }
+        after.insert(n.1.clone())
     }
     secrets
 }
@@ -1747,8 +1803,10 @@ priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks, Zlib } 
     for k in names {
         let g = d.goods[k]
         let to = way.place(g.path)?
-        if !over || (try std.sys.Fs.read(to)) is .Err(_) || read_digest(to) != digest(g.data) {
-            let from = way.place(g.from[0])?
+        let from = way.place(g.from[0])?
+        // it may have been made anew, and then not be what it was
+        if !over || (try std.sys.Fs.read(to)) is .Err(_) || read_digest(to) != read_digest(from) {
+            if over { let _ = try std.sys.Fs.remove(to) }
             if !link(from, to) {
                 let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: look(from).modified } }
                 let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
@@ -1757,8 +1815,10 @@ priv fn Taken.lay_out(mut t: Taken) needs { std.sys.Fs, std.tasks.Tasks, Zlib } 
         }
         let .Some(i) = index.lookup(to) else { continue }
         t.state.seen[i.to_u64()] = look(to)
-        t.state.seen[i.to_u64()].digest = digest(g.data)
-        t.hand.same[i.to_u64()] = 1
+        let now = read_digest(to)
+        t.state.seen[i.to_u64()].digest = now
+        let of: u8 = if index.lookup(from) is .Some(k) { t.hand.same[k.to_u64()] } else { 0 }
+        t.hand.same[i.to_u64()] = if of != 0 { of } else if now == digest(g.data) { 1 } else { 2 }
     }
 
     let targets = Set.new<u32>()

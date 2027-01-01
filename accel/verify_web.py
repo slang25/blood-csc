@@ -24,13 +24,14 @@ put("Parts/Button.razor.js", "export function press() { return 1; }\n")
 put("Parts/Words.cs", "namespace Parts;\npublic static class Words\n{\n    public static string Hello() => \"hello\";\n}\n")
 put("Parts/wwwroot/parts.css", "body { margin: 0; }\n")
 put("Parts/wwwroot/Parts.lib.module.js", "export function beforeWebStart() { }\n")
-put("Shop/Shop.csproj", web(refer("Parts/Parts.csproj")))
+# one of its static files is somewhere else
+put("Shop/Shop.csproj", web(refer("Parts/Parts.csproj") + '<Content Include="Brand/about.md" Link="wwwroot/about.md" />'))
+put("Shop/Brand/about.md", "# About\n")
 put("Shop/Program.cs", "var b = WebApplication.CreateBuilder(args);\nb.Services.AddRazorPages();\nvar app = b.Build();\napp.MapStaticAssets();\napp.MapRazorPages();\nConsole.WriteLine(Parts.Words.Hello());\nif (args.Length > 0) app.Run();\n")
 put("Shop/Pages/Index.cshtml", "@page\n@model Shop.Pages.IndexModel\n<h1>@Model.Title</h1>\n")
 put("Shop/Pages/Index.cshtml.css", "h1 { color: red; }\n")
 put("Shop/Pages/Index.cshtml.cs", "using Microsoft.AspNetCore.Mvc.RazorPages;\nnamespace Shop.Pages;\npublic class IndexModel : PageModel\n{\n    public string Title => Parts.Words.Hello();\n}\n")
 put("Shop/wwwroot/css/site.css", "h1 { font-size: 2em; }\n")
-# longer than what is compressed at once
 # compressed in pieces, and not the same if they were of another size
 put("Shop/wwwroot/js/long.js", "export const n = `\n" + "".join(f"{i * 7919 % 100003} {i ** 5 % 99991} {i ** 7 % 8191}\n" for i in range(15000)) + "`;\n")
 put("Shop/wwwroot/data+more/a b.txt", "text\n")
@@ -49,10 +50,12 @@ verify({
     "edits of a class, and commits": ("verify.py", ["Parts/Words.cs", "All.slnx"], {"STEPS": LATE}),
     "edits of a page": ("verify.py", ["Shop/Pages/Index.cshtml.cs", "All.slnx"], {"STEPS": "nothing,body,public,error,mended,commit,body after commit"}),
     "edits of a static file": ("verify.py", ["Shop/wwwroot/css/site.css", "All.slnx"], {"STEPS": "nothing,body,public,touch,new file,edit new file,file gone,commit,body after commit,branch,switch back,as it was"}),
+    "edits of a static file from elsewhere": ("verify.py", ["Shop/Brand/about.md", "All.slnx"], {"STEPS": "nothing,public,touch,commit,body after commit"}),
     "edits of a component's style": ("verify.py", ["Parts/Button.razor.css", "All.slnx"], {"STEPS": "nothing,body,public,commit,body after commit,branch,switch back,as it was"}),
     "build": ("verify_adopt.py", ["All.slnx"], {}),
     "build, a commit further": ("verify_adopt.py", ["All.slnx"], {"EDIT": "Parts/Words.cs"}),
     "build, with nothing new": ("verify_adopt.py", ["Admin"], {"EDIT": "-"}),
+    "build, with links": ("verify_adopt.py", ["All.slnx"], {"CreateHardLinksForCopyFilesToOutputDirectoryIfPossible": "true", "CreateHardLinksForCopyLocalIfPossible": "true"}),
     "release": ("verify_adopt.py", ["All.slnx", "-c", "Release"], {}),
     "run": ("verify_adopt.py", ["run", "--project", "Shop/Shop.csproj"], {}),
 })

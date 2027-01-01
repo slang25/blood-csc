@@ -180,6 +180,13 @@ def fresh(w):
             shutil.rmtree(os.path.dirname(d))
 
 
+def go_on(step, w):
+    """Makes the next change. If the keys go with it, they come back, or the two builds would each make others."""
+    had = keys(w)
+    step(w)
+    plant(w, {p: data for p, data in had.items() if not os.path.exists(f"{w}/{p}")})
+
+
 def again(w):
     """What the real `dotnet` still does after our build."""
     now = tree(w)
@@ -228,7 +235,7 @@ def run(name):
     code, text, _, slow = build(w, "off")
     steps = after if isinstance(after, list) else [after] if after else []
     for step in steps:
-        step(w)
+        go_on(step, w)
         code, text, _, slow = build(w, "off")
     truth = code, text, tree(w, timeless)
     lists = file_lists(w)
@@ -237,7 +244,7 @@ def run(name):
     code, text, notes, fast = build(w, "explain")
     took = any("took over" in n for n in notes)
     for step in steps:
-        step(w)
+        go_on(step, w)
         code, text, notes, fast = build(w, "explain")
     if steps and not took:
         notes = ["accel: nothing was taken over"] + notes
@@ -263,7 +270,10 @@ subprocess.run(["rm", "-rf", work + "/cache"])
 subprocess.run(["git", "-C", clone, "worktree", "prune"])
 head = subprocess.run(["git", "-C", clone, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 chosen = [n for n in scenarios if not only or n in only]
-faults = [n for n in ("second hand", "damaged", "killed", "killed at a commit", "at once") if not only or n in only]
+FAULTS = ("second hand", "damaged", "killed", "killed at a commit", "at once")
+faults = [n for n in FAULTS if not only or n in only]
+if unknown := [x for x in only if x not in scenarios and x not in FAULTS]:
+    sys.exit(f"ONLY names no scenario of ours: {', '.join(unknown)}")
 for p in [a, *map(place, chosen), *(f"{work}/s/{x}" for x in ("f1", "f2", "f3", "f4") if faults or x == "f1")]:
     if not os.path.exists(p):
         git(clone, "worktree", "add", "--detach", p, head)
