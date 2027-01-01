@@ -154,16 +154,14 @@ Single runs, on a busy machine. The stand-in always built second, with files and
 
 **Nor are web projects, in a take-over,** since 1 January. The SDK keeps lists of a web project's static files, with the path, hash, length and time of each, and the addresses that they are served at. SDK 11 also makes a private key in `obj` of every web project for Hot Reload, another one in each checkout. So no Debug build with a web project in it could be taken over there. Now a new checkout gets a key of its own, made by .NET's library as the SDK would, and everything that follows from it is worked out again: the script that has the public half in it, its compressed copy, their names, and the lists. The private half never leaves its checkout.
 
-| A fresh worktree, default settings, SDK 11.0.101 | `dotnet` | Stand-in |
-|---|---|---|
-| goa (46 compilations, 1 key), the first, in which generators are tried | 32.6 s | 37.4 s |
-| goa, the next | 24.6 s | 3.8 s |
-| Brighter (471 compilations, 16 keys), the first, in which generators are tried | 112.6 s | 138.0 s |
-| Brighter, the next | 36.8 s, 39.9 s | 26.5 s, 28.8 s |
+| A fresh worktree, default settings, SDK 11.0.101 | `dotnet` | The first take-over, in which generators are tried | The next |
+|---|---|---|---|
+| goa (46 compilations, 1 key) | 14.2 s, 9.0 s | 9.0 s, 3.1 s | 1.7 s, 0.8 s |
+| Brighter (471 compilations, 16 keys) | 94.3 s, 38.6 s | 27.2 s, 27.8 s | 30.9 s, 25.5 s |
 
-Single runs, all but the last row on a busy machine. Making a key takes 50 to 400 ms, and once took 1.4 s. goa's first compiled 31 assemblies and its next 9. In the next, `Goa.Functions.Core.dll` and its copies differ, which is the one that `dotnet` alone does not always make the same.
+Two rounds by turns in one place, with the keys already there and 8 processors for .NET. In the first round the compiler server was still cold, which `dotnet`, as the first of the three, paid for. So the second round is the one to compare. Making a key takes 50 to 400 ms, and once took 1.4 s. goa's first take-over compiled 31 assemblies and its next 8 or 9. `Goa.Functions.Core.dll` and its copies can differ afterwards, which is the one that `dotnet` alone does not always make the same.
 
-**Brighter gains least:** 396 of its assemblies are moved and 75 compiled, and those are its tests, the slowest of all. 74 of them have a method with the path in it, beside locals or lambdas. After a take-over 775 files were not what a real build had made, all of them assemblies. Another real build in the same place differed in 787, and all of the 775 were among them.
+**Brighter gains least:** 396 of its assemblies are moved and 75 compiled, and those are its tests, the slowest of all. 74 of them have a method with the path in it, beside locals or lambdas. After a take-over 784 files were not what a real build had made, all of them assemblies and their debug files. Two more real builds in the same place differed in 773 and 788, and all of the 784 were among those.
 
 - **.NET compresses in pieces of 131072 bytes.** `Stream.CopyTo` asks for a buffer of 81920 and uses all of the larger one that it gets. We had cut at 81920, which gave the same for our own test file, and for all but 8 of Brighter's 102 compressed files.
 - **A build taken over on top of an old one read all copies twice,** one after the other, once they had been made or compared. In Brighter that is 29,000 files and took 24 s, so that a take-over in a checkout that had its keys already was slower than `dotnet`: 48 to 54 s, and 26.7 s now. A commit in the same worktree goes the same way.
