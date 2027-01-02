@@ -5,6 +5,8 @@ pub struct Console {
     quiet: bool
     /// The lines about restoring packages.
     restores: bool
+    /// Nothing is printed but errors and the numbers at the end.
+    only_errors: bool
     /// What is said about each project whose packages were restored; nothing if all was up to date.
     restored: Vec<str>
     /// On a terminal: colours, and the messages of a project below it. Without the lines that move
@@ -39,7 +41,7 @@ priv const BOLD: str = "\u{1B}[1m"
 priv const PLAIN: str = "\u{1B}[m"
 
 pub fn Console.new(quiet: bool, restores: bool, terminal: bool, folder: str, started: u64) -> Console {
-    Console { quiet, restores, restored: [], terminal, folder: folder.clone(), started, warnings: [], errors: [], pending: Map.new<str, Vec<str>>(), held: "", patient: false, open: false, run: .None, sdk: "", keys: "", warned: [] }
+    Console { quiet, restores, only_errors: false, restored: [], terminal, folder: folder.clone(), started, warnings: [], errors: [], pending: Map.new<str, Vec<str>>(), held: "", patient: false, open: false, run: .None, sdk: "", keys: "", warned: [] }
 }
 
 /// Whether `dotnet build` would print for a terminal.
@@ -73,7 +75,7 @@ pub fn Console.begin(mut c: Console, p: Plan) needs { std.sys.Stdio } {
 }
 
 priv fn Console.begin_restore(mut c: Console) needs { std.sys.Stdio } {
-    if c.restores && !c.quiet {
+    if c.restores && !c.quiet && !c.only_errors {
         if c.terminal { c.line("Restore complete (${c.seconds()})") } else { 
             c.line("  Determining projects to restore...")
             if c.restored.len() == 0 { c.line("  All projects are up-to-date for restore.") }
@@ -104,7 +106,7 @@ priv fn Console.warn_watch(mut c: Console, w: Watch, i: u32) needs { std.sys.Std
     for k in 0..w.warnings.len() {
         if w.warned_by[k] != i { continue }
         let msg = w.warnings[k].clone()
-        if c.terminal { c.line("${c.indent()}${coloured(msg)}") } else { c.line(msg) }
+        if c.terminal { c.line("${c.indent()}${coloured(msg)}") } else if !c.only_errors { c.line(msg) }
         c.warnings.push(move msg)
     }
 }
@@ -115,7 +117,7 @@ pub fn Console.warn(mut c: Console, p: Plan, i: u32) needs { std.sys.Stdio } {
     for k in 0..p.warnings.len() {
         if p.warned_by[k] != i { continue }
         let w = p.warnings[k].clone()
-        if c.terminal { c.line("${c.indent()}${coloured(w)}") } else { c.line(w) }
+        if c.terminal { c.line("${c.indent()}${coloured(w)}") } else if !c.only_errors { c.line(w) }
         c.warnings.push(move w)
     }
 }
@@ -139,7 +141,7 @@ pub fn Console.compiled(mut c: Console, text: str, x: Step) needs { std.sys.Stdi
         if !warns && !l.contains(": error ") && !l.starts_with("error ") { continue }
         let one = if l.starts_with("warning ") || l.starts_with("error ") { "${if is_fsharp(x.csc) { "FSC" } else { "CSC" }} : $l" } else { l.clone() }
         let whole = with_project(one, x.project, x.framework)
-        if c.terminal { mine.push(coloured(one)) } else { c.line(whole) }
+        if c.terminal { mine.push(coloured(one)) } else if !warns || !c.only_errors { c.line(whole) }
         if warns { c.warnings.push(move whole); warnings += 1 } else { c.errors.push(move whole); errors += 1 }
     }
     if warnings > 0 { c.warned.push(x.clone()) }
@@ -160,7 +162,7 @@ pub fn Console.said(mut c: Console, text: str, x: Option<Step>) needs { std.sys.
 }
 
 priv fn Console.said_parts(mut c: Console, text: str, x: Option<(str, str)>) needs { std.sys.Stdio } {
-    if c.quiet { return }
+    if c.quiet || c.only_errors { return }
     if !c.terminal { c.line("  $text"); return }
     let .Some((name, to)) = cut(text, " -> ") else { c.line("  $text"); return }
     let mine: Vec<str> = []
@@ -195,9 +197,11 @@ pub fn Console.end(mut c: Console) needs { std.sys.Stdio } {
         return
     }
     c.line(if errors == 0 { "\nBuild succeeded." } else { "\nBuild FAILED." })
-    if warnings + errors > 0 { c.line("") }
-    for w in c.warnings.clone() { c.line(w) }
-    for e in c.errors.clone() { c.line(e) }
+    if !c.only_errors {
+        if warnings + errors > 0 { c.line("") }
+        for w in c.warnings.clone() { c.line(w) }
+        for e in c.errors.clone() { c.line(e) }
+    }
     let t = (std.perf.now_ns() - c.started) / 10_000_000
     c.line("    $warnings Warning(s)\n    $errors Error(s)\n\nTime Elapsed ${two(t / 360000)}:${two(t / 6000 % 60)}:${two(t / 100 % 60)}.${two(t % 100)}")
 }

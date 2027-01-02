@@ -123,6 +123,8 @@ pub struct Filter {
     web: bool
     /// Folders with a project in them: their `bin` and `obj` are left out.
     homes: Vec<str>
+    /// The `bin` and `obj` folders of other projects that something in the build came from. All others are left out as well.
+    kept: Vec<str>
     /// The static web assets that one cannot tell by their path, such as those that a project links into `wwwroot`.
     served: Vec<str>
 }
@@ -172,6 +174,8 @@ priv fn names_in(disk: str, folder: str, f: Filter, more: Vec<str>, mut below: V
         for m in more { if known.insert(m.clone()) { there.push(std.sys.DirEntry { name: m.clone(), kind: std.sys.FileKind.File }) } }
         there.sort_by { (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering => a.name.cmp(b.name) }
     }
+    // A project builds here, or one did that is elsewhere or gone.
+    let builds = f.homes.contains(folder) || there.any { e => is_project(e.name) } || there.all { e => e.name == "bin" || e.name == "obj" }
     for e in there {
         let is_folder = e.kind == std.sys.FileKind.Dir
         if e.kind == std.sys.FileKind.Symlink {
@@ -183,7 +187,7 @@ priv fn names_in(disk: str, folder: str, f: Filter, more: Vec<str>, mut below: V
         if !is_folder { if f.takes(folder, e.name) { names.push(e.name.clone()) }; continue }
         if e.name == ".git" { names.push(".git") }
         if e.name.starts_with(".") || e.name == "node_modules" { continue }
-        if (e.name == "bin" || e.name == "obj") && f.homes.contains(folder) { continue }
+        if (e.name == "bin" || e.name == "obj") && builds && (f.homes.contains(folder) || !f.kept.contains("$folder/${e.name}")) { continue }
         below.push("$folder/${e.name}")
     }
     names
@@ -255,7 +259,7 @@ test "folders" {
             std.sys.Fs.make_dir_all(std.path.parent(p)?)?
             std.sys.Fs.write(p, std.bytes.of_str("1"))?
         }
-        let f = Filter { endings: [], names: [], every: false, web: false, homes: ["/r/a"].to_vec(), served: [] }
+        let f = Filter { endings: [], names: [], every: false, web: false, homes: ["/r/a"].to_vec(), kept: [], served: [] }
         let all: Vec<str> = []
         let digests: Vec<Digest> = []
         folders_below("/r/a", f, mut all, mut digests)
@@ -265,6 +269,24 @@ test "folders" {
         assert listing("/r/a", f, mut none) == digests[0]
         std.sys.Fs.write("/r/a/new.cs", std.bytes.of_str("1"))?
         assert listing("/r/a", f, mut none) != digests[0]
+        // What other projects made is no concern of ours, unless something came from there.
+        for p in ["/r/b/b.csproj", "/r/b/bin/b.cs", "/r/b/obj/b.cs"] {
+            std.sys.Fs.make_dir_all(std.path.parent(p)?)?
+            std.sys.Fs.write(p, std.bytes.of_str("1"))?
+        }
+        let below: Vec<str> = []
+        let _ = listing("/r/b", f, mut below)
+        assert below.len() == 0
+        f.kept.push("/r/b/bin")
+        let _ = listing("/r/b", f, mut below)
+        assert below == ["/r/b/bin"].to_vec()
+        below.clear()
+        std.sys.Fs.make_dir_all("/r/c/bin/Debug")?
+        let _ = listing("/r/c", f, mut below)
+        assert below.len() == 0
+        std.sys.Fs.write("/r/c/run.sh", std.bytes.of_str("1"))?
+        let _ = listing("/r/c", f, mut below)
+        assert below == ["/r/c/bin"].to_vec()
     }
 }
 

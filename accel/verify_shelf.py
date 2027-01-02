@@ -289,9 +289,11 @@ if not only or faults or chosen:
     fresh(first)
     build(first, "explain")
 
+# what this one records may go on the shelf, and MSBuild then lists the files in another order than after a build of its own
+LAST = "error then fixed"
 wrong = 0
 with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-    for r in pool.map(run, chosen):
+    for r in pool.map(run, [n for n in chosen if n != LAST]):
         wrong += report(*r)
 
 if faults:
@@ -406,6 +408,9 @@ if "at once" in faults:
     for p, t in zip(places, truths):
         bad = [x for x in compare(t, (got[places.index(p)][0], "", tree(p, timeless))) if not x.startswith("text")]
         wrong += report("at once, " + os.path.basename(p), bad, " and ".join((got[i][2] or ["replayed"])[0][7:100] for i in (places.index(p), places.index(p) + 4)))
+
+if LAST in chosen:
+    wrong += report(*run(LAST))
 
 print("RIGHT" if not wrong else f"WRONG: {wrong}")
 sys.exit(wrong != 0)

@@ -465,9 +465,7 @@ priv fn run_program(given: Vec<str>, dotnet: str, log: str, here: str, home: str
     }
     for s in ask.set { sets.push((s.0.clone(), s.1.clone())); signature.push("\n${s.0}=${s.1}") }
 
-    let like: Vec<str> = ["build"].to_vec()
-    if !is_only_one(project, here) { like.push(project.clone()) }
-    for o in ask.options { like.push(o.clone()) }
+    let like = build_like(project, ask.options, !ask.options.contains("--no-restore"), here)
     let kept = kept_for(like, dotnet, here, home, log) ?? { return .None }
     let guard = std.sys.Fs.lock_path("${kept.folder}/build") ?? { return .None }
     let sdk = ""
@@ -477,7 +475,8 @@ priv fn run_program(given: Vec<str>, dotnet: str, log: str, here: str, home: str
         for a in ["msbuild", project.clone(), "-nologo", "-getProperty:NETCoreSdkVersion,TargetFrameworks", "-getItem:ProjectCapability"] { notice.question.push(a.clone()) }
         for p in ask.properties { notice.question.push("-p:$p") }
         if ask.framework != "" { notice.question.push("-p:TargetFramework=${ask.framework}") }
-        let code = build(kept, here, dotnet, home, env_pairs, Asked { quiet: true, restores: false, apart: false, run: .Some(notice.clone()) }, like, main, log, explain, t0)
+        let recorded = false
+        let code = build(kept, here, dotnet, home, env_pairs, Asked { quiet: true, restores: false, apart: false, only_errors: false, for_lines: false, target: "", options: [], run: .Some(notice.clone()) }, like, main, log, explain, t0, mut recorded)
         if code is .None { std.sys.Fs.Lock.release(move guard); return .None }
         if code is .Some(c) && c != 0 {
             std.sys.Fs.Lock.release(move guard)
@@ -487,7 +486,8 @@ priv fn run_program(given: Vec<str>, dotnet: str, log: str, here: str, home: str
         }
     } else {
         let why = kept.holds(env_pairs)
-        if why != "" { std.sys.Fs.Lock.release(move guard); left(explain, why, t0); return .None }
+        // what is started does not hang on the sources
+        if why != "" && why != SOURCES { std.sys.Fs.Lock.release(move guard); left(explain, why, t0); return .None }
     }
     let watch = kept.watch()
     std.sys.Fs.Lock.release(move guard)

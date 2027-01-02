@@ -1,0 +1,316 @@
+/// Our own C# compiler, for the compilations that no server is to do.
+///
+/// `csc` beside this program writes what Roslyn would, byte for byte, or says that it cannot. What it cannot do, or has an
+/// error to tell of, Roslyn does. It is only asked where the analyzers and generators are in a native library, since
+/// starting them with .NET takes as long as all that Roslyn does. Behind the build Roslyn then does some of them again, into a
+/// folder of its own, and if that is not the same, our compiler is not used for that project any more.
+namespace accel
+
+/// What the script below ends with if our compiler did it. Roslyn ends with 0 or 1.
+priv const BY_US: i32 = 100
+
+/// How many checks may wait, before builds come that are not checked.
+priv const WAITING: u64 = 64
+
+/// Our compiler, if it is to be used. `check`: one in so many of its compilations is checked.
+priv struct Own {
+    path: str
+    /// Which build of it this is.
+    id: str
+    check: u64
+    cache: str
+    /// The projects that it got wrong.
+    off: Set<str>
+}
+
+/// A compilation for Roslyn to do again. `at`: the folder of the project.
+@derive(bind.Pack)
+priv struct Proof {
+    format: u64
+    label: str
+    id: str
+    bincore: str
+    at: str
+    args: Vec<str>
+    /// What was read, as it was then, and what we made, with what was in it.
+    reads: Vec<(str, Seen)>
+    made: Vec<(str, Digest)>
+    said: str
+}
+
+priv fn cache_folder() -> str needs { std.sys.Env } {
+    "${std.sys.Env.var("XDG_CACHE_HOME") ?? "${std.sys.Env.var("HOME") ?? "/"}/.cache"}/blood-dotnet"
+}
+
+/// Our compiler, if the settings say so and there is a native library for it.
+priv fn own_compiler() -> Option<Own> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let set = settings_of(std.sys.Env.var("HOME") ?? "/")
+    let .Some(check) = set.csc else { return .None }
+    let here = std.path.parent(std.sys.Process.self_path() ?? "") ?? "/"
+    let path = "$here/csc"
+    let now = look(path)
+    if now.is_gone() { return .None }
+    let any = false
+    for e in std.sys.Fs.list("$here/aot") ?? Vec.new<std.sys.DirEntry>() { if e.name.ends_with(".list") { any = true } }
+    if !any { return .None }
+    let id = "${now.modified}-${now.len}"
+    let cache = cache_folder()
+    let off = Set.new<str>()
+    for l in (std.sys.Fs.read_text("$cache/csc-off") ?? "").lines() { if l.starts_with("$id\t") { off.insert(l[id.len() + 1..].clone()) } }
+    .Some(Own { path, id, check, cache, off: move off })
+}
+
+/// The command that has our compiler do `x`, and Roslyn if that does not. Both say what they have to say on standard output.
+/// A compiler that hangs is one that cannot do it.
+fn Own.command(o: Own, x: Step) -> std.sys.Command {
+    let bincore = std.path.parent(x.csc) ?? "/"
+    let c = std.sys.command("/bin/sh")
+    let script = r#"cd "$1" || exit 126; export DOTNET_ROOT="$2"; own=$3; roslyn=$4; shift 4; if said=$(timeout 120 "$own" "/roslyn:$roslyn" /aot+ "$@" 2>&1); then [ -z "$said" ] || printf '%s\n' "$said"; exit 100; fi; exec "$roslyn/csc" "$@""#
+    let first: Vec<str> = ["-c", script, "sh", std.path.parent(x.project) ?? "/", root_of_bincore(bincore), o.path.clone(), bincore].to_vec()
+    for a in first { std.sys.arg(mut c, a) }
+    for a in x.args { std.sys.arg(mut c, a) }
+    c
+}
+
+/// Puts down for Roslyn to do again what we made in step `i`, if it is its turn.
+fn Own.put_down(o: Own, p: Plan, s: State, i: u64, said: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let now = std.perf.now_ns()
+    if o.check == 0 || (now / 1000 + i) % o.check != 0 { return false }
+    let folder = "${o.cache}/proofs"
+    if (try std.sys.Fs.make_dir_all(folder)) is .Err(_) { return false }
+    if (std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>()).len() > WAITING { return false }
+    let x = p.steps[i]
+    let reads: Vec<(str, Seen)> = []
+    for f in x.reads { reads.push((p.files[f.to_u64()].clone(), s.seen[f.to_u64()])) }
+    let made: Vec<(str, Digest)> = []
+    for f in x.writes { made.push((p.files[f.to_u64()].clone(), s.seen[f.to_u64()].digest)) }
+    let proof = Proof { format: FORMAT, label: label(x), id: o.id.clone(), bincore: std.path.parent(x.csc) ?? "/", at: std.path.parent(x.project) ?? "/", args: x.args.clone(), reads: move reads, made: move made, said: said.clone() }
+    let b: Vec<u8> = Vec.with_capacity<u8>(x.reads.len() * 160 + 4096)
+    proof.pack(mut b.items)
+    (try std.sys.Fs.write_atomic("$folder/$now-${std.sys.Process.pid()}-$i.proof", b)) is .Ok(_)
+}
+
+/// The first argument of the process that does what was put down.
+priv const PROVE: str = "--blood-prove"
+
+/// Starts that process, if there is something for it to do. `wait`: until it is done, and with what it says.
+priv fn start_proving(wait: bool) needs { std.sys.Process } {
+    let c = std.sys.command(std.sys.Process.self_path() ?? "")
+    std.sys.arg(mut c, PROVE)
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: if wait { std.sys.Stream.Inherit } else { std.sys.Stream.Null }, own_group: false, reset_sigpipe: true, detached: !wait }
+    match try std.sys.spawn_io(c, options) {
+        .Err(_) => {}
+        .Ok(child) => if wait { let _ = try std.sys.IoChild.wait(move child) } else {
+            match std.sys.IoChild.detach(move child) { .Ok(_) => {}, .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child) } }
+        }
+    }
+}
+
+/// What that process does: one after the other, whoever put them down. If there is one already, it will get to ours.
+priv fn prove_all() -> u8 needs { Calls, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let _ = Calls.nice(15)
+    let cache = cache_folder()
+    let folder = "$cache/proofs"
+    let guard = std.sys.Fs.lock_path("$folder/lock") ?? { return 0 }
+    loop {
+        let next = ""
+        for e in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() { if e.name.ends_with(".proof") && (next == "" || e.name < next) { next = e.name.clone() } }
+        if next == "" { break }
+        let b = std.sys.Fs.read("$folder/$next") ?? Vec.new<u8>()
+        // out of the way before anything can go wrong with it
+        if (try std.sys.Fs.remove("$folder/$next")) is .Err(_) { break }
+        let read: Option<Proof> = try { let r = bind.reader_with_limit(b, b.len())?; let x: Proof = bind.Pack.unpack(b, mut r)?; .Some(x) } catch { _ => .None }
+        let .Some(x) = read else { continue }
+        if x.format != FORMAT { continue }
+        let t0 = std.perf.now_ns()
+        let work = "$folder/work"
+        let _ = try std.sys.Fs.remove_tree(work)
+        let why = x.prove(work)
+        match why {
+            .Right => { note("csc right", x.label, t0); std.sys.Stdio.eprintln("accel: our compiler was right about ${x.label}") }
+            .Unknown { why } => { note("csc not checked", "${x.label}: $why", t0); std.sys.Stdio.eprintln("accel: our compiler was not checked for ${x.label}, because $why") }
+            .Wrong { why } => {
+                note("csc wrong", "${x.label}: $why", t0)
+                x.turn_off(cache, work, why)
+            }
+        }
+        let _ = try std.sys.Fs.remove_tree(work)
+    }
+    std.sys.Fs.Lock.release(move guard)
+    0
+}
+
+/// The folder of the SDK's own .NET: `ROOT/sdk/VERSION/Roslyn/bincore`.
+priv fn root_of_bincore(bincore: str) -> str {
+    let root = bincore.clone()
+    for _ in 0..4 { root = std.path.parent(root) ?? "/" }
+    root
+}
+
+priv enum Proven { Right, Unknown { why: str }, Wrong { why: str } }
+
+/// What was changed since, or nothing.
+priv fn Proof.moved_on(x: Proof) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    // nobody has read those of the SDK and of packages, which do not change
+    let same = std.tasks.par_map_dynamic(x.reads, 8) { f => if f.1.digest == UNREAD { let now = look(f.0); now.modified == f.1.modified && now.len == f.1.len } else { read_digest(f.0) == f.1.digest } }
+    for i in 0..same.len() { if !same[i] { return "${x.reads[i].0} was changed meanwhile" } }
+    ""
+}
+
+/// Has Roslyn compile it into `work`, and compares.
+priv fn Proof.prove(x: Proof, work: str) -> Proven needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let changed = x.moved_on()
+    if changed != "" { return .Unknown { why: changed } }
+    let once = x.roslyn("$work/1") ?? { return .Unknown { why: "Roslyn did not start" } }
+    let differ: Vec<u64> = []
+    for i in 0..x.made.len() { if once.0[i] != x.made[i].1 { differ.push(i) } }
+    let silent = says_the_same(once.1, x.said)
+    if differ.len() == 0 && silent { return .Right }
+    let after = x.moved_on()
+    if after != "" { return .Unknown { why: after } }
+    // some generators never make the same twice
+    let twice = x.roslyn("$work/2") ?? { return .Unknown { why: "Roslyn did not start" } }
+    let left: Vec<str> = []
+    for i in differ { if twice.0[i] == once.0[i] { left.push(x.made[i].0.clone()) } }
+    if !silent && says_the_same(once.1, twice.1) { left.push("what it says: ${once.1.trim()}") }
+    if left.len() == 0 { return .Unknown { why: "Roslyn does not make it the same twice" } }
+    .Wrong { why: "not the same: ${std.text.join(left, ", ")}" }
+}
+
+/// Whether two compilers said the same, in whatever order.
+priv fn says_the_same(a: str, b: str) -> bool { sorted_lines(a) == sorted_lines(b) }
+
+priv fn sorted_lines(t: str) -> Vec<str> {
+    let r: Vec<str> = []
+    for l in t.lines() { let l = l.trim(); if l != "" { r.push(l.clone()) } }
+    r.sort()
+    r
+}
+
+/// What Roslyn makes of it in `work`, for each file that we made, and what it says.
+priv fn Proof.roslyn(x: Proof, work: str) -> Option<(Vec<Digest>, str)> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let (args, folders) = mirrored(x.args, x.at, work)
+    for d in folders { if (try std.sys.Fs.make_dir_all(d)) is .Err(_) { return .None } }
+    let all = std.sys.run_batch([alone(x.bincore, args, x.at)].to_vec(), 1) ?? { return .None }
+    if !(all[0].status is .Code { code: 0 | 1 }) { return .None }
+    let digests: Vec<Digest> = []
+    for m in x.made { digests.push(read_digest("$work${m.0}")) }
+    .Some((digests, all[0].stdout.clone()))
+}
+
+/// The arguments with all that is written put below `work`, under the path that it has otherwise, and told to write that
+/// path where it goes into what is made. And the folders that have to be there.
+priv fn mirrored(args: Vec<str>, at: str, work: str) -> (Vec<str>, Vec<str>) {
+    let out: Vec<str> = ["/nologo"].to_vec()
+    let folders: Vec<str> = []
+    let maps: Vec<(str, str)> = []
+    for a in args {
+        let (name, value) = written_option(a)
+        if name == "pathmap" { for m in pairs_of(value) { maps.push(m.clone()) } }
+        let is_folder = name == "generatedfilesout"
+        if value == "" || !is_folder && name != "out" && name != "refout" && name != "pdb" && name != "doc" && name != "errorlog" { out.push(a.clone()); continue }
+        let end = if name == "errorlog" { value.find(",") ?? value.len() } else { value.len() }
+        let (path, rest) = (value[0..end].clone(), value[end..].clone())
+        let full = std.path.normalize(if path.starts_with("/") { path } else { "$at/$path" })
+        let folder = if is_folder { full.clone() } else { std.path.parent(full) ?? "/" }
+        if !folders.contains(folder) { folders.push(folder) }
+        out.push("/$name:$work$full$rest")
+    }
+    let made: Vec<str> = []
+    for f in folders {
+        let to = f.clone()
+        let best: u64 = 0
+        for m in maps {
+            let from = if m.0.ends_with("/") { m.0[0..m.0.len() - 1].clone() } else { m.0.clone() }
+            if from.len() >= best && (f == from || f.starts_with("$from/")) { best = from.len(); let onto = if m.1.ends_with("/") { m.1[0..m.1.len() - 1].clone() } else { m.1.clone() }; to = "$onto${f[from.len()..]}" }
+        }
+        out.push("/pathmap:${escaped("$work$f/")}=${escaped("$to/")}")
+        made.push("$work$f")
+    }
+    (out, made)
+}
+
+priv fn escaped(s: str) -> str { s.replace(",", ",,").replace("=", "==") }
+
+/// An option's name in lower case and its value without quotes, or nothing.
+priv fn written_option(a: str) -> (str, str) {
+    if !a.starts_with("/") && !a.starts_with("-") { return ("", "") }
+    let k = a.find(":") ?? { return ("", "") }
+    let name = a[1..k].lower()
+    if name.contains("/") { return ("", "") }
+    (name, a[k + 1..].clone().replace("\"", ""))
+}
+
+/// What `a=b,c=d` says; `,,` and `==` are one character of a path.
+priv fn pairs_of(value: str) -> Vec<(str, str)> {
+    let r: Vec<(str, str)> = []
+    for p in value.replace(",,", "\u{1}").split(",") {
+        let q = p.replace("==", "\u{2}")
+        let k = q.find("=") ?? { continue }
+        r.push((q[0..k].clone().replace("\u{1}", ",").replace("\u{2}", "="), q[k + 1..].clone().replace("\u{1}", ",").replace("\u{2}", "=")))
+    }
+    r
+}
+
+/// It was wrong: our compiler does not do this project any more, and the assembly that it made goes, so that whoever builds
+/// next has Roslyn make it. Both are kept, and the next command says so.
+priv fn Proof.turn_off(x: Proof, cache: str, work: str, why: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let old = try { std.sys.Fs.read_text("$cache/csc-off")? } catch { _ => "" }
+    let _ = try std.sys.Fs.write_atomic("$cache/csc-off", std.bytes.of_str("$old${x.id}\t${x.label}\n"))
+    let aside = "$cache/wrong/csc-${std.sys.Clock.wall().ns}"
+    let _ = try std.sys.Fs.make_dir_all(aside)
+    let _ = try std.sys.Fs.write("$aside/args", std.bytes.of_str("${x.bincore}\n${x.at}\n${std.text.join(x.args, "\n")}\n"))
+    for m in x.made {
+        if (try std.sys.Fs.read(m.0)) is .Ok(b) { let _ = try std.sys.Fs.write("$aside/ours-${leaf(m.0)}", b) }
+        if (try std.sys.Fs.read("$work/1${m.0}")) is .Ok(b) { let _ = try std.sys.Fs.write("$aside/roslyn-${leaf(m.0)}", b) }
+    }
+    if x.made.len() > 0 && read_digest(x.made[0].0) == x.made[0].1 { let _ = try std.sys.Fs.remove(x.made[0].0) }
+    let news = "accel: WRONG: our C# compiler did not make of ${x.label} what Roslyn makes, $why\naccel: build it again, and Roslyn does it, as from now on. Both are in $aside"
+    std.sys.Stdio.eprintln(news)
+    let before = try { std.sys.Fs.read_text("$cache/csc-news")? } catch { _ => "" }
+    let _ = try std.sys.Fs.write_atomic("$cache/csc-news", std.bytes.of_str("$before$news\n"))
+}
+
+/// Says what was found wrong since the last command.
+priv fn tell_news() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let file = "${cache_folder()}/csc-news"
+    let t = std.sys.Fs.read_text(file) ?? { return }
+    let _ = try std.sys.Fs.remove(file)
+    std.sys.Stdio.eprintln(t.trim())
+}
+
+/// The first argument that has the compilations of all plans listed, for `accel/native.py`: a response file for each in the
+/// folder after it, with what a native library is made from.
+priv const LIST: str = "--blood-compilations"
+
+priv fn list_compilations(to: str) -> u8 needs { std.sys.Fs, std.sys.Env } {
+    let n: u64 = 0
+    let cache = cache_folder()
+    for e in std.sys.Fs.list(cache) ?? Vec.new<std.sys.DirEntry>() {
+        let .Some(p) = Kept { folder: "$cache/${e.name}" }.plan() else { continue }
+        if p.refused != "" { continue }
+        for x in p.steps {
+            if is_fsharp(x.csc) { continue }
+            let at = std.path.parent(x.project) ?? "/"
+            let lines: Vec<str> = ["#${label(x)}", "/roslyn:${std.path.parent(x.csc) ?? "/"}"].to_vec()
+            for a in x.args {
+                let (name, value) = written_option(a)
+                if name == "analyzer" || name == "a" { for f in value.replace(";", ",").split(",") { if f != "" { lines.push("/analyzer:${std.path.join(at, f)}") } } }
+                if name == "reference" || name == "r" { lines.push("/r:${std.path.join(at, value)}") }
+            }
+            if (try std.sys.Fs.write("$to/$n.rsp", std.bytes.of_str(std.text.join(lines, "\n")))) is .Err(_) { return 1 }
+            n += 1
+        }
+    }
+    0
+}
+
+test "what Roslyn writes elsewhere" {
+    let (args, folders) = mirrored(["/out:obj/a.dll", "/refout:\"obj/ref/a.dll\"", "/r:/x/y.dll", "/pathmap:/r/=/_/,/r/p==q/=/z", "/warn:10", "/errorlog:/r/e.json,version=2", "a.cs"].to_vec(), "/r/p", "/w")
+    assert args[1] == "/out:/w/r/p/obj/a.dll" && args[2] == "/refout:/w/r/p/obj/ref/a.dll" && args[3] == "/r:/x/y.dll" && args[6] == "/errorlog:/w/r/e.json,version=2"
+    assert args[8..].to_vec() == ["/pathmap:/w/r/p/obj/=/_/p/obj/", "/pathmap:/w/r/p/obj/ref/=/_/p/obj/ref/", "/pathmap:/w/r/=/_/"].to_vec()
+    assert folders == ["/w/r/p/obj", "/w/r/p/obj/ref", "/w/r"].to_vec()
+    assert pairs_of("/a,,b=/c==d,/e=/f") == [("/a,b", "/c=d"), ("/e", "/f")].to_vec()
+    assert written_option("/home/a:b") == ("", "") && written_option("-OUT:x").0 == "out"
+    assert says_the_same("b\na\n", "a\n\nb") && !says_the_same("a", "")
+}

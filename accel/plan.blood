@@ -3,7 +3,7 @@
 namespace accel
 
 /// Changes whenever what a plan holds or means does.
-priv const FORMAT: u64 = 30
+priv const FORMAT: u64 = 34
 
 /// The one reason after which a saved build can replace the one that is here.
 priv const OTHER_COMMIT: str = "another commit is checked out"
@@ -55,6 +55,8 @@ pub struct Plan {
     starts: str
     /// Why this build cannot be replayed; then only the project files are watched.
     refused: str
+    /// It was asked for without the compiler's server, so we do not start one either.
+    serverless: bool
     files: Vec<str>
     roles: Vec<u8>
     steps: Vec<Step>
@@ -85,6 +87,9 @@ pub struct Plan {
     user: str
     /// The year in which it was made, if that is written into the output, or 0.
     year: i32
+    /// The repository whose documents the package MarkdownSnippets keeps up, or nothing, and what stands for all it goes by.
+    documents: str
+    quoted: Digest
     /// Cached `(bincore_dir, compiler_commit_hash)` so replay never reads `VBCSCompiler.dll`.
     server_hashes: Vec<(str, str)>
     /// The version of the SDK.
@@ -137,6 +142,9 @@ pub struct Watch {
     commit: str
     head: str
     year: i32
+    /// The repository whose documents the package MarkdownSnippets keeps up, or nothing, and what stands for all it goes by.
+    documents: str
+    quoted: Digest
     said: Vec<str>
     said_after: Vec<u32>
     warnings: Vec<str>
@@ -199,7 +207,7 @@ pub fn Where.is_foreign(w: Where, path: str) -> bool { path.starts_with("${w.roo
 priv fn matters(name: str, variables: [u64]) -> bool {
     match name {
         "PATH" | "PWD" | "OLDPWD" | "SHLVL" | "TERM" | "_" => return false
-        "HOME" | "LANG" | "LC_ALL" | "TMPDIR" | "USER" | "TZ" => return true
+        "HOME" | "LANG" | "LC_ALL" | "USER" | "TZ" => return true
         _ => {}
     }
     let small = name.lower()
@@ -209,6 +217,24 @@ priv fn matters(name: str, variables: [u64]) -> bool {
     let hi = variables.len()
     while lo < hi { let m = (lo + hi) / 2; if variables[m] < h { lo = m + 1 } else { hi = m } }
     lo < variables.len() && variables[lo] == h
+}
+
+/// Has `TMPDIR` matter if the build has a file there. Every session and job can have another one, and mostly nothing comes of
+/// that. Project files that ask where it is have been seen by `note_variables`.
+fn Plan.note_temporary(mut p: Plan, at: Where) {
+    let folder = ""
+    for e in at.environment { if e.starts_with("TMPDIR=") { folder = e[7..].clone() } }
+    while folder.len() > 1 && folder.ends_with("/") { folder = folder[0..folder.len() - 1].clone() }
+    if folder == "" { folder = "/tmp" }
+    // all of it can be there, as a checkout that somebody tries something in
+    for all in [at.folder.clone(), at.packages.clone(), at.root.clone(), p.checkout.clone()] { if all.starts_with("$folder/") { return } }
+    let h = name_hash(std.bytes.of_str("TMPDIR"))
+    let found = false
+    for f in p.files { if f.starts_with("$folder/") { found = true; break } }
+    if !found || p.variables.contains(h) { return }
+    p.variables.push(h)
+    p.variables.sort()
+    p.environment = relevant(at.environment, p.variables)
 }
 
 /// The variables that matter, in order. Their values can be secret, and the plan is a file: only a
@@ -287,8 +313,8 @@ priv enum Made {
 /// a project that has not changed, so its command is taken from there. `started`: when the build did. `whole`: whether
 /// everything was made to run.
 priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: i32, patient: bool, whole: bool) -> Made needs { std.sys.Fs, std.tasks.Tasks, Zlib } {
-    let filter = Filter { endings: [], names: [], every: false, web: false, homes: [], served: [] }
-    let plan = Plan { format: FORMAT, made: started, starts: "", refused: "", files: [], roles: [], steps: [], moves: [], parcels: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", head: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], sdk: "", programs: r.programs.clone(), suites: r.suites.clone(), unrunnable: "", mentions: [], targets: [], newer: false }
+    let filter = Filter { endings: [], names: [], every: false, web: false, homes: [], kept: [], served: [] }
+    let plan = Plan { format: FORMAT, made: started, starts: "", refused: "", serverless: false, documents: "", quoted: GONE, files: [], roles: [], steps: [], moves: [], parcels: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", head: "", said: [], said_after: [], warnings: r.warnings.clone(), warned_by: [], user: r.user.clone(), year: 0, server_hashes: [], sdk: "", programs: r.programs.clone(), suites: r.suites.clone(), unrunnable: "", mentions: [], targets: [], newer: false }
     let m = Making { plan: move plan, index: Map.new<str, u32>() }
 
     // the project files, which matter even if the rest cannot be replayed
@@ -309,7 +335,7 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     let scan = Scan.new()
     let versioned = is_versioned(r, at.packages)
     let beginnings = projects.clone()
-    if versioned { for v in [services(), settings()] { for name in v { scan.variables.insert(name_hash(std.bytes.of_str(name))) } } }
+    if versioned { for v in [services(), other_settings()] { for name in v { scan.variables.insert(name_hash(std.bytes.of_str(name))) } } }
     for t in m.plan.targets { scan.started.insert(t.clone()) }
     let sources = Sources { made: started, why: "", lists: [], whys: [], mentions: [] }
     let init_files = m.plan.files.clone()
@@ -332,6 +358,8 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         }
         let ours = !at.is_foreign(p)
         let s = std.text.from_utf8_lossy(init_scanned[idx].0)
+        if ours && wants_no_server(s) { m.plan.serverless = true }
+        if asks_where_temporary(s) { scan.variables.insert(name_hash(std.bytes.of_str("TMPDIR"))) }
         let users: Vec<str> = if is_project(p) { [p.clone()].to_vec() } else { projects.clone() }
         scan.take(s, Place { file: p.clone(), projects: move users }, ours)
         let started_only = scan.of_started(s)
@@ -359,12 +387,26 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
     let versions = false
     let execs = false
     let seen = false
+    let quoting = false
     for k in r.kinds {
         if k.assembly.starts_with("${at.packages}/minver/") { continue }
         if k.assembly.starts_with("${at.packages}/nerdbank.gitversioning/3.") && makes_version(k.name) { continue }
         if k.name == "Exec" || k.name.ends_with(".Exec") { execs = true; continue }
         if is_ours(k) { continue }
+        if quotes(k.name, k.assembly, at.packages) { quoting = true; continue }
         if studied(k.name) == Studied.No { m.refuse("the task ${k.name} is not one we know (${k.assembly})") }
+    }
+    if quoting {
+        let root = quoting_root(at.folder)
+        for p in projects { if is_project(p) && !at.is_foreign(p) && quoting_root(std.path.parent(p) ?? "/") != root { m.refuse("$p is in another repository, whose documents we do not look at") } }
+        let q = quoted(root)
+        if root == "" { m.refuse("there is no repository whose documents could be looked at") }
+        if q.why != "" { m.refuse("we cannot tell what goes into the documents, as ${q.why}") }
+        // what it writes is the same the next time, when it has nothing to do
+        let late = q.late(r.quoting, r.quoted)
+        if late != "" { if patient { return .Incomplete { why: "$late changed during the build" } }; m.refuse("$late changes during the build") }
+        m.plan.documents = root
+        m.plan.quoted = q.digest
     }
     for s in r.skipped { if s.target != "CoreCompile" && !may_be_skipped(s.target) { m.refuse("the target ${s.target} has inputs of its own, and is not one we know") } }
 
@@ -470,6 +512,8 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
         }
         if g.task == "FindAppConfigFile" && leaf(g.path).lower() == "app.config" { let _ = m.file(g.path, STILL) }
         if what != Studied.Contents && what != Studied.Assemblies { continue }
+        // every file of the project that is not compiled, in case one is an assembly that something refers to
+        if g.task == "ResolveAssemblyReference" && g.parameter == "CandidateAssemblyFiles" && !is_assembly(g.path) { continue }
         if g.path.ends_with(".cache") || g.parameter.contains("Cache") || g.parameter == "StateFile" { continue }
         if m.index.lookup(g.path) is .Some(i) && derived.contains(i) {
             if what == Studied.Contents { m.refuse("${g.task} reads ${g.path}, which is compiled") }
@@ -517,6 +561,13 @@ priv fn plan_of(r: Recording, old: Option<Plan>, at: Where, started: i64, year: 
 
     // files that could turn up
     for p in projects { if is_project(p) { let d = std.path.parent(p) ?? "/"; if !m.plan.filter.homes.contains(d) { m.plan.filter.homes.push(move d) } } }
+    for f in m.plan.files.clone() {
+        if m.role(f) != STILL && m.role(f) != INPUT { continue }
+        for name in ["/bin/", "/obj/"] {
+            let i = next(f, name, 0)
+            while i < f.len() { let d = f[..i + 4].clone(); if !m.plan.filter.kept.contains(d) { m.plan.filter.kept.push(move d) }; i = next(f, name, i + 4) }
+        }
+    }
     m.plan.filter.endings = scan.endings.items_view().to_vec()
     m.plan.filter.names = scan.names.items_view().to_vec()
     m.plan.filter.every = scan.every
@@ -655,6 +706,7 @@ pub fn Plan.keep_only_projects(mut p: Plan, n: u64) {
     p.flat = false
     p.commit = ""
     p.head = ""
+    p.documents = ""
     p.said.clear()
     p.said_after.clear()
 }
@@ -1030,12 +1082,15 @@ priv fn watch_of(p: Plan) -> Watch {
         format: p.format, made: p.made, starts: p.starts.clone(), refused: p.refused.clone(), dirs: move dirs, dir_present: move dir_present, dir_has_absent: move dir_has_absent, names: std.bytes.Bytes.into_str_lossy(move names),
         dir_from: move dir_from, entry_file: move entry_file, entry_role: move entry_role, name_ends: move name_ends, file_count: p.files.len().to_u32(),
         folders: p.folders.clone(), flat: p.flat, filter: p.filter.clone(), variables: p.variables.clone(), environment: p.environment.clone(),
-        checkout: p.checkout.clone(), shared: p.shared.clone(), commit: p.commit.clone(), head: p.head.clone(), year: p.year,
+        checkout: p.checkout.clone(), shared: p.shared.clone(), commit: p.commit.clone(), head: p.head.clone(), year: p.year, documents: p.documents.clone(), quoted: p.quoted,
         said: p.said.clone(), said_after: p.said_after.clone(), warnings: p.warnings.clone(), warned_by: p.warned_by.clone(),
         step_projects: move step_projects, step_frameworks: move step_frameworks,
         sdk: p.sdk.clone(), programs: p.programs.clone(), suites: p.suites.clone(), unrunnable: p.unrunnable.clone(), mentions: p.mentions.clone(),
     }
 }
+
+/// Whether `f` has the name of an assembly.
+priv fn is_assembly(f: str) -> bool { let e = ending(f).lower(); e == ".dll" || e == ".exe" || e == ".winmd" }
 
 /// Whether `f` has the name of a file that projects import, which MSBuild takes in any case.
 priv fn is_imported(f: str) -> bool { let e = ending(f).lower(); e == ".props" || e == ".targets" }
@@ -1309,6 +1364,7 @@ priv fn still_holds_watch(w: Watch, mut s: State, env_pairs: [(str, str)], year:
         for i in moved { if w.folders[i] == at { found = true } }
         if !found { return "$f is gone" }
     }
+    if w.documents != "" && quoted(w.documents).digest != w.quoted { return "the documents in ${w.documents} have changed, or what they quote" }
     if moved.len() > 0 { SOURCES } else if relisted != "" { "$relisted has changed" } else { "" }
 }
 

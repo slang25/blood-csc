@@ -8,6 +8,9 @@ stays on this machine.
 
 replayed    without MSBuild                      recorded   by the real `dotnet`, with our logger in it
 took over   another checkout's build, or commit  left       to the real `dotnet`; how long that took is not known
+
+Our own C# compiler does builds without a compiler server (`csc N` there); Roslyn checks some of them behind the build.
+A build of ours that the real `dotnet` did again (`check N` in ~/.config/blood-dotnet, or BLOOD_DOTNET=check) was right or wrong.
 """
 import collections, os, re, statistics, sys, time
 
@@ -16,7 +19,7 @@ below = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else ""
 log = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")) + "/blood-dotnet/log"
 WAYS = ("replayed", "took over", "recorded", "left")
 
-commands, refused, unshelved = {}, {}, collections.Counter()
+commands, refused, unshelved, checks, own, wrong = {}, {}, collections.Counter(), collections.Counter(), collections.Counter(), []
 for f in (log + ".old", log):
     if not os.path.exists(f): continue
     for l in open(f, encoding="utf-8", errors="replace"):
@@ -26,6 +29,13 @@ for f in (log + ".old", log):
         if int(at) < time.time() - days * 86400 or below and folder != below and not folder.startswith(below + "/"): continue
         if what == "not shelved": unshelved[why] += 1
         elif what == "refused": refused[t0, folder] = why
+        elif what == "csc": done, of = (int(x) for x in re.findall(r"\d+", why)[:2]); own["done"] += done; own["of"] += of
+        elif what.startswith("csc "):
+            own[what] += 1
+            if what == "csc wrong": wrong.append((time.strftime("%d %b %H:%M", time.localtime(int(at))), folder, "our C# compiler: " + why))
+        elif what in ("checked", "not checked", "wrong"):
+            checks[what] += 1
+            if what == "wrong": wrong.append((time.strftime("%d %b %H:%M", time.localtime(int(at))), folder, why))
         # the last word counts: a test can be recorded and then left to the real one after all
         else: commands[t0, folder] = (command, what, int(ms), folder, why)
 
@@ -56,6 +66,10 @@ for c in ("build", "run", "test"):
         cells.append(f"{len(ms)} {100 * len(ms) // len(these):3}%" + (f" {statistics.median(ms) / 1000:6.2f}s" if ms and w != "left" else " " * 8))
     print(f"{c:8}{len(these):6}" + "".join(f"{x:>18}" for x in cells))
 print("(share, and the median time until the build was done)")
+ours = sum(1 for x in commands.values() if x[1] in ("replayed", "took over"))
+print(f"{100 * ours // len(commands)}% without MSBuild. Checked by the real dotnet: {checks['checked']} right, {checks['wrong']} WRONG, {checks['not checked']} changed meanwhile")
+if own["of"]: print(f"Our C# compiler did {own['done']} of {own['of']} compilations without a server. Checked by Roslyn: {own['csc right']} right, {own['csc wrong']} WRONG, {own['csc not checked']} changed meanwhile or random")
+for at, folder, why in wrong: print(f"  WRONG  {at}  {folder}  {why[:300]}")
 top("Recorded, because", [(x[4], x[3]) for x in commands.values() if x[1] == "recorded"])
 top("Left to the real dotnet, because", [(x[4], x[3]) for x in commands.values() if x[1] == "left"])
 top("Will be left from now on, because", [(why, f) for (_, f), why in refused.items()])

@@ -166,6 +166,12 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, 
     // those that the server will not do, for compilers of their own
     let alone_steps: Vec<u32> = []
     let alone_digests: Vec<Digest> = []
+    // of those, what our compiler did, and whether Roslyn is to do some of it again
+    let own: Option<Own> = .None
+    let asked = false
+    let by_us: Vec<u32> = []
+    let alone_all: u64 = 0
+    let proofs = false
 
     // those of F#, each a process of its own that writes what it says to a file
     let others = Vec.new_linear<std.sys.IoChild>()
@@ -202,6 +208,7 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, 
                 }
                 continue
             }
+            if p.serverless { alone_steps.push(i); alone_digests.push(d); continue }
             let bincore = std.path.parent(p.steps[i.to_u64()].csc) ?? "/"
             if !servers.contains(bincore) { servers.insert(bincore.clone(), compiler_hash(std.sys.Fs.read("$bincore/VBCSCompiler.dll") ?? Vec.new<u8>())) }
             let name = pipe_name(p.user, bincore)
@@ -250,18 +257,26 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, 
         if steps.len() == 0 {
             if alone_steps.len() == 0 { if other_steps.len() > 0 { std.sys.Clock.sleep(std.time.Duration { ns: LOOK_EVERY.to_i64() }) }; continue }
             let commands: Vec<std.sys.Command> = []
-            for i in alone_steps { let x = p.steps[i.to_u64()].clone(); commands.push(alone(std.path.parent(x.csc) ?? "/", x.args, std.path.parent(x.project) ?? "/")) }
+            if !asked { own = own_compiler(); asked = true }
+            for i in alone_steps {
+                let x = p.steps[i.to_u64()].clone()
+                commands.push(if own is .Some(o) && !o.off.contains(label(x)) { o.command(x) } else { alone(std.path.parent(x.csc) ?? "/", x.args, std.path.parent(x.project) ?? "/") })
+            }
             let all = try std.sys.run_batch(commands, AT_ONCE)
             match all {
                 .Err(_) => { lost = "the compiler did not start" }
                 .Ok(outputs) => for k in 0..outputs.len() {
                     let code = match outputs[k].status { .Code { code } => code.to_i32(), _ => -1 }
+                    let ours = code == BY_US
+                    if ours { code = 0; by_us.push(alone_steps[k]) }
                     if code != 0 && code != 1 { lost = "the compiler crashed"; break }
                     let i = alone_steps[k]
                     lost = w.compiled(i, alone_digests[k], Reply { ok: true, declined: false, code, text: outputs[k].stdout.clone() }, p, mut s, mut changed, mut said, mut out)
                     if lost != "" { break }
+                    if ours && own is .Some(o) && o.put_down(p, s, i.to_u64(), outputs[k].stdout) { proofs = true }
                 }
             }
+            alone_all += alone_steps.len()
             alone_steps.clear()
             alone_digests.clear()
             continue
@@ -288,6 +303,8 @@ priv fn replay(p: Plan, mut s: State, mut changed: Vec<bool>, mut out: Console, 
     // MSBuild takes over: it must not find a file half written
     Vec.drain_with(move others) { move child => let _ = try std.sys.IoChild.wait(move child) }
     for f in other_files { let _ = try std.sys.Fs.remove(f) }
+    if own is .Some(_) { note("csc", "${by_us.len()} of $alone_all compilations", out.started) }
+    if proofs { start_proving((std.sys.Env.var("BLOOD_DOTNET") ?? "") == "explain") }
     if lost == "" && p.parcels.len() > 0 { lost = w.send(p, mut s, changed, mut out, mut hand) }
     if lost != "" { return .Lost { why: lost } }
     out.patient = false
@@ -440,8 +457,8 @@ test "a reference assembly written anew, though the same" {
         let seen: Vec<Seen> = []
         for f in files { let now = look(f); now.digest = read_digest(f); seen.push(now) }
         let moves = [Move { from: 0, to: 1, step: NONE, linked: false, by_id: true }, Move { from: 0, to: 2, step: NONE, linked: false, by_id: false }].to_vec()
-        let filter = Filter { endings: [], names: [], every: false, web: false, homes: [], served: [] }
-        let p = Plan { format: FORMAT, made: 0, starts: "", refused: "", files: files.clone(), roles: [], steps: [], moves: moves.clone(), parcels: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", head: "", said: [], said_after: [], warnings: [], warned_by: [], user: "", year: 0, server_hashes: [], sdk: "", programs: [], suites: [], unrunnable: "", mentions: [], targets: [], newer: false }
+        let filter = Filter { endings: [], names: [], every: false, web: false, homes: [], kept: [], served: [] }
+        let p = Plan { format: FORMAT, made: 0, starts: "", refused: "", serverless: false, documents: "", quoted: GONE, files: files.clone(), roles: [], steps: [], moves: moves.clone(), parcels: [], folders: [], flat: false, filter: move filter, variables: [], environment: [], checkout: "", shared: "", commit: "", head: "", said: [], said_after: [], warnings: [], warned_by: [], user: "", year: 0, server_hashes: [], sdk: "", programs: [], suites: [], unrunnable: "", mentions: [], targets: [], newer: false }
         let s = State { packed: [], offered: [], plan: 0, seen: move seen, dir_modified: [], dir_changed: [], folder_stamps: [], folder_digests: [], done: [], outlines: [], told: [], clean: true }
         let changed = [false, false, false].to_vec()
         for v in moves { assert follow(v, p, mut s, mut changed)? == "" }

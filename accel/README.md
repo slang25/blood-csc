@@ -9,7 +9,7 @@ that still holds, the stand-in compiles what is out of date, copies what has cha
 `dotnet build` prints, and is done. MSBuild is not started.
 
 `dotnet run` and `dotnet test` build in the same way. `run` then starts the program itself, and `test`
-runs test programs of Microsoft.Testing.Platform itself. VSTest is handed to the real `dotnet test --no-build`.
+runs test programs of Microsoft.Testing.Platform itself, also with `--no-build`. VSTest is handed to the real `dotnet test --no-build`.
 
 Whenever something does not hold, or was never understood, the real `dotnet` does the build, and is
 recorded again if that is worth it. All other commands go straight to the real `dotnet`, which takes
@@ -23,16 +23,61 @@ the place of the stand-in's process.
 
 Plans are kept in `~/.cache/blood-dotnet`, and may be deleted at any time.
 
+## Using it every day
+
+    accel/install.sh [--check N] [--csc N] REPOSITORY ...   # builds it, and puts it on the PATH of new shells
+    accel/install.sh                                        # a newer version, with the settings that there are
+    accel/install.sh --remove                               # takes it off the PATH
+
+It goes into `~/.local/share/blood-dotnet`. `~/.config/blood-dotnet` has the settings, one on each line:
+
+| | |
+|---|---|
+| `in FOLDER` | it only does something in that folder, and in every worktree of the repository it is in. Without one, everywhere |
+| `check N` | the real `dotnet` does one in N of our builds again and compares, see [below](#checked-by-the-real-one) |
+| `csc N` | our own compiler is used where it can be, and one in N of its compilations is checked, see [below](#with-our-own-compiler) |
+
+With `BLOOD_DOTNET` set to anything, such as `explain`, the settings do not count.
+
     accel/used.py [DAYS] [FOLDER]           # what became of each command so far, and why
 
 It reads `~/.cache/blood-dotnet/log`, where every `build`, `run` and `test` leaves a line: replayed, taken over, recorded,
 or left to the real `dotnet`, how long that took, and the reason. The log stays on this machine, and is put aside at 4 MB.
 
+### Checked by the real one
+
+With `check N`, or `BLOOD_DOTNET=check` for one command, the real `dotnet` builds again from the start after we have, in the same
+folder. Then every file the projects made, and the exit code, are compared. The command takes that much longer. If anything is different it says so,
+what we had made is kept in `~/.cache/blood-dotnet/wrong`, what `dotnet` made stays in place, and the plan is forgotten. If something was edited
+in the meantime, the check says nothing either way. A build that was recorded is not checked, as it was the real one's.
+
+### With our own compiler
+
+`csc N` is for builds that are to start no compiler server (`UseSharedCompilation=false`, as coding agents like to have it). There Roslyn
+starts anew for every project, and [our compiler](../README.md) is 3 to 5 times as fast. It is used if
+
+- `install.sh` put it beside the stand-in, and `accel/native.py` has made a library of exactly the analyzers and generators of the
+  project (see [DESIGN.md](../DESIGN.md#compiled-ahead-of-time)). After an update of the SDK or of such a package there is none until
+  `native.py` has run again
+- it takes the project on. If it says that there is an error, or something that it does not know, or needs more than two minutes, Roslyn
+  compiles the project instead, and its messages are the ones that are shown.
+
+Of one in N compilations a note is kept, and a process of its own compiles them with Roslyn after the build, slowly and one by one. It compares
+the assembly, the PDB, the reference assembly, the documentation and the messages. If a single byte is different, our compiler is turned
+off from then on (`~/.cache/blood-dotnet/csc-off` says why, and deleting it turns it on again), both results are kept in
+`~/.cache/blood-dotnet/wrong`, the wrong assembly is removed so that the next build makes it again, and the next command says so.
+
 ## What it takes on
 
 `dotnet build` of a project, a solution or a folder, with `-c`, `-f`, `-r`, `-o`, `-p`, `-a`, `--os`,
 `--version-suffix`, `--no-restore`, `--nologo` and `-v` `q` or `m`. Compiling is done by the SDK's own
-compiler server, so the assemblies are Roslyn's.
+compiler server, so the assemblies are Roslyn's. Where the build asks for no server, `csc` is started as it would be, or [our own](#with-our-own-compiler).
+
+`-m`, `-nodeReuse`, `-tl:off` and `-clp` with `ErrorsOnly`, `Summary` or `NoSummary` are taken on as well. They say how to build, or what to print, so
+they do not make it another build: `dotnet build -m:2 -v q` goes on from what `dotnet build` left. On a terminal, the last two are left to the real one.
+
+`TMPDIR` only counts if a project asks for the folder for temporary files, or if the build uses a file there. Otherwise every
+session with a folder of its own would record again.
 
 F# projects are compiled by the SDK's own `fsc`, with the arguments that MSBuild gives it. There is no server for it, so
 each compilation starts a process, beside those of C#.
@@ -54,9 +99,14 @@ On 10.0.4xx and 11.0.1xx we run the programs of Microsoft.Testing.Platform ourse
 real `dotnet test --no-build` does it while we look on, and only if it starts what we expected do we do it
 the next time. Results of several programs that version 11 would merge are left to the real command.
 
+With `--no-build` they are started at once, if a build of ours with the same options still holds but for the sources. With VSTest the real command does it all.
+
 How a program or its tests are started depends on nothing but what makes MSBuild do the build again. So it is
 kept for every worktree that takes over the build, and holds after a commit and with a new source too. After a commit
 that changes a version made from git tags, the real one does it once more.
+
+The package MarkdownSnippets puts pieces of code into the documents of a repository with every build. While no document, and nothing that one
+can quote, has changed, it would write nothing, and the build is replayed. Otherwise it is recorded.
 
 The three commands can take turns in one checkout. What one of them compiled, the others leave as it is.
 
@@ -239,6 +289,10 @@ A worktree that takes over a build does not repeat what `protoc` warned of in it
 | `platform.blood` | whether we can run the tests ourselves, and looking on the first time |
 | `conduct.blood` | starts the test programs and speaks the SDK's pipe protocol with them |
 | `report.blood`, `page.blood`, `bar.blood` | what is said about the tests, how it is written, and the progress lines of a terminal |
+| `check.blood` | the settings, and comparing a build of ours with one of the real `dotnet` |
+| `own.blood` | our own compiler: when it is used, and Roslyn checking it behind the build |
+| `quotes.blood` | what MarkdownSnippets goes by |
+| `install.sh`, `native.py` | put it on the PATH, and make libraries of the analyzers of what was built |
 | `verify_run.py`, `verify_test.py` | compare `run` and `test` with the real ones, on small projects |
 | `verify_talk.cs` | a test program that says what it is told to, for `verify_test.py` |
 | `adopt.blood` | the shelf, and taking over a build from it |
@@ -259,7 +313,10 @@ A worktree that takes over a build does not repeat what `protoc` warned of in it
 | `verify_fsharp.py`, `verify_protos.py` | run `verify.py` and `verify_adopt.py` on a small repository with F#, and on one with gRPC |
 | `verify_packages.py`, `verify_versions.py`, `verify_links.py` | the same with packages made with every build, with versions from Nerdbank.GitVersioning, and with hard links |
 | `verify_web.py` | the same with web projects that have static files, and a library of components |
-| `verify_made.py` | what those six share |
+| `verify_quotes.py` | the same with documents that MarkdownSnippets keeps up |
+| `verify_check.py` | builds that are checked by the real `dotnet`, right and wrong ones |
+| `verify_csc.py` | our own compiler in builds: used, refused, wrong, and right again |
+| `verify_made.py` | what those with a small repository of their own share |
 | `verify_zip.py` | what is in a package but for the times, for the others to compare |
 | `verify.py` | makes the same edits for `dotnet` and the stand-in, and compares all they leave |
 
@@ -278,6 +335,7 @@ and the exit code.
 make small projects and do the same things to them with both: text on a pipe and on a terminal, exit
 codes, and what the program or the tests see. A program that prints times differs from itself in
 `verify.py`.
+
     accel/verify_adopt.py ~/some/folder CLONE WORK [build arguments | test ... | run ...]
 
 builds a worktree with the stand-in, has another one take that over, after which `dotnet build` has to find nothing
@@ -293,7 +351,7 @@ processes behind; `MSBUILDDISABLENODEREUSE=1` keeps the memory down.
 
     accel/verify_mixed.py ~/some/folder WORK [mtp|vstest] [NAME ...]
 
-goes through 35 sequences of `build`, `test` and `run`, with changes between them, in worktrees of a small repository.
+goes through 43 sequences of `build`, `test` and `run`, with changes between them, in worktrees of a small repository.
 After every command the files, the text and the exit code have to be those of the real one, and the build has to be taken
 over, replayed or recorded as the sequence says. At the end `dotnet` must not make anything else of it.
 

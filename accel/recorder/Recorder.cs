@@ -67,6 +67,11 @@ public sealed class Recorder : ILogger
         line.Append('\n');
     }
 
+    /// <summary>The task of MarkdownSnippets, which writes documents: what was written while it ran is its own work.</summary>
+    const string Quoting = "MarkdownSnippets.DocoTask";
+
+    static string Time(DateTime t) => ((t.ToUniversalTime() - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).Ticks * 100).ToString();
+
     void Say(params string[] fields)
     {
         Format(fields);
@@ -123,7 +128,9 @@ public sealed class Recorder : ILogger
                 tasks[(c!.NodeId, c.TaskId)] = t.TaskName;
                 SayOnce("task", t.TaskName, t.TaskAssemblyLocation ?? "", t.TaskFile ?? "");
                 if (t.TaskName == "Fsc") unsaid.Add((c.NodeId, c.TaskId));
+                if (t.TaskName == Quoting) Say("quoting", Time(t.Timestamp));
                 break;
+            case TaskFinishedEventArgs t when t.TaskName == Quoting: Say("quoted", Time(t.Timestamp)); break;
             // a compilation of which we do not know the command must not go unnoticed
             case TaskFinishedEventArgs t when t.TaskName == "Fsc" && unsaid.Remove((c!.NodeId, c.TaskId)): Say("command", id, t.TaskName, ""); break;
             case TaskCommandLineEventArgs l: Say("command", id, l.TaskName ?? "", l.CommandLine ?? ""); break;

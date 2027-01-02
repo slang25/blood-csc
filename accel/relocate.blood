@@ -1197,7 +1197,7 @@ pub fn moved_assembly(d: [u8], debug: [u8], x: Tools) -> Vec<u8> needs { Zlib } 
 
 /// Gives `out` its id, which is a hash of all of it, and then its signature if it has one: where they go
 /// there has to be room, and nothing else than zeros yet.
-priv fn give_id(mut out: Vec<u8>, l: Layout, key: [u8]) fails { Stuck } {
+fn give_id(mut out: Vec<u8>, l: Layout, key: [u8]) fails { Stuck } {
     let g = (stream(streams(out, l.metadata)?, "#GUID")?).at
     put_all(mut out, g, [0u8; 16])?
     put32(mut out, l.pe + 8, 0)?
@@ -1218,6 +1218,26 @@ priv fn give_id(mut out: Vec<u8>, l: Layout, key: [u8]) fails { Stuck } {
         put_all(mut out, l.signature, signature(key, h.finish(), l.signature_len)?)?
         put32(mut out, l.optional + 64, checksum(out))?
     }
+}
+
+/// Where the id of a new assembly goes, and its signature of `signature_len` bytes if it gets one.
+pub fn outer(d: [u8], signature_len: u64) -> Layout fails { Stuck } {
+    let l = outer_layout(d)?
+    l.section_count = n16(d, l.pe + 6)?
+    if signature_len > 0 { l.signature = l.at(n32(d, l.at(n32(d, l.directories + 112)?)? + 32)?)?; l.signature_len = signature_len }
+    l
+}
+
+/// A debug file as it goes inside an assembly.
+pub fn packed_debug(library: str, d: [u8]) -> Vec<u8> needs { Zlib } fails { Stuck } { deflated(library, d, pieces(d)?)? }
+
+/// A source in a debug file, which has read it in one piece: its length if it is compressed, which short ones are not.
+pub fn packed_file(library: str, d: [u8]) -> Vec<u8> needs { Zlib } fails { Stuck } {
+    let out: Vec<u8> = []
+    let small = d.len() < 200
+    for i in 0..4u32 { out.push(if small { 0 } else { (d.len() >> (i * 8) & 0xFF).to_u8() }) }
+    if small { append(mut out, d) } else { append(mut out, deflated(library, d, [d.len().to_u32()])?) }
+    out
 }
 
 /// The reference assembly `d`, moved. Most do not know where they were made.

@@ -18,7 +18,10 @@ priv struct AskedTest {
     options: Vec<str>
     /// The same, as properties for MSBuild, but for the framework.
     properties: Vec<str>
+    /// Options for MSBuild that say how it is to work.
+    how: Vec<str>
     restores: bool
+    builds: bool
     /// Whether variables were asked for with `-e`.
     sets: bool
     /// Arguments for the test programs that could be paths instead.
@@ -32,13 +35,13 @@ priv const PLATFORM_ALONE: [str; 8] = ["--no-ansi", "--no-progress", "--no-launc
 priv const PLATFORM_VALUED: [str; 9] = ["--results-directory", "--results-directory-layout", "--config-file", "--diagnostic-output-directory", "--max-parallel-test-modules", "--minimum-expected-tests", "--maximum-failed-tests", "--timeout", "--output"]
 /// Options of the SDK that change the build or skip it, which are not followed. For
 /// Microsoft.Testing.Platform any other option is one of the test program.
-priv const PLATFORM_OTHER: [str; 25] = ["--no-build", "--test-modules", "--root-directory", "--no-dependencies", "--device", "--list-devices", "--collect-test-map", "--affected-tests", "--artifacts-path", "-a", "--arch", "--os", "--use-current-runtime", "--ucr", "-v", "--verbosity", "--interactive", "--disable-build-servers", "-h", "-?", "--help", "-bl", "--binarylogger", "-noconsolelogger", "-mt"]
+priv const PLATFORM_OTHER: [str; 24] = ["--test-modules", "--root-directory", "--no-dependencies", "--device", "--list-devices", "--collect-test-map", "--affected-tests", "--artifacts-path", "-a", "--arch", "--os", "--use-current-runtime", "--ucr", "-v", "--verbosity", "--interactive", "--disable-build-servers", "-h", "-?", "--help", "-bl", "--binarylogger", "-noconsolelogger", "-mt"]
 
 priv fn is_in(w: str, all: [str]) -> bool { for a in all { if a == w { return true } }; false }
 
 /// Reads the arguments after `test`. Nothing if there is one that we do not know.
 priv fn asked_test(args: [str], by: Tests) -> Option<AskedTest> {
-    let a = AskedTest { path: "", framework: "", options: [], properties: [], restores: true, sets: false, loose: [] }
+    let a = AskedTest { path: "", framework: "", options: [], properties: [], how: [], restores: true, builds: true, sets: false, loose: [] }
     let i: u64 = 0
     let first = true
     while i < args.len() {
@@ -53,9 +56,16 @@ priv fn asked_test(args: [str], by: Tests) -> Option<AskedTest> {
             continue
         }
         if w == "--no-restore" { a.restores = false; continue }
+        if w == "--no-build" { a.builds = false; continue }
         let end = w.len()
         for k in 0..w.len() { if w.byte(k) == ':' || w.byte(k) == '=' { end = k; break } }
         let name = w[0..end].clone()
+        // the SDK hands these on to MSBuild. Our runner would have to know that they are not for the tests
+        if by == Tests.VSTest && is_in(option_name(name), ["-nodereuse", "-nr", "-maxcpucount", "-m"]) {
+            if !is_how(option_name(name), if end < w.len() { w[end + 1..].clone() } else { "" }, end < w.len()) { return .None }
+            a.how.push(w)
+            continue
+        }
         let alone = if by == Tests.VSTest { is_in(name, VSTEST_ALONE) } else { is_in(name, PLATFORM_ALONE) }
         if alone { if end < w.len() { return .None }; continue }
         let valued = if by == Tests.VSTest { is_in(name, VSTEST_VALUED) } else { is_in(name, PLATFORM_VALUED) }
@@ -109,6 +119,7 @@ fn AskedTest.commands(a: AskedTest, path: str, by: Tests, log: str) -> (Vec<str>
     let before: Vec<str> = []
     let main: Vec<str> = ["msbuild", path.clone(), "-t:${if by == Tests.VSTest { "VSTest" } else { "_MTPBuild" }}", loud.clone(), "-nologo"].to_vec()
     for p in a.properties { main.push("-p:$p") }
+    for h in a.how { main.push(h.clone()) }
     // tasks that start no tests
     if by == Tests.VSTest { main.push("-p:VSTestTaskAssemblyFile=$log") }
     if a.framework != "" {
@@ -175,6 +186,7 @@ priv fn test_program(given: Vec<str>, dotnet: str, log: str, here: str, home: st
     let .Some(path) = target_of(ask.path, here) else { give_up(explain, "there is not just one project or solution", t0); return .None }
     for l in ask.loose { if !look(absolute(here, l)).is_gone() { give_up(explain, "$l may be a file to test", t0); return .None } }
     if !speaks_english() { give_up(explain, "messages are to be in another language", t0); return .None }
+    if !ask.builds { return test_as_built(given, ask, by, path, dotnet, log, here, home, env_pairs, explain, t0) }
     for v in ["_MSBUILDTLENABLED", "MSBUILDENSURESTDOUTFORTASKPROCESSES"] { if std.sys.Env.var(v) is .Some(_) { give_up(explain, "$v is set", t0); return .None } }
 
     let like: Vec<str> = ["test", if by == Tests.VSTest { "VSTest" } else { "Platform" }, path.clone()].to_vec()
@@ -185,7 +197,8 @@ priv fn test_program(given: Vec<str>, dotnet: str, log: str, here: str, home: st
     let (before, main) = ask.commands(path, by, log)
     let notice = Notice { settings: "", building: false, project: path.clone(), framework: ask.framework.clone(), sets: ask.sets, before: move before, question: [], tests: by }
     // `quiet`: only warnings and errors
-    let code = build(kept, here, dotnet, home, env_pairs, Asked { quiet: by == Tests.Platform, restores: ask.restores && by == Tests.VSTest, apart: ask.framework != "", run: .Some(move notice) }, like, main, log, explain, t0)
+    let recorded = false
+    let code = build(kept, here, dotnet, home, env_pairs, Asked { quiet: by == Tests.Platform, restores: ask.restores && by == Tests.VSTest, apart: ask.framework != "", only_errors: false, for_lines: false, target: "", options: [], run: .Some(move notice) }, like, main, log, explain, t0, mut recorded)
     let watch = kept.watch()
     std.sys.Fs.Lock.release(move guard)
     let .Some(c) = code else { return .None }
@@ -208,6 +221,62 @@ priv fn test_program(given: Vec<str>, dotnet: str, log: str, here: str, home: st
     let _ = try std.sys.exec_replace(dotnet, argv, env)
     std.sys.Stdio.eprintln("$dotnet could not be started")
     .Some(127)
+}
+
+/// `dotnet test --no-build`. It starts what a plan says that there is, if one of those that `dotnet build` and `dotnet test` have
+/// for the same options still holds. Nothing if the real one should do it.
+priv fn test_as_built(given: Vec<str>, ask: AskedTest, by: Tests, path: str, dotnet: str, log: str, here: str, home: str, env_pairs: Vec<(str, str)>, explain: bool, t0: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Zlib, Keys, std.os.Libc } {
+    if by != Tests.Platform { give_up(explain, "it is for VSTest, and there is nothing to build", t0); return .None }
+    let argv: Vec<str> = ["dotnet"].to_vec()
+    for a in given { argv.push(a.clone()) }
+    // a build of what is in the folder has all that is asked for, unless that is a solution and it is not that one
+    let whole = target_of("", here) ?? ""
+    let within = ending(path).lower().ends_with("proj") || whole == path
+    // a build of all frameworks has each of them
+    let all: Vec<str> = []
+    let skip = false
+    for o in ask.options { if skip { skip = false; continue }; if short(o) == "-f" { skip = true; continue }; all.push(o.clone()) }
+    let ways: Vec<Vec<str>> = []
+    for options in [ask.options.clone(), all] {
+        let like: Vec<str> = ["test", "Platform", path.clone()].to_vec()
+        for o in options { like.push(o.clone()) }
+        for restores in [true, false] {
+            let l = like.clone()
+            if !restores { l.push("--no-restore") }
+            ways.push(move l)
+            ways.push(build_like(path, options, restores, here))
+            if within { ways.push(build_like("", options, restores, here)); if whole != "" && whole != path { ways.push(build_like(whole, options, restores, here)) } }
+        }
+    }
+    let why = "it was not built by us"
+    for like in ways {
+        let kept = kept_of(dotnet, here, log, home, like)
+        let .Some(w) = kept.watch() else { continue }
+        let holds = kept.holds(env_pairs)
+        // what is started does not hang on the sources
+        if holds != "" && holds != SOURCES { why = holds; continue }
+        if !w.has_tests(path, ask.framework) { continue }
+        let not_ours = cannot_test(Notice { settings: "", building: false, project: path.clone(), framework: ask.framework.clone(), sets: ask.sets, before: [], question: [], tests: by }, w)
+        if not_ours != "" { why = not_ours; continue }
+        note("replayed", "", t0)
+        if explain { std.sys.Stdio.eprintln("accel: replayed in ${(std.perf.now_ns() - t0) / 1000} us, as nothing is to be built") }
+        why = play(given, argv, ask.framework, path, dotnet, here, kept, w, std.sys.Env.snapshot(), explain, t0)
+        break
+    }
+    give_up(explain, why, t0)
+    .None
+}
+
+/// Whether the plan knows the tests of `path`, a project or a solution, and all of their programs are there.
+fn Watch.has_tests(w: Watch, path: str, framework: str) -> bool needs { std.sys.Fs } {
+    let one = ending(path).lower().ends_with("proj")
+    let found = false
+    for s in w.suites {
+        if one && s.project != path || framework != "" && s.framework != framework { continue }
+        if look(s.dll).is_gone() { return false }
+        found = true
+    }
+    found
 }
 
 /// What `dotnet test` of version `sdk` says after the errors of a build, with Microsoft.Testing.Platform.
@@ -334,8 +403,10 @@ test "tests that we follow" {
     assert a.path == "x.csproj" && a.options == ["-c", "Release"].to_vec() && !a.restores
     let .Some(b) = asked_test(["--project", "x", "--filter-method", "A.B", "--coverage", "-e", "A=1", "--list-tests"], .Platform) else { assert false; return }
     assert b.path == "x" && b.loose == ["A.B"].to_vec() && b.sets
-    for no in [["-e", "A=1"], ["--no-build", "x"], ["x", "y"], ["--nope", "x"], ["-o", "x"], ["-v", "q"], ["-p", "VSTestLogger=x"], ["/p:A=1", "x"], ["-bl", "x"]] { assert asked_test(no, .VSTest) is .None }
-    for no in [["--no-build", "x"], ["--test-modules", "x"], ["--device", "x"], ["-a", "x64"], ["--binaryLogger:x", "x"], ["-mt", "x"], ["--project", ""], ["--solution", "x.csproj"]] { assert asked_test(no, .Platform) is .None }
+    let .Some(c) = asked_test(["x", "--no-build", "-nodeReuse:false", "-m:2"], .VSTest) else { assert false; return }
+    assert !c.builds && c.how == ["-nodeReuse:false", "-m:2"].to_vec()
+    for no in [["-e", "A=1"], ["-m:x", "x"], ["x", "y"], ["--nope", "x"], ["-o", "x"], ["-v", "q"], ["-p", "VSTestLogger=x"], ["/p:A=1", "x"], ["-bl", "x"]] { assert asked_test(no, .VSTest) is .None }
+    for no in [["-m:2", "x"], ["--test-modules", "x"], ["--device", "x"], ["-a", "x64"], ["--binaryLogger:x", "x"], ["-mt", "x"], ["--project", ""], ["--solution", "x.csproj"]] { assert asked_test(no, .Platform) is .None }
 }
 
 test "who runs the tests" {
