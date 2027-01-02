@@ -16,9 +16,8 @@ Until now the plan went by what could be built. This one goes by what was typed:
 
 1. **Use it, for a week.** In mutato, JustSaying and, since 2 January, Shouldly, one in ten builds checked against the real `dotnet` ([how](accel/README.md)). `accel/used.py` counts. Go on if 80% of the builds are replayed or taken over, and none is wrong. Then Playwright, whose agents open the most worktrees.
 2. **Our compiler in those builds,** every result checked by Roslyn until a week has gone by without a difference. Then check fewer.
-3. **Milestone 4,** not compiling dependents whose references changed only inside, as our compiler can now say whether the public surface is another.
 
-**Dropped for now:** analyzers beside the build instead of in front of it, as [they cost little](#what-analyzers-cost) but for a few rules; our own MSBuild evaluation (milestone 7) and restoring (8), versions of another length, more work on analyzers compiled ahead of time, and the long tail of Roslyn's own test snippets. They would have helped few of the commands we saw.
+**Dropped for now:** milestone 4, as [one property does it](#3-one-edit-should-not-compile-24-assemblies); analyzers beside the build instead of in front of it, as [they cost little](#what-analyzers-cost) but for a few rules; our own MSBuild evaluation (milestone 7) and restoring (8), versions of another length, more work on analyzers compiled ahead of time, and the long tail of Roslyn's own test snippets. They would have helped few of the commands we saw.
 
 ## What analyzers cost
 
@@ -44,7 +43,7 @@ In a warm server, which is how most builds run, in seconds of waiting. Medians o
 | LocalSqsSnsMessaging, library, .NET 8 | 1.8 | 54 | 2.8, without `CA1508` and `CA3001` to `CA3012` |
 | LocalSqsSnsMessaging, server | 2.1 | 154 | **2.9,** without the same |
 
-- **It is a few rules, not analyzers.** `CA1508` and the nine of `CA3001` to `CA3012` that look for injections follow values through the whole program. `AnalysisMode` `All` turns them on. In the server both have to go: without `CA1508` alone it still takes 152 s, without the others alone 53 s.
+- **It is a few rules, not analyzers.** `CA1508` and the twelve rules from `CA3001` to `CA3012`, which look for injections, follow values through the whole program. `AnalysisMode` `All` turns them on. In the server both have to go: without `CA1508` alone it still takes 152 s, without the others alone 53 s.
 - **The repository can solve that itself,** by leaving these rules to CI. Running analyzers beside the build would hide it, be paid for in all repositories, and a build that says it is good before they are done is not one that an agent can trust.
 
 ## Our compiler in real builds
@@ -472,7 +471,24 @@ Medians of 5, by turns, in new worktrees, on .NET 11.0.101 where nothing else is
 
 ### 3. One edit should not compile 24 assemblies
 
-One method body in FusionCache compiles 24 of its 33 assemblies, 13 of them for `netstandard2.0`, where the SDK makes no reference assembly. The dependents come out the same but for the id in their PDB, which we can now write ourselves. We need to know that the public surface has not changed: ask Roslyn for a reference assembly as well (`/refout`). Not tried.
+One method body in FusionCache compiles 24 of its 33 assemblies, as the SDK makes no reference assembly for `netstandard` and .NET Framework. **It makes one if asked,** so there is nothing for us to build:
+
+```xml
+<ProduceReferenceAssembly>true</ProduceReferenceAssembly>
+```
+
+An edit inside a method, whole solution, .NET 11.0.101, 2 January 2027. Medians of 3, with other builds running:
+
+| | Compiled | With the property | Time | With the property |
+|---|---|---|---|---|
+| FusionCache, `dotnet` | 24 | **3** | 5.7 s | **2.0 s** |
+| FusionCache, stand-in | 24 | **3** | 3.3 s | **1.5 s** |
+| mutato, `Mutato.Runtime`, `dotnet` | 9 | **4** | 10.3 s | **3.6 s** |
+| Shouldly, `dotnet` | 8 to 10 | **4** | 12.4 s | **6.3 s** |
+
+**And it is rarely needed.** In the sessions of agents, of the builds that came after an edit and named a project, 41 of 2,986 made an assembly again that could have been spared, even if every edit had been inside a method. Where no project was named we took it for the whole solution, which is the most it can be: 204 of 3,439 over all. The repositories were mutato, Shouldly, JustSaying, Brighter and LocalSqsSnsMessaging. The Playwright port that agents work on is .NET 10 throughout, and has reference assemblies already.
+
+We would have had to ask Roslyn for a reference assembly behind MSBuild's back, and show that the dependents come out the same. The property is a line in a repository, and helps the real `dotnet` as well.
 
 Analyzers are not the cost here: without them the same edits took 1.10 s instead of 1.12 s, and 0.21 s instead of 0.24 s.
 
@@ -622,7 +638,7 @@ The 71 compiles in the three builds, all Debug:
 | 1, built | Recorder and native driver, Roslyn's server for every compile, full validity checks | identical trees on 10 real repositories over a script of edits, commits and branch switches; no-op under 20 ms |
 | 2, built | A fresh worktree adopts the output of another, natively, MSBuild's caches included | on the 10 repositories: the same tree as `dotnet build`, and a real `dotnet build` afterwards compiles nothing; at least 3x faster |
 | 3, built | `dotnet run` and `dotnet test` | same output and exit codes; 50 ms or less on top of the program. Met by `run`, and by `test` for Microsoft.Testing.Platform on 10.0.4xx and 11.0.1xx. VSTest has the same results, but adds what `--no-build` does |
-| 4 | Do not compile dependents whose references changed only inside | FusionCache's body edit at least 2x faster, trees identical |
+| 4, dropped: [a property does it](#3-one-edit-should-not-compile-24-assemblies) | Do not compile dependents whose references changed only inside | FusionCache's body edit at least 2x faster, trees identical |
 | 5 | Several plans; new files, project edits that change no step, commits; refuse projects rather than builds | recording only for real project and package changes; 18 of 23 repositories taken on |
 | 6, built | `csc`: sources and Source Link in the PDB, reference assemblies, executables; then in the driver for builds without a compiler server, with Roslyn checking behind it | byte-identical to Roslyn on the compiles above. Met by 221 of 268, with 41 left to Roslyn and 1 different |
 | 7, dropped for now | Native evaluation for `Microsoft.NET.Sdk` and `.Web` | whole evaluations identical on the corpus; anything else refused |
