@@ -12,14 +12,40 @@ Until now the plan went by what could be built. This one goes by what was typed:
 | 64% of `dotnet test` commands say `--no-build` | **Done:** we run those ourselves |
 | 24% of the builds turn the compiler server off, nearly all of them for Playwright | **Done:** [our compiler](#our-compiler-in-real-builds) does them, where it can |
 | Nobody used the stand-in, as it was on no `PATH` | `accel/install.sh` puts it there, for chosen repositories only |
-| With analyzers, LocalSqsSnsMessaging takes 180 s, without them 30 s | The next large thing |
+| With analyzers, LocalSqsSnsMessaging takes 180 s, without them 30 s | [A few rules of one repository](#what-analyzers-cost), not a task for us |
 
-1. **Use it, for a week.** In mutato and JustSaying, one in ten builds checked against the real `dotnet` ([how](accel/README.md)). `accel/used.py` counts. Go on if 80% of the builds are replayed or taken over, and none is wrong. Then Playwright, whose agents open the most worktrees.
+1. **Use it, for a week.** In mutato, JustSaying and, since 2 January, Shouldly, one in ten builds checked against the real `dotnet` ([how](accel/README.md)). `accel/used.py` counts. Go on if 80% of the builds are replayed or taken over, and none is wrong. Then Playwright, whose agents open the most worktrees.
 2. **Our compiler in those builds,** every result checked by Roslyn until a week has gone by without a difference. Then check fewer.
-3. **Analyzers.** They cost more than compiling in the repositories that use many. Run them beside the build instead of in front of it, or only for what changed. Not designed yet.
-4. **Milestone 4,** not compiling dependents whose references changed only inside, as our compiler can now say whether the public surface is another.
+3. **Milestone 4,** not compiling dependents whose references changed only inside, as our compiler can now say whether the public surface is another.
 
-**Dropped for now:** our own MSBuild evaluation (milestone 7) and restoring (8), versions of another length, more work on analyzers compiled ahead of time, and the long tail of Roslyn's own test snippets. They would have helped few of the commands we saw.
+**Dropped for now:** analyzers beside the build instead of in front of it, as [they cost little](#what-analyzers-cost) but for a few rules; our own MSBuild evaluation (milestone 7) and restoring (8), versions of another length, more work on analyzers compiled ahead of time, and the long tail of Roslyn's own test snippets. They would have helped few of the commands we saw.
+
+## What analyzers cost
+
+Measured on 2 January 2027: every C# compilation of a whole Debug build, made again by the SDK's `csc` in a process of its own, with and without analyzers. Generators always run. CPU, as the machine was busy; one run each.
+
+| | Compilations | Without | With | |
+|---|---|---|---|---|
+| Brighter | 471 | 1,047 s | 1,306 s | 1.2x |
+| mutato | 20 | 114 s | 146 s | 1.3x |
+| JustSaying | 28 | 59 s | 75 s | 1.3x |
+| Playwright | 11 | 28 s | 36 s | 1.3x |
+| Shouldly | 15 | 38 s | 68 s | 1.8x |
+| LocalSqsSnsMessaging | 12 | 366 s | 1,596 s | 4.4x |
+
+In a warm server, which is how most builds run, in seconds of waiting. Medians of 3 to 5, but one run for LocalSqsSnsMessaging:
+
+| | Without | With | With all but the dearest rules |
+|---|---|---|---|
+| mutato, `Mutato.Cli` | 1.83 | 2.17 | |
+| JustSaying, integration tests | 0.55 | 0.65 | |
+| Brighter, core tests, .NET 10 | 3.03 | 3.18 | |
+| Shouldly, .NET 11 | 0.51 | 0.94 | 0.54, without trimming (`IL…`) |
+| LocalSqsSnsMessaging, library, .NET 8 | 1.8 | 54 | 2.8, without `CA1508` and `CA3001` to `CA3012` |
+| LocalSqsSnsMessaging, server | 2.1 | 154 | **2.9,** without the same |
+
+- **It is a few rules, not analyzers.** `CA1508` and the nine of `CA3001` to `CA3012` that look for injections follow values through the whole program. `AnalysisMode` `All` turns them on. In the server both have to go: without `CA1508` alone it still takes 152 s, without the others alone 53 s.
+- **The repository can solve that itself,** by leaving these rules to CI. Running analyzers beside the build would hide it, be paid for in all repositories, and a build that says it is good before they are done is not one that an agent can trust.
 
 ## Our compiler in real builds
 

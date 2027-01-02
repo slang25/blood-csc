@@ -25,6 +25,9 @@ def case(name):
     put(f"{at}/global.json", '{"sdk":{"version":"%s","rollForward":"disable"}}' % sdk)
     put(f"{at}/Lib/Lib.csproj", f'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>{tfm}</TargetFramework>{extra}</PropertyGroup></Project>')
     put(f"{at}/Lib/A.cs", "public class A { }\n")
+    if name == "another order":
+        # its generator goes by the order of a hash: another in each process, and the same for as long as a compiler server lives
+        put(f"{at}/Lib/Lib.csproj", '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>netstandard2.0</TargetFramework><LangVersion>latest</LangVersion></PropertyGroup><ItemGroup><PackageReference Include="PolySharp" Version="1.17.1" PrivateAssets="all" /></ItemGroup></Project>')
     put(f"{at}/App/App.csproj", f'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>{tfm}</TargetFramework>{extra}</PropertyGroup><ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup></Project>')
     put(f"{at}/App/P.cs", "System.Console.WriteLine(new A());\n")
     config = f"{at}/config"
@@ -64,6 +67,14 @@ def case(name):
         put(f"{at}/Lib/A.cs", "public class A { nothing x; }\n")
         code, _, err = build("check")
         want("right that it fails", code == 1 and "checked by the real dotnet: right" in err)
+    if name == "another order":
+        # as if another server had made it
+        for f in (lib, f"{at}/Lib/obj/Debug/netstandard2.0/Lib.dll", f"{at}/Lib/bin/Debug/netstandard2.0/Lib.dll"):
+            s = os.stat(f)
+            with open(f, "r+b") as o: o.seek(s.st_size // 2); b = o.read(1)[0]; o.seek(s.st_size // 2); o.write(bytes([b ^ 1]))
+            os.utime(f, ns=(s.st_atime_ns, s.st_mtime_ns))
+        code, _, err = build("check")
+        want("not called wrong", code == 0 and "checked by the real dotnet: right" in err and log()[-1] == "checked")
     if name == "wrong":
         good = open(lib, "rb").read()
         s = os.stat(lib)
@@ -81,8 +92,8 @@ def case(name):
 
 
 bad = 0
-with concurrent.futures.ThreadPoolExecutor(7) as pool:
-    for name, faults in pool.map(case, ["nothing changed", "an edit", "an error", "never the same", "wrong", "one in one", "elsewhere"]):
+with concurrent.futures.ThreadPoolExecutor(8) as pool:
+    for name, faults in pool.map(case, ["nothing changed", "an edit", "an error", "never the same", "another order", "wrong", "one in one", "elsewhere"]):
         print(f"{'WRONG' if faults else 'right'}  {name}" + "".join(f"\n       not so: {x}" for x in faults), flush=True)
         bad += bool(faults)
 print("RIGHT" if not bad else f"{bad} WRONG")
