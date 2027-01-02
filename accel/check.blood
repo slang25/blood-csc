@@ -72,11 +72,13 @@ priv fn listed_by(p: Plan) -> Set<str> needs { std.sys.Fs } {
     all
 }
 
-/// Has the real `dotnet` do `args` again, from the start, with what it prints going to `to`.
-priv fn redo(dotnet: str, args: Vec<str>, to: str, whole: bool) -> Option<u8> needs { std.sys.Process, std.sys.Env } {
+/// Has the real `dotnet` do `args` again, from the start, with what it prints going to `to`. `alone`: every compilation in a
+/// process of its own. Some generators go by the order of a hash, which is the same for as long as a compiler server lives.
+priv fn redo(dotnet: str, args: Vec<str>, to: str, whole: bool, alone: bool) -> Option<u8> needs { std.sys.Process, std.sys.Env } {
     let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(dotnet))].to_vec()
     for a in args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
     if whole { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str("--no-incremental"))) }
+    if alone { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str("-p:UseSharedCompilation=false"))) }
     let c = std.sys.RawCommand.new(move argv)
     c.env = .Some(std.sys.EnvMap.set(std.sys.Env.snapshot(), "BLOOD_DOTNET", "off") ?? { return .None })
     let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.File { path: to.clone(), append: true }, stderr: std.sys.Stream.MergeStdout, own_group: false, reset_sigpipe: true }
@@ -107,7 +109,7 @@ fn Kept.check(k: Kept, args: Vec<str>, dotnet: str, code: u8, explain: bool, t0:
         if (try std.sys.Fs.make_dir_all(aside)) is .Err(_) { return }
         for i in 0..p.steps.len() { for w in p.steps[i].writes { let f = p.files[w.to_u64()].clone(); if (try std.sys.Fs.read(f)) is .Ok(b) { let _ = try std.sys.Fs.write("$aside/$i-${leaf(f)}", b) } } }
     }
-    let .Some(real) = redo(dotnet, args, said, code == 0) else { let _ = try std.sys.Fs.remove_tree(aside); return }
+    let .Some(real) = redo(dotnet, args, said, code == 0, false) else { let _ = try std.sys.Fs.remove_tree(aside); return }
     let wrong = ""
     let same: u64 = 0
     if (real == 0) != (code == 0) { wrong = "the real dotnet ended with $real, and we with $code" }
@@ -118,7 +120,7 @@ fn Kept.check(k: Kept, args: Vec<str>, dotnet: str, code: u8, explain: bool, t0:
         if differ.len() > 0 {
             // what the real one does not make twice the same says nothing of us
             let once = made_by(p)
-            let _ = redo(dotnet, args, said, true)
+            let _ = redo(dotnet, args, said, true, true)
             let shaky = Set.new<str>()
             for f in unlike(once, made_by(p)) { shaky.insert(f.clone()) }
             let left: Vec<str> = []

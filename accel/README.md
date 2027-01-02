@@ -51,6 +51,9 @@ folder. Then every file the projects made, and the exit code, are compared. The 
 what we had made is kept in `~/.cache/blood-dotnet/wrong`, what `dotnet` made stays in place, and the plan is forgotten. If something was edited
 in the meantime, the check says nothing either way. A build that was recorded is not checked, as it was the real one's.
 
+Some generators never write the same twice, such as PolySharp's, which goes by the order of a hash. So if files differ, `dotnet` builds once
+more, with a process for every compilation, and what comes out different by itself does not count. Of such a file the check can say nothing.
+
 ### With our own compiler
 
 `csc N` is for builds that are to start no compiler server (`UseSharedCompilation=false`, as coding agents like to have it). There Roslyn
