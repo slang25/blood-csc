@@ -1,6 +1,52 @@
 # A fast `dotnet build`
 
-Status: 31 December 2026. **Milestones 1, 2 and 3 are built**: a stand-in for `dotnet` in [accel](accel/README.md) that records and replays `dotnet build`, lets a fresh worktree take over the build of another, also for `run` and `test`, and does [`dotnet run` and `dotnet test`](#2-dotnet-run-and-dotnet-test) with less than 50 ms on top of the program, except that VSTest is still run by the real command. The rest is a proposal, backed by throwaway experiments in [tools/build](tools/build/README.md). **What comes next was decided again on 29 December**: see [Next](#next-builds-that-are-not-edits).
+Status: 2 January 2027. **Milestones 1, 2, 3 and 6 are built**: a stand-in for `dotnet` in [accel](accel/README.md) that records and replays `dotnet build`, lets a fresh worktree take over the build of another, also for `run` and `test`, and does [`dotnet run` and `dotnet test`](#2-dotnet-run-and-dotnet-test) with less than 50 ms on top of the program, except that VSTest is still run by the real command. Builds that start no compiler server can use [our own compiler](#our-compiler-in-real-builds). The rest is a proposal, backed by throwaway experiments in [tools/build](tools/build/README.md). **What comes next was decided again on 2 January**: see below.
+
+## What comes next
+
+Until now the plan went by what could be built. This one goes by what was typed: 40 days of sessions of coding agents on this machine, about 8,500 `dotnet build`, `test` and `run` commands, and trial builds of eight repositories.
+
+| What we saw | What follows |
+|---|---|
+| 45% of the builds had an option that we did not know (`-nodeReuse:false`, `-m`, `-clp`, `-tl:off`), so the real `dotnet` did them | **Done:** 93% are taken on |
+| 64% of `dotnet test` commands say `--no-build` | **Done:** we run those ourselves |
+| 24% of the builds turn the compiler server off, nearly all of them for Playwright | **Done:** [our compiler](#our-compiler-in-real-builds) does them, where it can |
+| Nobody used the stand-in, as it was on no `PATH` | `accel/install.sh` puts it there, for chosen repositories only |
+| With analyzers, LocalSqsSnsMessaging takes 180 s, without them 30 s | The next large thing |
+
+1. **Use it, for a week.** In mutato and JustSaying, one in ten builds checked against the real `dotnet` ([how](accel/README.md)). `accel/used.py` counts. Go on if 80% of the builds are replayed or taken over, and none is wrong. Then Playwright, whose agents open the most worktrees.
+2. **Our compiler in those builds,** every result checked by Roslyn until a week has gone by without a difference. Then check fewer.
+3. **Analyzers.** They cost more than compiling in the repositories that use many. Run them beside the build instead of in front of it, or only for what changed. Not designed yet.
+4. **Milestone 4,** not compiling dependents whose references changed only inside, as our compiler can now say whether the public surface is another.
+
+**Dropped for now:** our own MSBuild evaluation (milestone 7) and restoring (8), versions of another length, more work on analyzers compiled ahead of time, and the long tail of Roslyn's own test snippets. They would have helped few of the commands we saw.
+
+## Our compiler in real builds
+
+Roslyn without its server starts anew for each project, which takes 1 to 2 seconds before it has read a line. `csc` starts in milliseconds. So the stand-in uses it where a build asks for no server, if somebody has compiled the project's analyzers and generators [ahead of time](DESIGN.md#compiled-ahead-of-time). If `csc` says that there is an error, or something it does not know, Roslyn compiles the project instead. And Roslyn checks what `csc` made once the build is over: a single byte that differs, or one message, turns `csc` off.
+
+**268 compilations were recorded from real builds of eight repositories,** with all their options, and made again:
+
+| | Same as Roslyn's | Never the same twice, with Roslyn too | Left to Roslyn | Different |
+|---|---|---|---|---|
+| mutato | 19 | | 1 | |
+| JustSaying | 25 | | 3 | |
+| Playwright | 17 | | 1 | |
+| LocalSqsSnsMessaging | 11 | | 1 | |
+| Shouldly | 4 | 3 | 3 | |
+| Brighter | 16 | 2 | 2 | |
+| OpenTelemetry | 128 | | 30 | |
+| AWS SDK | 1 | | | 1 |
+| **All** | **221** | **5** | **41** | **1** |
+
+The same means the assembly, the PDB, the reference assembly, the documentation and the messages. The one that is different is AWSSDK.Core, where a span gets another conversion; Roslyn's check would find it. Left to Roslyn are mostly `/deterministic-`, large inline arrays, an indexer that only sets, `nint` on old targets, `dynamic` and union types.
+
+| One edit in the lowest project, compiler server off | `dotnet build` | Stand-in with Roslyn | Stand-in with our compiler |
+|---|---|---|---|
+| Playwright, 4 projects | 8.2 to 8.9 s | 6.7 s | **2.2 s** |
+| mutato, 21 projects | 8.8 to 9.2 s | | **2.2 to 2.5 s** |
+
+In the same build, with nothing changed: 6 ms. A fresh worktree: 7.3 s instead of 18 to 19 s, 3 of the 4 projects moved. Two or three runs each, on 2 January.
 
 ## Milestone 1: the gate is met
 
@@ -275,7 +321,7 @@ Keep this, and use it every day behind `BLOOD_DOTNET=explain` before anything is
 
 Done since the first version of this list: new and removed source files; builds are put on the shelf by a process of its own, so nobody waits for it and a crash there cannot fail a good build; versions from tags; plans over 16 MiB are read, though we have not had one to try it on; F#, gRPC and packages made with every build; versions from Nerdbank.GitVersioning; hard links; and web projects, with a key of their own.
 
-## Next: builds that are not edits
+## Builds that are not edits
 
 Measured on 29 December with the machine to itself, warm servers, one run each unless it says otherwise. NuGet's audit is off, because it now fails FusionCache.
 
@@ -523,16 +569,16 @@ The 71 compiles in the three builds, all Debug:
 | Needed | Compiles |
 |---|---|
 | Unoptimised code, PDB (**done**) | 71 |
-| Embedded sources in the PDB (**done** for generated files) | 61 |
-| Reference assembly (`/refout`) | 46 |
-| Documentation file | 34 |
-| Real signing | 23 |
-| Executable | 17 |
+| Embedded sources in the PDB (**done**) | 61 |
+| Reference assembly (`/refout`) (**done**) | 46 |
+| Documentation file (**done**) | 34 |
+| Real signing (**done**) | 23 |
+| Executable (**done**) | 17 |
 | A generator that produces something | 14 |
 
-- **Debug builds are done.** `csc` writes unoptimised code and its PDB byte for byte as Roslyn does, with what edit and continue needs: see [DESIGN.md](DESIGN.md#debug-builds). Next are the other options that these compiles pass: `/embed`, `/sourcelink` and `/pathmap`, then reference assemblies.
+- **Debug builds are done.** `csc` writes unoptimised code and its PDB byte for byte as Roslyn does, with what edit and continue needs: see [DESIGN.md](DESIGN.md#debug-builds). So are the other options that these compiles pass, and reference assemblies, documentation, signing and executables.
 - **Generators matter less than feared.** All 71 compiles pass analyzers to the compiler, but in 57 no generator wrote anything. `csc` now knows that in advance for the generators of the .NET SDK, and runs the others: see [DESIGN.md](DESIGN.md#analyzers-and-source-generators).
-- **Missing diagnostics are the real obstacle.** `csc` accepts wrong code, so it cannot be the only compiler in a build yet. Nullable analysis and ref safety are done, but it still accepts 1,283 of the 8,958 snippets of Roslyn's tests with errors in bodies. Until that is closed, it could write the output at once while Roslyn checks the same code behind it, and the build only succeeds when both do.
+- **Missing diagnostics are the real obstacle.** `csc` accepts wrong code, so it cannot be the only compiler in a build. Nullable analysis and ref safety are done, but it still accepts 1,283 of the 8,958 snippets of Roslyn's tests with errors in bodies. So it writes the output at once, and Roslyn [checks the same code behind it](#our-compiler-in-real-builds).
 
 ## NuGet
 
@@ -552,9 +598,9 @@ The 71 compiles in the three builds, all Debug:
 | 3, built | `dotnet run` and `dotnet test` | same output and exit codes; 50 ms or less on top of the program. Met by `run`, and by `test` for Microsoft.Testing.Platform on 10.0.4xx and 11.0.1xx. VSTest has the same results, but adds what `--no-build` does |
 | 4 | Do not compile dependents whose references changed only inside | FusionCache's body edit at least 2x faster, trees identical |
 | 5 | Several plans; new files, project edits that change no step, commits; refuse projects rather than builds | recording only for real project and package changes; 18 of 23 repositories taken on |
-| 6 | `csc`: sources and Source Link in the PDB, reference assemblies, executables (unoptimised code and portable PDBs: **done**); then in the driver, with Roslyn checking behind it | byte-identical to Roslyn on the compiles above; body edits at least 2x faster than milestone 4 |
-| 7 | Native evaluation for `Microsoft.NET.Sdk` and `.Web` | whole evaluations identical on the corpus; anything else refused |
-| 8 | Restore from a lock file; plans that work on another machine | a clean CI build at least 2x faster |
+| 6, built | `csc`: sources and Source Link in the PDB, reference assemblies, executables; then in the driver for builds without a compiler server, with Roslyn checking behind it | byte-identical to Roslyn on the compiles above. Met by 221 of 268, with 41 left to Roslyn and 1 different |
+| 7, dropped for now | Native evaluation for `Microsoft.NET.Sdk` and `.Web` | whole evaluations identical on the corpus; anything else refused |
+| 8, dropped for now | Restore from a lock file; plans that work on another machine | a clean CI build at least 2x faster |
 
 Milestone 1 is worth having on its own, and tells us whether the rest is.
 
@@ -562,7 +608,7 @@ Milestone 1 is worth having on its own, and tells us whether the rest is.
 
 | Risk | Response |
 |---|---|
-| A stale plan gives a wrong build. This is the worst failure: it is silent | Refuse when unsure. A `--verify` mode that runs MSBuild as well and compares the trees, on by default in our own CI |
+| A stale plan gives a wrong build. This is the worst failure: it is silent | Refuse when unsure. `check N`: one in N builds is made again by MSBuild, and the trees are compared |
 | Roslyn's server protocol is internal and changes. The SDK's server rejected a request without a field that newer Roslyn has removed | Test per SDK version; otherwise start `csc` as a process |
 | Microsoft makes MSBuild faster. .NET 11 did | Measure against the newest SDK. The check itself is over 100x faster than a no-op build today |
 | Real edits stay limited by the compiler | That is this repository's reason to exist |
