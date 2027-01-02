@@ -15,6 +15,9 @@ pub struct Tokens {
     pub marks: Vec<u32>
     /// Has it directives for debuggers that `write.Pdb` does not know: `#line (1, 2) - (3, 4) "file"` or `#pragma checksum`?
     pub odd: bool
+    /// The symbols that are defined in the end, if the file defines or takes away any itself.
+    pub symbols: Vec<str>
+    pub redefines: bool
     /// Where `#nullable` says something about annotations: the position, then 1 for `enable`, 0 for `disable` and 2 for `restore`.
     pub nullable: Vec<(u32, u8)>
     /// The same about warnings.
@@ -25,6 +28,8 @@ pub struct Tokens {
     pub flaws: Vec<Flaw>
     /// Byte offset where each 1-based line begins (`[0, pos_after_nl_1, ...]`).
     pub line_starts: Vec<u32>
+    /// Where comments with documentation are, from the first `/` to past the line break or `*/`: lines of `///` that follow each other are one.
+    pub docs: Vec<(u32, u32)>
 }
 
 /// `code` for the bytes `from..to`, with the bytes `a..b` as its text.
@@ -41,18 +46,33 @@ pub fn Tokens.clear(mut t: Tokens) {
     t.names.clear()
     t.marks.clear()
     t.odd = false
+    t.symbols = []
+    t.redefines = false
     t.nullable.clear()
     t.cautions.clear()
     t.pragmas.clear()
     t.flaws.clear()
     t.line_starts.clear()
+    t.docs.clear()
+}
+
+/// Keeps the line `a..b` with `///`.
+priv fn Tokens.doc_line(mut t: Tokens, d: [u8], a: u64, b: u64) {
+    let end = if d[b] == '\r' && d[b + 1] == '\n' { b + 2 } else if is_ascii_newline(d[b]) { b + 1 } else { b }
+    let n = t.docs.len()
+    if n > 0 {
+        let (from, to) = t.docs[n - 1]
+        let single = d[from.to_u64() + 2] == '/' && is_ascii_newline(d[to.to_u64() - 1])
+        if single && skip_spaces(d, to.to_u64()) == a { t.docs[n - 1] = (from, end.to_u32()); return }
+    }
+    t.docs.push((a.to_u32(), end.to_u32()))
 }
 
 /// The number of tokens, END_OF_FILE included.
 pub fn Tokens.count(t: Tokens) -> u64 { t.starts.len() }
 
 pub fn Tokens.new(cap: u64) -> Tokens {
-    Tokens { kinds: Vec.with_capacity(cap), starts: Vec.with_capacity(cap), ends: Vec.with_capacity(cap), names: Vec.with_capacity(cap), nullable: [], cautions: [], pragmas: [], flaws: [], marks: [], odd: false, line_starts: [] }
+    Tokens { kinds: Vec.with_capacity(cap), starts: Vec.with_capacity(cap), ends: Vec.with_capacity(cap), names: Vec.with_capacity(cap), nullable: [], cautions: [], pragmas: [], flaws: [], marks: [], odd: false, symbols: [], redefines: false, line_starts: [], docs: [] }
 }
 
 @inline
@@ -117,7 +137,7 @@ priv fn build_single() -> [u8; 256] {
 priv const SINGLE: [u8; 256] = build_single()
 
 /// Width of the Unicode white space at `i`, or 0.
-priv fn wide_space(d: [u8], i: u64) -> u64 {
+pub fn wide_space(d: [u8], i: u64) -> u64 {
     let a = d[i]
     let b = d[i + 1]
     let c = d[i + 2]
@@ -539,6 +559,7 @@ priv fn directive(d: [u8], i: u64, n: u64, mut p: Pre, mut out: Tokens) -> u64 {
         let s = skip_spaces(d, b)
         let e = word_end(d, s)
         let w = symbol(d, s, e)
+        out.redefines = true
         if d[a] == 'd' {
             p.symbols.push(w.to_str() ?? "")
         } else {
@@ -619,6 +640,7 @@ pub fn lex(d: [u8], n: u64, symbols: Vec<str>, mut names: intern.Names, mut out:
     find_lines(d, n, mut out.line_starts)
     out.marks = std.mem.replace(mut p.marks, [])
     out.odd = p.odd
+    if out.redefines { out.symbols = std.mem.replace(mut p.symbols, []) }
     if p.open.len() > 0 { out.flaw(if p.open[p.open.len() - 1] == 1 { err.ENDIF_DIRECTIVE_EXPECTED } else { err.END_REGION_DIRECTIVE_EXPECTED }, n, n, n, n) }
     out.add(kind.END_OF_FILE, n, n, 0)
     for _ in 0..LOOKAHEAD { out.kinds.push(kind.END_OF_FILE) }
@@ -665,10 +687,13 @@ priv fn scan(d: [u8], from: u64, n: u64, line_start: bool, mut p: Pre, mut names
             fresh_line = false
         } else if class == C_OP {
             if c == '/' && d[i + 1] == '/' {
+                let start = i
                 i = line_end(d, i, n)
+                if d[start + 2] == '/' && d[start + 3] != '/' { out.doc_line(d, start, i) }
             } else if c == '/' && d[i + 1] == '*' {
                 let start = i
                 i = block_comment_end(d, i, n)
+                if d[start + 2] == '*' && d[start + 3] != '*' && d[start + 3] != '/' { out.docs.push((start.to_u32(), i.to_u32())) }
                 if i >= n && !(i >= start + 4 && d[i - 1] == '/' && d[i - 2] == '*') { out.flaw(err.OPEN_ENDED_COMMENT, start, start, start, start) }
                 fresh_line = false
             } else if c == '#' {

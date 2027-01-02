@@ -84,6 +84,14 @@ pub struct Function {
     /// How many nodes and lists there were before.
     pub begins: u32
     pub lists_begin: u32
+    /// What its values moved out of expressions for, the last of them, in functions inside it too; or NONE.
+    pub spilled: u32
+}
+
+/// Is it a lambda in the source, and not a clause of a query?
+priv fn Function.tells(f: Function, d: code.Program) -> bool {
+    let k = d.units[f.file.to_u64()].kind(f.syntax)
+    k == node.SIMPLE_LAMBDA_EXPRESSION || k == node.PARENTHESIZED_LAMBDA_EXPRESSION || k == node.ANONYMOUS_METHOD_EXPRESSION
 }
 
 // ---- Binding a lambda ----
@@ -180,7 +188,7 @@ priv fn bound.Body.bind_lambda(mut b: bound.Body, d: code.Program, l: u32, param
     s.tree = tree
     let first = b.vars.len().to_u32()
     let index = b.functions.len().to_u32()
-    b.functions.push(Function { method: NONE, syntax: x.syntax, file: b.at.file, block: x.body, body: NONE, first, count: b.f.types.get(params).count, ret, ret_ref, is_lambda: true, is_static: false, parent: x.parent, iterates: false, waits: x.is_async, begins: b.nodes.len().to_u32(), lists_begin: b.lists.len().to_u32() })
+    b.functions.push(Function { method: NONE, syntax: x.syntax, file: b.at.file, block: x.body, body: NONE, first, count: b.f.types.get(params).count, ret, ret_ref, is_lambda: true, is_static: false, parent: x.parent, iterates: false, waits: x.is_async, begins: b.nodes.len().to_u32(), lists_begin: b.lists.len().to_u32(), spilled: NONE })
     s.function = index.to_u16()
     let outer = std.mem.replace(mut b.s, move s)
     for i in 0..b.f.types.get(params).count {
@@ -308,7 +316,9 @@ pub fn bound.Body.lambda_to(mut b: bound.Body, d: code.Program, e: u32, to: u32,
     if f == NONE { return b.lambda_error(d, e, to, id) }
     b.say_put_off(f)
     // `id` is what asks for the delegate, perhaps a `new`.
-    b.add(bound.CLOSURE, to, f, 0, id, b.node(e).syntax)
+    // In a query it can be the whole body, perhaps a `new` too, which then says nothing of the delegate.
+    let asks = if id == b.node(e).syntax && !b.functions[f.to_u64()].tells(d) { 0 } else { id }
+    b.add(bound.CLOSURE, to, f, 0, asks, b.node(e).syntax)
 }
 
 /// Does it return exactly what the delegate does?
@@ -420,8 +430,20 @@ pub fn bound.Body.function_type(mut b: bound.Body, d: code.Program, e: u32) -> u
         ret = b.lambda_returns(d, e, params, refs, 0)
     } else {
         let g = b.groups[n.b.to_u64()]
-        if g.to != g.from + 1 { return types.ERROR }
-        let f = b.found[g.from.to_u64()]
+        let only = g.from
+        if g.to != g.from + 1 {
+            // Since C# 13, `value.Name` stands for none of the static ones and `Type.Name` only for those.
+            let u = d.units[b.at.file.to_u64()]
+            if d.language < code.CS13 || u.kind(n.syntax) != node.SIMPLE_MEMBER_ACCESS_EXPRESSION { return types.ERROR }
+            let fits: Vec<u32> = []
+            for i in g.from..g.to {
+                let m = b.method(d, b.found[i.to_u64()].method)
+                if (m.flags & world.STATIC != 0) == (n.a == NONE || b.op(n.a) == bound.TYPE) && (m.arity == m.outer_arity) == (g.args == 0) { fits.push(i) }
+            }
+            if fits.len() != 1 { return types.ERROR }
+            only = fits[0]
+        }
+        let f = b.found[only.to_u64()]
         let m = b.method(d, f.method)
         if m.arity > m.outer_arity && g.args == 0 { return types.ERROR }
         let s = call.subst_for(b.f.types, f.owner, g.args)
@@ -648,7 +670,7 @@ priv fn bound.Body.local_signature(mut b: bound.Body, d: code.Program, id: u32) 
     b.f.types.made.methods[slot].count = made.len().to_u32()
     for q in made { b.f.types.made.params.push(q) }
     b.functions.push(Function {
-        method, syntax: id, file: b.at.file, block, body: NONE, first: NONE, count: made.len().to_u32(), ret, ret_ref: b.f.types.made.methods[slot].ret_ref, is_lambda: false, is_static: mods & code.STATIC != 0, parent: b.s.function.to_u32(), iterates: false, waits: mods & code.ASYNC != 0, begins: 0, lists_begin: 0,
+        method, syntax: id, file: b.at.file, block, body: NONE, first: NONE, count: made.len().to_u32(), ret, ret_ref: b.f.types.made.methods[slot].ret_ref, is_lambda: false, is_static: mods & code.STATIC != 0, parent: b.s.function.to_u32(), iterates: false, waits: mods & code.ASYNC != 0, begins: 0, lists_begin: 0, spilled: NONE,
     })
     b.check_name(name, id)
     b.s.names.push(bind.Name { name, kind: bind.LOCAL_FUNCTION, index: b.functions.len().to_u32() - 1 })
@@ -756,7 +778,8 @@ priv fn bound.Body.condition_of(mut b: bound.Body, d: code.Program, u: code.Unit
             if u.kind(e) != node.STRING_LITERAL_EXPRESSION { let _ = b.give_up("symbol of a Conditional attribute", a); return 0 }
             let t = u.token_text(u.node(e).main)
             r = NONE
-            for s in d.defines { if std.slice.eq(d.names.text(s), t[1..t.len() - 1]) { return s } }
+            if u.tokens.redefines { for s in u.tokens.symbols { if std.slice.eq(std.bytes.of_str(s), t[1..t.len() - 1]) { return 0 } } }
+            else { for s in d.defines { if std.slice.eq(d.names.text(s), t[1..t.len() - 1]) { return s } } }
         }
     }
     r

@@ -3,6 +3,8 @@ namespace code
 
 pub struct Unit {
     pub path: str
+    /// The whole path, if `path` is not that.
+    pub full: str
     pub text: Vec<u8>
     pub tokens: lex.Tokens
     pub tree: parse.Tree
@@ -52,6 +54,20 @@ pub struct Marked { pub id: u32, pub is_property: bool, pub name: u32 }
 pub struct Captured { pub def: u32, pub name: u32, pub field: u32 }
 
 /// Everything about the program that is known once declarations are done.
+@derive(Copy)
+pub struct Starter { pub method: u32, pub file: u32, pub node: u32 }
+
+/// A Roslyn newer than any that is known.
+pub const NEWEST: u32 = 0xFFFFFFFF
+/// The Roslyns from which it does some things in another way.
+pub const V5_12: u32 = 0x5000C
+pub const V5_14: u32 = 0x5000E
+pub const V5_16: u32 = 0x50010
+/// Versions of C#.
+pub const CS13: u32 = 1300
+pub const CS14: u32 = 1400
+pub const CS15: u32 = 1500
+
 pub struct Program {
     pub w: world.World
     pub names: intern.Names
@@ -65,6 +81,8 @@ pub struct Program {
     pub image: u32
     /// Bases of a source type: 0 not looked at, 1 being worked out, 2 known.
     pub based: Vec<u8>
+    /// The interfaces that a source type names itself, if there are several.
+    pub listed: Vec<Vec<u32>>
     pub source: Sources
     /// Library methods; see `lib`.
     pub lib: Vec<u32>
@@ -76,6 +94,10 @@ pub struct Program {
     pub debug: bool
     /// Was `/debug+` given? Without `debug` it keeps only the slots of locals apart.
     pub debug_plus: bool
+    /// The Roslyn to write the same as, 5.9 as 0x50009. The newest unless the command names another.
+    pub roslyn: u32
+    /// The version of C#, 7.3 as 703.
+    pub language: u32
     /// Is a PDB written? It changes nothing in the instructions.
     pub pdb: bool
     /// For partial methods the half without a body, which gives them their place.
@@ -95,6 +117,13 @@ pub struct Program {
     pub receives: bool
     /// Are there operators, indexers or lengths in `extension` blocks? Nothing finds those yet.
     pub odd_blocks: bool
+    /// The asynchronous `Main` that the program starts with, or NONE.
+    pub waited: u32
+    /// The methods that `[ModuleInitializer]` is on, and where it is.
+    pub starters: Vec<Starter>
+    /// The same of `[InterceptsLocation]`; then for the name in a call, as file and token, what is called in place of that.
+    pub detours: Vec<Starter>
+    pub detoured: std.Map<u64, u32>
     /// Is `#nullable enable` the default?
     pub nullable: bool
     pub blocks: Vec<extend.Block>
@@ -106,6 +135,8 @@ pub struct Program {
     pub markers: Vec<Marker>
     /// `InlineArrayN<T>` of the library, by N.
     pub inline_arrays: Vec<u32>
+    /// Whether `IntPtr` is a struct like others, as before .NET 7, and no number.
+    pub old_ints: bool
     /// By type of the source, what it implements explicitly.
     pub explicit: Vec<Vec<world.Impl>>
     /// The `Obsolete` and `Experimental` attributes of the source.
@@ -120,7 +151,7 @@ pub fn Program.new(move w: world.World, move names: intern.Names, move units: Ve
     let image = w.friends.len().to_u32()
     w.friends.push(true)
     let source = Sources { method: w.methods.len().to_u32(), field: w.fields.len().to_u32(), property: w.properties.len().to_u32(), event: w.events.len().to_u32() }
-    Program { w: move w, names: move names, units: move units, scopes: [], old_source: [], parts: [], first, part_from: [], image, based: [], source, lib: [], handles: [], defines: [], debug: false, debug_plus: false, pdb: false, halves: [], repeats: [], captured: [], shapes: [], shape_names: [], transparent: [], made: generated.Made { file: world.NONE, types: [], first: world.NONE, extra: [] }, inline_arrays: [], explicit: [], nullable: true, blocks: [], doubtful: [], marked: [], markers: [], block: world.NONE, receives: false, odd_blocks: false }
+    Program { w: move w, names: move names, units: move units, starters: [], detours: [], detoured: std.Map.new(), scopes: [], old_source: [], parts: [], first, part_from: [], image, based: [], listed: [], source, lib: [], handles: [], defines: [], debug: false, debug_plus: false, roslyn: NEWEST, language: NEWEST, pdb: false, halves: [], repeats: [], captured: [], shapes: [], shape_names: [], transparent: [], made: generated.Made { file: world.NONE, types: [], first: world.NONE, extra: [], inlines: [] }, inline_arrays: [], old_ints: false, explicit: [], nullable: true, blocks: [], doubtful: [], marked: [], markers: [], block: world.NONE, receives: false, odd_blocks: false, waited: world.NONE }
 }
 
 /// Bytes of a file.
@@ -146,6 +177,20 @@ pub fn Unit.line_at(u: Unit, at: u32) -> (u32, u64) {
     }
     ((lo + 1).to_u32(), if ls.len() > 0 { ls[lo].to_u64() } else { 0 })
 }
+
+/// Is a symbol for `#if` defined in a file, at its end? That decides what a Conditional attribute drops.
+pub fn Program.has_symbol(d: Program, file: u32, name: u32) -> bool {
+    if file.to_u64() < d.units.len() && d.units[file.to_u64()].tokens.redefines {
+        for s in d.units[file.to_u64()].tokens.symbols { if std.slice.eq(std.bytes.of_str(s), d.names.text(name)) { return true } }
+        return false
+    }
+    for s in d.defines { if s == name { return true } }
+    false
+}
+
+/// Is it `IntPtr` or `UIntPtr` where those are no numbers?
+@inline
+pub fn Program.is_handle(d: Program, ty: u32) -> bool { d.old_ints && (ty == types.NINT || ty == types.NUINT) }
 
 /// `path(line)` of a node, for messages.
 @cold
@@ -182,6 +227,19 @@ pub fn Unit.find(u: Unit, id: u32, k: u16) -> u32 {
     for c in u.kids(id) { if u.kind(c) == k { return c } }
     world.NONE
 }
+
+/// In `Node.parts` of a block: it has no braces, as it is the statements of a whole file.
+pub const BARE: u16 = 0x8000
+
+@inline
+pub fn Unit.is_bare(u: Unit, id: u32) -> bool { let n = u.node(id); n.kind == node.BLOCK && n.parts == BARE }
+
+/// Is a token not in the text of the file, but one that `program` put there?
+@inline
+/// Where the file is, as the program itself is told.
+pub fn Unit.place(u: Unit) -> str { if u.full == "" { u.path.clone() } else { u.full.clone() } }
+
+pub fn Unit.is_added(u: Unit, token: u32) -> bool { token >= u.node(u.tree.nodes.len().to_u32() - 1).end }
 
 pub fn is_type_declaration(k: u16) -> bool {
     match k {

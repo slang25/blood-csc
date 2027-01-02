@@ -100,6 +100,10 @@ B, T, R = ["build", "All.slnx"], ["test", *solution], ["run", "--project", "app"
 BA, BL, TA = ["build", "a/A.csproj"], ["build", "lib/Lib.csproj"], ["test", *project]
 BC, TC = [*B, "-c", "Release"], [*T, "-c", "Release"]
 RESTORE = ["restore", "All.slnx"]
+BE, V = [*B, "-clp:ErrorsOnly", "-nodeReuse:false"], "-p:Version=9.8.6"
+ALONE = [*B, "-p:UseSharedCompilation=false", "-nodeReuse:false"]
+# tests of what is there, for which VSTest is always left to the real one
+N, NA = [*T, "--no-build"], [*TA, "--no-build"]
 edit, comment = add("lib/Calc.cs", "public class More { }\n"), add("a/T.cs", "// more\n")
 fresh = lambda at: put(at, "lib/New.cs", "namespace Lib; public class New { }\n")
 warn, wrong, mend = add("lib/Calc.cs", "#warning oh\n"), add("lib/Calc.cs", "nowhere\n"), lambda at: (git(at, "checkout", "-q", "lib/Calc.cs"), comment_lib(at))
@@ -110,6 +114,7 @@ setting = lambda at: put(at, "Directory.Build.props", "<Project><PropertyGroup><
 # Commands and changes in turn. After each command comes how the stand-in has to do it: it took over a build, it replayed
 # one, it recorded one; or anything at all.
 took, again, noted, any_way = "took over", "replayed", "recorded", ""
+there = again if runner == "mtp" else any_way
 sequences = {
     "build, test, run": [B, took, T, took, R, took, B, again, T, again, R, again],
     "test, build": [T, took, B, took, T, again],
@@ -144,6 +149,14 @@ sequences = {
     "another setting": [B, took, setting, B, noted, T, any_way, R, any_way],
     "other properties": [[*B, "-p:Version=9.8.7"], noted, T, any_way, B, any_way],
     "one framework": [B, took, [*TA, "-f", new], any_way, T, took],
+    "how it is done": [B, took, [*B, "-nodeReuse:false", "-m:2"], again, [*B, "-v", "q", "-clp:NoSummary"], again, edit, [*B, "-nr:false", "-tl:off", "-m"], again, [*B, "--verbosity", "quiet", "--nologo"], again],
+    "only errors": [B, took, BE, again, warn, BE, again, BE, again, wrong, BE, again, B, again],
+    "quiet, then not": [[*B, V, "-v", "q"], noted, [*B, V], again, warn, [*B, V, "-clp:ErrorsOnly"], again, [*B, V], again],
+    "no server": [ALONE, noted, ALONE, again, edit, ALONE, again, warn, ALONE, again, wrong, ALONE, again, mend, B, took, ALONE, any_way],
+    "not built": [B, took, N, there, edit, N, there, NA, there, T, took, N, there, fresh, N, there],
+    "one project, not built": [BA, any_way, NA, there, [*NA, "-f", new], there, ["build", "a", "-c", "Release", "-v", "q"], any_way, [*NA, "-c", "Release"], there],
+    "not built, and not there": [B, took, away("a/bin"), NA, any_way, setting, N, any_way],
+    "how tests are built": [B, took, [*T, "-nodeReuse:false", "-m:2"] if runner == "vstest" else T, took, edit, [*T, "-nodeReuse:false", "-m:2"] if runner == "vstest" else T, again],
     "not restored again": [B, took, [*T, "--no-restore"], any_way, T, took],
 }
 
@@ -222,7 +235,7 @@ def check(name):
     truth, mine = real(name, at, steps), go(at, steps, "explain")
     ways = [s for s in steps if isinstance(s, str)]
     commands = [s for s in steps if isinstance(s, list)]
-    out, bad, failed, others = [], 0, False, False
+    out, bad, failed, others, asked = [], 0, False, False, []
     for k, (command, way, a, b) in enumerate(zip(commands, ways, truth, mine)):
         differ = []
         failed = failed or bool(a[0]) and command[0] != "run"
@@ -249,7 +262,10 @@ def check(name):
         # How programs are started is known from the other worktree, except by the runner that we do not know. Another
         # sequence may have put a build on the shelf that fits as well, and not have started anything yet
         others = others or any(n.startswith("took over the build in ") and not n.startswith(f"took over the build in {donor} ") for n in b[4])
-        if way in (took, again) and not others and (command[0] == "run" or command[0] == "test" and runner == "mtp") and not any(n.startswith(("starting ", "running the tests")) for n in b[4]):
+        # A plan of `build` has not started tests before, so the first time without a build we look on
+        first = "--no-build" in command and command not in asked
+        asked.append(command)
+        if way in (took, again) and not others and not (first and any(n.startswith("looking on") for n in b[4])) and (command[0] == "run" or command[0] == "test" and runner == "mtp") and not any(n.startswith(("starting ", "running the tests")) for n in b[4]):
             differ.append("the real one was asked how to start it")
         bad += bool(differ)
         said = next((n for n in b[4] if n.startswith(("took over", "recording", "left", "replayed"))), "").replace(at, "ROOT").replace(work, "")

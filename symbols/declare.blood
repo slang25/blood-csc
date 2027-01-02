@@ -3,6 +3,10 @@ namespace declare
 
 /// Runs every declaration phase.
 pub fn run(move w: world.World, move names: intern.Names, move units: Vec<code.Unit>, mut f: find.Finder) -> code.Program {
+    let helps = program.helps(mut w, mut names)
+    let found = false
+    for i in 0..units.len() { if program.of_statements(mut units[i], mut names, helps) { found = true } }
+    if f.program && !found { program.of_main(mut units, mut names, helps) }
     let d = code.Program.new(move w, move names, move units)
     d.nullable = f.nullable
     let parts: Vec<code.Part> = []
@@ -153,7 +157,7 @@ priv fn code.Program.type_part(mut d: code.Program, mut f: find.Finder, file: u3
     }
     if alone {
         while d.w.files.len() <= file.to_u64() { d.w.files.push("") }
-        d.w.files[file.to_u64()] = file_prefix(u.path)
+        d.w.files[file.to_u64()] = file_prefix(u.place())
     }
     let what = u.kind(id)
     let kind = match what {
@@ -179,6 +183,7 @@ priv fn code.Program.type_part(mut d: code.Program, mut f: find.Finder, file: u3
     }, own)
     d.w.defs[def.to_u64()].this = f.types.open(def, outer_arity + own)
     d.based.push(0)
+    d.listed.push([])
     parts.push(code.Part { def, file, node: id, scope, mods })
     def
 }
@@ -321,6 +326,22 @@ priv fn code.Program.usings(mut d: code.Program, mut f: find.Finder) {
     let global_statics: Vec<u32> = []
     let global_aliases: Vec<code.Alias> = []
     let global_uses: Vec<code.Use> = []
+    let all: Vec<Using> = []
+    for s in 0..d.scopes.len() {
+        let file = d.scopes[s].file
+        for k in d.units[file.to_u64()].kids(d.scopes[s].node).to_vec() {
+            let u = d.units[file.to_u64()]
+            if u.kind(k) != node.EXTERN_ALIAS_DIRECTIVE { continue }
+            let name = u.name(k)
+            let space = world.NONE
+            for r in d.w.roots { if r.alias == name { space = r.space } }
+            let text = std.bytes.Bytes.new()
+            text.push_bytes(d.names.text(name))
+            let text = text.to_str() ?? ""
+            if space == world.NONE { f.tell(d, code.Context { file, scope: s.to_u32(), def: world.NONE, method: world.NONE }, err.BAD_EXTERN_ALIAS, k, [text]); continue }
+            d.scopes[s].aliases.push(code.Alias { name, ty: 0, space, file, node: world.NONE })
+        }
+    }
     for round in 0..2 {
         for s in 0..d.scopes.len() {
             let file = d.scopes[s].file
@@ -341,10 +362,12 @@ priv fn code.Program.usings(mut d: code.Program, mut f: find.Finder) {
                     let found = d.space_or_type(mut f, context, last, false)
                     if found.ty != 0 { let what = f.type_name(d, context, found.ty); f.tell(d, context, err.BAD_USING_NAMESPACE, last, [what]); continue }
                     if found.space == world.NONE { f.unknown(d, context, last); f.need = world.NONE; continue }
+                    all.push(Using { scope: s.to_u32(), file, everywhere, node: last, ty: 0, space: found.space })
                     if everywhere { global_spaces.push(found.space) } else { d.scopes[s].spaces.push(found.space) }
                     if everywhere { use_once(mut global_uses, code.Use { at: file.to_u64() << 32 | k.to_u64(), ty: 0, space: found.space }) } else { use_once(mut d.scopes[s].uses, code.Use { at: file.to_u64() << 32 | k.to_u64(), ty: 0, space: found.space }) }
                 } else if is_static {
                     let ty = d.ty(mut f, context, last)
+                    all.push(Using { scope: s.to_u32(), file, everywhere, node: last, ty, space: 0 })
                     if everywhere { global_statics.push(ty) } else { d.scopes[s].statics.push(ty) }
                     if everywhere { use_once(mut global_uses, code.Use { at: file.to_u64() << 32 | k.to_u64(), ty, space: 0 }) } else { use_once(mut d.scopes[s].uses, code.Use { at: file.to_u64() << 32 | k.to_u64(), ty, space: 0 }) }
                 } else {
@@ -360,12 +383,38 @@ priv fn code.Program.usings(mut d: code.Program, mut f: find.Finder) {
         }
         if round == 0 { for s in mut d.scopes { if s.parent == world.NONE { for g in global_spaces { s.spaces.push(g) } } } }
     }
+    d.repeated(mut f, all)
     for s in mut d.scopes { if s.parent == world.NONE { for t in global_statics { s.statics.push(t) }; for a in global_aliases { s.aliases.push(a) } } }
     if global_uses.len() == 0 { return }
     for s in mut d.scopes {
         if s.parent != world.NONE { continue }
         let own = std.mem.replace(mut s.uses, global_uses.clone())
         for x in own { if !uses(global_uses, x) { s.uses.push(x) } }
+    }
+}
+
+/// A using directive for a namespace, or with a type a static one.
+@derive(Copy)
+priv struct Using { scope: u32, file: u32, everywhere: bool, node: u32, ty: u32, space: u32 }
+
+/// Warns of those that are there twice. Nothing is said if a global one of another file has it too.
+priv fn code.Program.repeated(d: code.Program, mut f: find.Finder, all: Vec<Using>) {
+    for i in 0..all.len() {
+        let x = all[i]
+        if x.ty == types.ERROR && x.space == 0 { continue }
+        let root = d.scopes[x.scope.to_u64()].parent == world.NONE
+        let twice = false
+        let hidden = false
+        for k in 0..all.len() {
+            let y = all[k]
+            if k == i || y.ty != x.ty || y.space != x.space { continue }
+            if y.scope == x.scope && y.everywhere == x.everywhere && k < i || !x.everywhere && y.everywhere && y.file == x.file { twice = true }
+            else if y.everywhere && y.file != x.file && root { hidden = true }
+        }
+        if !twice || hidden { continue }
+        let context = code.Context { file: x.file, scope: x.scope, def: world.NONE, method: world.NONE }
+        let what = if x.ty != 0 { f.type_name(d, context, x.ty) } else { let out = std.bytes.Bytes.new(); d.w.show_space(d.names, x.space, mut out); out.to_str() ?? "" }
+        f.tell(d, context, err.DUPLICATE_USING, x.node, [what])
     }
 }
 
@@ -400,6 +449,7 @@ priv fn code.Program.bases(mut d: code.Program, mut f: find.Finder, def: u32) {
     }
     let under: u32 = if x.kind == world.ENUM { types.INT } else { 0 }
     let interfaces: Vec<u32> = []
+    let listed: Vec<u32> = []
     // Is something wrong with the base type? Then what is missing from it is not worth a word.
     let broken = false
     let named = false
@@ -424,7 +474,7 @@ priv fn code.Program.bases(mut d: code.Program, mut f: find.Finder, def: u32) {
                 broken = true
                 continue
             }
-            if d.w.def(of).kind == world.INTERFACE { d.add_interface(mut f, ty, mut interfaces); continue }
+            if d.w.def(of).kind == world.INTERFACE { listed.push(ty); d.add_interface(mut f, ty, mut interfaces); continue }
             if named {
                 if base != ty { let me = f.type_name(d, c, x.this); let one = f.type_name(d, c, base); let two = f.type_name(d, c, ty); f.tell(d, c, err.NO_MULTIPLE_INHERITANCE, at, [me, one, two]) }
                 continue
@@ -438,9 +488,11 @@ priv fn code.Program.bases(mut d: code.Program, mut f: find.Finder, def: u32) {
         let equatable = lib.find_type(d, std.bytes.of_str("System.IEquatable`1"))
         if equatable != world.NONE {
             let ty = f.types.of_one(equatable, x.this)
+            listed.push(ty)
             d.add_interface(mut f, ty, mut interfaces)
         }
     }
+    if listed.len() > 1 { d.listed[i] = move listed }
     if named && d.goes_round(mut f, def, base) { base = types.OBJECT; broken = true }
     if x.kind == world.INTERFACE { d.interfaces_go_round(mut f, def, mut interfaces) }
     d.w.defs[def.to_u64()].base = base
@@ -933,6 +985,7 @@ pub fn code.Program.method(mut d: code.Program, mut f: find.Finder, c: code.Cont
     d.w.methods[i].ret = d.ty(mut f, inner, ty)
     d.parameters(mut f, inner, id, i)
     d.method_attributes(c.file, id, i)
+    if std.slice.eq(d.names.text(e.name), program.WAITING) { d.w.methods[i].flags = d.w.methods[i].flags | world.SPECIAL_NAME }
     // Such a name keeps places free in the table of a COM interface.
     if x.kind == world.INTERFACE && std.bytes.starts_with(d.names.text(e.name), std.bytes.of_str("_VtblGap")) { d.w.methods[i].flags |= world.SPECIAL_NAME | 0x1000 }
     if mods & code.PARTIAL != 0 { d.join_partial(index) }
@@ -948,9 +1001,10 @@ priv fn code.Program.join_partial(mut d: code.Program, index: u32) {
             let same = true
             for p in 0..m.count { if d.w.param(o, p).ty != d.w.param(m, p).ty { same = false } }
             if same {
-                let keep = if m.marks & world.HAS_BODY != 0 { m } else { o }
+                let later = m.is_made()
+                let keep = if later { m } else { o }
                 // Default values and the like count where the method is declared.
-                let said = if m.marks & world.HAS_BODY != 0 { o } else { m }
+                let said = if later { o } else { m }
                 for p in 0..m.count {
                     let from = d.w.param(said, p)
                     let q = (keep.params + p).to_u64()
@@ -959,11 +1013,13 @@ priv fn code.Program.join_partial(mut d: code.Program, index: u32) {
                     if from.marks & world.CALLER_ARGUMENT != 0 { d.w.params[q].takes = from.takes }
                 }
                 keep.marks |= (o.marks | m.marks) & (world.EXTENSION | world.HAS_BODY)
-                let shown = if m.marks & world.HAS_BODY != 0 { o } else { m }
+                let shown = said
                 d.halves.push(code.Half { method: i, file: shown.file, node: shown.node })
                 keep.only_if = std.num.max(o.only_if, m.only_if)
                 d.w.methods[i.to_u64()] = keep
                 d.w.methods.truncate(index.to_u64())
+                for k in 0..d.starters.len() { if d.starters[k].method == index { d.starters[k].method = i } }
+                for k in 0..d.detours.len() { if d.detours[k].method == index { d.detours[k].method = i } }
                 return
             }
         }
@@ -1072,6 +1128,10 @@ priv fn code.Program.method_attributes(mut d: code.Program, file: u32, id: u32, 
                 let t = v.token_text(v.node(e).main)
                 if v.kind(e) == node.STRING_LITERAL_EXPRESSION { d.w.methods[i].only_if = import.add_name(mut d.names, t[1..t.len() - 1]) }
                 else { d.w.methods[i].marks |= world.CONDITIONAL_LATER }
+            } else if std.slice.eq(name, "ModuleInitializer") {
+                d.starters.push(code.Starter { method: i.to_u32(), file, node: a })
+            } else if std.slice.eq(name, "InterceptsLocation") {
+                d.detours.push(code.Starter { method: i.to_u32(), file, node: a })
             } else if std.slice.eq(name, "OverloadResolutionPriority") {
                 let e = v.kid(v.kid(v.kid(a, 1), 0), 0)
                 let minus = v.kind(e) == node.UNARY_MINUS_EXPRESSION

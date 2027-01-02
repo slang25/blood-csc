@@ -26,9 +26,14 @@ pub struct Kind { pub kind: u8, pub of: u32 }
 pub fn bound.Body.collection(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     let u = d.units[b.at.file.to_u64()]
     let parts: Vec<u32> = []
+    let given: u32 = 0
     for k in u.kids(id) {
         if u.kind(k) == node.EXPRESSION_ELEMENT { parts.push(b.expr(d, u.kid(k, 0))); continue }
-        if u.kind(k) != node.SPREAD_ELEMENT { return b.give_up("collection arguments", k) }
+        if u.kind(k) == node.WITH_ELEMENT {
+            if k != u.kid(id, 0) || d.language < code.CS15 { return b.give_up("collection arguments here", k) }
+            given = k
+            continue
+        }
         let e = b.expr(d, u.kid(k, 0))
         if b.stop { return b.bad(id) }
         if b.ty(e) == types.ERROR { return b.give_up("spread without a type", k) }
@@ -38,7 +43,7 @@ pub fn bound.Body.collection(mut b: bound.Body, d: code.Program, id: u32) -> u32
         parts.push(b.add(bound.SPREAD, w.item, e, h, NONE, k))
     }
     if b.stop { return b.bad(id) }
-    b.add(bound.COLLECTION, types.ERROR, b.list(parts), 0, 0, id)
+    b.add(bound.COLLECTION, types.ERROR, b.list(parts), given, 0, id)
 }
 
 /// What kind of collection a type is, and of what.
@@ -114,6 +119,7 @@ pub fn bound.Body.better_collection(mut b: bound.Body, d: code.Program, e: u32, 
     }
     if b.f.types.plain(x.of) != b.f.types.plain(y.of) {
         if e == NONE { return 0 }
+        if d.language < code.CS13 { let _ = b.give_up("overloads by the elements of a collection before C# 13", b.node(e).syntax); return 0 }
         let one = false
         let two = false
         let list = b.node(e).a
@@ -138,6 +144,7 @@ pub fn bound.Body.collection_to(mut b: bound.Body, d: code.Program, e: u32, to: 
     let ty = b.strip_nullable(d, to)
     let k = b.collection_kind(d, ty)
     if k.kind == NOTHING { return b.wrong("not a collection", id) }
+    if n.b != 0 && k.kind != FILLED { return b.give_up("collection arguments for this type", n.b) }
     let parts: Vec<u32> = []
     let made = NONE
     let is_list = b.f.types.def(ty) == d.w.known[import.LIST_T.to_u64()]
@@ -149,7 +156,7 @@ pub fn bound.Body.collection_to(mut b: bound.Body, d: code.Program, e: u32, to: 
             return if m == NONE { b.give_up("endless collection", id) } else { b.err(d, err.PARAMS_COLLECTION_INFINITE_CHAIN_OF_CONSTRUCTOR_CALLS, n.syntax, [b.type_name(d, ty), b.method_name(d, m, ty, 0)]) }
         }
         b.depth += 1
-        made = b.create(d, ty, NONE, NONE, n.syntax)
+        made = if n.b == 0 { b.create(d, ty, NONE, NONE, n.syntax) } else { b.create(d, ty, d.units[b.at.file.to_u64()].kid(n.b, 0), NONE, n.b) }
         b.depth -= 1
         if b.stop { return b.bad(id) }
     }
@@ -203,14 +210,14 @@ pub fn bound.Body.lower_collection(mut b: bound.Body, d: code.Program, id: u32) 
     let n = b.node(id)
     match n.mode {
         ARRAY => b.make_array(d, n.a, n.c, false, n.syntax)
-        SPAN | READONLY_SPAN => b.make_span_of(d, n.a, n.c, n.ty, n.mode == READONLY_SPAN, n.syntax)
+        SPAN | READONLY_SPAN => { b.past.gathers = id; b.make_span_of(d, n.a, n.c, n.ty, n.mode == READONLY_SPAN, n.syntax) }
         BUILDER => if b.f.types.def(n.ty) == d.w.known[import.IMMUTABLE_ARRAY.to_u64()] { b.make_immutable(d, n.a, n.c, n.ty, n.syntax) } else { b.make_built(d, id) }
-        FILLED => if b.f.types.def(n.ty) == d.w.known[import.LIST_T.to_u64()] { b.make_list(d, n.a, n.c, n.syntax) } else { b.make_filled(d, id) }
+        FILLED => if b.f.types.def(n.ty) == d.w.known[import.LIST_T.to_u64()] { b.make_list(d, n.a, n.c, true, if n.b == NONE || b.node(n.b).syntax == n.syntax { NONE } else { n.b }, n.syntax) } else { b.make_filled(d, id) }
         _ => {
             let def = b.f.types.def(n.ty)
             let k = d.w.known
             let x = NONE
-            if def == k[import.ILIST_T.to_u64()] || def == k[import.ICOLLECTION_T.to_u64()] { x = b.make_list(d, n.a, n.c, n.syntax) }
+            if def == k[import.ILIST_T.to_u64()] || def == k[import.ICOLLECTION_T.to_u64()] { x = b.make_list(d, n.a, n.c, false, NONE, n.syntax) }
             else if b.count(n.a) == 0 { x = b.make_array(d, n.a, n.c, true, n.syntax) }
             else { x = b.read_only(d, n.a, n.c, n.syntax) }
             if b.stop { return id }
@@ -224,7 +231,7 @@ priv fn bound.Body.read_only(mut b: bound.Body, d: code.Program, list: u32, of: 
     let s = b.shape(d, list)
     let what = if !s.known { generated.LIST } else if s.last == 0 && b.count(list) == 1 { generated.ONE } else { generated.ARRAY }
     let held = match what {
-        generated.LIST => b.make_list(d, list, of, id)
+        generated.LIST => b.make_list(d, list, of, false, NONE, id)
         generated.ONE => b.lower(d, b.item(list, 0), true)
         _ => b.make_array(d, list, of, true, id)
     }
@@ -315,6 +322,7 @@ pub fn bound.Body.generic(mut b: bound.Body, d: code.Program, which: u64, args: 
 }
 
 pub fn bound.Body.generic_of(mut b: bound.Body, d: code.Program, method: u32, args: [u32], items: [u32], refs: [u8], id: u32) -> u32 {
+    if method == NONE { return b.give_up("missing library method", id) }
     let m = b.method(d, method)
     let list = b.f.types.list_of(args)
     let owner = b.def(d, m.owner).this
@@ -419,7 +427,7 @@ priv fn bound.Body.put_all(mut b: bound.Body, d: code.Program, list: u32, temps:
 
 /// Copies a whole spread at once, if both sides are spans of the same type or can be.
 priv fn bound.Body.copies(mut b: bound.Body, d: code.Program, n: bound.Node, x: u32, g: Goal, mut w: Work) -> bool {
-    if !b.unconverted(n.c, false) { return false }
+    if !b.unconverted(n.c, false) || d.lib[lib.SPAN_SLICE] == NONE { return false }
     let span = b.as_span(d, x, false, n.syntax)
     if span == NONE { return false }
     let target = b.local(g.v, n.syntax)
@@ -450,6 +458,7 @@ priv fn bound.Body.as_span(mut b: bound.Body, d: code.Program, x: u32, writable:
     let t = b.f.types.get(ty)
     let k = d.w.known
     if t.kind == types.SZ_ARRAY {
+        if d.lib[if writable { lib.SPAN_OF_ARRAY } else { lib.RSPAN_OF_ARRAY }] == NONE { return NONE }
         let to = b.f.types.of_one(k[(if writable { import.SPAN } else { import.READONLY_SPAN }).to_u64()], t.of)
         return b.new_in(d, if writable { lib.SPAN_OF_ARRAY } else { lib.RSPAN_OF_ARRAY }, to, [x], [0u8], id)
     }
@@ -479,6 +488,7 @@ priv fn bound.Body.spread_loop(mut b: bound.Body, d: code.Program, n: bound.Node
     let id = n.syntax
     let from = b.holder(b.ty(x), id)
     b.s.holders[b.node(from).a.to_u64() - 1] = x
+    b.past.stands.push(from.to_u64() << 32 | x.to_u64())
     // Used once, so without a copy.
     b.nodes[from.to_u64()].mode = 1
     let was = b.s.quiet
@@ -506,7 +516,7 @@ priv fn bound.Body.spread_loop(mut b: bound.Body, d: code.Program, n: bound.Node
 priv fn bound.Body.make_array(mut b: bound.Body, d: code.Program, list: u32, of: u32, targets_readonly: bool, id: u32) -> u32 {
     let x = b.quick_array(d, list, of, targets_readonly, id)
     if b.stop || x != NONE { return x }
-    let all = b.make_list(d, list, of, id)
+    let all = b.make_list(d, list, of, false, NONE, id)
     if b.stop { return all }
     b.method_in(d, lib.LIST_TO_ARRAY, b.ty(all), all, [], id)
 }
@@ -564,9 +574,10 @@ priv fn bound.Body.array_from(mut b: bound.Body, d: code.Program, n: bound.Node,
     b.method_in(d, which, b.ty(span), span, [], id)
 }
 
-/// A new `List<of>` with the elements.
-priv fn bound.Body.make_list(mut b: bound.Body, d: code.Program, list: u32, of: u32, id: u32) -> u32 {
-    if b.count(list) == 1 && b.op(b.item(list, 0)) == bound.SPREAD && d.lib[lib.LINQ_TO_LIST] != NONE {
+/// A new `List<of>` with the elements. `asked`: the code asks for a list; before 5.16 only that was made by `ToList`.
+/// `made` is the list to fill, if it is made with arguments that are in the source, or NONE.
+priv fn bound.Body.make_list(mut b: bound.Body, d: code.Program, list: u32, of: u32, asked: bool, made: u32, id: u32) -> u32 {
+    if made == NONE && (asked || d.roslyn >= code.V5_16) && b.count(list) == 1 && b.op(b.item(list, 0)) == bound.SPREAD && d.lib[lib.LINQ_TO_LIST] != NONE {
         let n = b.node(b.item(list, 0))
         if b.adds_in_bulk(d, b.ty(n.a), of) {
             let x = b.lower(d, n.a, true)
@@ -578,8 +589,10 @@ priv fn bound.Body.make_list(mut b: bound.Body, d: code.Program, list: u32, of: 
     let w = Work { locals: [], stores: [] }
     let temps = b.into_temps(d, list, s.last, mut w)
     if b.stop { return id }
-    if !s.known || b.count(list) == 0 {
-        let v = b.keep(d, b.new_in(d, lib.LIST_NEW, ty, [], [], id), mut w)
+    if !s.known || b.count(list) == 0 || made != NONE {
+        let start = if made == NONE { b.new_in(d, lib.LIST_NEW, ty, [], [], id) } else { b.lower(d, made, true) }
+        if b.stop { return id }
+        let v = b.keep(d, start, mut w)
         let g = Goal { how: TO_LIST, v, index: NONE, at: 0, of, syntax: id }
         b.put_all(d, list, temps, mut g, mut w)
         return if b.stop { id } else { b.always(w.locals, w.stores, b.local(v, id), id) }
@@ -612,7 +625,7 @@ priv fn bound.Body.make_immutable(mut b: bound.Body, d: code.Program, list: u32,
     }
     let plain = true
     for x in b.items(list) { if b.op(x) == bound.SPREAD { plain = false } }
-    if plain && count >= 1 && count <= 4 && d.lib[lib.IMMUTABLE_CREATE_1 + count.to_u64() - 1] != NONE {
+    if plain && d.roslyn >= code.V5_16 && count >= 1 && count <= 4 && d.lib[lib.IMMUTABLE_CREATE_1 + count.to_u64() - 1] != NONE {
         let all: Vec<u32> = []
         for i in 0..count { all.push(b.lower(d, b.item(list, i), true)) }
         return if b.stop { id } else { b.generic(d, lib.IMMUTABLE_CREATE_1 + count.to_u64() - 1, [of], all, id) }
@@ -632,6 +645,7 @@ priv fn bound.Body.make_immutable(mut b: bound.Body, d: code.Program, list: u32,
 }
 
 pub fn bound.Body.make_span_of(mut b: bound.Body, d: code.Program, list: u32, of: u32, ty: u32, read_only: bool, id: u32) -> u32 {
+    let gathers = std.mem.replace(mut b.past.gathers, NONE)
     let count = b.count(list)
     if count == 0 { return b.add(bound.DEFAULT, ty, 0, 0, 0, id) }
     let plain = true
@@ -644,34 +658,38 @@ pub fn bound.Body.make_span_of(mut b: bound.Body, d: code.Program, list: u32, of
         let x = b.make_array(d, list, of, true, id)
         return if b.stop { id } else { b.new_in(d, lib.RSPAN_OF_ARRAY, ty, [x], [0u8], id) }
     }
-    if plain {
+    // Without inline arrays at run time all of them are over an array.
+    if plain && d.inline_arrays[2] != NONE {
         let one = if read_only { lib.RSPAN_OF_REF } else { lib.SPAN_OF_REF }
-        if count > 1 || d.lib[one] == NONE { return b.inline_array(d, list, of, read_only, id) }
+        if count > 1 || d.lib[one] == NONE { return b.inline_array(d, list, of, read_only, gathers, id) }
         let x = b.lower(d, b.item(list, 0), true)
         if b.stop { return id }
         let stores: Vec<u32> = []
         let v = b.store(d, x, 0, mut stores)
         b.s.extra.push(v)
+        if gathers != NONE { b.past.holds.push(v.to_u64() << 32 | gathers.to_u64()) }
         let made = b.new_in(d, one, ty, [b.local(v, id)], [if read_only { emit.STRICT_IN } else { world.REF }], id)
         return b.always([], stores, made, id)
     }
-    let array = b.quick_array(d, list, of, read_only, id)
+    let array = if d.roslyn >= code.V5_12 { b.quick_array(d, list, of, read_only, id) } else { b.make_array(d, list, of, read_only, id) }
     if b.stop { return id }
     if array != NONE { return b.new_in(d, if read_only { lib.RSPAN_OF_ARRAY } else { lib.SPAN_OF_ARRAY }, ty, [array], [0u8], id) }
-    let all = b.make_list(d, list, of, id)
+    let all = b.make_list(d, list, of, false, NONE, id)
     if b.stop { return id }
     let span = b.generic(d, lib.LIST_AS_SPAN, [of], [all], id)
     if read_only { b.method_in(d, lib.SPAN_TO_RSPAN, b.ty(span), NONE, [span], id) } else { span }
 }
 
 /// A span over an inline array in a local.
-priv fn bound.Body.inline_array(mut b: bound.Body, d: code.Program, list: u32, of: u32, read_only: bool, id: u32) -> u32 {
+priv fn bound.Body.inline_array(mut b: bound.Body, d: code.Program, list: u32, of: u32, read_only: bool, gathers: u32, id: u32) -> u32 {
     let count = b.count(list)
-    if count > 16 || d.inline_arrays[count.to_u64()] == NONE { return b.give_up("inline array of $count", id) }
+    if count >= generated.INLINES || d.inline_arrays[count.to_u64()] == NONE { return b.give_up("inline array of $count", id) }
     let ty = b.f.types.of_one(d.inline_arrays[count.to_u64()], of)
+    if d.made.inlines[count.to_u64()] != NONE { b.inlines |= 1u32 << count }
     let stores: Vec<u32> = []
     let v = b.store(d, b.add(bound.DEFAULT, ty, 0, 0, 0, id), 0, mut stores)
     b.s.extra.push(v)
+    if gathers != NONE { b.past.holds.push(v.to_u64() << 32 | gathers.to_u64()) }
     let element = b.detail(d, generated.INLINE_ELEMENT)
     for i in 0..count {
         let e = b.lower(d, b.item(list, i), true)

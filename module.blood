@@ -1,0 +1,58 @@
+/// `<Module>..cctor`, which calls the methods that `[ModuleInitializer]` is on.
+namespace compile
+
+/// The methods to call, in the order of the source. Says what is wrong with those that cannot be.
+priv fn starters(mut b: bound.Body, d: code.Program) -> Vec<u32> {
+    let all: Vec<u32> = []
+    let keys: Vec<u64> = []
+    for s in d.starters {
+        let m = d.w.method(s.method)
+        let u = d.units[s.file.to_u64()]
+        let (from, to) = (u.tokens.starts[u.node(s.node).first.to_u64()], u.tokens.ends[u.node(s.node).end.to_u64() - 1])
+        let name = b.short_name(d, m.name)
+        let wrong = false
+        let seen = m.flags & 7 == 6 || m.flags & 7 == 3 || m.flags & 7 == 5
+        let generic = m.arity > 0
+        let t = m.owner
+        while t != NONE {
+            let x = d.w.def(t)
+            let how = x.flags & 7
+            if x.outer != NONE && how != 2 && how != 5 && how != 7 { seen = false }
+            if x.arity > 0 { generic = true }
+            t = x.outer
+        }
+        if !seen { wrong = true; b.f.log.add(err.MODULE_INITIALIZER_METHOD_MUST_BE_ACCESSIBLE_OUTSIDE_TOP_LEVEL_TYPE, s.file, from, to, [name.clone()]) }
+        if m.flags & world.STATIC == 0 || m.count > 0 || m.ret != types.VOID || m.flags & (world.ABSTRACT | world.VIRTUAL) != 0 { wrong = true; b.f.log.add(err.MODULE_INITIALIZER_METHOD_MUST_BE_STATIC_PARAMETERLESS_VOID, s.file, from, to, [name.clone()]) }
+        if generic { wrong = true; b.f.log.add(err.MODULE_INITIALIZER_METHOD_AND_CONTAINING_TYPES_MUST_NOT_BE_GENERIC, s.file, from, to, [name.clone()]) }
+        if wrong || b.omitted(d, s.method) || all.contains(s.method) { continue }
+        let half = d.half_of(s.method)
+        all.push(s.method)
+        keys.push(if half.node != NONE { closure.position(d, half.file, half.node) } else { closure.position(d, m.file, m.node) })
+    }
+    for i in 1..all.len() {
+        let j = i
+        while j > 0 && keys[j] < keys[j - 1] { keys.swap(j, j - 1); all.swap(j, j - 1); j -= 1 }
+    }
+    all
+}
+
+/// Makes it. Its owner is NONE here: the type that it is in comes later.
+pub fn start_module(mut b: bound.Body, d: code.Program, mut kept: write.Bodies) {
+    if d.starters.len() == 0 { return }
+    let all = starters(mut b, d)
+    if all.len() == 0 { return }
+    b.told = bound.UNTOLD
+    b.e.reset()
+    b.il.reset()
+    b.il.noting = false
+    b.il.plain = false
+    for i in all {
+        let s = b.method_symbol(bound.Target { method: i, owner: d.w.def(d.w.method(i).owner).this, args: 0, ret: types.VOID, ret_ref: 0 })
+        b.il.call(op.CALL, s, 0)
+    }
+    b.il.ret(true)
+    let m = b.new_method(NONE, import.name_of(import.CCTOR), 0x1891)
+    kept.keep(mut b, m, m)
+    // That is what Roslyn says, though it may not be so.
+    kept.all[kept.all.len() - 1].max = 0
+}

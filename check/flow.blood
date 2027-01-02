@@ -223,6 +223,13 @@ priv fn fields_in(b: bound.Body, d: code.Program, ty: u32) -> Vec<u32> {
     r
 }
 
+/// Which element of a tuple has the name, or NONE.
+priv fn labelled(b: bound.Body, d: code.Program, ty: u32, name: u32) -> u32 {
+    if name == 0 || !b.is_tuple(d, ty) { return NONE }
+    for i in 0..b.width(d, ty) { if b.element_label(ty, i) == name { return i } }
+    NONE
+}
+
 /// A struct with nothing in it always has a value.
 priv fn is_empty(b: bound.Body, d: code.Program, ty: u32) -> bool {
     if !is_open(b, d, ty) { return false }
@@ -366,7 +373,8 @@ priv fn Flow.write_field(p: Flow, u: code.Unit, mut b: bound.Body, d: code.Progr
         let f = p.field_at(b, at)
         if f == NONE { return }
         let ty = d.w.field(f).ty
-        let how = if value == NONE || p.counts(u, b, d, ty, value) { unused.READ } else { 0u8 }
+        // The struct around it is not of the type that the value is for.
+        let how = if value == NONE || p.counts(u, b, d, if at == id { ty } else { NONE }, value) { unused.READ } else { 0u8 }
         if whole || b.f.types.kind(ty) != types.BYREF { how |= unused.WRITTEN }
         b.use_field(d, f, how)
         if !p.in_struct(u, b, d, at) { return }
@@ -421,7 +429,15 @@ priv fn Flow.place(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Program
                 let k = p.within(mut b, d, s, f, true)
                 return if k == NONE { 0 } else { k }
             }
-            0
+            let i = labelled(b, d, ty, u.name(u.kid(id, 1)))
+            if i == NONE { return 0 }
+            // The eighth and later ones are in a tuple of their own.
+            while i >= 7 {
+                s = p.within(mut b, d, s, fields_in(b, d, p.slots[s.to_u64()].ty)[7], true)
+                i -= 7
+            }
+            let k = p.within(mut b, d, s, fields_in(b, d, p.slots[s.to_u64()].ty)[i.to_u64()], true)
+            if k == NONE { 0 } else { k }
         }
         _ => 0
     }
@@ -869,7 +885,7 @@ priv fn Flow.has_field(mut p: Flow, u: code.Unit, mut b: bound.Body, d: code.Pro
     let ty = p.slots[s.to_u64()].ty
     if !is_open(b, d, ty) || b.f.types.def(ty) >= world.MADE { return false }
     for m in d.w.named(b.f.types.def(ty), u.name(u.kid(id, 1))) { if world.member_kind(m) == world.FIELDS { return true } }
-    false
+    labelled(b, d, ty, u.name(u.kid(id, 1))) != NONE
 }
 
 /// `id` gets `value`, or something that is not in the source if that is NONE.

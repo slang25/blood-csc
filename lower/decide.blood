@@ -92,7 +92,7 @@ priv fn Plan.share(mut p: Plan, mut b: bound.Body, d: code.Program, input: u32, 
             let _ = p.settle(v.temp, e)
         }
     }
-    if n.op == bound.NEW && b.is_tuple(d, n.ty) && !p.whole_used() {
+    if n.op == bound.NEW && b.is_tuple(d, n.ty) && b.count(n.c) < 8 && !p.whole_used() {
         for i in 0..b.count(n.c) {
             let e = b.item(n.c, i)
             let t = p.element(mut b, d, n.ty, i, n.syntax)
@@ -150,7 +150,13 @@ priv fn bound.Body.null_check(mut b: bound.Body, d: code.Program, x: u32, equal:
         return if equal { b.not(d, has, id) } else { has }
     }
     let k = b.f.types.kind(ty)
-    if k == types.POINTER || k == types.FN_POINTER { return b.give_up("null probe of a pointer in a pattern", id) }
+    if k == types.POINTER || k == types.FN_POINTER {
+        let to = b.void_pointer()
+        let any = if ty == to { x } else { b.add_as(bound.CONVERT, bound.POINTER_TO_VOID, 0, to, x, 0, 0, id) }
+        let c = b.add(bound.BINARY, types.BOOL, any, b.add_as(bound.CONVERT, bound.NULL_TO_POINTER, 0, to, b.null(types.NULL, id), 0, 0, id), bound.ON_POINTER, id)
+        b.nodes[c.to_u64()].mode = if equal { bound.EQ } else { bound.NE }
+        return c
+    }
     let r = b.not_null(d, x, id)
     if equal { b.nodes[r.to_u64()].mode = bound.EQ }
     r
@@ -250,6 +256,16 @@ priv fn Plan.act(mut p: Plan, mut b: bound.Body, d: code.Program, eval: u32) -> 
             if b.stop { return y }
             b.assign(p.get(mut b, e.out), y, false, e.syntax)
         }
+        dag.BY_INDEX => {
+            let x = b.item_by(d, input, e.x, e.syntax)
+            if b.stop { return x }
+            b.assign(p.get(mut b, e.out), x, false, e.syntax)
+        }
+        dag.SLICED => {
+            let x = b.slice_by(d, input, p.get(mut b, e.length), e.x, e.ty.cast_signed(), e.syntax)
+            if b.stop { return x }
+            b.assign(p.get(mut b, e.out), x, false, e.syntax)
+        }
         _ => b.assign(p.get(mut b, e.target), input, false, e.syntax)
     }
 }
@@ -334,7 +350,7 @@ pub fn bound.Body.decide_is(mut b: bound.Body, d: code.Program, id: u32) -> u32 
         else if !p.g.reaches(if negated { yes } else { no }) && (kind == pattern.NOT || kind == pattern.AND || kind == pattern.OR || kind == pattern.RELATIONAL || kind == pattern.TYPE || kind == pattern.LIST) { b.note(d, err.IS_PATTERN_ALWAYS, n.syntax, [b.type_name(d, b.ty(n.a))]) }
     }
     if p.is_straight(yes, no) { r = p.straight(mut b, d, input, no, n.syntax) }
-    else if p.ends_at(p.g.order[0], no) || p.is_straight(no, yes) && p.few_tests() {
+    else if p.ends_at(p.g.order[0], no) || d.roslyn >= code.V5_12 && p.is_straight(no, yes) && p.few_tests() {
         negated = !negated
         r = p.straight(mut b, d, input, yes, n.syntax)
     } else { r = p.winding(mut b, d, input, yes, no, n.syntax) }
@@ -373,6 +389,7 @@ priv fn Plan.straight(mut p: Plan, mut b: bound.Body, d: code.Program, input: u3
             break
         }
         if n.kind == dag.ACT {
+            b.trace.last = n.syntax
             acts.push(p.act(mut b, d, n.probe))
             at = n.yes
             continue
@@ -389,6 +406,7 @@ priv fn Plan.straight(mut p: Plan, mut b: bound.Body, d: code.Program, input: u3
             }
         }
         let invert = p.ends_at(n.yes, no)
+        b.trace.last = n.syntax
         let check = p.probe(mut b, d, n.probe)
         if b.stop { break }
         if invert { check = b.not(d, check, id) }
@@ -920,9 +938,29 @@ pub fn bound.Body.may_assign(b: bound.Body, d: code.Program, id: u32) -> bool {
         bound.BINARY | bound.LIFTED_BINARY | bound.COALESCE | bound.CONDITIONAL_ACCESS => b.may_assign(d, n.a) || b.may_assign(d, n.b)
         bound.CONDITIONAL => b.may_assign(d, n.a) || b.may_assign(d, n.b) || b.may_assign(d, n.c)
         bound.CONVERT | bound.UNARY | bound.LIFTED_UNARY | bound.IS | bound.AS | bound.FIELD | bound.NEW_DELEGATE | bound.DEREF | bound.IS_PATTERN | bound.THROW_VALUE => b.may_assign(d, n.a)
+        bound.NEW_ARRAY => b.may_assign(d, n.b)
+        bound.ARRAY_INIT => {
+            for i in 0..b.count(n.a) { if b.may_assign(d, b.item(n.a, i)) { return true } }
+            false
+        }
+        // Its body is lowered already, which makes assignments of its own.
+        bound.CLOSURE => { let f = b.functions[n.a.to_u64()]; writes(d.units[f.file.to_u64()], f.syntax) }
         bound.LITERAL | bound.LOCAL | bound.PARAM | bound.THIS | bound.BASE | bound.TYPE_OF | bound.SIZE_OF | bound.DEFAULT | bound.RECEIVER | bound.FUNCTION | bound.METHOD_INFO | bound.FIELD_INFO => false
         _ => true
     }
+}
+
+/// Is there an assignment in what the source says at `id`?
+priv fn writes(u: code.Unit, id: u32) -> bool {
+    let k = u.kind(id)
+    if k >= node.SIMPLE_ASSIGNMENT_EXPRESSION && k <= node.UNSIGNED_RIGHT_SHIFT_ASSIGNMENT_EXPRESSION { return true }
+    match k {
+        node.PRE_INCREMENT_EXPRESSION | node.PRE_DECREMENT_EXPRESSION | node.POST_INCREMENT_EXPRESSION | node.POST_DECREMENT_EXPRESSION | node.ADDRESS_OF_EXPRESSION | node.LOCAL_FUNCTION_STATEMENT => return true
+        node.ARGUMENT => { let t = u.token(u.node(id).first); if t == kind.REF_KW || t == kind.OUT_KW || t == kind.IN_KW { return true } }
+        _ => {}
+    }
+    for x in u.kids(id) { if writes(u, x) { return true } }
+    false
 }
 
 /// Asked before closures are made.
@@ -1075,6 +1113,7 @@ pub fn bound.Body.decide_value(mut b: bound.Body, d: code.Program, id: u32) -> u
         for i in 0..arms { if !p.g.reaches(labels[i.to_u64()]) { b.note(d, err.SWITCH_ARM_SUBSUMED, b.pat_at(b.item(n.b, i * pattern.ARM)).syntax, []) } }
         if p.g.reaches(otherwise) {
             if p.g.left_out(mut b, d, otherwise, []) is .Some(s) {
+                if p.g.both_ends { return b.give_up("items counted from both ends", n.syntax) }
                 let code = if s.by_when { err.SWITCH_EXPRESSION_NOT_EXHAUSTIVE_WITH_WHEN } else if s.unnamed { err.SWITCH_EXPRESSION_NOT_EXHAUSTIVE_WITH_UNNAMED_ENUM_VALUE } else { err.SWITCH_EXPRESSION_NOT_EXHAUSTIVE }
                 let u = d.units[b.at.file.to_u64()]
                 let token = u.node(u.kid(n.syntax, 0)).end.to_u64()
@@ -1083,7 +1122,7 @@ pub fn bound.Body.decide_value(mut b: bound.Body, d: code.Program, id: u32) -> u
             if b.stop { return id }
         }
     }
-    let misses = false
+    let misses = p.g.both_ends
     for x in p.g.nodes { if x.kind == dag.LEAF && x.label == otherwise { for i in p.g.order { if p.g.nodes[i.to_u64()].kind == dag.LEAF && p.g.nodes[i.to_u64()].label == otherwise { misses = true } } } }
     let first: Vec<u32> = []
     let whole = NONE
@@ -1140,7 +1179,7 @@ pub fn bound.Body.decide_value(mut b: bound.Body, d: code.Program, id: u32) -> u
     if misses {
         all.push(b.mark(otherwise, n.syntax))
         if d.debug { all.push(b.pause(bound.BACK_TO, around + 1, n.syntax)) }
-        let k = b.implicit(d, b.ty(whole), types.OBJECT)
+        let k = if d.lib[lib.SWITCH_EXCEPTION_1] == NONE { bound.NO_CONVERSION } else { b.implicit(d, b.ty(whole), types.OBJECT) }
         let e = if k == bound.NO_CONVERSION { NONE } else { b.conversion(d, whole, k, 0, types.OBJECT, n.syntax) }
         let s = b.add(bound.THROW_SWITCH, 0, e, 0, 0, n.syntax)
         all.push(b.point(s))

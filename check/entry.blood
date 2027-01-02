@@ -1,0 +1,79 @@
+/// Where a program starts: its statements outside of types, or its `Main`.
+namespace entry
+
+const NONE: u32 = 0xFFFFFFFF
+
+/// The method that the system calls first, or NONE: then it is no program, or the log says what is wrong. And the
+/// asynchronous one that it waits for.
+pub fn bound.Body.find_start(mut b: bound.Body, d: code.Program, is_program: bool) -> (u32, u32) {
+    let statements = d.names.find(std.bytes.of_str(program.STATEMENTS))
+    let main = d.names.find(std.bytes.of_str("Main"))
+    let made: Vec<u32> = []
+    let mains: Vec<u32> = []
+    let waits = NONE
+    for i in d.source.method..d.w.methods.len().to_u32() {
+        let m = d.w.method(i)
+        if m.file == d.made.file || m.node == NONE { continue }
+        if m.name == statements && statements != NONE { made.push(i) }
+        else if program.is_waiting(d, m) { waits = i }
+        else if m.name == main && m.flags & world.STATIC != 0 && m.flags & world.VIRTUAL == 0 { mains.push(i) }
+    }
+    if made.len() > 0 && !is_program { b.at_first(d, made[0], err.SIMPLE_PROGRAM_NOT_AN_EXECUTABLE); return (NONE, NONE) }
+    if !is_program { return (NONE, NONE) }
+    for i in 1..made.len() { b.at_first(d, made[i], err.SIMPLE_PROGRAM_MULTIPLE_UNITS_WITH_TOP_LEVEL_STATEMENTS) }
+    if made.len() > 0 {
+        for i in mains { let s = b.method_name(d, i, 0, 0); b.on_name(d, i, err.MAIN_IGNORED, [s]) }
+        return if waits != NONE { (waits, made[0]) } else { (made[0], NONE) }
+    }
+    let good: Vec<u32> = []
+    let tasks: Vec<u32> = []
+    for i in mains {
+        let m = d.w.method(i)
+        let how = b.starts(d, m)
+        if how == 0 { let s = b.method_name(d, i, 0, 0); b.on_name(d, i, err.INVALID_MAIN_SIG, [s]); continue }
+        if m.arity > 0 || d.w.def(m.owner).arity > 0 { let s = b.method_name(d, i, 0, 0); b.on_name(d, i, err.MAIN_CANT_BE_GENERIC, [s]); continue }
+        if how == 2 { tasks.push(i); continue }
+        if d.units[m.file.to_u64()].modifiers(m.node) & code.ASYNC != 0 { b.on_name(d, i, err.NON_TASK_MAIN_CANT_BE_ASYNC, []); continue }
+        good.push(i)
+    }
+    if good.len() > 0 { for i in tasks { let (s, t) = (b.method_name(d, i, 0, 0), b.method_name(d, good[0], 0, 0)); b.on_name(d, i, err.SYNC_AND_ASYNC_ENTRY_POINTS, [s, t]) } }
+    let all = if good.len() > 0 { good } else { tasks }
+    if all.len() == 0 { if !b.f.log.has_errors() { b.f.log.add(err.NO_ENTRY_POINT, d.units.len().to_u32(), 0, 0, []) }; return (NONE, NONE) }
+    if all.len() > 1 { b.on_name(d, all[0], err.MULTIPLE_ENTRY_POINTS, []); return (NONE, NONE) }
+    if d.w.method(all[0]).marks & world.IMPLICIT != 0 { return (NONE, NONE) }
+    if tasks.len() == 0 || good.len() > 0 { return (all[0], NONE) }
+    if waits == NONE { b.f.error(d, d.w.method(all[0]).file, d.w.method(all[0]).node, "asynchronous Main of this kind") }
+    (waits, all[0])
+}
+
+/// Can a program start with a method: 1, or 2 if that waits, else 0?
+priv fn bound.Body.starts(mut b: bound.Body, d: code.Program, m: world.Method) -> u32 {
+    if m.ret_ref != 0 || m.count > 1 { return 0 }
+    if m.count == 1 {
+        let p = d.w.param(m, 0)
+        let t = b.f.types.get(p.ty)
+        if p.ref_kind != 0 || t.kind != types.SZ_ARRAY || t.of != types.STRING { return 0 }
+    }
+    if m.ret == types.VOID || m.ret == types.INT || m.ret == types.UINT { return 1 }
+    let def = b.f.types.def(m.ret)
+    if def == NONE { return 0 }
+    if def == lib.find_type(d, std.bytes.of_str("System.Threading.Tasks.Task")) { return 2 }
+    if def == lib.find_type(d, std.bytes.of_str("System.Threading.Tasks.Task`1")) && b.f.types.arg(m.ret, 0) == types.INT { return 2 }
+    0
+}
+
+priv fn bound.Body.on_name(mut b: bound.Body, d: code.Program, method: u32, what: u16, parts: [str]) {
+    let m = d.w.method(method)
+    let u = d.units[m.file.to_u64()]
+    let t = u.node(m.node).main.to_u64()
+    b.f.log.add(what, m.file, u.tokens.starts[t], u.tokens.ends[t], parts)
+}
+
+/// At the first statement of the file of a method made of them.
+priv fn bound.Body.at_first(mut b: bound.Body, d: code.Program, method: u32, what: u16) {
+    let m = d.w.method(method)
+    let u = d.units[m.file.to_u64()]
+    let first = u.kid(u.find(m.node, node.BLOCK), 0)
+    let s = d.span(m.file, first)
+    b.f.log.add(what, m.file, s.start, s.end, [])
+}

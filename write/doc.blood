@@ -1,0 +1,1256 @@
+/// The documentation file: what `///` and `/** */` say of types and members, as Roslyn writes it. What a warning of Roslyn would be about
+/// is told where that is easy; where it is not, the program is given up, as it is for comments that are no XML.
+namespace doc
+
+priv const NONE: u32 = 0xFFFFFFFF
+
+/// What a comment is on: `kind` is that of a member of `world`, `node` its syntax and `def` the type around it, or itself.
+@derive(Copy)
+priv struct Who { kind: u32, index: u32, def: u32, file: u32, node: u32, scope: u32 }
+
+@derive(Copy)
+priv struct Comment { file: u32, from: u32, to: u32 }
+
+/// A word of a message and where it is.
+@derive(Copy)
+priv struct Named { name: u32, file: u32, token: u32 }
+
+/// What a `cref` may stand for. `owner` is the type that the member was looked for in, or of a type that with its arguments.
+@derive(Copy)
+priv struct Candidate { kind: u32, index: u32, owner: u32 }
+
+priv const A_SPACE: u32 = 6
+
+/// Type parameters that a `cref` declares are parameters of a method that has this many others.
+priv const DECLARED: u32 = 60000
+
+priv struct Writer {
+    out: std.bytes.Bytes
+    who: Who
+    /// Of the comment at hand: what parameters there are, and which of them it has told of.
+    params: Vec<Named>
+    required: u64
+    told: Vec<u32>
+    tells: bool
+    type_params: Vec<Named>
+    told_types: Vec<u32>
+    tells_types: bool
+    /// The type parameters that the `cref` at hand declares.
+    declared: Vec<(u32, u32)>
+    /// How many of them the last name in it has.
+    arity: u32
+    /// Where the `cref` at hand is, in the text of the file.
+    place: Named
+    /// What it names is a type parameter, or nothing at all as far as that could be looked up.
+    variable: bool
+    missing: bool
+    /// Types in it that there are not, as places in it.
+    strange: Vec<(u64, u64)>
+    /// `<param>` outside of other elements: its name, and where in the text its parts are.
+    tops: Vec<Top>
+}
+
+/// Places in the text with the ids put in: the `<`, past the start tag, the `</` and past the end tag.
+@derive(Copy)
+priv struct Top { name: u32, open: u64, inner: u64, close: u64, end: u64 }
+
+// ---- What is written ----
+
+pub fn write(mut b: bound.Body, d: code.Program, name: str) -> Vec<u8> {
+    let w = Writer {
+        out: std.bytes.Bytes.with_capacity(1 << 16), who: Who { kind: NONE, index: 0, def: NONE, file: 0, node: 0, scope: NONE }, params: [], required: 0, told: [], tells: false,
+        type_params: [], told_types: [], tells_types: false, declared: [], arity: 0, place: Named { name: 0, file: 0, token: 0 }, variable: false, missing: false, strange: [], tops: [],
+    }
+    for i in 0..d.units.len().to_u32() { if i != d.made.file { misplaced(mut b, d, i) } }
+    w.out.push_str("<?xml version=\"1.0\"?>\n<doc>\n    <assembly>\n        <name>$name</name>\n    </assembly>\n    <members>\n")
+    w.space(mut b, d, in_spaces(d), 0)
+    w.out.push_str("    </members>\n</doc>\n")
+    std.bytes.Bytes.into_vec(std.mem.replace(mut w.out, std.bytes.Bytes.new()))
+}
+
+priv fn place(d: code.Program, file: u32, token: u32) -> u64 { file.to_u64() << 32 | d.units[file.to_u64()].tokens.starts[token.to_u64()].to_u64() }
+
+/// By namespace what is in it, in the order of the source: where it is, and `kind << 32 | index`.
+priv fn in_spaces(d: code.Program) -> Vec<Vec<(u64, u64)>> {
+    let all: Vec<Vec<(u64, u64)>> = []
+    for _ in 0..d.w.spaces.len() { all.push([]) }
+    let first: Vec<u64> = Vec.filled(d.w.spaces.len(), 0xFFFFFFFFFFFFFFFF)
+    for s in d.scopes {
+        if s.file == d.made.file || s.space == 0 { continue }
+        let at = place(d, s.file, d.units[s.file.to_u64()].node(s.node).first)
+        let n = s.space
+        while n != 0 { if at < first[n.to_u64()] { first[n.to_u64()] = at }; n = d.w.spaces[n.to_u64()].parent }
+    }
+    for i in 1..d.w.spaces.len() { if first[i] != 0xFFFFFFFFFFFFFFFF { all[d.w.spaces[i].parent.to_u64()].push((first[i], A_SPACE.to_u64() << 32 | i)) } }
+    for i in d.first..d.w.defs.len().to_u32() {
+        let x = d.w.def(i)
+        if x.outer != NONE || d.is_anonymous(i) || d.parts_of(i).len() == 0 || d.parts_of(i)[0].file == d.made.file { continue }
+        all[x.space.to_u64()].push((place_of_type(d, i), world.TYPES.to_u64() << 32 | i.to_u64()))
+    }
+    for i in 0..all.len() { std.slice.sort(mut all[i]) }
+    all
+}
+
+priv fn place_of_type(d: code.Program, def: u32) -> u64 {
+    let r: u64 = 0xFFFFFFFFFFFFFFFF
+    for p in d.parts_of(def) { r = std.num.min(r, place(d, p.file, d.units[p.file.to_u64()].node(p.node).main)) }
+    r
+}
+
+priv fn Writer.space(mut w: Writer, mut b: bound.Body, d: code.Program, all: Vec<Vec<(u64, u64)>>, space: u32) {
+    for x in all[space.to_u64()] {
+        let i = (x.1 & 0xFFFFFFFF).to_u32()
+        if (x.1 >> 32).to_u32() == A_SPACE { w.space(mut b, d, all, i) } else { w.type_of(mut b, d, i) }
+    }
+}
+
+priv fn Writer.type_of(mut w: Writer, mut b: bound.Body, d: code.Program, def: u32) {
+    let parts = d.parts_of(def).to_vec()
+    let x = d.w.def(def)
+    let said: Vec<Comment> = []
+    for p in parts { comments(d, p.file, p.node, mut said) }
+    for i in 1..said.len() { let k = i; while k > 0 && after(said[k - 1], said[k]) { let t = said[k]; said[k] = said[k - 1]; said[k - 1] = t; k -= 1 } }
+    w.on(mut b, d, Who { kind: world.TYPES, index: def, def, file: parts[0].file, node: parts[0].node, scope: parts[0].scope }, said, true)
+    if x.kind == world.DELEGATE { return }
+    for k in d.blocks { if k.def == def { block(mut b, d, k.file, k.node) } }
+    let inside: Vec<(u64, u64)> = []
+    for m in d.w.members_of(def) {
+        let i = world.member_index(m)
+        let what = world.member_kind(m)
+        let at = d.where_is(def, what, i)
+        if at.0 != NONE { inside.push((place(d, at.0, at.2), what.to_u64() << 32 | i.to_u64())) }
+    }
+    std.slice.sort(mut inside)
+    for y in inside {
+        let what = (y.1 >> 32).to_u32()
+        let i = (y.1 & 0xFFFFFFFF).to_u32()
+        if what == world.TYPES { w.type_of(mut b, d, i); continue }
+        let (file, id, token) = d.where_is(def, what, i)
+        let _ = token
+        w.member(mut b, d, Who { kind: what, index: i, def, file, node: id, scope: d.scope_at(def, file, id) })
+    }
+}
+
+priv fn after(a: Comment, b: Comment) -> bool { (a.file.to_u64() << 32 | a.from.to_u64()) > (b.file.to_u64() << 32 | b.from.to_u64()) }
+
+/// The file and syntax of a member that the source has, and the token that names it; the file is NONE for others.
+priv fn code.Program.where_is(d: code.Program, def: u32, what: u32, i: u32) -> (u32, u32, u32) {
+    let file = NONE
+    let id: u32 = 0
+    match what {
+        world.METHODS => {
+            let m = d.w.method(i)
+            if m.marks & (world.ACCESSOR | world.ADDED | world.IMPLICIT | world.SYNTHESIZED | world.SHELL | world.PROBE) != 0 { return (NONE, 0, 0) }
+            file = m.file; id = m.node
+            let h = d.half_of(i)
+            if h.node != NONE { file = h.file; id = h.node }
+        }
+        world.FIELDS => { let f = d.w.field(i); if f.marks & world.IMPLICIT == 0 { file = f.file; id = f.node } }
+        world.PROPERTIES => { let p = d.w.properties[i.to_u64()]; if p.marks & world.EXTENSION == 0 && (p.getter == NONE || d.w.method(p.getter).marks & world.SYNTHESIZED == 0) { file = p.file; id = p.node } }
+        world.EVENTS => { let e = d.w.events[i.to_u64()]; file = e.file; id = e.node }
+        world.TYPES => {
+            if d.w.def(i).marks & world.EXTENSION != 0 && d.parts_of(i).len() == 0 || d.w.def(i).image != d.image || d.names.text(d.w.def(i).name)[0] == '<' { return (NONE, 0, 0) }
+            let p = place_of_type(d, i)
+            for q in d.parts_of(i) { if place(d, q.file, d.units[q.file.to_u64()].node(q.node).main) == p { return (q.file, q.node, d.units[q.file.to_u64()].node(q.node).main) } }
+            return (NONE, 0, 0)
+        }
+        _ => ()
+    }
+    if file == NONE || file == d.made.file { return (NONE, 0, 0) }
+    let u = d.units[file.to_u64()]
+    // What the compiler keeps something in.
+    if what == world.FIELDS && u.kind(id) != node.VARIABLE_DECLARATOR && u.kind(id) != node.ENUM_MEMBER_DECLARATION { return (NONE, 0, 0) }
+    if u.kind(id) == node.PARAMETER_LIST && what == world.METHODS {
+        for p in d.parts_of(def) { if p.file == file && u.find(p.node, node.PARAMETER_LIST) == id { return (file, id, u.node(p.node).main) } }
+    }
+    (file, id, u.node(id).main)
+}
+
+/// The declaration that has the comment of a field or event, which others may share with it; or of a primary constructor.
+priv fn declaration(d: code.Program, def: u32, file: u32, id: u32) -> u32 {
+    let u = d.units[file.to_u64()]
+    if u.kind(id) == node.VARIABLE_DECLARATOR { for x in u.path(id) { if u.kind(x) == node.FIELD_DECLARATION || u.kind(x) == node.EVENT_FIELD_DECLARATION { return x } } }
+    if u.kind(id) == node.PARAMETER_LIST { for p in d.parts_of(def) { if p.file == file && u.find(p.node, node.PARAMETER_LIST) == id { return p.node } } }
+    id
+}
+
+priv fn Writer.member(mut w: Writer, mut b: bound.Body, d: code.Program, x: Who) {
+    let said: Vec<Comment> = []
+    if x.kind == world.PROPERTIES && d.units[x.file.to_u64()].kind(x.node) == node.PARAMETER { w.positional(mut b, d, x); return }
+    let writes = true
+    if x.kind == world.METHODS && d.half_of(x.index).node != NONE {
+        let m = d.w.method(x.index)
+        if m.file == x.file && m.node == x.node { writes = false } else {
+            comments(d, m.file, m.node, mut said)
+            if said.len() > 0 {
+                writes = false
+                w.on(mut b, d, Who { file: m.file, node: m.node, ..x }, said, true)
+                said = []
+            }
+        }
+        comments(d, x.file, x.node, mut said)
+        if said.len() > 0 || writes { w.on(mut b, d, x, said, writes) }
+        return
+    }
+    // A method that is declared and never made is not there for others.
+    if x.kind == world.METHODS && d.w.method(x.index).marks & world.PARTIAL != 0 && !d.w.method(x.index).is_made() { writes = false }
+    comments(d, x.file, declaration(d, x.def, x.file, x.node), mut said)
+    if said.len() == 0 && !writes { return }
+    w.on(mut b, d, x, said, writes)
+}
+
+/// The comments before a declaration. Only those that nothing but space is between count.
+priv fn comments(d: code.Program, file: u32, id: u32, mut out: Vec<Comment>) {
+    let u = d.units[file.to_u64()]
+    let n = out.len()
+    let (from, to) = before(u, u.node(id).first)
+    for i in from..to { out.push(Comment { file, from: u.tokens.docs[i].0, to: u.tokens.docs[i].1 }) }
+    let _ = n
+}
+
+/// Which of the file's comments are documentation for what starts with the token, as a range.
+priv fn before(u: code.Unit, token: u32) -> (u64, u64) {
+    let (lo, hi) = all_before(u, token)
+    let at = hi
+    while at > lo {
+        if at < hi && !blank(u.text[u.tokens.docs[at - 1].1.to_u64()..u.tokens.docs[at].0.to_u64()]) { break }
+        at -= 1
+    }
+    (at, hi)
+}
+
+priv fn all_before(u: code.Unit, token: u32) -> (u64, u64) {
+    let end = u.tokens.starts[token.to_u64()]
+    let start: u32 = if token == 0 { 0 } else { u.tokens.ends[token.to_u64() - 1] }
+    let lo: u64 = 0
+    let hi = u.tokens.docs.len()
+    while lo < hi { let mid = (lo + hi) / 2; if u.tokens.docs[mid].0 < end { lo = mid + 1 } else { hi = mid } }
+    let to = lo
+    while lo > 0 && u.tokens.docs[lo - 1].0 >= start { lo -= 1 }
+    (lo, to)
+}
+
+priv fn blank(t: [u8]) -> bool { for c in t { if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false } }; true }
+
+/// Tells of comments that are on nothing.
+priv fn misplaced(mut b: bound.Body, d: code.Program, file: u32) {
+    let u = d.units[file.to_u64()]
+    if u.tokens.docs.len() == 0 { return }
+    let used: Vec<bool> = Vec.filled(u.tokens.docs.len(), false)
+    for x in u.tree.nodes {
+        let good = code.is_type_declaration(x.kind) || x.kind >= node.ENUM_MEMBER_DECLARATION && x.kind <= node.CONSTRUCTOR_DECLARATION || x.kind >= node.DESTRUCTOR_DECLARATION && x.kind <= node.INDEXER_DECLARATION
+        if !good { continue }
+        let (from, to) = before(u, x.first)
+        for i in from..to { used[i] = true }
+    }
+    for i in 0..used.len() { if !used[i] { let at = u.tokens.docs[i].0; b.f.log.add(err.UNPROCESSED_XML_COMMENT, file, at, at + 1, []) } }
+}
+
+/// An `extension` block: its members are documented in ways of their own.
+priv fn block(mut b: bound.Body, d: code.Program, file: u32, id: u32) {
+    let u = d.units[file.to_u64()]
+    let x = u.node(id)
+    for c in u.tokens.docs { if c.1 > (if x.first == 0 { 0 } else { u.tokens.ends[x.first.to_u64() - 1] }) && c.0 < u.tokens.ends[x.end.to_u64() - 1] { b.f.error(d, file, id, "documentation of an extension block"); return } }
+}
+
+// ---- One type or member ----
+
+priv fn Writer.on(mut w: Writer, mut b: bound.Body, d: code.Program, x: Who, said: Vec<Comment>, writes: bool) {
+    w.who = x
+    b.at = code.Context { file: x.file, scope: x.scope, def: x.def, method: NONE }
+    if said.len() == 0 {
+        if !d.wants_comment(x) { return }
+        let u = d.units[x.file.to_u64()]
+        let t = if x.kind == world.TYPES || u.kind(x.node) != node.PARAMETER_LIST { u.node(x.node).main } else { u.node(declaration(d, x.def, x.file, x.node)).main }
+        let text = b.documented(d, x)
+        b.f.log.add(err.MISSING_XML_COMMENT, x.file, u.tokens.starts[t.to_u64()], u.tokens.ends[t.to_u64()], [text])
+        return
+    }
+    w.names_of(d, x)
+    w.tops = []
+    let text = std.bytes.Bytes.new()
+    for c in said {
+        let one = std.bytes.Bytes.new()
+        if !w.scan(mut b, d, c, mut one) { return }
+        lay_out(one.view_of(), mut text)
+    }
+    if writes {
+        w.out.push_str("        <member name=\"")
+        put_id(b, d, x.kind, x.index, mut w.out)
+        w.out.push_str("\">\n")
+        w.out.push_bytes(text.view_of())
+        w.out.push_str("        </member>\n")
+    }
+    if w.tells { for i in 0..w.required { let p = w.params[i]; if !w.told.contains(p.name) { b.missing(d, err.MISSING_PARAM_TAG, p, x) } } }
+    if w.tells_types && x.kind != world.METHODS || w.tells_types && d.units[x.file.to_u64()].kind(x.node) == node.METHOD_DECLARATION { for p in w.type_params.clone() { if !w.told_types.contains(p.name) { b.missing(d, err.MISSING_TYPE_PARAM_TAG, p, x) } } }
+}
+
+priv fn bound.Body.missing(mut b: bound.Body, d: code.Program, code: u16, p: Named, x: Who) {
+    let u = d.units[p.file.to_u64()]
+    let text = b.documented(d, x)
+    b.f.log.add(code, p.file, u.tokens.starts[p.token.to_u64()], u.tokens.ends[p.token.to_u64()], [std.text.from_utf8_lossy(d.names.text(p.name)), text])
+}
+
+priv fn bound.Body.documented(b: bound.Body, d: code.Program, x: Who) -> str {
+    let owner = d.w.def(x.def).this
+    match x.kind {
+        world.METHODS => b.method_name(d, x.index, owner, 0)
+        world.FIELDS => b.field_name(d, x.index, owner)
+        world.PROPERTIES => b.property_name(d, x.index, owner)
+        world.EVENTS => b.event_name(d, x.index, owner)
+        _ => b.type_name(d, owner)
+    }
+}
+
+/// May others see it, so that it ought to have a comment?
+priv fn code.Program.wants_comment(d: code.Program, x: Who) -> bool {
+    let flags = match x.kind {
+        world.METHODS => d.w.method(x.index).flags
+        world.FIELDS => d.w.field(x.index).flags
+        world.PROPERTIES => d.property_flags(d.w.properties[x.index.to_u64()])
+        world.EVENTS => d.w.method(d.w.events[x.index.to_u64()].adder).flags
+        _ => 6
+    }
+    if flags & 7 < 4 || flags & 7 == 1 { return false }
+    let at = x.def
+    while at != NONE {
+        let t = d.w.def(at)
+        if t.marks & world.FILE_LOCAL != 0 { return false }
+        match t.flags & 7 { 1 => if t.outer != NONE { return true }, 2 | 4 | 7 => {}, _ => return false }
+        at = t.outer
+    }
+    true
+}
+
+/// What `name` attributes may say.
+priv fn Writer.names_of(mut w: Writer, d: code.Program, x: Who) {
+    w.params = []
+    w.type_params = []
+    w.told = []
+    w.told_types = []
+    w.tells = false
+    w.tells_types = false
+    w.required = 0
+    let u = d.units[x.file.to_u64()]
+    let what = u.kind(x.node)
+    if x.kind == world.FIELDS || x.kind == world.EVENTS { return }
+    let list = if what == node.PARAMETER_LIST { x.node } else { u.find(x.node, if what == node.INDEXER_DECLARATION { node.BRACKETED_PARAMETER_LIST } else { node.PARAMETER_LIST }) }
+    if list != NONE { for k in u.kids(list) { if u.kind(k) == node.PARAMETER { w.params.push(Named { name: u.name(k), file: x.file, token: u.node(k).main }) } } }
+    w.required = w.params.len()
+    if x.kind == world.TYPES && what != node.DELEGATE_DECLARATION {
+        w.required = 0
+        // Any part may be the one with the constructor.
+        for p in d.parts_of(x.index) {
+            let v = d.units[p.file.to_u64()]
+            let other = v.find(p.node, node.PARAMETER_LIST)
+            if other != NONE && !(p.file == x.file && p.node == x.node) { for k in v.kids(other) { if v.kind(k) == node.PARAMETER { w.params.push(Named { name: v.name(k), file: p.file, token: v.node(k).main }) } } }
+        }
+    }
+    if x.kind == world.PROPERTIES && d.w.properties[x.index.to_u64()].setter != NONE { w.params.push(Named { name: d.names.find(std.bytes.of_str("value")), file: x.file, token: 0 }) }
+    // The comment of a type is for its primary constructor too.
+    let own = if x.kind == world.TYPES || what == node.METHOD_DECLARATION { u.find(x.node, node.TYPE_PARAMETER_LIST) } else if what == node.PARAMETER_LIST { u.find(declaration(d, x.def, x.file, x.node), node.TYPE_PARAMETER_LIST) } else { NONE }
+    if own != NONE { for k in u.kids(own) { w.type_params.push(Named { name: u.name(k), file: x.file, token: u.node(k).main }) } }
+}
+
+/// A property that a parameter of a record makes: what the record's comment says of the parameter.
+priv fn Writer.positional(mut w: Writer, mut b: bound.Body, d: code.Program, x: Who) {
+    let said: Vec<Comment> = []
+    for p in d.parts_of(x.def) { comments(d, p.file, p.node, mut said) }
+    if said.len() == 0 { w.on(mut b, d, x, said, true); return }
+    let name = d.w.properties[x.index.to_u64()].name
+    w.who = Who { kind: world.TYPES, index: x.def, ..x }
+    for p in d.parts_of(x.def) { if p.file == x.file { let n = d.units[p.file.to_u64()].node(p.node); if d.units[x.file.to_u64()].node(x.node).first >= n.first && d.units[x.file.to_u64()].node(x.node).end <= n.end { w.who.node = p.node } } }
+    w.names_of(d, w.who)
+    let text = std.bytes.Bytes.new()
+    for c in said {
+        let one = std.bytes.Bytes.new()
+        w.tops = []
+        if !w.scan(mut b, d, c, mut one) { return }
+        let t = one.view_of()
+        for y in w.tops {
+            if y.name != name { continue }
+            // The element has the start of its line, if nothing else is there.
+            let start = y.open
+            while start > 0 && (t[start - 1] == ' ' || t[start - 1] == '\t') { start -= 1 }
+            if start < 3 || t[start - 1] != '/' || t[start - 2] != '/' || t[start - 3] != '/' || t[y.inner - 2] == ' ' { b.f.error(d, x.file, x.node, "documentation of a positional property"); return }
+            text.push_bytes(t[start - 3..y.open + 1])
+            text.push_str("summary>")
+            text.push_bytes(t[y.inner..y.close])
+            text.push_str("</summary>")
+            if t[y.end] == '\r' && t[y.end + 1] == '\n' { text.push_str("\r\n") } else if t[y.end] == '\n' || t[y.end] == '\r' { text.push_byte(t[y.end]) }
+        }
+    }
+    if text.len() == 0 { return }
+    w.out.push_str("        <member name=\"")
+    put_id(b, d, x.kind, x.index, mut w.out)
+    w.out.push_str("\">\n")
+    lay_out(text.view_of(), mut w.out)
+    w.out.push_str("        </member>\n")
+}
+
+// ---- The lines of a comment ----
+
+/// The length of the white space at `i`, or 0.
+priv fn space_at(t: [u8], i: u64) -> u64 {
+    if i >= t.len() { return 0 }
+    match t[i] {
+        ' ' | '\t' | 0x0B | 0x0C | 0x1A => 1
+        0xC2 => if i + 1 < t.len() && t[i + 1] == 0xA0 { 2 } else { 0 }
+        _ => if t[i] >= 0xE1 && i + 3 < t.len() { lex.wide_space(t, i) } else { 0 }
+    }
+}
+
+priv fn past_space(t: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end { let n = space_at(t, i); if n == 0 { break }; i += n }
+    i
+}
+
+/// The lines without their breaks, as ranges; a break at the end does not start another.
+priv fn lines_of(t: [u8]) -> Vec<(u64, u64)> {
+    let all: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] == '\n' || t[i] == '\r' {
+            all.push((from, i))
+            if t[i] == '\r' && i + 1 < t.len() && t[i + 1] == '\n' { i += 1 }
+            from = i + 1
+        }
+        i += 1
+    }
+    if from < t.len() { all.push((from, t.len())) }
+    all
+}
+
+priv fn put_line(t: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) { out.push_str("            "); if from < to { out.push_bytes(t[from..to]) }; out.push_byte('\n') }
+
+/// Writes a comment without what makes it one.
+priv fn lay_out(t: [u8], mut out: std.bytes.Bytes) {
+    let lines = lines_of(t)
+    let first = past_space(t, 0, t.len())
+    if first + 3 <= t.len() && t[first + 1] == '/' {
+        let spaced = true
+        for (from, to) in lines { let s = past_space(t, from, to); if s + 4 > to || space_at(t, s + 3) == 0 { spaced = false; break } }
+        for (from, to) in lines { let s = past_space(t, from, to) + 3; put_line(t, if spaced { s + space_at(t, s) } else { s }, to, mut out) }
+        return
+    }
+    let count = lines.len()
+    let skip_first = std.slice.eq(trimmed(t, lines[0]), "/**")
+    let skip_last = std.slice.eq(trimmed(t, lines[count - 1]), "*/")
+    if skip_last { count -= 1 }
+    let skip: u64 = 0
+    if count > 1 {
+        let (from, to) = lines[1]
+        let i = from
+        let star = false
+        while i < to { if t[i] == '*' && !star { star = true; i += 1 } else if space_at(t, i) > 0 { i += space_at(t, i) } else { break } }
+        if star {
+            skip = i - from
+            for k in 2..count {
+                let (a, z) = lines[k]
+                let n: u64 = 0
+                while n < skip && a + n < z && t[a + n] == t[from + n] { n += 1 }
+                if past_space(t, a, a + n) == a + n { skip = 0; break }
+                skip = n
+            }
+        }
+    }
+    if !skip_first {
+        let (a, z) = lines[0]
+        let s = past_space(t, a, z)
+        if !skip_last && count == 1 { z = closed(t, s, z) }
+        let n: u64 = if z >= s + 4 && t[s] == '/' && t[s + 3] == ' ' { 4 } else if t[s] == '/' { 3 } else { 0 }
+        put_line(t, s + n, z, mut out)
+    }
+    for k in 1..count {
+        let (a, z) = lines[k]
+        a += skip
+        put_line(t, a, if !skip_last && k == count - 1 { closed(t, a, z) } else { z }, mut out)
+    }
+}
+
+/// Where `*/` is, or `to`.
+priv fn closed(t: [u8], from: u64, to: u64) -> u64 { let i = from; while i + 1 < to { if t[i] == '*' && t[i + 1] == '/' { return i }; i += 1 }; to }
+
+priv fn trimmed(t: [u8], line: (u64, u64)) -> [u8] from { t } {
+    let a = past_space(t, line.0, line.1)
+    let z = line.1
+    while z > a && (t[z - 1] == ' ' || t[z - 1] == '\t') { z -= 1 }
+    t[a..z]
+}
+
+// ---- XML ----
+
+priv fn is_name_start(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' }
+priv fn is_name(c: u8) -> bool { is_name_start(c) || c >= '0' && c <= '9' || c == '-' || c == '.' }
+
+priv fn bound.Body.no_xml(mut b: bound.Body, c: Comment, at: u64, why: str) -> bool { b.f.log.add(0, c.file, at.to_u32(), at.to_u32() + 1, ["documentation: $why"]); false }
+
+/// Past the line break at `i` and what starts the next line of the comment.
+priv fn next_line(t: [u8], at: u64, end: u64, single: bool) -> u64 {
+    let i = if t[at] == '\r' && t[at + 1] == '\n' { at + 2 } else { at + 1 }
+    let s = past_space(t, i, end)
+    if single { return if s + 3 <= end && t[s] == '/' && t[s + 1] == '/' && t[s + 2] == '/' { s + 3 } else { i } }
+    if s < end && t[s] == '*' { s + 1 } else { i }
+}
+
+priv fn skip_all(t: [u8], from: u64, end: u64, single: bool) -> u64 {
+    let i = from
+    while i < end {
+        if t[i] == '\n' || t[i] == '\r' { i = next_line(t, i, end, single) }
+        else if t[i] == ' ' || t[i] == '\t' { i += 1 }
+        else { break }
+    }
+    i
+}
+
+/// The end of the `&...;` at `i`, or 0 if it is none that everyone knows.
+priv fn entity(t: [u8], i: u64, end: u64) -> u64 {
+    let k = i + 1
+    while k < end && t[k] != ';' && k < i + 12 { k += 1 }
+    if k >= end || t[k] != ';' { return 0 }
+    let w = t[i + 1..k]
+    if std.slice.eq(w, "lt") || std.slice.eq(w, "gt") || std.slice.eq(w, "amp") || std.slice.eq(w, "quot") || std.slice.eq(w, "apos") { return k + 1 }
+    if w.len() < 2 || w[0] != '#' { return 0 }
+    let hex = w[1] == 'x'
+    let n: u32 = 0
+    for c in w[if hex { 2 } else { 1 }..w.len()] {
+        let v: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if hex && (c | 0x20) >= 'a' && (c | 0x20) <= 'f' { ((c | 0x20) - 'a').to_u32() + 10 } else { return 0 }
+        n = n * (if hex { 16 } else { 10 }) + v
+        if n > 0xFFFF { return 0 }
+    }
+    if n < 32 && n != 9 && n != 10 && n != 13 || n >= 0xD800 && n < 0xE000 || n >= 0xFFFE { 0 } else { k + 1 }
+}
+
+/// Copies a comment with the ids of what its `cref`s stand for; false if it cannot be used.
+priv fn Writer.scan(mut w: Writer, mut b: bound.Body, d: code.Program, c: Comment, mut out: std.bytes.Bytes) -> bool {
+    let u = d.units[c.file.to_u64()]
+    let t = u.text[0..c.to.to_u64()]
+    let from = c.from.to_u64()
+    let single = t[from + 2] == '/'
+    let end = if single { t.len() } else { t.len() - 2 }
+    let done = from
+    let i = from + 3
+    let open: Vec<(u64, u64)> = []
+    while i < end {
+        let x = t[i]
+        if x == '\n' || x == '\r' { i = next_line(t, i, end, single); continue }
+        if x < 32 && x != '\t' { return b.no_xml(c, i, "a character that XML cannot have") }
+        if x == '&' { let k = entity(t, i, end); if k == 0 { return b.no_xml(c, i, "no known entity") }; i = k; continue }
+        if x == ']' && i + 2 < end && t[i + 1] == ']' && t[i + 2] == '>' { return b.no_xml(c, i, "]]>") }
+        if x != '<' { i += 1; continue }
+        let rest = t[i..end]
+        if std.bytes.starts_with(rest, "<!--") {
+            let k = i + 4
+            while k + 2 < end && !(t[k] == '-' && t[k + 1] == '-') { k += 1 }
+            if k + 2 >= end || t[k + 2] != '>' { return b.no_xml(c, i, "a comment that is not right") }
+            i = k + 3
+            continue
+        }
+        if std.bytes.starts_with(rest, "<![CDATA[") {
+            let k = i + 9
+            while k + 2 < end && !(t[k] == ']' && t[k + 1] == ']' && t[k + 2] == '>') { k += 1 }
+            if k + 2 >= end { return b.no_xml(c, i, "CDATA without an end") }
+            i = k + 3
+            continue
+        }
+        if std.bytes.starts_with(rest, "</") {
+            let k = i + 2
+            while k < end && is_name(t[k]) { k += 1 }
+            let top = open.len()
+            if top == 0 || !std.slice.eq(t[open[top - 1].0..open[top - 1].1], t[i + 2..k]) { return b.no_xml(c, i, "an end tag without its start") }
+            open.truncate(top - 1)
+            let close = out.len() + i - done
+            k = skip_all(t, k, end, single)
+            if k >= end || t[k] != '>' { return b.no_xml(c, i, "an end tag that does not end") }
+            i = k + 1
+            if top == 1 && w.tops.len() > 0 && w.tops[w.tops.len() - 1].end == 0 { let n = w.tops.len() - 1; w.tops[n].close = close; w.tops[n].end = out.len() + i - done }
+            continue
+        }
+        // A start tag.
+        let k = i + 1
+        if k >= end || !is_name_start(t[k]) { return b.no_xml(c, i, "a tag without a name") }
+        while k < end && is_name(t[k]) { k += 1 }
+        let name = t[i + 1..k]
+        if k < end && t[k] >= 128 || std.slice.eq(name, "include") { return b.no_xml(c, i, "this tag") }
+        let spot = out.len() + i - done
+        let named: u32 = 0
+        let seen: Vec<(u64, u64)> = []
+        while true {
+            let s = skip_all(t, k, end, single)
+            if s >= end { return b.no_xml(c, i, "a tag that does not end") }
+            if t[s] == '>' { k = s + 1; open.push((i + 1, i + 1 + name.len())); break }
+            if t[s] == '/' && s + 1 < end && t[s + 1] == '>' { k = s + 2; break }
+            if s == k || !is_name_start(t[s]) { return b.no_xml(c, s, "an attribute without a name") }
+            let z = s
+            while z < end && is_name(t[z]) { z += 1 }
+            let what = t[s..z]
+            for y in seen { if std.slice.eq(t[y.0..y.1], what) { return b.no_xml(c, s, "an attribute twice") } }
+            seen.push((s, z))
+            z = skip_all(t, z, end, single)
+            if z >= end || t[z] != '=' { return b.no_xml(c, s, "an attribute without a value") }
+            z = skip_all(t, z + 1, end, single)
+            if z >= end || t[z] != '"' && t[z] != '\'' { return b.no_xml(c, s, "a value without quotes") }
+            let quote = t[z]
+            let a = z + 1
+            z = a
+            let plain = true
+            while z < end && t[z] != quote {
+                if t[z] == '\n' || t[z] == '\r' { plain = false; z = next_line(t, z, end, single); continue }
+                if t[z] == '<' { return b.no_xml(c, z, "< in a value") }
+                if t[z] == '&' { let n = entity(t, z, end); if n == 0 { return b.no_xml(c, z, "no known entity") }; z = n; continue }
+                z += 1
+            }
+            if z >= end { return b.no_xml(c, s, "a value that does not end") }
+            k = z + 1
+            if std.slice.eq(what, "cref") {
+                // One that has been worked out is taken as it is.
+                if z > a + 1 && t[a + 1] == ':' && t[a] != ':' { continue }
+                let id = std.bytes.Bytes.new()
+                w.place = Named { name: 0, file: c.file, token: a.to_u32() }
+                if !plain {
+                    let whole = std.bytes.Bytes.new()
+                    let g = a
+                    while g < z { if t[g] == '\n' || t[g] == '\r' { g = next_line(t, g, z, single); whole.push_byte(' ') } else { whole.push_byte(t[g]); g += 1 } }
+                    if !w.cref(mut b, d, whole.view_of(), mut id) { return b.no_xml(c, s, "a cref on two lines that means nothing") }
+                } else if !w.cref(mut b, d, t[a..z], mut id) && !w.unresolved(mut b, t[a..z], mut id) { return b.no_xml(c, a, "cref that is not understood: ${std.text.from_utf8_lossy(t[a..z])}") }
+                out.push_bytes(t[done..a])
+                out.push_bytes(id.view_of())
+                done = z
+            } else if std.slice.eq(what, "name") {
+                let n = d.names.find(t[a..z])
+                if t[a] == '@' { return b.no_xml(c, a, "a name with @") }
+                if std.slice.eq(name, "param") { named = n }
+                w.name(mut b, d, c, name, n, a, z)
+            }
+        }
+        if open.len() == 1 && named != 0 && t[k - 2] != '/' { w.tops.push(Top { name: named, open: spot, inner: out.len() + k - done, close: 0, end: 0 }) }
+        i = k
+    }
+    if open.len() > 0 { return b.no_xml(c, open[open.len() - 1].0 - 1, "a tag without its end") }
+    out.push_bytes(t[done..t.len()])
+    true
+}
+
+/// Checks what a `name` says in the elements that have names of parameters.
+priv fn Writer.name(mut w: Writer, mut b: bound.Body, d: code.Program, c: Comment, tag: [u8], n: u32, a: u64, z: u64) {
+    let x = w.who
+    let text = std.text.from_utf8_lossy(d.units[c.file.to_u64()].text[a..z])
+    let (from, to) = (a.to_u32(), z.to_u32())
+    if std.slice.eq(tag, "param") || std.slice.eq(tag, "paramref") {
+        let there = n != NONE && w.params.any { p => p.name == n }
+        if tag.len() == 5 { w.tells = true }
+        if !there { if tag.len() == 5 { b.f.log.add(err.UNMATCHED_PARAM_TAG, c.file, from, to, [text]) } else { let s = b.documented(d, x); b.f.log.add(err.UNMATCHED_PARAM_REF_TAG, c.file, from, to, [text, s]) } }
+        else if tag.len() == 5 { if w.told.contains(n) { b.f.log.add(err.DUPLICATE_PARAM_TAG, c.file, from - 6, to + 1, [text]) }; w.told.push(n) }
+    } else if std.slice.eq(tag, "typeparam") || std.slice.eq(tag, "typeparamref") {
+        let there = n != NONE && w.type_params.any { p => p.name == n }
+        if tag.len() == 9 { w.tells_types = true }
+        else if !there && n != NONE {
+            let at = if x.kind == world.TYPES { d.w.def(x.def).outer } else { x.def }
+            while at != NONE { let t = d.w.def(at); for i in t.outer_arity..t.arity { if d.w.type_params[(t.type_params + i).to_u64()].name == n { there = true } }; at = t.outer }
+        }
+        if !there { if tag.len() == 9 { b.f.log.add(err.UNMATCHED_TYPE_PARAM_TAG, c.file, from, to, [text]) } else { let s = b.documented(d, x); b.f.log.add(err.UNMATCHED_TYPE_PARAM_REF_TAG, c.file, from, to, [text, s]) } }
+        else if tag.len() == 9 { if w.told_types.contains(n) { b.f.log.add(err.DUPLICATE_TYPE_PARAM_TAG, c.file, from - 6, to + 1, [text]) }; w.told_types.push(n) }
+    }
+}
+
+// ---- Ids ----
+
+/// `M:N.C.M(System.Int32)`
+pub fn put_id(b: bound.Body, d: code.Program, kind: u32, index: u32, mut out: std.bytes.Bytes) {
+    match kind {
+        A_SPACE => { out.push_str("N:"); d.w.show_space(d.names, index, mut out) }
+        world.TYPES => { out.push_str("T:"); put_def(d, index, mut out) }
+        world.METHODS => {
+            let m = d.w.method(index)
+            out.push_str("M:")
+            put_def(d, m.owner, mut out)
+            out.push_byte('.')
+            put_name(d, m.name, mut out)
+            if m.arity > 0 { out.push_str("``"); out.push_u64(m.arity.to_u64()) }
+            put_params(b, d, m, m.count, mut out)
+            let name = d.names.text(m.name)
+            if m.flags & world.SPECIAL_NAME != 0 && (std.slice.eq(name, "op_Implicit") || std.slice.eq(name, "op_Explicit") || std.slice.eq(name, "op_CheckedExplicit")) { out.push_byte('~'); put_type(b, d, m.ret, mut out) }
+        }
+        world.FIELDS => { let f = d.w.field(index); out.push_str("F:"); put_def(d, f.owner, mut out); out.push_byte('.'); out.push_bytes(d.names.text(f.name)) }
+        world.PROPERTIES => {
+            let p = d.w.properties[index.to_u64()]
+            out.push_str("P:")
+            put_def(d, p.owner, mut out)
+            out.push_byte('.')
+            put_name(d, p.name, mut out)
+            if p.count > 0 { put_params(b, d, d.w.method(if p.getter != NONE { p.getter } else { p.setter }), p.count, mut out) }
+        }
+        _ => { let e = d.w.events[index.to_u64()]; out.push_str("E:"); put_def(d, e.owner, mut out); out.push_byte('.'); put_name(d, e.name, mut out) }
+    }
+}
+
+priv fn put_name(d: code.Program, name: u32, mut out: std.bytes.Bytes) { for c in d.names.text(name) { out.push_byte(match c { '.' => '#', '<' => '{', '>' => '}', _ => c }) } }
+
+/// ``N.C`1.D``
+priv fn put_def(d: code.Program, def: u32, mut out: std.bytes.Bytes) {
+    let x = d.w.def(def)
+    if x.outer != NONE { put_def(d, x.outer, mut out); out.push_byte('.') } else if x.space != 0 { d.w.show_space(d.names, x.space, mut out); out.push_byte('.') }
+    out.push_bytes(d.names.text(x.name))
+    if x.arity > x.outer_arity { out.push_byte('`'); out.push_u64((x.arity - x.outer_arity).to_u64()) }
+}
+
+priv fn put_params(b: bound.Body, d: code.Program, m: world.Method, count: u32, mut out: std.bytes.Bytes) {
+    if count == 0 && m.marks & world.VARARG == 0 { return }
+    out.push_byte('(')
+    for i in 0..count {
+        if i > 0 { out.push_byte(',') }
+        let q = d.w.param(m, i)
+        put_type(b, d, q.ty, mut out)
+        if q.ref_kind != 0 { out.push_byte('@') }
+    }
+    if m.marks & world.VARARG != 0 && count > 0 { out.push_byte(',') }
+    out.push_byte(')')
+}
+
+priv fn put_type(b: bound.Body, d: code.Program, ty: u32, mut out: std.bytes.Bytes) {
+    let t = b.f.types.get(ty)
+    match t.kind {
+        types.NAMED => put_named(b, d, ty, t.of, mut out)
+        types.SZ_ARRAY => { put_type(b, d, t.of, mut out); out.push_str("[]") }
+        types.MD_ARRAY => { put_type(b, d, t.of, mut out); out.push_str("[0:"); for _ in 1..t.rank { out.push_str(",0:") }; out.push_byte(']') }
+        types.POINTER => { put_type(b, d, t.of, mut out); out.push_byte('*') }
+        types.VAR => { out.push_byte('`'); out.push_u64(t.of.to_u64()) }
+        types.MVAR => { out.push_str("``"); out.push_u64(t.of.to_u64()) }
+        _ => if ty == types.DYNAMIC { out.push_str("System.Object") }
+    }
+}
+
+priv fn put_named(b: bound.Body, d: code.Program, ty: u32, def: u32, mut out: std.bytes.Bytes) {
+    let x = d.w.def(def)
+    if x.outer != NONE { put_named(b, d, ty, x.outer, mut out); out.push_byte('.') } else if x.space != 0 { d.w.show_space(d.names, x.space, mut out); out.push_byte('.') }
+    out.push_bytes(d.names.text(x.name))
+    if x.arity == x.outer_arity { return }
+    out.push_byte('{')
+    for i in x.outer_arity..x.arity { if i > x.outer_arity { out.push_byte(',') }; put_type(b, d, b.f.types.arg(ty, i), mut out) }
+    out.push_byte('}')
+}
+
+// ---- What a cref names ----
+
+/// The text of a `cref`, being read.
+priv struct Reader {
+    t: Vec<u8>
+    at: u64
+    source: Vec<u8>
+    /// Keywords where there can be none.
+    wrong: Vec<(u64, u64)>
+}
+
+priv fn Reader.skip(mut r: Reader) { while r.t[r.at] == ' ' || r.t[r.at] == '\t' { r.at += 1 } }
+priv fn Reader.peek(mut r: Reader) -> u8 { r.skip(); r.t[r.at] }
+priv fn Reader.takes(mut r: Reader, c: u8) -> bool { if r.peek() != c { return false }; r.at += 1; true }
+
+/// The word that comes next, or nothing if there is none.
+priv fn Reader.word(mut r: Reader) -> [u8] from { r } {
+    r.skip()
+    let from = r.at
+    if r.t[r.at] < '0' || r.t[r.at] > '9' { while is_name_start(r.t[r.at]) || r.t[r.at] >= '0' && r.t[r.at] <= '9' || r.t[r.at] >= 128 { r.at += 1 } }
+    r.t[from..r.at]
+}
+
+priv fn Reader.word_is(mut r: Reader, s: str) -> bool {
+    let was = r.at
+    if std.slice.eq(r.word(), std.bytes.of_str(s)) { return true }
+    r.at = was
+    false
+}
+
+/// `{` and `}` stand for `<` and `>`, as do the entities.
+priv fn reader_of(t: [u8]) -> Reader {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < t.len() {
+        let rest = t[i..t.len()]
+        if t[i] == '&' {
+            if std.bytes.starts_with(rest, "&lt;") { out.push('<'); i += 4; continue }
+            if std.bytes.starts_with(rest, "&gt;") { out.push('>'); i += 4; continue }
+            if std.bytes.starts_with(rest, "&amp;") { out.push('&'); i += 5; continue }
+        }
+        out.push(match t[i] { '{' => '<', '}' => '>', _ => t[i] })
+        i += 1
+    }
+    for _ in 0..4 { out.push(0) }
+    Reader { t: move out, at: 0, source: t.to_vec(), wrong: [] }
+}
+
+priv const WORDS: [(str, u32); 16] = [
+    ("object", types.OBJECT), ("string", types.STRING), ("void", types.VOID), ("bool", types.BOOL), ("char", types.CHAR), ("sbyte", types.SBYTE), ("byte", types.BYTE), ("short", types.SHORT),
+    ("ushort", types.USHORT), ("int", types.INT), ("uint", types.UINT), ("long", types.LONG), ("ulong", types.ULONG), ("float", types.FLOAT), ("double", types.DOUBLE), ("decimal", types.DECIMAL),
+]
+
+priv fn keyword_type(w: [u8]) -> u32 {
+    for x in WORDS { if std.slice.eq(w, std.bytes.of_str(x.0)) { return x.1 } }
+    0
+}
+
+priv fn Writer.context(w: Writer) -> code.Context { code.Context { file: w.who.file, scope: w.who.scope, def: w.who.def, method: NONE } }
+
+/// Writes the id of what `t` names; false if that is nothing, or not for certain one thing.
+priv fn Writer.cref(mut w: Writer, mut b: bound.Body, d: code.Program, t: [u8], mut out: std.bytes.Bytes) -> bool {
+    let r = reader_of(t)
+    w.declared = []
+    w.arity = 0
+    w.variable = false
+    w.missing = false
+    w.strange = []
+    let found: Vec<Candidate> = []
+    let holder = find.Found { ty: 0, space: NONE }
+    let first = true
+    let name: u32 = 0
+    let arity: u32 = 0
+    let converts = false
+    if r.word_is("global") { if !r.takes(':') || !r.takes(':') { return false }; holder.space = 0; first = false }
+    while true {
+        if r.peek() == '@' { r.at += 1 }
+        else if r.word_is("this") {
+            if !first && holder.ty == 0 { return false }
+            w.indexers(b, d, holder, first, mut found)
+            return w.choose(mut b, d, mut r, found, '[', ']', false, mut out)
+        } else if r.word_is("operator") || r.word_is("implicit") || r.word_is("explicit") {
+            let (n, c) = r.operator(d)
+            if n == NONE { return false }
+            converts = c
+            w.look_up(mut b, d, holder, first, n, [], mut found)
+            return w.choose(mut b, d, mut r, found, '(', ')', converts, mut out)
+        }
+        let word = r.word()
+        if word.len() == 0 { return false }
+        let known = if first { keyword_type(word) } else { 0 }
+        if known != 0 {
+            if r.peek() == 0 { put_id(b, d, world.TYPES, b.f.types.def(known), mut out); return true }
+            if !r.takes('.') { return false }
+            holder.ty = known
+            first = false
+            continue
+        }
+        name = d.names.find(r.t[r.at - word.len()..r.at])
+        if name == NONE { w.missing = true; return false }
+        let args: Vec<u32> = []
+        if r.takes('<') {
+            while true {
+                let word = r.word()
+                if is_keyword(word) { return false }
+                let p = d.names.find(word)
+                // Nothing in the whole program has a name like that, which says nothing about the type.
+                if p == NONE { p = 0xFFFFFFF0 - w.declared.len().to_u32() }
+                if (w.declared.any { x => x.0 == p }) { return false }
+                let ty = b.f.types.wrap(types.MVAR, DECLARED + w.declared.len().to_u32())
+                w.declared.push((p, ty))
+                args.push(ty)
+                if r.takes(',') { continue }
+                if r.takes('>') { break }
+                return false
+            }
+        }
+        if r.takes('.') {
+            holder = if first { w.outward(mut b, d, name, args) } else { b.inside_cref(d, w.context(), holder, name, args) }
+            if holder.ty == 0 && holder.space == NONE { w.missing = true; return false }
+            first = false
+            continue
+        }
+        arity = args.len().to_u32()
+        w.arity = arity
+        w.look_up(mut b, d, holder, first, name, args, mut found)
+        if w.variable { return false }
+        let called = r.peek() == '('
+        // A constructor goes by the name of its type.
+        if found.len() == 0 && arity == 0 {
+            let of = if holder.ty != 0 { holder.ty } else if first && called && w.who.def != NONE { d.w.def(w.who.def).this } else { 0 }
+            let itself = b.f.types.def(of)
+            // Inside a type with parameters its name alone stands for the type.
+            if of != 0 && itself != types.NO_DEF && d.w.def(itself).name == name && (called || d.w.def(itself).arity == d.w.def(itself).outer_arity || itself != w.who.def) { b.all_constructors(d, of, mut found) }
+        }
+        if found.len() == 0 { w.missing = true }
+        return w.choose(mut b, d, mut r, found, '(', ')', false, mut out)
+    }
+    false
+}
+
+// What is wrong with the syntax of a `cref`.
+priv const FINE: u8 = 0
+priv const ODD: u8 = 1
+/// A keyword where there can be none.
+priv const MISTAKEN: u8 = 2
+
+priv const KEYWORDS: [str; 61] = [
+    "abstract", "as", "base", "break", "case", "catch", "checked", "class", "const", "continue", "default", "delegate", "do", "else", "enum", "event", "extern", "false", "finally", "fixed", "for", "foreach", "goto", "if",
+    "in", "interface", "internal", "is", "lock", "namespace", "new", "null", "out", "override", "params", "private", "protected", "public", "readonly", "ref", "return", "sealed", "sizeof", "stackalloc", "static", "struct",
+    "switch", "throw", "true", "try", "typeof", "unchecked", "unsafe", "using", "virtual", "volatile", "while", "this", "operator", "implicit", "explicit",
+]
+
+priv fn is_keyword(w: [u8]) -> bool { for x in KEYWORDS { if std.slice.eq(w, std.bytes.of_str(x)) { return true } }; keyword_type(w) != 0 }
+
+/// A name, with other names in `<>` if there are any.
+priv fn Reader.sound_name(mut r: Reader) -> u8 {
+    let w = r.word()
+    if w.len() == 0 || is_keyword(w) { return ODD }
+    if !r.takes('<') { return FINE }
+    let how = FINE
+    while true {
+        let p = r.word()
+        if p.len() == 0 { return ODD }
+        if is_keyword(p) {
+            let type_word = keyword_type(p) != 0
+            let size = p.len()
+            how = MISTAKEN
+            r.wrong.push((r.at - size, r.at))
+            // Roslyn stops at one that is no type, and that is only easy to follow if nothing comes after it.
+            if !type_word && (r.wrong.len() > 1 || r.peek() != '>' || r.t[r.at + 1] != 0) { return ODD }
+        }
+        if r.takes(',') { continue }
+        return if r.takes('>') { how } else { ODD }
+    }
+    ODD
+}
+
+priv fn Reader.sound_type(mut r: Reader) -> bool {
+    let first = true
+    while true {
+        let w = r.word()
+        if w.len() == 0 { return false }
+        if first && keyword_type(w) != 0 { break }
+        if is_keyword(w) { return false }
+        if r.takes('<') {
+            while true {
+                if !r.sound_type() { return false }
+                if r.takes(',') { continue }
+                if r.takes('>') { break }
+                return false
+            }
+        }
+        first = false
+        if !r.takes('.') { break }
+    }
+    let _ = r.takes('?')
+    while r.takes('*') {}
+    while r.takes('[') { while r.takes(',') {}; if !r.takes(']') { return false } }
+    true
+}
+
+/// Is that how one is written, and where does the last part of its name start?
+priv fn Reader.sound(mut r: Reader) -> (u8, u64) {
+    let how = FINE
+    let last: u64 = 0
+    if r.word_is("global") { if !r.takes(':') || !r.takes(':') { return (ODD, 0) } }
+    while true {
+        last = r.at
+        let was = r.at
+        let w = r.word()
+        if last == 0 && keyword_type(w) != 0 { if !r.takes('.') { return (ODD, 0) }; continue }
+        r.at = was
+        let x = r.sound_name()
+        if x == ODD { return (ODD, 0) }
+        if x != FINE { how = x }
+        if !r.takes('.') { break }
+    }
+    if how != FINE { return (if r.peek() == 0 { how } else { ODD }, last) }
+    if r.takes('(') && !r.takes(')') {
+        while true {
+            if r.word_is("ref") { let _ = r.word_is("readonly") } else if !r.word_is("out") { let _ = r.word_is("in") }
+            if !r.sound_type() { return (ODD, 0) }
+            if r.takes(',') { continue }
+            if r.takes(')') { break }
+            return (ODD, 0)
+        }
+    }
+    (if r.peek() == 0 { how } else { ODD }, last)
+}
+
+/// Writes what Roslyn does for a `cref` that names nothing, and warns; false if it is not certain that it does not.
+priv fn Writer.unresolved(mut w: Writer, mut b: bound.Body, t: [u8], mut out: std.bytes.Bytes) -> bool {
+    for c in t { if c == '@' || c >= 128 { return false } }
+    if t.len() == 0 || t[0] == ' ' || t[t.len() - 1] == ' ' { return false }
+    let r = reader_of(t)
+    let (how, last) = r.sound()
+    if how == ODD || how == FINE && !w.missing && !w.variable { return false }
+    let (file, from) = (w.place.file, w.place.token)
+    let all = std.text.from_utf8_lossy(t)
+    if how == MISTAKEN {
+        for c in t { if c == '&' { return false } }
+        b.f.log.add(err.BAD_XML_REF_SYNTAX, file, from, from + t.len().to_u32(), [all])
+        for x in r.wrong {
+            let (i, j) = (from + x.0.to_u32(), from + x.1.to_u32())
+            let word = std.text.from_utf8_lossy(t[x.0..x.1])
+            if keyword_type(t[x.0..x.1]) != 0 { b.f.log.add(err.ERROR_OVERRIDE, file, i, j, ["Type parameter declaration must be an identifier not a type", "0081"]) }
+            else {
+                b.f.log.add(err.ERROR_OVERRIDE, file, i, j, ["Identifier expected; '$word' is a keyword", "1041"])
+                b.f.log.add(err.ERROR_OVERRIDE, file, i, j, ["Syntax error, '>' expected", "1003"])
+            }
+        }
+    } else if w.variable { b.f.log.add(err.BAD_XML_REF_TYPE_VAR, file, from, from + t.len().to_u32(), [all]) }
+    else {
+        let odd = false
+        for c in t { if c == '&' { odd = true } }
+        if odd && (last > 0 || w.strange.len() > 0) { return false }
+        for x in w.strange { let what = std.text.from_utf8_lossy(t[x.0..x.1]); b.f.log.add(err.BAD_XML_REF_PARAM_TYPE, file, from + x.0.to_u32(), from + x.1.to_u32(), [what, all.clone()]) }
+        let part = std.text.from_utf8_lossy(t[last..t.len()])
+        b.f.log.add(err.BAD_XML_REF, file, from, from + t.len().to_u32(), [part])
+    }
+    out.push_str("!:")
+    for c in t { if c == '{' { out.push_str("&lt;") } else if c == '}' { out.push_str("&gt;") } else { out.push_byte(c) } }
+    true
+}
+
+priv const TWO: [(str, str, str); 24] = [
+    (">>>", "op_UnsignedRightShift", ""), ("==", "op_Equality", ""), ("!=", "op_Inequality", ""), ("<=", "op_LessThanOrEqual", ""), (">=", "op_GreaterThanOrEqual", ""), ("<<", "op_LeftShift", ""), (">>", "op_RightShift", ""),
+    ("++", "op_Increment", "op_Increment"), ("--", "op_Decrement", "op_Decrement"), ("+", "op_Addition", "op_UnaryPlus"), ("-", "op_Subtraction", "op_UnaryNegation"), ("*", "op_Multiply", ""), ("/", "op_Division", ""),
+    ("%", "op_Modulus", ""), ("<", "op_LessThan", ""), (">", "op_GreaterThan", ""), ("&", "op_BitwiseAnd", ""), ("|", "op_BitwiseOr", ""), ("^", "op_ExclusiveOr", ""), ("!", "op_LogicalNot", "op_LogicalNot"),
+    ("~", "op_OnesComplement", "op_OnesComplement"), ("true", "op_True", "op_True"), ("false", "op_False", "op_False"), ("?", "", ""),
+]
+
+/// The name of the method for the operator, and whether it converts.
+priv fn Reader.operator(mut r: Reader, d: code.Program) -> (u32, bool) {
+    r.at = 0
+    // Past the type that it is in.
+    let k = r.t.len()
+    while k >= 8 && !std.bytes.starts_with(r.t[k - 8..r.t.len()], "operator") { k -= 1 }
+    if k < 8 { return (NONE, false) }
+    let before = k - 8
+    while before > 0 && r.t[before - 1] == ' ' { before -= 1 }
+    r.at = k
+    for x in [("implicit", "op_Implicit"), ("explicit", "op_Explicit")] { if before >= 8 && std.slice.eq(r.t[before - 8..before], std.bytes.of_str(x.0)) { return (d.names.find(std.bytes.of_str(x.1)), true) } }
+    r.skip()
+    for x in TWO {
+        if !std.bytes.starts_with(r.t[r.at..r.t.len()], x.0) { continue }
+        r.at += x.0.len()
+        // One with one parameter has another name.
+        let commas: u64 = 0
+        let depth: u32 = 0
+        for c in r.t[r.at..r.t.len()] { if c == '<' || c == '[' { depth += 1 } else if c == '>' || c == ']' { if depth > 0 { depth -= 1 } } else if c == ',' && depth == 0 { commas += 1 } }
+        let one = r.peek() == '(' && commas == 0
+        let name: str = if one { x.2 } else { x.1 }
+        return (if name == "" { NONE } else { d.names.find(std.bytes.of_str(name)) }, false)
+    }
+    (NONE, false)
+}
+
+/// What is next to be found in a namespace, or in a type itself: what it inherits does not count.
+priv fn bound.Body.inside_cref(mut b: bound.Body, d: code.Program, c: code.Context, g: find.Found, name: u32, args: Vec<u32>) -> find.Found {
+    if g.ty == 0 { return b.f.inside(d, c, g, name, args) }
+    let def = b.f.types.def(g.ty)
+    if def == types.NO_DEF { return find.Found { ty: 0, space: NONE } }
+    let found = d.visible(d.w.find_def(def | world.IN_TYPE, name, args.len().to_u32()), c.file)
+    find.Found { ty: if found == NONE { 0 } else { b.f.apply(d, found, g.ty, args) }, space: NONE }
+}
+
+/// A type or namespace by a name without anything before it.
+priv fn Writer.outward(mut w: Writer, mut b: bound.Body, d: code.Program, name: u32, args: Vec<u32>) -> find.Found {
+    let c = w.context()
+    let def = c.def
+    while def != NONE {
+        let g = b.inside_cref(d, c, find.Found { ty: d.w.def(def).this, space: NONE }, name, args)
+        if g.ty != 0 { return g }
+        def = d.w.def(def).outer
+    }
+    b.f.simple(d, code.Context { def: NONE, ..c }, name, args, true)
+}
+
+/// Is a member of `def` with these flags there for a `cref`?
+priv fn code.Program.is_told(d: code.Program, def: u32, flags: u32) -> bool {
+    let image = d.w.def(def).image
+    image == d.image || flags & 7 >= 4 && flags & 7 != 1 || d.w.friends[image.to_u64()] && flags & 7 != 1
+}
+
+priv fn Writer.look_up(mut w: Writer, mut b: bound.Body, d: code.Program, holder: find.Found, first: bool, name: u32, args: Vec<u32>, mut found: Vec<Candidate>) {
+    if holder.ty != 0 { b.own(d, w.context(), holder.ty, name, args, mut found); return }
+    if first {
+        let def = w.who.def
+        while def != NONE {
+            b.own(d, w.context(), d.w.def(def).this, name, args, mut found)
+            if found.len() > 0 { return }
+            let t = d.w.def(def)
+            // One of its type parameters: there is no id for that.
+            if args.len() == 0 { for i in t.outer_arity..t.arity { if d.w.type_params[(t.type_params + i).to_u64()].name == name { w.variable = true; return } } }
+            def = t.outer
+        }
+    }
+    let g = if first { b.f.simple(d, code.Context { def: NONE, ..w.context() }, name, args, true) } else { b.f.inside(d, w.context(), holder, name, args) }
+    if g.ty != 0 { if b.f.types.def(g.ty) != types.NO_DEF { found.push(Candidate { kind: world.TYPES, index: b.f.types.def(g.ty), owner: g.ty }) } }
+    else if g.space != NONE && g.space != 0 { found.push(Candidate { kind: A_SPACE, index: g.space, owner: 0 }) }
+}
+
+/// The members of `ty` itself called `name`.
+priv fn bound.Body.own(mut b: bound.Body, d: code.Program, c: code.Context, ty: u32, name: u32, args: Vec<u32>, mut found: Vec<Candidate>) {
+    let def = b.f.types.def(ty)
+    if def == types.NO_DEF { return }
+    let arity = args.len().to_u32()
+    for m in d.w.named(def, name).to_vec() {
+        let i = world.member_index(m)
+        let kind = world.member_kind(m)
+        match kind {
+            world.METHODS => {
+                let x = d.w.method(i)
+                if x.marks & (world.EXPLICIT | world.PROBE | world.SHELL) != 0 || arity != 0 && x.arity != arity || !d.is_told(def, x.flags) { continue }
+            }
+            world.FIELDS => { let x = d.w.field(i); if arity != 0 || x.marks & world.IMPLICIT != 0 || !d.is_told(def, x.flags) { continue } }
+            world.PROPERTIES => { let p = d.w.properties[i.to_u64()]; if arity != 0 || p.count > 0 || p.marks & world.EXPLICIT != 0 || !d.is_told(def, d.property_flags(p)) { continue } }
+            world.EVENTS => { let e = d.w.events[i.to_u64()]; if arity != 0 || e.marks & world.EXPLICIT != 0 || !d.is_told(def, d.w.method(e.adder).flags) { continue } }
+            _ => continue
+        }
+        found.push(Candidate { kind, index: i, owner: ty })
+    }
+    let g = b.inside_cref(d, c, find.Found { ty, space: NONE }, name, args)
+    if g.ty != 0 { found.push(Candidate { kind: world.TYPES, index: b.f.types.def(g.ty), owner: g.ty }) }
+}
+
+priv fn Writer.indexers(w: Writer, b: bound.Body, d: code.Program, holder: find.Found, first: bool, mut found: Vec<Candidate>) {
+    let def = if first { w.who.def } else { b.f.types.def(holder.ty) }
+    while def != NONE && def != types.NO_DEF {
+        for m in d.w.members_of(def) {
+            if world.member_kind(m) != world.PROPERTIES { continue }
+            let p = d.w.properties[world.member_index(m).to_u64()]
+            if p.count > 0 && p.marks & world.EXPLICIT == 0 && d.is_told(def, d.property_flags(p)) { found.push(Candidate { kind: world.PROPERTIES, index: world.member_index(m), owner: if first { d.w.def(def).this } else { holder.ty } }) }
+        }
+        if !first || found.len() > 0 { return }
+        def = d.w.def(def).outer
+    }
+}
+
+priv fn bound.Body.all_constructors(b: bound.Body, d: code.Program, ty: u32, mut found: Vec<Candidate>) {
+    let def = b.f.types.def(ty)
+    for m in d.w.named(def, import.name_of(import.CTOR)) { if d.is_told(def, d.w.method(world.member_index(m)).flags) { found.push(Candidate { kind: world.METHODS, index: world.member_index(m), owner: ty }) } }
+}
+
+/// Writes the id of the one that the parameters are those of, if any are given.
+priv fn Writer.choose(mut w: Writer, mut b: bound.Body, d: code.Program, mut r: Reader, found: Vec<Candidate>, open: u8, close: u8, converts: bool, mut out: std.bytes.Bytes) -> bool {
+    if found.len() == 0 { return false }
+    let to: u32 = 0
+    if converts { to = w.type_in(mut b, d, mut r); if to == 0 { return false } }
+    let args: Vec<(u32, u8)> = []
+    let given = r.takes(open)
+    if given && !r.takes(close) {
+        while true {
+            let how: u8 = if r.word_is("ref") { if r.word_is("readonly") { world.REF_READONLY } else { world.REF } } else if r.word_is("out") { world.OUT } else if r.word_is("in") { world.IN } else { 0 }
+            r.skip()
+            let from = r.at
+            let ty = w.type_in(mut b, d, mut r)
+            if ty == 0 {
+                r.at = from
+                if !r.sound_type() { return false }
+                let end = r.at
+                while r.t[end - 1] == ' ' { end -= 1 }
+                w.strange.push((from, end))
+            }
+            args.push((ty, how))
+            if r.takes(',') { continue }
+            if r.takes(close) { break }
+            return false
+        }
+    }
+    if r.peek() != 0 { return false }
+    let some: Vec<Candidate> = []
+    for x in found { if given && x.kind == world.TYPES { b.all_constructors(d, x.owner, mut some) } else { some.push(x) } }
+    let best: Vec<Candidate> = []
+    let plain = false
+    for x in some {
+        let generic = x.kind == world.METHODS && d.w.method(x.index).arity > 0 && w.arity == 0
+        if given || converts { if !w.fits(mut b, d, x, args, given, to) { continue } }
+        if !generic && !plain { best = []; plain = true }
+        if generic && plain { continue }
+        best.push(x)
+    }
+    if best.len() == 0 { w.missing = true; return false }
+    // Roslyn sorts them, and there it is not certain which comes first.
+    if best.len() > 16 { return false }
+    if best.len() > 1 {
+        for x in best { if x.kind != best[0].kind || x.kind != world.METHODS || x.index >= world.MADE { return false } }
+        let whole = std.text.from_utf8_lossy(r.source)
+        // The type goes by the names that the `cref` gives its parameters, mostly those that it has itself.
+        let def = d.w.def(b.f.types.def(best[0].owner))
+        let args = b.f.types.get(best[0].owner)
+        for i in 0..args.count {
+            let of = b.f.types.arg(best[0].owner, i)
+            for p in w.declared { if p.1 == of && p.0 != d.w.type_params[(def.type_params + i).to_u64()].name { return false } }
+        }
+        let s = shape.Shapes.new()
+        let n = notes.Notes.new(d)
+        let one = b.method_as_used(mut s, mut n, d, best[0].index, def.this)
+        let two = b.method_as_used(mut s, mut n, d, best[1].index, def.this)
+        b.f.log.add(err.AMBIGUOUS_XML_REFERENCE, w.place.file, w.place.token, w.place.token + r.source.len().to_u32(), [whole, one, two])
+    }
+    put_id(b, d, best[0].kind, best[0].index, mut out)
+    true
+}
+
+priv fn Writer.fits(w: Writer, mut b: bound.Body, d: code.Program, x: Candidate, args: Vec<(u32, u8)>, given: bool, to: u32) -> bool {
+    let m = world.Method { ..d.w.method(0) }
+    let count: u32 = 0
+    if x.kind == world.METHODS { m = d.w.method(x.index); count = m.count }
+    else if x.kind == world.PROPERTIES { let p = d.w.properties[x.index.to_u64()]; if p.count == 0 { return false }; m = d.w.method(if p.getter != NONE { p.getter } else { p.setter }); count = p.count }
+    else { return false }
+    let s = b.f.types.subst_of(x.owner)
+    // Its own type parameters are the last ones declared.
+    if x.kind == world.METHODS && m.arity > 0 && w.arity == m.arity {
+        let own: Vec<u32> = []
+        for k in w.declared.len() - m.arity.to_u64()..w.declared.len() { own.push(w.declared[k].1) }
+        let l = b.f.types.get(b.f.types.list_of(own))
+        s = types.Subst { method_at: l.args, method_count: l.count, ..s }
+    }
+    if to != 0 { let ret = b.f.types.subst(m.ret, s); if b.f.types.plain(ret) != b.f.types.plain(to) { return false } }
+    if !given { return true }
+    if count.to_u64() != args.len() { return false }
+    for i in 0..count {
+        let q = d.w.param(m, i)
+        let (ty, how) = args[i.to_u64()]
+        let mine = b.f.types.subst(q.ty, s)
+        if ty == 0 || q.ref_kind != how || b.f.types.plain(mine) != b.f.types.plain(ty) { return false }
+    }
+    true
+}
+
+/// The type that comes next, or 0. Here what types inherit counts.
+priv fn Writer.type_in(mut w: Writer, mut b: bound.Body, d: code.Program, mut r: Reader) -> u32 {
+    let c = w.context()
+    let g = find.Found { ty: 0, space: NONE }
+    let first = true
+    if r.word_is("global") { if !r.takes(':') || !r.takes(':') { return 0 }; g.space = 0; first = false }
+    while true {
+        let _ = r.takes('@')
+        let word = r.word()
+        let n = word.len()
+        if n == 0 { return 0 }
+        let known = if first { keyword_type(word) } else { 0 }
+        if known != 0 { g.ty = known; break }
+        let name = d.names.find(r.t[r.at - n..r.at])
+        if name == NONE { return 0 }
+        let args: Vec<u32> = []
+        if r.takes('<') {
+            while true {
+                let t = w.type_in(mut b, d, mut r)
+                if t == 0 { return 0 }
+                args.push(t)
+                if r.takes(',') { continue }
+                if r.takes('>') { break }
+                return 0
+            }
+        }
+        if first {
+            g = find.Found { ty: 0, space: NONE }
+            if args.len() == 0 { for x in w.declared { if x.0 == name { g.ty = x.1 } } }
+            if g.ty == 0 { g = b.f.simple(d, c, name, args, true) }
+            if g.ty == 0 && g.space == NONE { let s = d.names.text(name); g.ty = if std.slice.eq(s, "dynamic") { types.DYNAMIC } else if std.slice.eq(s, "nint") { types.NINT } else if std.slice.eq(s, "nuint") { types.NUINT } else { 0 } }
+        } else { g = b.f.inside(d, c, g, name, args) }
+        if g.ty == 0 && g.space == NONE { return 0 }
+        first = false
+        if !r.takes('.') { break }
+    }
+    let ty = g.ty
+    if ty == 0 { return 0 }
+    if r.takes('?') {
+        if b.f.types.kind(ty) == types.MVAR || b.f.types.kind(ty) == types.VAR { return 0 }
+        if b.f.is_value_type(d, c, ty) { ty = b.f.types.of_one(d.w.known[import.NULLABLE.to_u64()], ty) }
+    }
+    while r.takes('*') { ty = b.f.types.wrap(types.POINTER, ty) }
+    let ranks: Vec<u16> = []
+    while r.takes('[') { let k: u16 = 1; while r.takes(',') { k += 1 }; if !r.takes(']') { return 0 }; ranks.push(k) }
+    let i = ranks.len()
+    while i > 0 { i -= 1; ty = if ranks[i] == 1 { b.f.types.array_of(ty) } else { b.f.types.make(types.MD_ARRAY, ranks[i], ty, 0, 0) } }
+    ty
+}

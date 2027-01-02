@@ -57,6 +57,8 @@ pub struct State {
     /// What `field` means, or NONE.
     pub backing: u32
     pub extended: bool
+    /// Is a method looked for that a delegate is to call? Its receiver does not become a span.
+    pub grouped: bool
     /// What the next choice between methods is limited to: 0 nothing, 1 static ones, 2 the others.
     pub limit: u8
     pub ambiguous: bool
@@ -103,7 +105,7 @@ pub struct State {
 pub fn State.new() -> State {
     State {
         names: [], names_from: 0, gone: [], gone_from: 0, scopes: [], locals: [], args: [], receivers: [], holders: [], made: NONE, accesses: 0, checked: false, loose: false, under_is: false, nameless: false, delegate: 0, raw_event: NONE, starts_with: NONE, function: 0, uses_this: false, backing: NONE,
-        extended: false, limit: 0, exact: false, ambiguous: false, rivals: [], any_access: false, left: NONE, adding: false, unsupported: false, trying: 0, on_break: NONE, on_continue: NONE, labels: [], switches: [], spilling: false, body: NONE, ended: false, flat: false, plain: NONE, arrow: false, quiet: false, extra: [], returns: [], tree: false, arrays_only: false,
+        extended: false, grouped: false, limit: 0, exact: false, ambiguous: false, rivals: [], any_access: false, left: NONE, adding: false, unsupported: false, trying: 0, on_break: NONE, on_continue: NONE, labels: [], switches: [], spilling: false, body: NONE, ended: false, flat: false, plain: NONE, arrow: false, quiet: false, extra: [], returns: [], tree: false, arrays_only: false,
     }
 }
 
@@ -126,6 +128,7 @@ pub fn State.clear(mut s: State) {
     s.uses_this = false
     s.backing = NONE
     s.extended = false
+    s.grouped = false
     s.ambiguous = false
     s.any_access = false
     s.unsupported = false
@@ -413,7 +416,7 @@ priv fn bound.Body.implied_end(mut b: bound.Body, id: u32, point: u32) -> u32 {
 /// The debug point of the `}` of a body, if it has one.
 pub fn bound.Body.end_of(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     let u = d.units[b.at.file.to_u64()]
-    if id == NONE || u.kind(id) != node.BLOCK { return bound.NO_POINT }
+    if id == NONE || u.kind(id) != node.BLOCK || u.is_bare(id) { return bound.NO_POINT }
     let end = u.node(id).end
     b.span(d, end - 1, end)
 }
@@ -442,6 +445,7 @@ priv fn bound.Body.block_at(mut b: bound.Body, d: code.Program, id: u32) -> u32 
 /// Gives a BLOCK the debug points of the braces of `id`, that of `}` only if it `ends` with one.
 priv fn bound.Body.braces(mut b: bound.Body, d: code.Program, r: u32, id: u32, ends: bool) {
     if b.at.file == d.made.file { return }
+    if d.units[b.at.file.to_u64()].is_bare(id) { return }
     let n = d.units[b.at.file.to_u64()].node(id)
     b.nodes[r.to_u64()].mode = bound.BRACES
     b.nodes[r.to_u64()].point = b.span(d, n.first, n.first + 1)
@@ -635,6 +639,7 @@ priv fn bound.Body.result(mut b: bound.Body, d: code.Program, e: u32, id: u32) -
     if b.me.ret == lambda.GUESS {
         let x = b.expr(d, if u.kind(e) == node.REF_EXPRESSION { u.kid(e, 0) } else { e })
         if u.kind(e) == node.REF_EXPRESSION && !b.stop && !b.settable(d, x, settable.GIVE, call.bare(u, u.kid(e, 0))) { return b.bad(id) }
+        if u.kind(e) == node.REF_EXPRESSION && !b.stop { b.lend(d, b.ty(x)) }
         b.s.returns.push(x)
         return b.add(bound.RETURN, 0, NONE, 0, 0, id)
     }
@@ -650,6 +655,7 @@ priv fn bound.Body.result(mut b: bound.Body, d: code.Program, e: u32, id: u32) -
         let x = b.expr(d, u.kid(e, 0))
         if b.stop || !b.settable(d, x, if b.me.ret_ref == world.REF { settable.GIVE } else { settable.PASS_ANY }, call.bare(u, u.kid(e, 0))) { return b.bad(id) }
         if b.f.types.plain(b.ty(x)) != b.f.types.plain(b.me.ret) { return b.err(d, err.REF_RETURN_MUST_HAVE_IDENTITY_CONVERSION, u.kid(e, 0), [b.type_name(d, b.me.ret)]) }
+        b.lend(d, b.ty(x))
         b.cue(past.WHOLE, e, x, 0)
         return b.add_as(bound.RETURN, b.me.ret_ref, 0, 0, b.lower(d, x, true), 0, 0, id)
     }
@@ -761,6 +767,7 @@ priv fn bound.Body.declarations(mut b: bound.Body, d: code.Program, id: u32, who
             continue
         }
         b.vars[v.to_u64()].ref_kind = how
+        if how != 0 { b.lend(d, b.ty(x)) }
         if how != 0 && ty == types.ERROR && !b.settable(d, x, if how == world.REF { settable.PASS } else { settable.PASS_ANY }, call.bare(u, e)) { continue }
         b.cue(past.WHOLE, k, x, v)
         let y = b.lower(d, x, true)
@@ -1576,7 +1583,9 @@ priv fn bound.Body.can_dispose(mut b: bound.Body, d: code.Program, made: Vec<Mad
 
 priv fn bound.Body.may_dispose(mut b: bound.Body, d: code.Program, ty: u32, e: u32, waits: bool, id: u32) {
     if ty == types.DYNAMIC || ty != types.ERROR && b.is_broken(ty) || e == NONE && ty == types.ERROR || e != NONE && b.op(e) == bound.BAD { return }
-    let later = b.def(d, d.w.known[import.ASYNC_DISPOSABLE.to_u64()]).this
+    let known = d.w.known[import.ASYNC_DISPOSABLE.to_u64()]
+    if known == NONE && waits { let _ = b.give_up("await using without IAsyncDisposable", id); return }
+    let later = if known == NONE { types.ERROR } else { b.def(d, known).this }
     let by = if waits { later } else { types.DISPOSABLE }
     let other = if waits { types.DISPOSABLE } else { later }
     let shown = if e == NONE { b.type_name(d, ty) } else { b.shown(d, e) }
@@ -1589,7 +1598,7 @@ priv fn bound.Body.may_dispose(mut b: bound.Body, d: code.Program, ty: u32, e: u
             b.found.truncate(from)
             if h.kind == world.METHODS { return }
         }
-        if b.implicit(d, plain, other) != bound.NO_CONVERSION { let _ = b.err(d, if waits { err.NO_CONV_TO_I_ASYNC_DISP_WRONG_ASYNC } else { err.NO_CONV_TO_I_DISP_WRONG_ASYNC }, id, [shown]); return }
+        if other != types.ERROR && b.implicit(d, plain, other) != bound.NO_CONVERSION { let _ = b.err(d, if waits { err.NO_CONV_TO_I_ASYNC_DISP_WRONG_ASYNC } else { err.NO_CONV_TO_I_DISP_WRONG_ASYNC }, id, [shown]); return }
     }
     let _ = b.err(d, if waits { err.NO_CONV_TO_I_ASYNC_DISP } else { err.NO_CONV_TO_I_DISP }, id, [shown])
 }
@@ -1832,13 +1841,31 @@ pub fn bound.Body.whole(mut b: bound.Body, d: code.Program, id: u32, before: [u3
         let extra = std.mem.take(mut b.s.extra)
         if extra.len() > 0 { locals = b.list(extra) }
     }
-    if b.s.locals.len() > 0 && nested {
+    // With a primary constructor there is no body, so they are there for the initializers of the fields too.
+    let widest = id == NONE && b.s.function == 0 && nested && b.s.locals.len() > 0 && locals == NONE
+    if widest {
+        // The parameters it keeps in fields go there before that.
+        let kept: u64 = 0
+        let def = d.w.method(b.home).owner
+        if !d.is_record_def(def) { for x in d.captured { if x.def == def { kept += 1 } } }
+        if kept == 0 { locals = b.list(b.s.locals) }
+        else {
+            if b.me.ret == types.VOID && !b.stop && !returned { all.push(b.last_return(d, id)); returned = true }
+            let one = b.block_of(b.list(b.s.locals), all[kept..all.len()], b.outer)
+            all.truncate(kept)
+            all.push(one)
+        }
+    }
+    if b.s.locals.len() > 0 && nested && !widest {
         if b.me.ret == types.VOID && !b.stop && !returned && !b.functions[b.s.function.to_u64()].waits { all.push(b.last_return(d, id)); returned = true }
         // What the call of the other constructor declares is there for the whole body.
         let k = before.len() - 1
-        let one = b.block_of(b.list(b.s.locals), all[k..all.len()], if b.s.function == 0 { b.outer } else { id })
-        all.truncate(k)
-        all.push(one)
+        if k == 0 && locals == NONE { locals = b.list(b.s.locals) }
+        else {
+            let one = b.block_of(b.list(b.s.locals), all[k..all.len()], if b.s.function == 0 { b.outer } else { id })
+            all.truncate(k)
+            all.push(one)
+        }
     }
     let waits = b.functions[b.s.function.to_u64()].waits
     if b.me.ret == types.VOID && !b.stop && !returned && (!waits || b.may_finish(b.block_of(NONE, all, id))) {

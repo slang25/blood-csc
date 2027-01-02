@@ -10,7 +10,10 @@ pub fn prepare(mut d: code.Program, mut b: bound.Body, defines: Vec<str>) {
     d.lib = lib.find_all(d, b.f.types)
     for t in ["System.RuntimeTypeHandle", "System.RuntimeFieldHandle", "System.RuntimeMethodHandle", "System.RuntimeArgumentHandle"] { d.handles.push(lib.find_type(d, std.bytes.of_str(t))) }
     for i in 0..d.w.builders.len() { let x = d.w.builders[i]; if x.name != 0 { d.w.builders[i].by = lib.find_type(d, d.names.text(x.name)) } }
-    for i in 0..17u32 { d.inline_arrays.push(lib.find_type(d, std.bytes.of_str("System.Runtime.CompilerServices.InlineArray$i`1"))) }
+    for i in 0..generated.INLINES { let own = d.made.inlines[i.to_u64()]; d.inline_arrays.push(if own != NONE { own } else { lib.find_type(d, std.bytes.of_str("System.Runtime.CompilerServices.InlineArray$i`1")) }) }
+    let feature = lib.find_type(d, std.bytes.of_str("System.Runtime.CompilerServices.RuntimeFeature"))
+    let number = d.names.find(std.bytes.of_str("NumericIntPtr"))
+    d.old_ints = feature == NONE || number == NONE || d.w.named(feature, number).len() == 0
     for i in 0..d.w.added.len() { d.w.added_order.push(d.w.added[i].name.to_u64() << 32 | i) }
     std.slice.sort_u64(mut d.w.added_order)
     std.slice.sort_u64(mut d.w.extensions)
@@ -47,7 +50,7 @@ pub fn prepare(mut d: code.Program, mut b: bound.Body, defines: Vec<str>) {
 /// Keeps what an `Obsolete` or `Experimental` attribute of the source says.
 priv fn obsolete_says(mut d: code.Program, mut b: bound.Body, x: obsolete.Source) {
     let c = code.Context { file: x.file, scope: x.scope, def: x.def, method: NONE }
-    let r = world.Old { text: NONE, id: 0, is_error: false, experimental: std.slice.eq(declare.attribute_name(d.units[x.file.to_u64()], x.node), "Experimental") }
+    let r = world.Old { text: NONE, id: 0, url: 0, is_error: false, experimental: std.slice.eq(declare.attribute_name(d.units[x.file.to_u64()], x.node), "Experimental") }
     let kids = d.units[x.file.to_u64()].kids(x.node)
     let args: Vec<u32> = if kids.len() < 2 { [] } else { d.units[x.file.to_u64()].kids(kids[1]).to_vec() }
     let place: u64 = 0
@@ -56,7 +59,6 @@ priv fn obsolete_says(mut d: code.Program, mut b: bound.Body, x: obsolete.Source
         let parts = u.kids(a)
         let name: str = if parts.len() < 2 { "" } else { std.text.from_utf8_lossy(u.token_text(u.node(u.kid(parts[0], 0)).main)) }
         let e = parts[parts.len() - 1]
-        if name == "UrlFormat" { continue }
         if name == "error" || name == "" && place == 1 {
             let v = constant(mut d, mut b, c, e, types.BOOL)
             r.is_error = v != NONE && b.constant_of(v).bits != 0
@@ -66,7 +68,7 @@ priv fn obsolete_says(mut d: code.Program, mut b: bound.Body, x: obsolete.Source
                 let words = std.bytes.Bytes.new()
                 literal.to_utf8(b.string_of(b.constant_of(v)), mut words)
                 let s = import.add_name(mut d.names, words)
-                if name == "DiagnosticId" || r.experimental && name != "Message" { r.id = s } else { r.text = s }
+                if name == "UrlFormat" { r.url = s } else if name == "DiagnosticId" || r.experimental && name != "Message" { r.id = s } else { r.text = s }
             }
         }
         place += 1
@@ -100,6 +102,8 @@ pub fn code.Program.scope_at(d: code.Program, def: u32, file: u32, id: u32) -> u
         let n = d.units[file.to_u64()].node(p.node)
         if found == NONE || at >= n.first && at < n.end { found = p.scope }
     }
+    // What `extend` adds for an `extension` block has no parts of its own.
+    if found == NONE && d.w.def(def).outer != NONE { return d.scope_at(d.w.def(def).outer, file, id) }
     found
 }
 
@@ -278,9 +282,9 @@ priv fn method_constants(mut d: code.Program, mut b: bound.Body, index: u32) {
             if b.stop || b.op(e) != bound.LITERAL { e = NONE }
         }
         if e == NONE && written != NONE {
-            // `null` or a value for `T?`.
+            // `null` or a value for `T?`; of that, `default` is null.
             let inner = b.strip_nullable(d, q.ty)
-            if inner != q.ty { e = constant(mut d, mut b, c, u.kid(init, 0), inner) }
+            if inner != q.ty && b.op(written) != bound.DEFAULT_LITERAL { e = constant(mut d, mut b, c, u.kid(init, 0), inner) }
         }
         let v = if e == NONE { world.Const { ty: types.NULL, bits: 0 } } else { b.constant_of(e) }
         if v.ty == types.NULL && !b.stop && b.cares(d, m.file) {
@@ -454,6 +458,8 @@ pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 
     }
     b.s.flat = x.kind == world.STRUCT && !primary && init == NONE
     if body != NONE && (!is_ctor || b.s.flat) { b.outer = body }
+    // The statements of a program start with a point of their own, after what its closures need.
+    if body != NONE && u.is_bare(body) { before.push(hidden(mut b, body)); b.s.flat = true }
     let r = b.whole(d, body, before)
     if b.clashes.len() > 0 { b.tell_clashes(d) }
     if body != NONE && m.file != d.made.file { b.follow(d, id, body) }
@@ -477,8 +483,11 @@ pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 
     b.functions[0].count = m.count
     b.remember()
     if !b.stop { b.settle_doubts(d) }
+    // What is used from here on is not in the source, and may be of types that are gone when that is told.
+    let olds = b.f.olds.len()
     if !b.stop && (b.functions.len() > 1 || b.caching) { closures(mut b, d, r, inits) }
     if !b.stop { r = b.iterate_all(d, r) }
+    b.f.olds.truncate(olds)
     let starts = b.functions[0].waits || b.functions[0].iterates
     let has = body != NONE && m.marks & world.IMPLICIT == 0 && !primary
     // Roslyn does not know the source of what an extension block becomes.
@@ -486,7 +495,9 @@ pub fn tree(mut b: bound.Body, d: code.Program, all: Fields, index: u32) -> u32 
     for p in u.path(m.node) { if u.kind(p) == node.EXTENSION_BLOCK_DECLARATION { extends = true } }
     // Roslyn tells of the start of an iterator only if it is an accessor.
     let accessor = m.marks & world.ACCESSOR != 0 && !b.functions[0].waits
-    b.told = bound.Told { says: !starts || accessor, hides: m.marks & world.IMPLICIT != 0 || extends, written: has && !extends || primary, primary, end: if has && (!starts || accessor) && !extends && m.file != d.made.file { b.end_of(d, body) } else { bound.NO_POINT }, body, file: m.file, moves: 0, kickoff: NONE, starts, bare: false }
+    b.told = bound.Told { says: !starts || accessor, hides: m.marks & world.IMPLICIT != 0 || extends, written: has && !extends || primary, primary, end: if has && (!starts || accessor) && !extends && m.file != d.made.file { b.end_of(d, body) } else { bound.NO_POINT }, body, file: m.file, moves: 0, kickoff: NONE, starts, bare: false, program: false }
+    if program.is_waiting(d, m) { b.told = bound.UNTOLD }
+    if body != NONE && u.is_bare(body) { b.told.program = true }
     if b.stop { NONE } else { r }
 }
 
@@ -713,6 +724,7 @@ priv fn fields(mut b: bound.Body, d: code.Program, all: Fields, m: world.Method,
         if init == NONE { continue }
         if f.flags & world.LITERAL != 0 { continue }
         b.trace_initial(d, f.file, init)
+        b.teller = if u.kind(f.node) == node.PROPERTY_DECLARATION { u.name(f.node) } else { f.name }
         b.at = code.Context { file: f.file, scope: d.scope_at(m.owner, f.file, f.node), def: m.owner, method: at.method }
         let e = u.kid(init, 0)
         // A bare `default` for a struct is a conversion, which Roslyn does not see through at first.
@@ -730,6 +742,7 @@ priv fn fields(mut b: bound.Body, d: code.Program, all: Fields, m: world.Method,
         // What is known of its syntax would be taken for that of the body, which may be in another file.
         b.facts.clear()
         if !b.is_default_value(x) { told = true }
+        if !statics { b.tell_kept(d, err.CAPTURED_PRIMARY_CONSTRUCTOR_PARAMETER_IN_FIELD_INITIALIZER, x, mut []) }
         b.cue(past.OF_FIELD, i, x, f.file)
         let y = b.lower(d, x, true)
         if b.stop {
@@ -749,6 +762,7 @@ priv fn fields(mut b: bound.Body, d: code.Program, all: Fields, m: world.Method,
     }
     if statics && !(if d.debug { told || m.marks & world.IMPLICIT == 0 } else { real && told }) { out.clear() }
     b.at = at
+    b.teller = NONE
     told
 }
 
@@ -815,10 +829,33 @@ priv fn chained(mut b: bound.Body, d: code.Program, m: world.Method, this_init: 
         }
         return r
     }
+    if this_init == NONE && d.captured.len() > 0 {
+        let y = b.method(d, p.method)
+        let told: Vec<u32> = []
+        for i in 0..(b.s.args.len() - base).to_u32() {
+            let a = b.s.args[base + i.to_u64()]
+            if a.ref_kind == world.REF || a.ref_kind == world.OUT || p.expanded && b.slot(d, y, i, a, true) == y.count - 1 { continue }
+            b.tell_kept(d, err.CAPTURED_PRIMARY_CONSTRUCTOR_PARAMETER_PASSED_TO_BASE, a.node, mut told)
+        }
+    }
     let c = b.finish_call(d, p, bound.CALL, me, base, syntax)
     if b.stop { return NONE }
     b.cue(past.CHAINED, syntax, c, 0)
     b.effect(b.lower(d, c, false), syntax)
+}
+
+/// Warns if a value is a parameter of a primary constructor that is kept in a field too, as then there are two of it.
+priv fn bound.Body.tell_kept(mut b: bound.Body, d: code.Program, which: u16, e: u32, mut told: Vec<u32>) {
+    if d.captured.len() == 0 || e == NONE { return }
+    let n = b.node(e)
+    if n.op == bound.CONVERT && n.mode == bound.IDENTITY { n = b.node(n.a) }
+    if n.op != bound.FIELD || n.syntax == NONE { return }
+    for k in d.captured {
+        if k.field != n.b { continue }
+        for x in told { if x == k.field { return } }
+        told.push(k.field)
+        b.note(d, which, n.syntax, ["${b.type_name(d, d.w.field(k.field).ty)} ${b.short_name(d, k.name)}"])
+    }
 }
 
 /// Calls of members that may change `this` from one that may not, which work on a copy.

@@ -324,7 +324,7 @@ class Pair:
         s.put("b/T.cs", MSTEST); s.test("solution, a test fails", *S, FAIL="1")
         s.test("one framework", *[x.replace("a/A", "b/B") for x in A], "-f", "net10.0"); s.test("one framework again", *[x.replace("a/A", "b/B") for x in A], "-f", "net10.0", want="own")
         s.test("release", *A, "-c", "Release"); s.test("release again", *A, "-c", "Release", want="own")
-        s.test("list", *A, "--list-tests", want="own"); s.test("not built", *A, "--no-build", want="real"); s.test("not restored", *A, "--no-restore")
+        s.test("list", *A, "--list-tests", want="own"); s.test("not built", *A, "--no-build", want="real" if s.runner == "vstest" else "own"); s.test("not restored", *A, "--no-restore")
         s.test("nothing to test", *([] if s.runner == "vstest" else ["--project"]), "lib/Lib.csproj"); s.test("no such file", *A[:-1], "a/None.csproj", want="real")
         if s.runner == "vstest":
             s.test("filter", *A, "--filter", "Name~Many", "--logger", "console;verbosity=normal", want="own"); s.test("settings", *A, "--", "RunConfiguration.TreatNoTestsAsError=true", want="own")

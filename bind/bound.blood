@@ -169,7 +169,7 @@ pub const FROM_END: u8 = 120
 pub const RANGE: u8 = 121
 /// `a` list of assignments and `Add` calls on PLACEHOLDER.
 pub const INITIALIZER: u8 = 122
-/// Stands for a value that lowering puts in: `a` its number, 0 for the object being initialized. `mode` 1: used once.
+/// Stands for a value that lowering puts in: `a` its number, 0 for the object being initialized. `mode` 1: used once, 2: only its value matters.
 pub const PLACEHOLDER: u8 = 123
 /// `a` a TUPLE of targets, `b` the value, `c` index into `steps`; EXPLICIT if the whole has a use.
 pub const DECONSTRUCT: u8 = 124
@@ -263,6 +263,10 @@ pub const CAST_SECOND: u16 = 0x4000
 pub const CACHED: u16 = 0x8000
 /// The EXPRESSION sets what a `using` holds; the rest of the block is its body.
 pub const LATE: u16 = 0x8000
+/// CALL that joins strings for `+` or an interpolated string.
+pub const JOINED: u16 = 0x8000
+/// NEW of a decimal that is a constant.
+pub const FOR_CONSTANT: u16 = 0x8000
 
 /// BLOCK without statements that is only there for its debug point; the optimizer does not see it.
 pub const UNCOUNTED: u16 = 0x8000
@@ -519,6 +523,8 @@ pub struct Body {
     pub at: code.Context
     /// The method that all of it is part of.
     pub home: u32
+    /// The name that `[CallerMemberName]` gives instead of that of `home`, `NOBODY` for none, or NONE.
+    pub teller: u32
     /// What Roslyn takes for the source of all of the method: its body, or for most constructors the declaration.
     pub outer: u32
     /// Why the method cannot be compiled yet, or "".
@@ -576,6 +582,8 @@ pub struct Body {
     /// Is there a delegate to be made only once?
     /// Which of the generated types and methods the bodies need; see `generated`.
     pub used: u32
+    /// The sizes of inline arrays to write types for.
+    pub inlines: u32
     /// The first method that hashes a span, times 4, plus the helper for it; and the helper that there is not.
     pub hashed: u32
     pub unhashed: u32
@@ -646,12 +654,14 @@ pub struct Told {
     pub starts: bool
     /// And has nothing that says what its file imports.
     pub bare: bool
+    /// It starts the statements of a program, which Roslyn does not simplify as it does with other starts.
+    pub program: bool
 }
 
 pub const MOVES: u8 = 1
 pub const WAITS: u8 = 2
 pub const WAITS_VOID: u8 = 3
-pub const UNTOLD: Told = Told { says: false, hides: false, written: false, primary: false, end: NO_POINT, body: NONE, file: 0, moves: 0, kickoff: NONE, starts: false, bare: false }
+pub const UNTOLD: Told = Told { says: false, hides: false, written: false, primary: false, end: NO_POINT, body: NONE, file: 0, moves: 0, kickoff: NONE, starts: false, bare: false, program: false }
 /// Made from something that is in the source.
 pub const FROM_SOURCE: Told = Told { hides: true, says: true, ..UNTOLD }
 
@@ -660,8 +670,8 @@ pub const NO_FUNCTION: Function = Function { ty: 0, is_static: true, is_ctor: fa
 pub fn Body.new(move f: find.Finder) -> Body {
     Body {
         f: move f, converts: world.Table.new(1 << 12), nodes: [], lists: [], points: [NOWHERE, NOWHERE], vars: [], targets: [], accesses: [], catches: [], awaits: [], compounds: [], steps: [], compares: [], implicit_accesses: [], values: [world.Const { ty: 0, bits: 0 }], text: [], decimals: [],
-        symbols: [], symbol_index: world.Table.new(1 << 10), data: [], data_symbols: [], labels: 0, at: code.Context { file: 0, scope: 0, def: NONE, method: NONE }, home: NONE, outer: NONE, bail: "", stop: false, careful: false, working: [], failed: false, need: NONE, bail_node: NONE, untold: [], put_off: [], uses_off: [], clashes: [], nothing: false,
-        me: NO_FUNCTION, told: UNTOLD, il: il.Builder.new(), e: emit.State.new(), found: [], groups: [], s: bind.State.new(), pats: [], dags: [], walks: [], escapes: [], functions: [], lambdas: [], lambda_params: [], tries: [], depth: 0, seen: [], hidden: [], results: [], failure: "", failure_node: NONE, caching: false, used: 0, hashed: NONE, unhashed: 0, embedded: 0, outputs: [], numbered: 0, frames: 0, generic_caches: [], per_type: closure.PerType.new(), past: past.Past.new(), facts: [], uses: [], flow: flow.Flow.new(), trace: trace.Trace.new(),
+        symbols: [], symbol_index: world.Table.new(1 << 10), data: [], data_symbols: [], labels: 0, at: code.Context { file: 0, scope: 0, def: NONE, method: NONE }, home: NONE, teller: NONE, outer: NONE, bail: "", stop: false, careful: false, working: [], failed: false, need: NONE, bail_node: NONE, untold: [], put_off: [], uses_off: [], clashes: [], nothing: false,
+        me: NO_FUNCTION, told: UNTOLD, il: il.Builder.new(), e: emit.State.new(), found: [], groups: [], s: bind.State.new(), pats: [], dags: [], walks: [], escapes: [], functions: [], lambdas: [], lambda_params: [], tries: [], depth: 0, seen: [], hidden: [], results: [], failure: "", failure_node: NONE, caching: false, used: 0, inlines: 0, hashed: NONE, unhashed: 0, embedded: 0, outputs: [], numbered: 0, frames: 0, generic_caches: [], per_type: closure.PerType.new(), past: past.Past.new(), facts: [], uses: [], flow: flow.Flow.new(), trace: trace.Trace.new(),
     }
 }
 
@@ -669,6 +679,7 @@ const NOWHERE: Span = Span { file: 0, from: 0, to: 0 }
 
 /// Forgets the last method. Symbols stay: they are what the assembly is written from.
 pub fn Body.reset(mut b: Body) {
+    b.teller = NONE
     b.past.clear()
     b.facts.clear()
     b.nodes.clear()
@@ -688,7 +699,7 @@ pub fn Body.reset(mut b: Body) {
     b.groups.clear()
     b.pats.clear()
     b.functions.clear()
-    b.functions.push(lambda.Function { method: NONE, syntax: NONE, file: 0, block: NONE, body: NONE, first: 0, count: 0, ret: 0, ret_ref: 0, is_lambda: false, is_static: false, parent: NONE, iterates: false, waits: false, begins: 0, lists_begin: 0 })
+    b.functions.push(lambda.Function { method: NONE, syntax: NONE, file: 0, block: NONE, body: NONE, first: 0, count: 0, ret: 0, ret_ref: 0, is_lambda: false, is_static: false, parent: NONE, iterates: false, waits: false, begins: 0, lists_begin: 0, spilled: NONE })
     b.lambdas.clear()
     b.lambda_params.clear()
     b.tries.clear()

@@ -1,0 +1,209 @@
+/// Warnings about code that is right but seldom meant: a thing compared with itself, references compared where values can
+/// be, statements that are only a `;`, and `Equals` without `GetHashCode`.
+namespace habits
+
+const NONE: u32 = 0xFFFFFFFF
+
+// ---- What the syntax shows ----
+
+pub fn diag.Log.odd(mut l: diag.Log, u: code.Unit, file: u32, id: u32) {
+    let k = u.kind(id)
+    match k {
+        node.IF_STATEMENT | node.ELSE_CLAUSE | node.DO_STATEMENT | node.USING_STATEMENT | node.LOCK_STATEMENT | node.FIXED_STATEMENT
+        | node.FOR_STATEMENT | node.FOR_EACH_STATEMENT | node.FOR_EACH_VARIABLE_STATEMENT | node.WHILE_STATEMENT => {
+            for s in u.kids(id) {
+                if u.kind(s) != node.EMPTY_STATEMENT { continue }
+                let semicolon = u.node(s).end - 1
+                // `while (x) ;` is meant, but not `while (x) ; { }`.
+                let loops = k == node.FOR_STATEMENT || k == node.FOR_EACH_STATEMENT || k == node.FOR_EACH_VARIABLE_STATEMENT || k == node.WHILE_STATEMENT
+                if !loops || u.token(semicolon + 1) == kind.OPEN_BRACE { l.at_token(u, file, err.POSSIBLE_MISTAKEN_NULL_STATEMENT, semicolon) }
+            }
+        }
+        node.SWITCH_STATEMENT => if u.find(id, node.SWITCH_SECTION) == NONE {
+            let t = u.node(id).end - 1
+            while t > u.node(id).first && u.token(t) != kind.OPEN_BRACE { t -= 1 }
+            l.at_token(u, file, err.EMPTY_SWITCH, t)
+        }
+        _ => {}
+    }
+    // `if (x = true)`
+    let asked = match k {
+        node.IF_STATEMENT | node.WHILE_STATEMENT | node.CONDITIONAL_EXPRESSION | node.CATCH_FILTER_CLAUSE => u.kid(id, 0)
+        node.DO_STATEMENT => u.kid(id, u.kids(id).len() - 1)
+        node.FOR_STATEMENT => {
+            let parts = u.node(id).parts
+            if parts & parse.FOR_CONDITION == 0 { return }
+            u.kid(id, if parts & parse.FOR_DECLARES != 0 { 1 } else { (parts >> parse.FOR_INITIALIZERS_SHIFT).to_u64() })
+        }
+        _ => return
+    }
+    while u.kind(asked) == node.PARENTHESIZED_EXPRESSION { asked = u.kid(asked, 0) }
+    if u.kind(asked) != node.SIMPLE_ASSIGNMENT_EXPRESSION { return }
+    let given = u.kid(asked, 1)
+    while u.kind(given) == node.PARENTHESIZED_EXPRESSION { given = u.kid(given, 0) }
+    if u.kind(given) != node.TRUE_LITERAL_EXPRESSION && u.kind(given) != node.FALSE_LITERAL_EXPRESSION { return }
+    let n = u.node(asked)
+    l.add(err.INCORRECT_BOOLEAN_ASSG, file, u.tokens.starts[n.first.to_u64()], u.tokens.ends[n.end.to_u64() - 1], [])
+}
+
+priv fn diag.Log.at_token(mut l: diag.Log, u: code.Unit, file: u32, which: u16, t: u32) { l.add(which, file, u.tokens.starts[t.to_u64()], u.tokens.ends[t.to_u64()], []) }
+
+// ---- Operators ----
+
+/// `x` and `y` are the operands of the operator `o`, and `p` and `q` what they were converted to for it.
+pub fn bound.Body.tell_odd(mut b: bound.Body, d: code.Program, o: u8, kind: u32, x: u32, y: u32, p: u32, q: u32, id: u32) {
+    if o == bound.OR { b.tell_extended(d, kind, p, q, id); return }
+    if !operate.is_comparison(o) { return }
+    let c = b.op(p) == bound.LITERAL
+    let e = b.op(q) == bound.LITERAL
+    if c && !e { b.tell_range(d, p, q, id) }
+    if e && !c { b.tell_range(d, q, p, id) }
+    if kind == bound.ON_OBJECT {
+        let left = b.compares_references(d, x, y, o)
+        if left != 0 { b.note(d, err.BAD_REF_COMPARE_LEFT, id, [b.type_name(d, left)]) } else {
+            let right = b.compares_references(d, y, x, o)
+            if right != 0 { b.note(d, err.BAD_REF_COMPARE_RIGHT, id, [b.type_name(d, right)]) }
+        }
+    }
+    if b.same_under_casts(d, x, y) { b.note(d, err.COMPARISON_TO_SELF, id, []) }
+}
+
+/// The same variable, whatever it was converted to on the way.
+priv fn bound.Body.same_under_casts(mut b: bound.Body, d: code.Program, x: u32, y: u32) -> bool {
+    let p = x
+    let q = y
+    while b.is_mild(d, p) { p = b.node(p).a }
+    while b.is_mild(d, q) { q = b.node(q).a }
+    if b.op(p) != bound.FIELD || b.op(q) != bound.FIELD { return b.same_place(p, q) }
+    let m = b.node(p)
+    let n = b.node(q)
+    m.b == n.b && (if m.a == NONE || n.a == NONE { m.a == n.a } else { b.same_under_casts(d, m.a, n.a) })
+}
+
+/// A conversion that needs no cast, though there may be one.
+priv fn bound.Body.is_mild(mut b: bound.Body, d: code.Program, e: u32) -> bool {
+    let n = b.node(e)
+    n.op == bound.CONVERT && (n.flags & bound.EXPLICIT == 0 || b.implicit(d, b.ty(n.a), n.ty) != bound.NO_CONVERSION)
+}
+
+/// The type whose own `==` was not used because `x` is only an `object`, or 0.
+priv fn bound.Body.compares_references(mut b: bound.Body, d: code.Program, x: u32, y: u32, o: u8) -> u32 {
+    let n = b.node(x)
+    if b.is_null(x) || n.op == bound.CONVERT && n.flags & bound.EXPLICIT != 0 { return 0 }
+    let at = b.ty(y)
+    if at == types.OBJECT || b.f.types.kind(at) != types.NAMED || !b.is_reference(d, at) || b.is_interface(d, at) || b.is_null(y) { return 0 }
+    let name = import.name_of(import.OPERATORS + o.to_u32())
+    while at != 0 {
+        let s = b.f.types.subst_of(at)
+        for w in d.w.named(b.f.types.def(at), name) {
+            if world.member_kind(w) != world.METHODS { continue }
+            let m = b.method(d, world.member_index(w))
+            if m.count == 2 && b.f.types.plain(b.f.types.subst(b.param(d, m, 0).ty, s)) == b.f.types.plain(at) && b.f.types.plain(b.f.types.subst(b.param(d, m, 1).ty, s)) == b.f.types.plain(at) { return at }
+        }
+        at = b.base_of(d, at)
+    }
+    0
+}
+
+priv fn is_whole(ty: u32) -> bool {
+    match ty { types.BYTE | types.SBYTE | types.SHORT | types.USHORT | types.INT | types.UINT | types.LONG | types.ULONG => true, _ => false }
+}
+
+/// A number compared with a constant that its type does not have.
+priv fn bound.Body.tell_range(mut b: bound.Body, d: code.Program, constant: u32, other: u32, id: u32) {
+    let v = b.constant_of(constant)
+    if !is_whole(v.ty) { return }
+    let e = other
+    loop {
+        let n = b.node(e)
+        if n.op != bound.CONVERT || n.mode != bound.NUMERIC || n.flags & bound.EXPLICIT != 0 { return }
+        let from = b.ty(n.a)
+        if !is_whole(from) || !is_whole(n.ty) { return }
+        if !conv.fits(v.ty, v.bits, from) { b.note(d, err.VACUOUS_INTEGRAL_COMP, id, [b.type_name(d, from)]); return }
+        e = n.a
+    }
+}
+
+priv fn width(ty: u32) -> u32 { match ty { types.BYTE | types.SBYTE => 1, types.SHORT | types.USHORT => 2, types.INT | types.UINT => 4, _ => 8 } }
+
+/// `x | y` where the sign of one of them fills bits of the other.
+pub fn bound.Body.tell_extended(mut b: bound.Body, d: code.Program, kind: u32, p: u32, q: u32, id: u32) {
+    if kind != types.INT && kind != types.UINT && kind != types.LONG && kind != types.ULONG || b.op(p) == bound.LITERAL && b.op(q) == bound.LITERAL { return }
+    let left = b.filled_bits(d, p)
+    let right = b.filled_bits(d, q)
+    if left == right || b.keeps_bits(p, right) || b.keeps_bits(q, left) { return }
+    b.note(d, err.BITWISE_OR_SIGN_EXTEND, id, [])
+}
+
+/// Is `e` a constant that has all of these bits, or none?
+priv fn bound.Body.keeps_bits(b: bound.Body, e: u32, bits: u64) -> bool {
+    let n = b.node(e)
+    let x = if n.op == bound.CONVERT && n.mode == bound.NULLABLE { n.a } else { e }
+    if b.op(x) != bound.LITERAL || b.is_null(x) { return false }
+    let v = b.constant_of(x)
+    is_whole(v.ty) && (v.bits & bits == bits || v.bits & bits == 0)
+}
+
+/// The bits that a conversion fills with the sign where nobody asked for that.
+priv fn bound.Body.filled_bits(b: bound.Body, d: code.Program, e: u32) -> u64 {
+    let n = b.node(e)
+    if n.op != bound.CONVERT { return 0 }
+    let from = b.strip_nullable(d, b.ty(n.a))
+    let to = b.strip_nullable(d, n.ty)
+    if !is_whole(from) || !is_whole(to) { return 0 }
+    let bits = b.filled_bits(d, n.a)
+    let a = width(from) * 8
+    let z = width(to) * 8
+    if a == z { return bits }
+    let all = 0xFFFFFFFFFFFFFFFF
+    if z < a { return bits & all >> (64 - z).to_u64() }
+    if types.is_unsigned(from) || n.flags & bound.EXPLICIT != 0 && !types.is_unsigned(to) { return bits }
+    bits | (all >> (64 - z).to_u64() & ~(all >> (64 - a).to_u64()))
+}
+
+// ---- Types ----
+
+/// `Equals` and `GetHashCode`, and `==` and `Equals`, belong together. `token` is the name of the type.
+pub fn bound.Body.tell_unequal(mut b: bound.Body, d: code.Program, t: u32, token: u32) {
+    let x = d.w.def(t)
+    if x.kind == world.INTERFACE || x.kind == world.ENUM || x.kind == world.DELEGATE || d.is_record_def(t) { return }
+    let operator = false
+    let equals = false
+    let hash = false
+    for w in d.w.members_of(t).to_vec() {
+        if world.member_kind(w) != world.METHODS { continue }
+        let i = world.member_index(w)
+        let m = d.w.method(i)
+        let name = d.names.text(m.name)
+        if std.slice.eq(name, "op_Equality") || std.slice.eq(name, "op_Inequality") { if m.marks & world.EXPLICIT == 0 { operator = true } }
+        else if m.marks & world.OVERRIDE != 0 && m.arity == 0 {
+            if m.count == 1 && std.slice.eq(name, "Equals") && b.is_from_object(d, i) { equals = true }
+            if m.count == 0 && std.slice.eq(name, "GetHashCode") && b.is_from_object(d, i) { hash = true }
+        }
+    }
+    let name = b.type_name(d, x.this)
+    if equals && !hash { b.tell_token(d, err.EQUALS_WITHOUT_GET_HASH_CODE, token, [name.clone()]) }
+    if operator && !equals { b.tell_token(d, err.EQUALITY_OP_WITHOUT_EQUALS, token, [name.clone()]) }
+    if operator && !hash { b.tell_token(d, err.EQUALITY_OP_WITHOUT_GET_HASH_CODE, token, [name.clone()]) }
+}
+
+/// A `protected` member where nothing can inherit it. `b.at.def` is the type it is in, or that type itself.
+pub fn bound.Body.tell_protected(mut b: bound.Body, d: code.Program, row: (u32, u32), mods: u32, token: u32) {
+    if row.1 == NONE || mods & code.PROTECTED == 0 || mods & code.OVERRIDE != 0 { return }
+    let outer = if row.0 == world.TYPES { d.w.def(row.1).outer } else { b.at.def }
+    let x = d.w.def(outer)
+    let which = if x.kind == world.STRUCT { err.PROTECTED_IN_STRUCT } else if x.flags & world.TYPE_SEALED == 0 || x.kind != world.CLASS { return } else if x.flags & world.TYPE_ABSTRACT != 0 { err.PROTECTED_IN_STATIC } else { err.PROTECTED_IN_SEALED }
+    b.tell_token(d, which, token, [if row.0 == world.TYPES { b.type_name(d, d.w.def(row.1).this) } else { b.row_name(d, row, x.this) }])
+}
+
+/// Does it override a method of `object`, perhaps by way of others?
+priv fn bound.Body.is_from_object(mut b: bound.Body, d: code.Program, method: u32) -> bool {
+    let at = method
+    loop {
+        let up = d.w.overridden(mut b.f.types, at)
+        if up.method == NONE { return false }
+        if up.ty == types.OBJECT { return true }
+        if d.w.method(up.method).marks & world.OVERRIDE == 0 && d.w.method(up.method).owner >= d.first { return false }
+        at = up.method
+    }
+}

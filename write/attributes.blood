@@ -40,7 +40,8 @@ priv const PRESERVE_BASE: u64 = 33
 priv const SECURITY: u64 = 34
 priv const SETS_REQUIRED: u64 = 35
 priv const EMBEDDED: u64 = 36
-priv const OWN: [str; 37] = [
+const REFERENCE: u64 = 37
+priv const OWN: [str; 38] = [
     "System.Runtime.CompilerServices.CompilerGeneratedAttribute()", "System.Runtime.CompilerServices.NullableAttribute(b)", "System.Runtime.CompilerServices.NullableAttribute(B)",
     "System.Runtime.CompilerServices.NullableContextAttribute(b)", "System.Runtime.CompilerServices.ExtensionAttribute()", "System.Diagnostics.DebuggerHiddenAttribute()",
     "System.ParamArrayAttribute()", "System.Runtime.CompilerServices.TupleElementNamesAttribute(S)", "System.Diagnostics.DebuggerStepThroughAttribute()",
@@ -53,7 +54,7 @@ priv const OWN: [str; 37] = [
     "System.Runtime.CompilerServices.IsUnmanagedAttribute()", "System.Runtime.CompilerServices.DecimalConstantAttribute(bbuuu)", "System.Runtime.CompilerServices.DynamicAttribute()",
     "System.Runtime.CompilerServices.DynamicAttribute(O)", "System.Runtime.CompilerServices.RequiredMemberAttribute()", "System.Runtime.CompilerServices.ParamCollectionAttribute()",
     "System.Runtime.CompilerServices.PreserveBaseOverridesAttribute()", "System.Security.Permissions.SecurityPermissionAttribute(*)",
-    "System.Diagnostics.CodeAnalysis.SetsRequiredMembersAttribute()", "Microsoft.CodeAnalysis.EmbeddedAttribute()",
+    "System.Diagnostics.CodeAnalysis.SetsRequiredMembersAttribute()", "Microsoft.CodeAnalysis.EmbeddedAttribute()", "System.Runtime.CompilerServices.ReferenceAssemblyAttribute()",
 ]
 
 /// What an attribute is on: one of these, and its row.
@@ -94,6 +95,8 @@ pub struct Attributes {
     facts: Vec<Vec<u16>>
     flags: u32
     algorithm: u32
+    /// Are there others that see what is internal?
+    friends: bool
 }
 
 fn at(row: u32, part: u32) -> u64 { row.to_u64() << 16 | part.to_u64() }
@@ -101,7 +104,7 @@ fn at(row: u32, part: u32) -> u64 { row.to_u64() << 16 | part.to_u64() }
 fn generic_at(table: u32, row: u32, i: u32) -> u64 { metadata.coded(metadata.TYPE_OR_METHOD, table, row).to_u64() << 24 | i.to_u64() << 12 }
 
 pub fn Attributes.new() -> Attributes {
-    let a = Attributes { ctors: [], all: [], data: [], effects: [], sets: [], required: [], failed: [], stated: [], facts: [], flags: 0, algorithm: 0x8004 }
+    let a = Attributes { ctors: [], all: [], data: [], effects: [], sets: [], required: [], failed: [], stated: [], facts: [], flags: 0, algorithm: 0x8004, friends: false }
     for _ in FACTS { a.stated.push(false); a.facts.push([]) }
     for _ in 0..PLACES { a.all.push([]) }
     a
@@ -328,16 +331,15 @@ fn Refs.on_type(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, said
     let on = at(row, 0)
     if is_made(d, def) {
         if row == 1 { return }
-        if generated.extra_of(d, def) != NONE { return r.type_source(mut b, d, m, ON_TYPE, on, def, "type", true, []) }
-        if x.outer == NONE && !d.is_anonymous(def) && def != m.details {
+        if generated.extra_of(d, def) != NONE || generated.is_inline(d, def) { return r.type_source(mut b, d, m, ON_TYPE, on, def, "type", true, []) }
+        if d.roslyn >= code.V5_12 && x.outer == NONE && !d.is_anonymous(def) && def != m.details {
             r.own_text(mut b, d, m, ON_TYPE, on, DISPLAY, std.bytes.of_str("Count = {System.Collections.ICollection.Count}"))
         }
         let up = x.outer
         if up == NONE || !is_made(d, up) { r.own(mut b, d, m, ON_TYPE, on, COMPILER_GENERATED, []) }
         if d.debug && d.is_anonymous(def) { r.shown_as(mut b, d, m, on, def) }
-        for y in b.f.types.made.machines.clone() {
+        if b.f.types.made.machine_of(def) is .Some(y) {
             // A state machine takes some from the type around its method.
-            if y.def != def { continue }
             let of = d.w.any_method(b.f.types, y.method).owner
             if of < world.MADE { r.type_source(mut b, d, m, ON_TYPE, on, of, "type", true, STEPS[1..4]) }
         }
@@ -358,14 +360,19 @@ fn Refs.on_type(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, said
     if x.marks & world.EXTENSION != 0 { r.own(mut b, d, m, ON_TYPE, on, EXTENSION, []) }
     if x.marks & world.BYREF_LIKE != 0 {
         r.own(mut b, d, m, ON_TYPE, on, BYREF_LIKE, [])
-        let v: Vec<u8> = []
-        put_string(mut v, std.bytes.of_str("Types with embedded references are not supported in this version of your compiler."))
-        v.push(1)
-        r.own(mut b, d, m, ON_TYPE, on, OBSOLETE, v)
+        // One that says so itself, or that it is experimental, keeps that.
+        if d.w.old.get(obsolete.key_of(world.TYPES, def)) == NONE {
+            let v: Vec<u8> = []
+            put_string(mut v, std.bytes.of_str("Types with embedded references are not supported in this version of your compiler."))
+            v.push(1)
+            r.own(mut b, d, m, ON_TYPE, on, OBSOLETE, v)
+        }
         r.own_text(mut b, d, m, ON_TYPE, on, FEATURE, std.bytes.of_str("RefStructs"))
     }
     if x.marks & world.READONLY != 0 { r.own(mut b, d, m, ON_TYPE, on, READONLY, []) }
     if x.indexer != 0 { r.own_text(mut b, d, m, ON_TYPE, on, DEFAULT_MEMBER, d.names.text(x.indexer)) }
+    let parts = d.parts_of(def)
+    if parts.len() > 0 && (parts.all { p => d.units[p.file.to_u64()].is_added(d.units[p.file.to_u64()].node(p.node).first) }) { r.own(mut b, d, m, ON_TYPE, on, COMPILER_GENERATED, []) }
     if r.declares_required(def) { r.own(mut b, d, m, ON_TYPE, on, REQUIRED, []) }
     if r.a.ctors[EMBEDDED] != NONE && d.w.method(r.a.ctors[EMBEDDED]).owner == def && !says_embedded(d, def) { r.own(mut b, d, m, ON_TYPE, on, EMBEDDED, []) }
     r.type_source(mut b, d, m, ON_TYPE, on, def, "type", true, [])
@@ -422,9 +429,13 @@ fn Refs.on_field(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, sai
         r.own(mut b, d, m, ON_FIELD, on, COMPILER_GENERATED, [])
         if d.debug { r.own(mut b, d, m, ON_FIELD, on, BROWSABLE, [0, 0, 0, 0]) }
     }
-    if is_made(d, x.owner) && x.owner < world.MADE && !generated.is_nameless(d, x.owner) { r.own(mut b, d, m, ON_FIELD, on, COMPILER_GENERATED, []) }
+    if is_made(d, x.owner) && x.owner < world.MADE && !generated.is_nameless(d, x.owner) && !generated.is_marker(d, x.owner) { r.own(mut b, d, m, ON_FIELD, on, COMPILER_GENERATED, []) }
     if id >= world.MADE {
-        for h in b.f.types.made.holders.clone() { if h.method == id { let from = own_row(b, d, m, h.ty); if from != 0 { r.param_source(mut b, d, m, ON_FIELD, on, said, from, h.target, ["preserved"]) } } }
+        let i = b.f.types.made.holder_at.get(id.to_u64())
+        if i == NONE { return }
+        let h = b.f.types.made.holders[i.to_u64()]
+        let from = own_row(b, d, m, h.ty)
+        if from != 0 { r.param_source(mut b, d, m, ON_FIELD, on, said, from, h.target, ["preserved"]) }
         return
     }
     if x.marks & world.CONST_DECIMAL != 0 && x.value != 0 { r.decimal(mut b, d, m, ON_FIELD, on, x.value) }
@@ -442,7 +453,7 @@ fn Refs.on_method(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, sa
         // Nor is the constructor of what waits, if it has one.
         let bare = x.name == import.name_of(import.CTOR) && x.count == 0
         if x.name != import.name_of(import.MOVE_NEXT) && !bare && !is_finally(d, b.f.types, x) { r.own(mut b, d, m, ON_METHOD, on, HIDDEN, []) }
-        if x.name == import.name_of(import.MOVE_NEXT) { for y in b.f.types.made.machines.clone() { if y.def == x.owner { r.method_source(mut b, d, m, ON_METHOD, on, y.method, "method", STEPS) } } }
+        if x.name == import.name_of(import.MOVE_NEXT) { if b.f.types.made.machine_of(x.owner) is .Some(y) { r.method_source(mut b, d, m, ON_METHOD, on, y.method, "method", STEPS) } }
         return
     }
     if x.marks & world.READONLY != 0 && owner.marks & world.READONLY == 0 { r.own(mut b, d, m, ON_METHOD, on, READONLY, []) }
@@ -451,9 +462,7 @@ fn Refs.on_method(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, sa
     if c != notes.NOTHING && c != (if outer == notes.NOTHING { notes.SILENT } else { outer }) { r.own(mut b, d, m, ON_METHOD, on, NULLABLE_CONTEXT, [c]) }
     // An override that has a slot of its own.
     if apart { r.own(mut b, d, m, ON_METHOD, on, PRESERVE_BASE, []) }
-    for i in 0..b.f.types.made.machines.len() {
-        let y = b.f.types.made.machines[i]
-        if y.method != id { continue }
+    if b.f.types.made.machine_for(id) is .Some(y) {
         r.visit(d, mut b.f.types, m, types.TYPE, false)
         let v: Vec<u8> = []
         let name = std.bytes.Bytes.new()
@@ -462,8 +471,8 @@ fn Refs.on_method(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, sa
         r.own(mut b, d, m, ON_METHOD, on, if y.how == world.AN_ITERATOR { ITERATOR } else if y.how == world.AN_ASYNC { ASYNC } else { ASYNC_ITERATOR }, v)
         // It runs what the user wrote, so a debugger that steps should go on into that.
         if d.debug && y.how == world.AN_ASYNC { r.own(mut b, d, m, ON_METHOD, on, STEP_THROUGH, []) }
-        break
     }
+    if d.debug && id < world.MADE && program.is_waiting(d, x) { r.own(mut b, d, m, ON_METHOD, on, STEP_THROUGH, []) }
     let is_ctor = x.name == import.name_of(import.CTOR) || x.name == import.name_of(import.CCTOR)
     if !is_made(d, x.owner) && !is_ctor {
         let implicit = id >= world.MADE && !passes_on(b.f.types, id) || x.marks & world.SYNTHESIZED != 0 || x.marks & world.ACCESSOR != 0 && x.marks & world.AUTO != 0
@@ -541,9 +550,7 @@ priv fn starts_with(a: [u8], s: str) -> bool { let t = std.bytes.of_str(s); a.le
 priv fn is_finally(d: code.Program, ts: types.Types, x: world.Method) -> bool { starts_with(world.any_name(d.names, ts, x.name), "<>m__Finally") }
 /// Is this a method for the runtime alone, that only calls another one?
 fn passes_on(ts: types.Types, id: u32) -> bool {
-    for x in ts.made.forwarders { if x.method == id { return true } }
-    for x in ts.made.sealed { if x.method == id { return true } }
-    false
+    ts.made.forwards.get(id.to_u64()) != NONE
 }
 priv fn is_wrapper(d: code.Program, ts: types.Types, x: world.Method) -> bool { starts_with(world.any_name(d.names, ts, x.name), "<>n__") }
 
@@ -560,8 +567,7 @@ fn Refs.machine_member(r: Refs, d: code.Program, ts: types.Types, x: world.Metho
     let _ = r
     if x.owner < world.MADE { return false }
     let _ = d
-    for y in ts.made.machines { if y.def == x.owner { return true } }
-    false
+    ts.made.machine_of(x.owner) is .Some(_)
 }
 
 /// The result (0) or a parameter.
@@ -608,7 +614,13 @@ fn Refs.on_param(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, sai
         r.names(mut b, d, m, ON_PARAM, on, ty)
     }
     let c = said.method_context[row.to_u64() - 1]
-    r.nullable(mut b, d, m, ON_PARAM, on, said.of_method(row, i), if c == notes.NOTHING { said.around(d, b.f.types, m, x.owner) } else { c })
+    // An anonymous type or what an iterator becomes has no say in whether an attribute that the library lacks is made.
+    if (d.is_anonymous(x.owner) || x.owner >= world.MADE && d.w.any_def(b.f.types, x.owner).kind != world.ENUM && r.machine_member(d, b.f.types, x)) && r.a.ctors[NULLABLE] != NONE {
+        let extra = generated.extra_of(d, d.w.method(r.a.ctors[NULLABLE]).owner)
+        if extra != NONE && b.embedded >> extra & 1 == 0 { return }
+    }
+    let waits = id < world.MADE && std.slice.eq(d.names.text(x.name), std.bytes.of_str(program.WAITING))
+    if !waits { r.nullable(mut b, d, m, ON_PARAM, on, said.of_method(row, i), if c == notes.NOTHING { said.around(d, b.f.types, m, x.owner) } else { c }) }
     if made { let q = d.w.any_param(b.f.types, x, i - 1); r.only_read(mut b, d, m, on, q); r.gathers(mut b, d, m, on, id, i - 1) }
     if x.owner >= world.MADE || !is_made(d, x.owner) { r.param_attributes(mut b, d, m, said, row, i) }
 }
@@ -635,7 +647,7 @@ fn Refs.on_event(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, sai
     r.names(mut b, d, m, ON_EVENT, on, x.ty)
     r.nullable(mut b, d, m, ON_EVENT, on, said.of_event(row), said.around(d, b.f.types, m, x.owner))
     let from = field_source(d.units[x.file.to_u64()], x.node)
-    r.given(mut b, d, m, ON_EVENT, on, Where { c: context_for(d, b.f.types, x.owner, x.file, from), node: from, target: "event", default: true }, [])
+    r.given(mut b, d, m, ON_EVENT, on, Where { c: context_for(d, b.f.types, x.owner, x.file, from), node: from, target: "event", default: true, teller: x.name }, [])
 }
 
 /// `context` is that of what has the type parameter.
@@ -668,7 +680,7 @@ priv fn Refs.generic_source(mut r: Refs, mut b: bound.Body, d: code.Program, m: 
             let at = u.kid(u.find(h.node, node.TYPE_PARAMETER_LIST), i.to_u64())
             let c = context_for(d, b.f.types, def, h.file, at)
             c.method = method
-            r.given(mut b, d, m, ON_GENERIC, on, Where { c, node: at, target: "typevar", default: true }, only)
+            r.given(mut b, d, m, ON_GENERIC, on, Where { c, node: at, target: "typevar", default: true, teller: teller_for(d, c.method) }, only)
         }
     }
     let file = (k >> 32).to_u32()
@@ -676,7 +688,7 @@ priv fn Refs.generic_source(mut r: Refs, mut b: bound.Body, d: code.Program, m: 
     if d.units[file.to_u64()].find(id, node.ATTRIBUTE_LIST) == NONE { return }
     let c = context_for(d, b.f.types, def, file, id)
     c.method = method
-    r.given(mut b, d, m, ON_GENERIC, on, Where { c, node: id, target: "typevar", default: true }, only)
+    r.given(mut b, d, m, ON_GENERIC, on, Where { c, node: id, target: "typevar", default: true, teller: teller_for(d, c.method) }, only)
 }
 
 fn Refs.on_bound(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, said: Said, on: u64, id: u32, k: u32, ty: u32, context: u8) {

@@ -31,6 +31,8 @@ pub struct Refs {
     /// By scope: whether what it imports was gone over.
     imported: Vec<bool>
     source_fields: compile.Fields
+    /// Is it a reference assembly, in which some definitions are missing?
+    cut: bool
     sig_rows: world.Table
     /// By method the row of the signature of its locals, or 0.
     local_rows: Vec<u32>
@@ -47,7 +49,7 @@ pub fn Refs.new(d: code.Program, ts: types.Types) -> Refs {
     Refs {
         t: tables.Tables.new(), a: Attributes.new(), embedded: 0, within: NONE, assemblies: Vec.filled(d.w.friends.len(), 0u32), type_refs: Vec.filled(d.w.defs.len(), 0u32), specs: [], seen: [], seen_defs: Vec.filled(d.w.defs.len() + ts.made.defs.len(), 0u8),
         spec_rows: world.Table.new(1 << 12), member_rows: world.Table.new(1 << 12), method_specs: world.Table.new(1 << 12), sig_rows: world.Table.new(1 << 12), local_rows: [],
-        method_sigs: world.Table.new(1 << 12), field_sigs: world.Table.new(1 << 12), fields: world.Table.new(1 << 12), methods: world.Table.new(1 << 12), walked: [], imported: [], source_fields: compile.Fields { from: [], to: [] },
+        method_sigs: world.Table.new(1 << 12), field_sigs: world.Table.new(1 << 12), fields: world.Table.new(1 << 12), methods: world.Table.new(1 << 12), walked: [], imported: [], source_fields: compile.Fields { from: [], to: [] }, cut: false,
     }
 }
 
@@ -62,9 +64,9 @@ pub fn metadata_name(d: code.Program, ts: types.Types, def: u32, mut out: std.by
 }
 
 pub fn space_name(d: code.Program, space: u32, mut out: std.bytes.Bytes) {
-    if space == 0 { return }
+    if d.w.is_root(space) { return }
     let s = d.w.spaces[space.to_u64()]
-    if s.parent != 0 { space_name(d, s.parent, mut out); out.push_byte('.') }
+    if !d.w.is_root(s.parent) { space_name(d, s.parent, mut out); out.push_byte('.') }
     out.push_bytes(d.names.text(s.name))
 }
 
@@ -73,6 +75,10 @@ pub fn space_name(d: code.Program, space: u32, mut out: std.bytes.Bytes) {
 /// Is it a definition of the assembly being written?
 @inline
 fn is_ours(d: code.Program, def: u32) -> bool { def >= d.first }
+
+/// Is it in a table of definitions? What a reference assembly leaves out it still refers to.
+@inline
+fn Refs.is_defined(r: Refs, d: code.Program, def: u32) -> bool { is_ours(d, def) && !(r.cut && d.is_anonymous(def)) }
 
 /// The AssemblyRef row for an image.
 pub fn Refs.assembly(mut r: Refs, d: code.Program, image: u32) -> u32 {
@@ -102,14 +108,14 @@ pub fn Refs.type_ref(mut r: Refs, d: code.Program, ts: types.Types, def: u32) ->
         space = r.t.strings.add(s.view_of())
     }
     // Which assembly has not been asked yet; until the end the column holds the image.
-    let row = r.t.add(metadata.TYPE_REF, [if outer != 0 { metadata.coded(metadata.RESOLUTION_SCOPE, metadata.TYPE_REF, outer) } else { DEF | x.image }, id, space])
+    let row = r.t.add(metadata.TYPE_REF, [if outer != 0 { metadata.coded(metadata.RESOLUTION_SCOPE, metadata.TYPE_REF, outer) } else if is_ours(d, def) { 0 } else { DEF | x.image }, id, space])
     r.type_refs[i] = row
     row
 }
 
 /// The TypeDefOrRef index of a definition.
 fn Refs.def_token(mut r: Refs, d: code.Program, ts: types.Types, m: Module, def: u32) -> u32 {
-    if is_ours(d, def) { metadata.coded(metadata.TYPE_DEF_OR_REF, metadata.TYPE_DEF, m.type_rows.at(def)) }
+    if r.is_defined(d, def) { metadata.coded(metadata.TYPE_DEF_OR_REF, metadata.TYPE_DEF, m.type_rows.at(def)) }
     else { metadata.coded(metadata.TYPE_DEF_OR_REF, metadata.TYPE_REF, r.type_ref(d, ts, def)) }
 }
 
@@ -308,7 +314,7 @@ const SEEN_WITHIN: u8 = 4
 const HAS_TOKEN_WITHIN: u8 = 8
 
 fn Refs.record(mut r: Refs, d: code.Program, ts: types.Types, m: Module, x: u32) {
-    if x & DEF != 0 { if !is_ours(d, x - DEF) { let _ = r.type_ref(d, ts, x - DEF) } }
+    if x & DEF != 0 { if !r.is_defined(d, x - DEF) { let _ = r.type_ref(d, ts, x - DEF) } }
     else { let _ = r.type_spec(d, ts, m, x) }
 }
 
@@ -423,7 +429,7 @@ fn Refs.member(mut r: Refs, parent: u32, name: u32, sig: u32) -> u32 {
 fn Refs.parent(mut r: Refs, d: code.Program, ts: types.Types, m: Module, owner: u32) -> u32 {
     let x = form(d, ts, owner)
     if x & DEF == 0 { return metadata.coded(metadata.MEMBER_REF_PARENT, metadata.TYPE_SPEC, r.type_spec(d, ts, m, owner)) }
-    if is_ours(d, x - DEF) { metadata.coded(metadata.MEMBER_REF_PARENT, metadata.TYPE_DEF, m.type_rows.at(x - DEF)) }
+    if r.is_defined(d, x - DEF) { metadata.coded(metadata.MEMBER_REF_PARENT, metadata.TYPE_DEF, m.type_rows.at(x - DEF)) }
     else { metadata.coded(metadata.MEMBER_REF_PARENT, metadata.TYPE_REF, r.type_ref(d, ts, x - DEF)) }
 }
 

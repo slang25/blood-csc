@@ -100,6 +100,7 @@ pub fn bound.Body.operate(mut b: bound.Body, d: code.Program, o: u8, left: u32, 
     let p = b.to(d, x, c.left, b.node(x).syntax)
     let q = b.to(d, y, c.right, b.node(y).syntax)
     if b.stop { return b.bad(id) }
+    if b.careful { b.tell_odd(d, o, c.kind, x, y, p, q, id) }
     if b.op(p) == bound.LITERAL && b.op(q) == bound.LITERAL && c.method == NONE && !c.lifted {
         let r = b.fold_binary(d, o, c, p, q, id)
         if r != NONE { return r }
@@ -222,7 +223,7 @@ priv fn bound.Body.logical(mut b: bound.Body, d: code.Program, o: u8, x: u32, y:
 pub fn bound.Body.select(mut b: bound.Body, d: code.Program, o: u8, x: u32, y: u32) -> Choice {
     let p = b.strip_nullable(d, b.ty(x))
     let q = b.strip_nullable(d, b.ty(y))
-    if !(is_simple(p) && is_simple(q)) {
+    if !(is_simple(p) && is_simple(q)) || d.is_handle(p) || d.is_handle(q) {
         let c = b.user_binary(d, o, p, q, x, y)
         if c.found { return c }
     }
@@ -272,7 +273,7 @@ priv fn bound.Body.built_in(mut b: bound.Body, d: code.Program, o: u8, p: u32, q
         // Not between a delegate type and `Delegate` itself: that compares references.
         let delegates = !b.is_delegate(d, p) && !b.is_delegate(d, q) && b.classify(d, x, types.DELEGATE).exists() && b.classify(d, y, types.DELEGATE).exists()
         if delegates && (p == types.DELEGATE || q == types.DELEGATE) { return on_delegates }
-        if rx && ry { return Choice { found: true, kind: bound.ON_OBJECT, left: types.OBJECT, right: types.OBJECT, ret: types.BOOL, ..NOTHING } }
+        if rx && ry && (null_x || null_y || b.may_be_same(d, p, q)) { return Choice { found: true, kind: bound.ON_OBJECT, left: types.OBJECT, right: types.OBJECT, ret: types.BOOL, ..NOTHING } }
         if delegates { return on_delegates }
     }
     if o == bound.ADD && (p == types.STRING || q == types.STRING || b.op(x) == bound.INTERPOLATED || b.op(y) == bound.INTERPOLATED) {
@@ -317,8 +318,24 @@ priv fn bound.Body.built_in(mut b: bound.Body, d: code.Program, o: u8, p: u32, q
     NOTHING
 }
 
+/// Can references of both types be to one object? If not, they are compared as what both convert to, such as `string`.
+priv fn bound.Body.may_be_same(mut b: bound.Body, d: code.Program, p: u32, q: u32) -> bool {
+    let x = b.class_of(d, p)
+    let y = b.class_of(d, q)
+    for k in [b.explicit(d, x, y), b.explicit(d, y, x)] { if k == bound.IDENTITY || k == bound.REFERENCE || k == bound.REFERENCE_EXPLICIT { return true } }
+    false
+}
+
+/// The class that a type parameter is at least.
+priv fn bound.Body.class_of(mut b: bound.Body, d: code.Program, ty: u32) -> u32 {
+    if !b.is_type_param(ty) { return b.f.types.plain(ty) }
+    let c = b.class_bound(d, ty)
+    if c == 0 { types.OBJECT } else { b.f.types.plain(c) }
+}
+
 /// Does the operand, whose type without `?` is `ty`, convert to the number type `to`?
 priv fn bound.Body.takes_number(mut b: bound.Body, d: code.Program, e: u32, ty: u32, to: u32) -> bool {
+    if d.is_handle(ty) || d.is_handle(to) { return false }
     if ty == to { return true }
     if ty == types.NULL { return true }
     if is_simple(ty) && b.op(e) != bound.LITERAL { return conv.widens(ty, to) }
@@ -367,8 +384,8 @@ priv fn bound.Body.on_pointers(mut b: bound.Body, d: code.Program, o: u8, p: u32
 priv fn bound.Body.user_binary(mut b: bound.Body, d: code.Program, o: u8, p: u32, q: u32, x: u32, y: u32) -> Choice {
     let all: Vec<Choice> = []
     let name = import.name_of(import.OPERATORS + o.to_u32())
-    if !is_simple(p) { b.operators_from(d, o, name, p, x, y, mut all) }
-    if !is_shift(o) && !is_simple(q) && b.f.types.plain(p) != b.f.types.plain(q) {
+    if !is_simple(p) || d.is_handle(p) { b.operators_from(d, o, name, p, x, y, mut all) }
+    if !is_shift(o) && (!is_simple(q) || d.is_handle(q)) && b.f.types.plain(p) != b.f.types.plain(q) {
         let more: Vec<Choice> = []
         b.operators_from(d, o, name, q, x, y, mut more)
         for c in more {
@@ -608,7 +625,7 @@ pub fn bound.Body.unary(mut b: bound.Body, d: code.Program, o: u8, kid: u32, id:
     if ty == types.DYNAMIC { return b.give_up("dynamic", id) }
     let p = b.strip_nullable(d, ty)
     let lifted = p != ty
-    if !is_simple(p) {
+    if !is_simple(p) || d.is_handle(p) {
         let r = b.user_unary(d, o, e, id)
         if r != NONE || b.stop { return r }
     }
@@ -745,6 +762,13 @@ pub fn bound.Body.holder(mut b: bound.Body, ty: u32, id: u32) -> u32 {
     b.add(bound.PLACEHOLDER, ty, b.s.holders.len().to_u32(), 0, 0, id)
 }
 
+/// The same for a number that only its value matters of: if a variable is put there, it is a copy of that.
+pub fn bound.Body.number_holder(mut b: bound.Body, id: u32) -> u32 {
+    let r = b.holder(types.INT, id)
+    b.nodes[r.to_u64()].mode = 2
+    r
+}
+
 pub fn bound.Body.compound(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     let u = d.units[b.at.file.to_u64()]
     let o = operator_of(u.kind(id))
@@ -776,6 +800,7 @@ pub fn bound.Body.compound(mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     if b.stop { return b.bad(id) }
     let from = b.holder(ty, id)
     let left = b.to(d, from, c.left, id)
+    if b.careful && o == bound.OR { b.tell_extended(d, c.kind, left, r, id) }
     let out = b.holder(c.ret, id)
     let result = b.cast_quietly(d, out, ty, id)
     if b.stop { return b.bad(id) }

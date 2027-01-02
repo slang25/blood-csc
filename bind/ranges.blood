@@ -68,7 +68,7 @@ pub fn bound.Body.index_implicitly(mut b: bound.Body, d: code.Program, e: u32, i
     let ty = b.ty(e)
     if b.f.types.kind(ty) == types.SZ_ARRAY && b.index_kind(d, i) == 2 { return b.generic(d, lib.GET_SUB_ARRAY, [b.f.types.get(ty).of], [e, i], id) }
     let me = b.holder(ty, id)
-    let at = b.holder(types.INT, id)
+    let at = b.number_holder(id)
     let a = Access { me: b.node(me).a, at: b.node(at).a, size: 0, length: NONE, item: NONE, start_only: NONE }
     if b.f.types.kind(ty) == types.SZ_ARRAY { a.length = b.add(bound.LENGTH, types.INT, me, 0, 0, id) }
     else {
@@ -80,7 +80,7 @@ pub fn bound.Body.index_implicitly(mut b: bound.Body, d: code.Program, e: u32, i
     let whole = b.add(bound.PLACEHOLDER, ty, a.me, 0, 0, id)
     if b.index_kind(d, i) == 1 { a.item = b.index_by(d, whole, at, id) }
     else {
-        let size = b.holder(types.INT, id)
+        let size = b.number_holder(id)
         a.size = b.node(size).a
         let name = if ty == types.STRING { b.method(d, d.lib[lib.SUBSTRING]).name } else { import.name_of(import.SLICE) }
         a.item = b.slice_call(d, whole, name, [at, size], id)
@@ -89,7 +89,7 @@ pub fn bound.Body.index_implicitly(mut b: bound.Body, d: code.Program, e: u32, i
         let k = d.w.known
         if ty == types.STRING || of == k[import.SPAN.to_u64()] || of == k[import.READONLY_SPAN.to_u64()] || of == k[import.MEMORY.to_u64()] || of == k[import.READONLY_MEMORY.to_u64()] {
             let whole = b.add(bound.PLACEHOLDER, ty, a.me, 0, 0, id)
-            let at = b.add(bound.PLACEHOLDER, types.INT, a.at, 0, 0, id)
+            let at = b.add_as(bound.PLACEHOLDER, 2, 0, types.INT, a.at, 0, 0, id)
             a.start_only = b.slice_call(d, whole, name, [at], id)
         }
     }
@@ -160,6 +160,11 @@ priv fn bound.Body.offset(mut b: bound.Body, d: code.Program, i: u32) -> Offset 
     let n = b.node(i)
     if n.op == bound.FROM_END { return Offset { how: FROM_LENGTH, x: b.lower(d, n.a, true) } }
     if n.op == bound.CONVERT && b.ty(n.a) == types.INT { return Offset { how: AS_IS, x: b.lower(d, n.a, true) } }
+    // `new Index(1, true)`
+    if n.op == bound.NEW && n.a == NONE && b.targets[n.b.to_u64()].method == d.lib[lib.INDEX_NEW] && b.count(n.c) == 2 {
+        let (x, back) = (b.item(n.c, 0), b.item(n.c, 1))
+        if b.op(x) == bound.LITERAL && b.ty(x) == types.INT && b.constant_of(x).bits < 0x80000000 && b.op(back) == bound.LITERAL { return Offset { how: if b.constant_of(back).bits != 0 { FROM_LENGTH } else { AS_IS }, x: b.lower(d, x, true) } }
+    }
     Offset { how: GET_OFFSET, x: b.lower(d, i, true) }
 }
 
@@ -188,10 +193,30 @@ priv fn bound.Body.kept_whole(mut b: bound.Body, d: code.Program, e: u32, mut lo
     let ty = b.ty(x)
     if b.is_type_param(ty) && !b.is_reference(d, ty) { return b.give_up("index of a type parameter", b.node(x).syntax) }
     let how: u8 = 0
-    if !b.is_reference(d, ty) { how = if b.has_home(d, x, 0) { world.REF } else if b.has_home(d, x, 2) { emit.STRICT_IN } else { 0 } }
+    if !b.is_reference(d, ty) { how = if d.roslyn < code.V5_14 || b.has_home(d, x, 0) { world.REF } else if b.has_home(d, x, 2) { emit.STRICT_IN } else { 0 } }
     let v = b.store(d, x, how, mut stores)
     locals.push(v)
     v
+}
+
+/// `e[at]` by an `Index`, from the end if it is negative.
+pub fn bound.Body.item_by(mut b: bound.Body, d: code.Program, e: u32, at: i32, id: u32) -> u32 {
+    let index = b.def_type(d, d.lib[lib.INDEX_NEW])
+    let i = if at >= 0 { b.new_index(d, b.int(at, id), false, id) } else { b.add(bound.FROM_END, index, b.int(-at, id), 0, 0, id) }
+    let x = b.index_by(d, e, i, id)
+    if b.stop { x } else { b.lower(d, x, true) }
+}
+
+/// `e[start..^end]` where both are lowered and the length is known.
+pub fn bound.Body.slice_by(mut b: bound.Body, d: code.Program, e: u32, length: u32, start: i32, end: i32, id: u32) -> u32 {
+    let index = b.def_type(d, d.lib[lib.INDEX_NEW])
+    let from = b.new_index(d, b.int(start, id), false, id)
+    let to = b.add(bound.FROM_END, index, b.int(end, id), 0, 0, id)
+    let range = b.add(bound.RANGE, b.def_type(d, d.lib[lib.RANGE_NEW]), from, to, 0, id)
+    let x = if b.f.types.kind(b.ty(e)) == types.SZ_ARRAY { b.index_implicitly(d, e, range, id) } else { b.index_by(d, e, range, id) }
+    if b.stop { return x }
+    if b.op(x) == bound.IMPLICIT_INDEX { b.implicit_accesses[b.node(x).c.to_u64()].length = length }
+    b.lower(d, x, true)
 }
 
 /// Lowers an IMPLICIT_INDEX by an `Index`; what must run before it goes to `stores`.

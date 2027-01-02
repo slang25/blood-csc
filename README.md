@@ -7,7 +7,7 @@ own two among them, it writes the same file byte for byte, in Release and in Deb
 - [DESIGN.md](DESIGN.md): how it works, what is proven, timings, and what is missing.
 - [tools/README.md](tools/README.md): how it is checked against Roslyn.
 - [accel/README.md](accel/README.md): a stand-in for `dotnet` that records a `dotnet build` and replays it natively,
-  with Roslyn's compiler server for now. [BUILD.md](BUILD.md) is the plan it is part of.
+  with Roslyn's compiler server, or with this compiler where no server is wanted. [BUILD.md](BUILD.md) is the plan it is part of, and says what comes next.
 
 ```bash
 blood check && blood test

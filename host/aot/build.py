@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """build.py FOLDER RSP...: compiles Roslyn and the analyzers and generators that some command lines have into one native
 library, for the `csc` in FOLDER (what host/build.sh made). An RSP is a response file of `csc`, or a file with only
-`/analyzer:PATH` lines. `/roslyn:FOLDER` in it says which Roslyn; otherwise it is that of the SDK that the paths are in.
+`/analyzer:PATH` lines, and `/r:PATH` for what generated code needs. `/roslyn:FOLDER` in it says which Roslyn; otherwise it
+is that of the SDK that the paths are in.
 
 It goes to FOLDER/aot/NAME.so, with NAME.list beside it: the SHA-256 of csc-host.dll, which is what else it was made from, of
 the two files of Roslyn and of all analyzers. `csc` uses it for every command line whose files are all in that list. Takes
@@ -16,15 +17,16 @@ def sha(path):
     with open(path, 'rb') as f: return hashlib.file_digest(f, 'sha256').hexdigest()
 
 def options(rsp):
-    """The analyzers and the Roslyn of a response file."""
-    found, roslyn = [], None
+    """The analyzers, the Roslyn and the references of a response file."""
+    found, roslyn, refs = [], None, []
     for l in open(rsp, encoding='utf-8-sig'):
         l = l.strip().replace('"', '')
-        m = re.match(r'[/-](a|analyzer|roslyn):(.*)', l, re.I)
+        m = re.match(r'[/-](a|analyzer|roslyn|r|reference):(.*)', l, re.I)
         if not m: continue
         if m[1].lower() == 'roslyn': roslyn = m[2]
+        elif m[1].lower().startswith('r'): refs.append(os.path.abspath(m[2].split('=')[-1]))
         else: found += [os.path.abspath(p) for p in re.split('[,;]', m[2]) if p]
-    return found, roslyn
+    return found, roslyn, refs
 
 def roslyn_of(paths):
     """As `roslyn_folder` in host.blood."""
@@ -54,18 +56,21 @@ WAKES = {
     'System.Text.Json.SourceGeneration.dll': '[JsonSerializable(typeof(Trial.thing))] partial class Three : JsonSerializerContext { }',
 }
 
-def trial(csc, library, listed, roslyn, files, folder):
-    """Do they all do the same as with .NET, as errors and as warnings that are off otherwise?"""
+def trial(csc, library, listed, roslyn, files, refs, folder):
+    """Do they all do the same as with .NET, as errors and as warnings that are off otherwise? With `refs`, as what some generators
+    write needs the library that they come with."""
     os.makedirs(f'{folder}/aot'); os.makedirs(f'{folder}/out')
     os.symlink(library, f'{folder}/aot/it.so'); os.symlink(listed, f'{folder}/aot/it.list')
     with open(f'{folder}/a.cs', 'w') as f: f.write(SOURCE + '\n'.join(v for k, v in WAKES.items() if k in map(os.path.basename, files)))
     with open(f'{folder}/.globalconfig', 'w') as f: f.write('is_global = true\ndotnet_analyzer_diagnostic.severity = warning\n')
     root = os.path.dirname(os.path.realpath(shutil.which('dotnet')))
     pack = max(glob.glob(f'{root}/packs/Microsoft.NETCore.App.Ref/*/ref/net*'), key=lambda p: [int(x) for x in re.findall(r'\d+', p.split('/')[-3])])
+    own = glob.glob(f'{pack}/*.dll')
+    refs = {n: r for n, r in refs.items() if n not in map(os.path.basename, own) and os.path.exists(r)}
     said = []
     for how in ('/aot-', '/aot+'):
         p = subprocess.run([csc, '/target:library', '/unsafe+', '/langversion:preview', '/deterministic+', '/debug:portable', '/optimize+', '/analyzerconfig:.globalconfig', f'/roslyn:{roslyn}', f'/aot:{folder}/aot', how, '/out:out/a.dll', f'/generatedfilesout:{folder}/out',
-                            *('/r:' + r for r in glob.glob(f'{pack}/*.dll')), *('/analyzer:' + x for x in files), 'a.cs'], cwd=folder, capture_output=True, text=True)
+                            *('/r:' + r for r in [*own, *refs.values()]), *('/analyzer:' + x for x in files), 'a.cs'], cwd=folder, capture_output=True, text=True)
         made = {f: sha(f) for f in sorted(glob.glob(f'{folder}/out/**', recursive=True)) if os.path.isfile(f)}
         for f in made: os.remove(f)
         said.append((p.returncode, sorted((p.stdout + p.stderr).splitlines()), made))
@@ -80,9 +85,10 @@ def trial(csc, library, listed, roslyn, files, folder):
 def main():
     if len(sys.argv) < 3: sys.exit(__doc__)
     to = os.path.join(os.path.abspath(sys.argv[1]), 'aot')
-    files, folders = {}, set()          # hash -> path
+    files, folders, refs = {}, set(), {}     # hash -> path, name -> path
     for rsp in sys.argv[2:]:
-        found, roslyn = options(rsp)
+        found, roslyn, needs = options(rsp)
+        refs.update((os.path.basename(r), r) for r in needs)
         folders.add(os.path.realpath(roslyn or roslyn_of(found)))
         for p in found: files.setdefault(sha(p), p)
     if len(folders) != 1: sys.exit('one Roslyn for each library, not ' + ' and '.join(sorted(folders)))
@@ -120,7 +126,7 @@ def main():
                f'-p:Extras={made}/extras.props', '--artifacts-path', f'{made}/obj', '-o', f'{made}/out', stdout=sys.stderr, cwd=made)
         library, = glob.glob(f'{made}/out/*csc-aot.so')         # .NET 11 puts `lib` before it
         with open(f'{made}/list', 'w') as f: f.write('\n'.join(listed) + '\n')
-        messages, wrote = trial(os.path.abspath(f'{sys.argv[1]}/csc'), library, f'{made}/list', roslyn, sorted(files.values()), f'{made}/trial')
+        messages, wrote = trial(os.path.abspath(f'{sys.argv[1]}/csc'), library, f'{made}/list', roslyn, sorted(files.values()), refs, f'{made}/trial')
         os.replace(library, f'{to}/{name}.so')
         # last, as it is what `csc` looks for
         os.replace(f'{made}/list', f'{to}/{name}.list')

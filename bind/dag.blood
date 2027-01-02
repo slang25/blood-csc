@@ -90,6 +90,7 @@ priv const C_LEAF: u32 = 19
 priv const C_WHEN: u32 = 20
 priv const C_NODE: u32 = 21
 /// Tests start with this plus their kind; relations have their operator after that.
+priv const C_SLICE: u32 = 22
 priv const C_TEST: u32 = 32
 
 // ---- The pieces ----
@@ -106,6 +107,10 @@ pub const PROPERTY: u8 = 3
 pub const DECONSTRUCT: u8 = 4
 /// Item `x` from the start, or from the end if negative.
 pub const ITEM: u8 = 5
+/// Like an ITEM, from an indexer that takes an `Index`.
+pub const BY_INDEX: u8 = 8
+/// Of what has the `length`, without `x` at the start and `ty` at the end.
+pub const SLICED: u8 = 7
 /// Copies `input` to the temp `target`.
 pub const STORE: u8 = 6
 
@@ -201,6 +206,11 @@ pub struct Dag {
     /// Temps that stand for others while an evaluation is taken out.
     moved: Vec<Two>
     asks_null: bool
+    /// What is known in the state that an evaluation is taken out of.
+    here: Two
+    /// Items counted from both ends may be the same one, which Roslyn looks at for its warnings only;
+    /// it then makes another graph to go by.
+    pub both_ends: bool
     yes_set: u32
     no_set: u32
     pub nodes: Vec<Node>
@@ -218,7 +228,7 @@ priv const HIGHEST: u64 = 0xFFFFFFFFFFF00000
 pub fn Dag.new() -> Dag {
     Dag {
         pairs: Pairs { keys: Vec.filled(256, 0u64), ids: Vec.filled(256, 0u32), used: [], next: FIRST }, temps: [], evals: [], tests: [], trees: [], kids: [], stack: [], sets: [], bounds: [], bindings: [],
-        cases: [], rests: [], known: [], states: [], work: [], place: [], moved: [], asks_null: false, yes_set: NONE, no_set: NONE, nodes: [], order: [], marks: [],
+        cases: [], rests: [], known: [], states: [], work: [], place: [], moved: [], asks_null: false, here: Two { yes: 0, no: 0 }, both_ends: false, yes_set: NONE, no_set: NONE, nodes: [], order: [], marks: [],
     }
 }
 
@@ -244,6 +254,7 @@ pub fn Dag.start(mut g: Dag, b: bound.Body, ty: u32, syntax: u32) {
     g.moved.clear()
     g.nodes.clear()
     g.order.clear()
+    g.both_ends = false
     g.trees.push(Tree { kind: YES, x: 0, y: 0, canon: YES.to_u32(), syntax: NONE })
     g.trees.push(Tree { kind: NO, x: 0, y: 0, canon: NO.to_u32(), syntax: NONE })
     let canon = g.pairs.id(C_ROOT, 0)
@@ -436,7 +447,7 @@ priv fn Dag.join(mut g: Dag, base: u64, kind: u8, nothing: u32, decides: u32, ta
 priv fn Dag.any_of(mut g: Dag, mut b: bound.Body, d: code.Program, base: u64) -> u32 {
     let r = g.join(base, OR, FALSE, TRUE, C_OR)
     let t = g.tree(r)
-    if t.kind != OR { return r }
+    if t.kind != OR || d.roslyn < code.V5_12 { return r }
     let input = NONE
     let first = g.tree(g.kids[t.x.to_u64()])
     if first.kind == AMONG { input = first.x }
@@ -892,7 +903,7 @@ priv fn Dag.either(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, p
     let run = g.constants_first(trees)
     let tree = trees[0]
     let next: u64 = 1
-    if run > 2 {
+    if run > 2 && d.roslyn >= code.V5_12 {
         let of = g.probe(g.tree(tree).x).input
         let whole = g.everything(b, d, of)
         if whole != NONE {
@@ -946,7 +957,9 @@ priv fn Dag.of_constants(mut g: Dag, b: bound.Body, whole: u32, trees: Vec<u32>,
 /// Tests that the value is there and of type `ty`; gives it as that type.
 priv fn Dag.convert(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, ty: u32, explicit: bool, syntax: u32) -> u32 {
     let from = g.temp(input).ty
-    if b.may_be_null(d, from) {
+    // A slice is taken to be there.
+    let of = g.temp(input).source
+    if b.may_be_null(d, from) && (of == NONE || g.eval(of).kind != SLICED) {
         let t = g.add_test(b, Test { kind: NOT_NULL, mode: 0, explicit, input, ty: 0, value: 0, canon: 0, syntax })
         let one = g.one(t)
         g.stack.push(one)
@@ -1052,7 +1065,7 @@ priv fn Dag.list(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, p: 
     }
     let sliced = false
     for i in 0..n { if b.pat_at(b.item(p.a, i)).kind == pattern.SLICE { sliced = true } }
-    if !(sliced && n == 1) {
+    if !(sliced && n == 1 && b.pat_at(b.item(p.a, 0)).a == NONE) {
         let l = b.length_of(d, p.narrowed)
         let hold = b.add(bound.PLACEHOLDER, p.narrowed, NONE, 0, 0, p.syntax)
         b.targets.push(bound.Target { method: l.method, owner: l.owner, args: 0, ret: types.INT, ret_ref: 0 })
@@ -1065,17 +1078,29 @@ priv fn Dag.list(mut g: Dag, mut b: bound.Body, d: code.Program, input: u32, p: 
         g.stack.push(a)
         let v = b.node(b.int((if sliced { n - 1 } else { n }).cast_signed(), p.syntax)).value
         let t = g.add_test(b, Test { kind: if sliced { RELATION } else { IS_VALUE }, mode: if sliced { bound.GE } else { 0 }, explicit: false, input: length, ty: types.INT, value: v, canon: 0, syntax: p.syntax })
-        let one = g.one(t)
-        g.stack.push(one)
+        // No length is less than nothing.
+        if !(sliced && n == 1) { let one = g.one(t); g.stack.push(one) }
         let after = false
         for i in 0..n {
             let q = b.item(p.a, i)
             let kind = b.pat_at(q).kind
-            if kind == pattern.SLICE { after = true; continue }
+            if kind == pattern.SLICE {
+                after = true
+                let s = b.pat_at(q)
+                if s.a == NONE { continue }
+                let last = n - 1 - i
+                let symbol = g.pairs.id(g.pairs.id(g.pairs.id(C_SLICE, i), last), b.f.types.plain(p.narrowed))
+                let e = g.add_eval(b, Eval { kind: SLICED, ty: last, member: s.c, input: at, x: i.cast_signed(), length, target: NONE, out: 0, count: 0, canon: 0, symbol, syntax: b.pat_at(s.a).syntax }, [b.ty(s.c)])
+                let a = g.act(b, e)
+                g.stack.push(a)
+                let r = g.make(mut b, d, g.eval(e).out, s.a)
+                g.stack.push(r.no)
+                continue
+            }
             if kind == pattern.DISCARD && !loose { continue }
             let x = if after { i.cast_signed() - n.cast_signed() } else { i.cast_signed() }
             let symbol = g.pairs.id(g.pairs.id(C_ITEM, x.cast_unsigned()), b.f.types.plain(p.narrowed))
-            let e = g.add_eval(b, Eval { kind: ITEM, ty: if loose { p.narrowed } else { 0 }, member: p.c, input: at, x, length, target: NONE, out: 0, count: 0, canon: 0, symbol, syntax: p.syntax }, [b.ty(p.c)])
+            let e = g.add_eval(b, Eval { kind: if p.flags & pattern.BY_INDEX != 0 { BY_INDEX } else { ITEM }, ty: if loose { p.narrowed } else { 0 }, member: p.c, input: at, x, length, target: NONE, out: 0, count: 0, canon: 0, symbol, syntax: p.syntax }, [b.ty(p.c)])
             let a = g.act(b, e)
             g.stack.push(a)
             let r = g.make(mut b, d, g.eval(e).out, q)
@@ -1205,6 +1230,7 @@ priv fn Dag.explore(mut g: Dag, mut b: bound.Body, d: code.Program) {
         let t = g.probe(probe)
         if t.kind == EVALUATE {
             let at = g.rests.len()
+            g.here = Two { yes: s.known, no: s.known_to }
             for i in s.from..s.to {
                 let r = g.rests[i.to_u64()]
                 g.moved.clear()
@@ -1484,7 +1510,7 @@ priv fn Dag.without(mut g: Dag, mut b: bound.Body, d: code.Program, tree: u32, e
             let p = g.eval(eval)
             let q = g.eval(o)
             if p.canon == q.canon { return TRUE }
-            if p.symbol == q.symbol && p.kind != STORE && g.temp(p.input).entity == g.temp(q.input).entity {
+            if g.temp(p.input).entity == g.temp(q.input).entity && (p.symbol == q.symbol && p.kind != STORE || g.meets(mut b, p, q)) {
                 for i in 0..p.count { g.moved.push(Two { yes: q.out + i, no: p.out + i }) }
                 return TRUE
             }
@@ -1530,6 +1556,21 @@ priv fn Dag.without(mut g: Dag, mut b: bound.Body, d: code.Program, tree: u32, e
             if t.kind == AND { g.all_of(base) } else { g.any_of(mut b, d, base) }
         }
     }
+}
+
+/// Are items counted from different ends the same one, by what is known of the length?
+priv fn Dag.meets(mut g: Dag, mut b: bound.Body, p: Eval, q: Eval) -> bool {
+    if p.kind != q.kind || p.kind != ITEM && p.kind != BY_INDEX || (p.x < 0) == (q.x < 0) { return false }
+    if b.f.types.plain(g.temp(p.input).ty) != b.f.types.plain(g.temp(q.input).ty) { return false }
+    let length = b.node(b.int(if p.x < 0 { q.x - p.x } else { p.x - q.x }, p.syntax)).value
+    let canon = g.temp(p.length).canon
+    for i in g.here.yes..g.here.no {
+        let known = g.known[i.to_u64()]
+        if known.temp != canon { continue }
+        if g.every(b, known.set, bound.EQ, length) { return true }
+        if g.some(b, known.set, bound.EQ, length) { g.both_ends = true }
+    }
+    false
 }
 
 priv fn Dag.replaced(mut g: Dag, b: bound.Body, temp: u32) -> u32 {

@@ -143,7 +143,8 @@ fn Walk.value(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
             r = v & ~3u32
         }
         bound.IMPLICIT_INDEX => { r = w.implicit_index(mut b, d, n); place = w.place }
-        bound.QUERY_VARIABLE => { r = w.value(mut b, d, n.a); place = w.place }
+        // Never null, whatever it is.
+        bound.QUERY_VARIABLE => { w.hushed += 1; let _ = w.value(mut b, d, n.a); w.hushed -= 1; r = w.plain(b, n.ty) << 2 }
         bound.DYNAMIC_OP => { let _ = w.value(mut b, d, n.a); w.merge(); r = w.plain(b, n.ty) << 2 }
         bound.CALL_POINTER => { let _ = w.value(mut b, d, n.a); w.merge(); w.all(mut b, d, n.c); r = w.plain(b, n.ty) << 2 }
         bound.FROM_END | bound.ADDRESS_OF | bound.DEREF | bound.REF_ACCESS => { let v = w.value(mut b, d, n.a); w.merge(); r = if same(b, b.old(n.a).ty, n.ty) { v } else { w.plain(b, n.ty) << 2 } }
@@ -179,7 +180,16 @@ fn Walk.referred(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, said:
 
 priv fn Walk.literal(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node) -> u32 {
     if b.values[n.value.to_u64()].ty == types.STRING { w.folded(mut b, d, n.syntax) }
-    if b.values[n.value.to_u64()].ty != types.NULL { return if n.ty == types.ERROR || n.ty == types.NULL { 0 } else { w.plain(b, n.ty) << 2 } }
+    if b.values[n.value.to_u64()].ty != types.NULL {
+        if n.ty == types.ERROR || n.ty == types.NULL { return 0 }
+        // `(string?)"a"` may be null, as it says.
+        let u = d.units[w.file.to_u64()]
+        if n.ty == types.STRING && n.syntax.to_u64() < u.tree.nodes.len() {
+            let at = inside_parentheses(u, n.syntax)
+            if u.kind(at) == node.CAST_EXPRESSION && u.kind(u.kid(at, 0)) == node.NULLABLE_TYPE { return w.plain(b, n.ty) << 2 | shape.MAYBE_NULL }
+        }
+        return w.plain(b, n.ty) << 2
+    }
     if w.is_suppressed(b, d, id) {
         if n.ty == types.ERROR || n.ty == types.NULL { return 0 }
         let u = d.units[w.file.to_u64()]
@@ -898,7 +908,14 @@ priv fn Walk.collection(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32
     let said = if aim == NONE { w.plain(b, n.ty) << 2 } else { aim }
     let item = w.item_from(mut b, d, said >> 2)
     if item != 0 && !same(b, w.shapes.ty(item), n.c) { item = 0 }
-    if n.b != NONE { w.hushed += 1; let _ = w.value(mut b, d, n.b); w.merge(); w.hushed -= 1 }
+    if n.b != NONE {
+        // Nobody wrote it, unless it has arguments.
+        let silent = b.old(n.b).syntax == n.syntax
+        if silent { w.hushed += 1 }
+        let _ = w.value(mut b, d, n.b)
+        w.merge()
+        if silent { w.hushed -= 1 }
+    }
     w.stands.push((said & ~3u32).to_u64())
     w.stand_slots.push(0)
     for i in 0..b.old_count(n.a) {
@@ -923,6 +940,12 @@ priv fn Walk.collection(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32
     said & ~3u32
 }
 
+/// Is it, in a tuple, converted by itself: another tuple, a collection or `new()`?
+priv fn converts_itself(b: bound.Body, u: code.Unit, id: u32) -> bool {
+    let n = b.old(id)
+    n.op == bound.TUPLE && n.flags & bound.EXPLICIT == 0 || n.op == bound.MADE_COLLECTION || n.syntax != NONE && u.kind(n.syntax) == node.IMPLICIT_OBJECT_CREATION_EXPRESSION
+}
+
 priv fn Walk.tuple(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: bound.Node, aim: u32) -> u32 {
     let count = b.old_count(n.a)
     let all: Vec<u32> = []
@@ -944,8 +967,7 @@ priv fn Walk.tuple(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32, n: 
             v = w.aimed(mut b, d, p.operand, said)
             w.merge()
             v = w.convert(mut b, d, Cast { id: NONE, operand: p.operand, mode: p.mode, said, legacy: true, who: NOBODY, top: true, rest: true, track: false, explicit: true, quiet: false, token: NONE, made: false }, v)
-        } else if aim != NONE && b.old(peel(b, e, false).operand).op == bound.TUPLE && b.old(peel(b, e, false).operand).flags & bound.EXPLICIT == 0 && w.shapes.arg(aim >> 2, i) >> 2 != 0 {
-            // A tuple in a tuple is converted by itself.
+        } else if aim != NONE && converts_itself(b, d.units[w.file.to_u64()], peel(b, e, false).operand) && w.shapes.arg(aim >> 2, i) >> 2 != 0 {
             v = w.into(mut b, d, e, w.shapes.arg(aim >> 2, i), false, NOBODY, true)
         } else { v = w.value(mut b, d, e) }
         w.merge()

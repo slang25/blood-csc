@@ -10,11 +10,15 @@ pub struct Finder {
     pub log: diag.Log
     /// Is `#nullable enable` the default?
     pub nullable: bool
+    /// Is a program made, and not a library?
+    pub program: bool
     /// Uses of what is obsolete, not told of yet.
     pub olds: Vec<obsolete.Use>
+    /// The folder that paths of sources start at, for messages that name one.
+    pub folder: str
 }
 
-pub fn Finder.new(move t: types.Types) -> Finder { Finder { types: move t, need: world.NONE, log: diag.Log.new(), nullable: true, olds: [] } }
+pub fn Finder.new(move t: types.Types) -> Finder { Finder { types: move t, need: world.NONE, log: diag.Log.new(), nullable: true, program: false, olds: [], folder: "" } }
 
 /// Says what is wrong, and where. Real diagnostics come later.
 @cold
@@ -104,7 +108,7 @@ pub fn Finder.ty(mut f: Finder, d: code.Program, c: code.Context, id: u32) -> u3
         _ => {
             let g = f.space_or_type(d, c, id, true)
             if g.ty == 0 && f.need == world.NONE { f.unknown(d, c, id) }
-            f.uses_type(d, g.ty, c.file, id)
+            f.uses_type(d, g.ty, c, id)
             g.ty
         }
     }
@@ -113,6 +117,7 @@ pub fn Finder.ty(mut f: Finder, d: code.Program, c: code.Context, id: u32) -> u3
 /// Does `?` on a reference type mean something at that token?
 pub fn code.Program.says_null(d: code.Program, file: u32, token: u32) -> bool {
     let u = d.units[file.to_u64()]
+    if u.is_added(token) { return false }
     let r = d.nullable
     if u.tokens.nullable.len() == 0 { return r }
     let at = u.tokens.starts[token.to_u64()]
@@ -216,7 +221,7 @@ pub fn Finder.space_or_type(mut f: Finder, d: code.Program, c: code.Context, id:
             let right = u.kid(id, 1)
             let name = u.name(right)
             let g = f.space_or_type(d, c, left, usings)
-            f.uses_type(d, g.ty, c.file, left)
+            f.uses_type(d, g.ty, c, left)
             let args = f.type_args(d, c, right)
             let r = f.inside(d, c, g, name, args)
             f.eclipse(d, c, r.ty, name, right)
@@ -227,7 +232,16 @@ pub fn Finder.space_or_type(mut f: Finder, d: code.Program, c: code.Context, id:
             let right = u.kid(id, 1)
             let name = u.name(right)
             let g = Found { ty: 0, space: 0 }
-            if u.token(u.node(alias).main) != kind.C_GLOBAL { g = f.simple(d, c, u.name(alias), [], usings) }
+            if u.token(u.node(alias).main) != kind.C_GLOBAL {
+                g = NOT_FOUND
+                // Those of references are there for the other directives beside them.
+                let s = c.scope
+                while s != world.NONE && g.space == world.NONE {
+                    for a in d.scopes[s.to_u64()].aliases { if a.node == world.NONE && a.name == u.name(alias) { g.space = a.space } }
+                    s = d.scopes[s.to_u64()].parent
+                }
+                if g.space == world.NONE { g = f.simple(d, c, u.name(alias), [], usings) }
+            }
             let args = f.type_args(d, c, right)
             let r = f.inside(d, c, g, name, args)
             f.eclipse(d, c, r.ty, name, right)
@@ -247,7 +261,7 @@ pub fn Finder.eclipse(mut f: Finder, d: code.Program, c: code.Context, ty: u32, 
     let other = d.w.find_def(x.space, name, x.arity)
     while other != world.NONE {
         let y = d.w.def(other)
-        if y.image != d.image && (y.flags & world.ACCESS == 1 || d.w.friends[y.image.to_u64()]) { break }
+        if y.image != d.image && (y.flags & world.ACCESS == 1 || d.w.friends[y.image.to_u64()] && y.flags & world.ACCESS != 3) { break }
         other = y.twin
     }
     if other == world.NONE { return }
@@ -259,7 +273,11 @@ pub fn Finder.eclipse(mut f: Finder, d: code.Program, c: code.Context, ty: u32, 
     if x.arity > 0 { mine.push_byte('>') }
     let mine = std.bytes.Bytes.into_str_lossy(move mine)
     let theirs = if x.arity == 0 && d.w.def(other).this != 0 && d.w.def(other).this < types.VALUE_TYPE { f.type_name(d, c, d.w.def(other).this) } else { mine.clone() }
-    f.log.add(err.SAME_FULL_NAME_THIS_AGG_AGG, c.file, at.start, at.end, [d.units[c.file.to_u64()].path.clone(), mine, write.assembly_text(d, d.w.def(other).image), theirs])
+    let of = c.file
+    for p in d.parts { if p.def == def { of = p.file; break } }
+    let path = d.units[of.to_u64()].path.clone()
+    if f.folder != "" && !path.starts_with("/") { path = "${f.folder}/$path" }
+    f.log.add(err.SAME_FULL_NAME_THIS_AGG_AGG, c.file, at.start, at.end, [path, mine, write.assembly_text(d, d.w.def(other).image), theirs])
 }
 
 /// The type arguments of a GenericName; none for a plain name. `Name<,>` gives zeros.
@@ -406,6 +424,8 @@ pub fn Finder.display(f: Finder, d: code.Program, c: code.Context, ty: u32, mut 
     match t.kind {
         types.VAR => out.push_bytes(d.names.text(d.w.type_params[(d.w.def(c.def).type_params + t.of).to_u64()].name))
         types.SZ_ARRAY => { f.display(d, c, t.of, mut out); out.push_str("[]") }
+        types.MD_ARRAY => { f.display(d, c, t.of, mut out); out.push_byte('['); for _ in 1..t.rank { out.push_byte(',') }; out.push_byte(']') }
+        types.NAMED if t.of == d.w.known[import.NULLABLE.to_u64()] && f.types.arg(ty, 0) != 0 => { f.display(d, c, f.types.arg(ty, 0), mut out); out.push_byte('?') }
         types.NAMED => f.display_named(d, c, ty, t.of, mut out)
         _ => d.w.show_type(f.types, d.names, ty, mut out)
     }

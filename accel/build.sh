@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the stand-in for `dotnet` and the recorder that goes with it, into one folder:
+# Builds the stand-in for `dotnet`, the recorder that goes with it, and our C# compiler, into one folder:
 #
 #     accel/build.sh ~/some/folder
 #     PATH=~/some/folder:$PATH dotnet build
@@ -19,6 +19,7 @@ name=Recorder.$(sha256sum "$made/Recorder.dll" | cut -c1-12).dll
 find "$to" -maxdepth 1 -name 'Recorder.*.dll' ! -name "$name" -delete
 cp "$made/Recorder.dll" "$to/$name"
 for f in Versions.dll Versions.runtimeconfig.json; do cp "$made/versions/$f" "$to/.$f.new" && mv "$to/.$f.new" "$to/$f"; done
+host/build.sh "$to" >&2
 # into place in one step, as the old one may be running
 cp "$made/dotnet" "$to/.dotnet.new" && mv "$to/.dotnet.new" "$to/dotnet"
 echo "$to/dotnet"

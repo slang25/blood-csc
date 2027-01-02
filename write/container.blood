@@ -13,9 +13,29 @@ pub struct Options {
     pub allow_unsafe: bool
     pub high_entropy: bool
     pub debug: Debug
+    /// A library, or a program, and whether that has a window.
+    pub kind: u8
+    /// The version of Windows that it says to need, 0 for the usual one.
+    pub system: [u32; 2]
+    /// The file with both keys, to sign it with; nothing if that is not wanted.
+    pub secret: Vec<u8>
+    /// What Windows is to know of a program, and files to keep inside.
+    pub manifest: Vec<u8>
+    pub resources: Vec<Resource>
+    /// The method that a program starts with, or NONE.
+    pub start: u32
+    /// Is there to be a reference assembly too?
+    pub reference: bool
 }
 
-pub fn Options.new(name: str) -> Options { Options { file: std.bytes.of_str("$name.dll"), key: [], public_sign: false, allow_unsafe: true, high_entropy: false, debug: Debug.new() } }
+pub const LIBRARY: u8 = 0
+pub const PROGRAM: u8 = 1
+pub const WINDOWED: u8 = 2
+
+/// A file inside an assembly.
+pub struct Resource { pub name: str, pub data: Vec<u8>, pub public: bool }
+
+pub fn Options.new(name: str) -> Options { Options { file: std.bytes.of_str("$name.dll"), key: [], public_sign: false, allow_unsafe: true, high_entropy: false, debug: Debug.new(), kind: LIBRARY, system: [0u32; 2], secret: [], manifest: [], resources: [], start: NONE, reference: false } }
 
 /// The public key in a key file, which may have the private one with it; nothing if it is neither.
 pub fn public_key(file: [u8]) -> Vec<u8> {
@@ -88,8 +108,32 @@ priv fn close_block(mut out: Vec<u8>, at: u64) {
     out[at + 1] = (n >> 8 & 0xFF).to_u8()
 }
 
-/// The resources of a library: only its version. `base` is where they are in memory.
-fn Attributes.resources(a: Attributes, file: [u8], base: u32) -> Vec<u8> {
+/// What Windows looks for: the version, and the manifest if there is one. `base` is where that is in memory.
+fn Attributes.resources(a: Attributes, o: Options, base: u32) -> Vec<u8> {
+    // By number: 16 is a version, 24 a manifest, which is called 1 in a program and 2 in a library.
+    let all: Vec<(u32, u32, Vec<u8>)> = [(16u32, 1u32, a.version_block(o.file, o.kind == LIBRARY))].to_vec()
+    if o.manifest.len() > 0 { all.push((24, if o.kind == LIBRARY { 2 } else { 1 }, o.manifest.clone())) }
+    // Three levels of directories: of types, names and languages; the last two have one entry each.
+    let n = all.len().to_u32()
+    let tree = 16 + 56 * n
+    let r: Vec<u8> = []
+    let data: Vec<u8> = []
+    for x in [0u32, 0, 0, n << 16] { put_u32(mut r, x) }
+    for i in 0..n { put_u32(mut r, all[i.to_u64()].0); put_u32(mut r, 0x80000000 | 16 + 8 * n + 48 * i) }
+    for i in 0..n {
+        let at = 16 + 8 * n + 48 * i
+        for x in [0u32, 0, 0, 0x10000, all[i.to_u64()].1, 0x80000000 | at + 24, 0, 0, 0, 0x10000, 0, tree + data.len().to_u32()] { put_u32(mut r, x) }
+        for x in [base + tree + 16 + data.len().to_u32(), all[i.to_u64()].2.len().to_u32(), 0, 0] { put_u32(mut data, x) }
+        for c in all[i.to_u64()].2 { data.push(c) }
+        pad(mut data, 4)
+    }
+    for c in data { r.push(c) }
+    // Roslyn ends it with one more byte and what that needs.
+    put_u32(mut r, 0)
+    r
+}
+
+priv fn Attributes.version_block(a: Attributes, file: [u8], library: bool) -> Vec<u8> {
     let version = version_in(a.facts[FACT_VERSION])
     let dotted = units(std.bytes.of_str("${version[0]}.${version[1]}.${version[2]}.${version[3]}"))
     let file_version = if a.stated[FACT_FILE_VERSION] { a.facts[FACT_FILE_VERSION].clone() } else { dotted.clone() }
@@ -98,7 +142,7 @@ fn Attributes.resources(a: Attributes, file: [u8], base: u32) -> Vec<u8> {
     let whole = open_block(mut out, "VS_VERSION_INFO", 52, 0)
     let v = version_in(file_version)
     let p = version_in(product_version)
-    for x in [0xFEEF04BDu32, 0x10000, v[0] << 16 | v[1], v[2] << 16 | v[3], p[0] << 16 | p[1], p[2] << 16 | p[3], 0x3F, 0, 4, 2, 0, 0, 0] { put_u32(mut out, x) }
+    for x in [0xFEEF04BDu32, 0x10000, v[0] << 16 | v[1], v[2] << 16 | v[3], p[0] << 16 | p[1], p[2] << 16 | p[3], 0x3F, 0, 4, if library { 2 } else { 1 }, 0, 0, 0] { put_u32(mut out, x) }
     let vars = open_block(mut out, "VarFileInfo", 0, 1)
     let language = open_block(mut out, "Translation", 4, 0)
     put_u32(mut out, 1200 << 16)
@@ -128,19 +172,12 @@ fn Attributes.resources(a: Attributes, file: [u8], base: u32) -> Vec<u8> {
     close_block(mut out, table)
     close_block(mut out, strings)
     close_block(mut out, whole)
-    // Three levels of directories, of one entry each: the type, which is 16 for a version, the name, and the language.
-    let r: Vec<u8> = []
-    for (id, to) in [(16u32, 0x80000018u32), (1, 0x80000030), (0, 0x48)] { for x in [0u32, 0, 0, 0x10000, id, to] { put_u32(mut r, x) } }
-    for x in [base + 0x58, out.len().to_u32(), 0, 0] { put_u32(mut r, x) }
-    for c in out { r.push(c) }
-    pad(mut r, 4)
-    // Roslyn ends it with one more byte and what that needs.
-    put_u32(mut r, 0)
-    r
+    out
 }
 
 // Kinds of entries in the debug directory.
 const CODE_VIEW: u32 = 2
+const INSIDE: u32 = 17
 const REPRODUCIBLE: u32 = 16
 const PDB_CHECKSUM: u32 = 19
 
@@ -167,7 +204,10 @@ priv fn aligned(x: u64, n: u64) -> u64 { (x + n - 1) / n * n }
 
 priv fn pad_bytes(mut out: std.bytes.Bytes, n: u64) { while out.len() % n != 0 { out.push_byte(0) } }
 
-fn container(mut t: tables.Tables, il: Vec<u8>, data: Vec<u8>, a: Attributes, o: Options, entries: Vec<Entry>) -> Vec<u8> {
+fn container(mut t: tables.Tables, il: Vec<u8>, data: Vec<u8>, a: Attributes, o: Options, entries: Vec<Entry>, entry_point: u32, cut: bool) -> Vec<u8> fails { accel.Stuck } {
+    // Where the code lies. A reference assembly has a section with its id before it.
+    let va: u32 = if cut { 0x2000 + MORE } else { 0x2000 }
+    let at: u32 = if cut { 0x600 } else { 0x200 }
     // What a signature needs; nothing without a key.
     let signature: u64 = if o.key.len() == 0 { 0 } else if o.key.len() < 160 { 128 } else { o.key.len() - 32 }
     let guid: u64 = 0
@@ -177,7 +217,10 @@ fn container(mut t: tables.Tables, il: Vec<u8>, data: Vec<u8>, a: Attributes, o:
     t.write(mut meta, mut guid, mut field_rva_at, mut field_rva_stride)
     // Everything in the one section for code: offsets from its start.
     let meta_at = aligned(0x50 + il.len(), 4)
-    let sign_at = meta_at + meta.len()
+    let files_at = meta_at + meta.len()
+    let files: u64 = 0
+    if !cut { for x in o.resources { files += aligned(4 + x.data.len(), 8) } }
+    let sign_at = files_at + files
     let debug_at = sign_at + signature
     let debug_end = debug_at + 28 * entries.len()
     let import_at = debug_end
@@ -186,7 +229,7 @@ fn container(mut t: tables.Tables, il: Vec<u8>, data: Vec<u8>, a: Attributes, o:
     let data_at = aligned(entry + 6, 8)
     let rva_count = t.count(metadata.FIELD_RVA).to_u64()
     if rva_count > 0 {
-        let delta = 0x2000u32 + data_at.to_u32()
+        let delta = va + data_at.to_u32()
         for i in 0..rva_count {
             let at = field_rva_at + i * field_rva_stride
             let v = std.bytes.load_u32_le(meta, at) + delta
@@ -197,44 +240,53 @@ fn container(mut t: tables.Tables, il: Vec<u8>, data: Vec<u8>, a: Attributes, o:
         }
     }
     let text = std.bytes.Bytes.with_capacity(data_at + data.len() + 0x200)
-    text.push_u32_le(0x2000 + import_at.to_u32() + 52)
+    text.push_u32_le(va + import_at.to_u32() + 52)
     text.push_u32_le(0)
     text.push_u32_le(72)
     text.push_u32_le(0x50002)
-    text.push_u32_le(0x2000 + meta_at.to_u32())
+    text.push_u32_le(va + meta_at.to_u32())
     text.push_u32_le(meta.len().to_u32())
-    text.push_u32_le(if o.public_sign && signature > 0 { 9 } else { 1 })
-    for _ in 0..3 { text.push_u32_le(0) }
-    if signature > 0 { text.push_u32_le(0x2000 + sign_at.to_u32()); text.push_u32_le(signature.to_u32()) }
+    text.push_u32_le(if (o.public_sign || o.secret.len() > 0) && signature > 0 { 9 } else { 1 })
+    text.push_u32_le(entry_point)
+    text.push_u32_le(if files > 0 { va + files_at.to_u32() } else { 0 })
+    text.push_u32_le(files.to_u32())
+    if signature > 0 { text.push_u32_le(va + sign_at.to_u32()); text.push_u32_le(signature.to_u32()) }
     while text.len() < 0x50 { text.push_byte(0) }
     text.push_bytes(il)
     pad_bytes(mut text, 4)
     text.push_bytes(meta)
+    for x in o.resources {
+        if cut { break }
+        text.push_u32_le(x.data.len().to_u32())
+        text.push_bytes(x.data)
+        while (text.len() - files_at) % 8 != 0 { text.push_byte(0) }
+    }
     for _ in 0..signature { text.push_byte(0) }
     let next = debug_end.to_u32()
     for e in entries {
         let n = e.data.len().to_u32()
-        for v in [0u32, e.stamp, e.version, e.kind, n, if n > 0 { 0x2000 + next } else { 0 }, if n > 0 { 0x200 + next } else { 0 }] { text.push_u32_le(v) }
+        for v in [0u32, e.stamp, e.version, e.kind, n, if n > 0 { va + next } else { 0 }, if n > 0 { at + next } else { 0 }] { text.push_u32_le(v) }
         next += n
     }
     for e in entries { text.push_bytes(e.data) }
-    let base = 0x2000 + import_at.to_u32()
-    for v in [base + 40, 0, 0, base + 66, 0x2000, 0, 0, 0, 0, 0, base + 52, 0, 0] { text.push_u32_le(v) }
+    let base = va + import_at.to_u32()
+    for v in [base + 40, 0, 0, base + 66, va, 0, 0, 0, 0, 0, base + 52, 0, 0] { text.push_u32_le(v) }
     text.push_u16_le(0)
-    text.push_str("_CorDllMain")
+    text.push_str(if o.kind == LIBRARY { "_CorDllMain" } else { "_CorExeMain" })
     text.push_byte(0)
     text.push_str("mscoree.dll")
     text.push_byte(0)
     while text.len() < entry { text.push_byte(0) }
     text.push_u16_le(0x25FF)
-    text.push_u32_le(0x10002000)
+    let image: u32 = if o.kind == LIBRARY { 0x10000000 } else { 0x400000 }
+    text.push_u32_le(image + va)
     if data.len() > 0 {
         while text.len() < data_at { text.push_byte(0) }
         text.push_bytes(data)
     }
     let size = aligned(text.len(), 0x200)
-    let resources_at = aligned(0x2000 + text.len(), 0x2000).to_u32()
-    let resources = a.resources(o.file, resources_at)
+    let resources_at = aligned(va.to_u64() + text.len(), 0x2000).to_u32()
+    let resources = a.resources(o, resources_at)
     let resources_size = aligned(resources.len(), 0x200).to_u32()
     let reloc = resources_at + aligned(resources.len(), 0x2000).to_u32()
 
@@ -245,49 +297,49 @@ fn container(mut t: tables.Tables, il: Vec<u8>, data: Vec<u8>, a: Attributes, o:
     for c in [13u8, 13, 10, 0x24, 0, 0, 0, 0, 0, 0, 0] { out.push_byte(c) }
     out.push_u32_le(0x4550)
     out.push_u16_le(0x14C)
-    out.push_u16_le(3)
+    out.push_u16_le(if cut { 4 } else { 3 })
     let stamp_at = out.len()
-    let kind: u32 = if o.high_entropy { 0x85600003 } else { 0x85400003 }
-    for v in [0u32, 0, 0, 0x202200E0, 0x30010B, size.to_u32(), resources_size + 0x200, 0, 0x2000 + entry.to_u32(), 0x2000, resources_at, 0x10000000, 0x2000, 0x200, 4, 0, 4, 0, reloc + 0x2000, 0x200, 0, kind, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16] { out.push_u32_le(v) }
+    let kind: u32 = (if o.high_entropy { 0x85600000 } else { 0x85400000 }) | (if o.kind == WINDOWED { 2 } else { 3 })
+    let system: u32 = if o.system[0] != 0 { o.system[1] << 16 | o.system[0] } else { 4 }
+    for v in [0u32, 0, 0, if o.kind == LIBRARY { 0x202200E0 } else { 0x2200E0 }, 0x30010B, size.to_u32(), resources_size + (if cut { 0x400 } else { 0x200 }), 0, va + entry.to_u32(), va, if cut { 0x2000 } else { resources_at }, image, 0x2000, 0x200, 4, 0, system, 0, reloc + 0x2000, if cut { 0x400 } else { 0x200 }, 0, kind, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16] { out.push_u32_le(v) }
     let dirs: [u32; 32] = [0u32; 32]
-    dirs[2] = 0x2000 + import_at.to_u32()
+    dirs[2] = va + import_at.to_u32()
     dirs[3] = 0x4F
     dirs[4] = resources_at
     dirs[5] = resources.len().to_u32()
     dirs[10] = reloc
     dirs[11] = 12
-    dirs[12] = 0x2000 + debug_at.to_u32()
+    dirs[12] = va + debug_at.to_u32()
     dirs[13] = (debug_end - debug_at).to_u32()
-    dirs[24] = 0x2000
+    dirs[24] = va
     dirs[25] = 8
-    dirs[28] = 0x2008
+    dirs[28] = va + 8
     dirs[29] = 72
     for v in dirs { out.push_u32_le(v) }
+    if cut {
+        out.push_str(".mvid\0\0\0")
+        for v in [16u32, 0x2000, 0x200, 0x400, 0, 0, 0, 0x42000040] { out.push_u32_le(v) }
+    }
     out.push_str(".text\0\0\0")
-    for v in [text.len().to_u32(), 0x2000, size.to_u32(), 0x200, 0, 0, 0, 0x60000020] { out.push_u32_le(v) }
+    for v in [text.len().to_u32(), va, size.to_u32(), at, 0, 0, 0, 0x60000020] { out.push_u32_le(v) }
     out.push_str(".rsrc\0\0\0")
-    for v in [resources.len().to_u32(), resources_at, resources_size, 0x200 + size.to_u32(), 0, 0, 0, 0x40000040] { out.push_u32_le(v) }
+    for v in [resources.len().to_u32(), resources_at, resources_size, at + size.to_u32(), 0, 0, 0, 0x40000040] { out.push_u32_le(v) }
     out.push_str(".reloc\0\0")
-    for v in [12u32, reloc, 0x200, 0x200 + size.to_u32() + resources_size, 0, 0, 0, 0x42000040] { out.push_u32_le(v) }
+    for v in [12u32, reloc, 0x200, at + size.to_u32() + resources_size, 0, 0, 0, 0x42000040] { out.push_u32_le(v) }
     pad_bytes(mut out, 0x200)
+    if cut { for _ in 0..0x200 { out.push_byte(0) } }
     out.push_bytes(text.view_of())
     pad_bytes(mut out, 0x200)
     out.push_bytes(resources)
     pad_bytes(mut out, 0x200)
-    out.push_u32_le((0x2000 + entry.to_u32() + 2) & 0xFFFFF000)
+    out.push_u32_le((va + entry.to_u32() + 2) & 0xFFFFF000)
     out.push_u32_le(12)
     out.push_u16_le((0x3000 | ((entry.to_u32() + 2) & 0xFFF)).to_u16())
     out.push_u16_le(0)
     pad_bytes(mut out, 0x200)
     let res = std.bytes.Bytes.into_vec(move out)
-    // The hash with these places blank gives the module its id and the file its time.
-    let id = std.crypto.sha256(res)
-    let guid_at = 0x200 + meta_at + guid
-    for i in 0..16u64 { res[guid_at + i] = id[i] }
-    res[guid_at + 7] = id[7] & 0x0F | 0x40
-    res[guid_at + 8] = id[8] & 0x3F | 0x80
-    for i in 0..4u64 { res[stamp_at + i] = id[16 + i] }
-    res[stamp_at + 3] |= 0x80
+    // The hash of it all gives the module its id and the file its time; then it can be signed.
+    accel.give_id(mut res, accel.outer(res, if o.secret.len() > 0 { signature } else { 0 })?, o.secret)?
     res
 }
 

@@ -197,6 +197,7 @@ pub fn bound.Body.implicit(mut b: bound.Body, d: code.Program, from: u32, to: u3
     let p = b.f.types.plain(from)
     let q = b.f.types.plain(to)
     if p == q { return bound.IDENTITY }
+    if d.old_ints && (d.is_handle(p) && !b.is_reference(d, q) || d.is_handle(q)) && !b.is_nullable(d, q) { return bound.NO_CONVERSION }
     if p <= types.DECIMAL && q <= types.DECIMAL && p >= types.CHAR && q >= types.CHAR { return if widens(p, q) { bound.NUMERIC } else { bound.NO_CONVERSION } }
     let x = b.f.types.get(p)
     let y = b.f.types.get(q)
@@ -218,8 +219,8 @@ pub fn bound.Body.implicit(mut b: bound.Body, d: code.Program, from: u32, to: u3
         return if from == types.DYNAMIC { bound.FROM_DYNAMIC } else { b.span_conversion(d, p, q) }
     }
     if b.is_tuple(d, p) {
-        if b.is_tuple(d, q) && b.f.types.get(p).count == y.count {
-            for i in 0..y.count { if b.implicit(d, b.f.types.arg(p, i), b.f.types.arg(q, i)) == bound.NO_CONVERSION { return bound.NO_CONVERSION } }
+        if b.is_tuple(d, q) && b.width(d, p) == b.width(d, q) {
+            for i in 0..b.width(d, q) { if b.implicit(d, b.element(p, i), b.element(q, i)) == bound.NO_CONVERSION { return bound.NO_CONVERSION } }
             return bound.TUPLE_CONVERSION
         }
     }
@@ -234,14 +235,40 @@ pub fn bound.Body.void_pointer(mut b: bound.Body) -> u32 { b.f.types.wrap(types.
 
 pub fn bound.Body.is_tuple(b: bound.Body, d: code.Program, ty: u32) -> bool {
     let t = b.f.types.get(ty)
-    t.kind == types.NAMED && t.count >= 2 && t.count <= 8 && d.w.tuple_def(t.count) == t.of
+    t.kind == types.NAMED && t.count >= 2 && t.count <= 8 && d.w.tuple_def(t.count) == t.of && (t.count < 8 || b.width(d, b.f.types.arg(ty, 7)) > 0)
+}
+
+/// How many elements a tuple type has, with those in what `Rest` holds; 1 for the last one of those, 0 if it is none.
+pub fn bound.Body.width(b: bound.Body, d: code.Program, ty: u32) -> u32 {
+    let t = b.f.types.get(ty)
+    if t.kind != types.NAMED || t.count == 0 || t.count > 8 || d.w.tuple_def(t.count) != t.of { return 0 }
+    if t.count < 8 { return t.count }
+    let more = b.width(d, b.f.types.arg(ty, 7))
+    if more == 0 { 0 } else { 7 + more }
+}
+
+/// The type of element `i` of a tuple type.
+pub fn bound.Body.element(b: bound.Body, ty: u32, i: u32) -> u32 {
+    let at = ty
+    let k = i
+    while k >= 7 { at = b.f.types.arg(at, 7); k -= 7 }
+    b.f.types.arg(at, k)
+}
+
+/// The name of element `i` of a tuple type, or 0.
+pub fn bound.Body.element_label(b: bound.Body, ty: u32, i: u32) -> u32 {
+    let at = ty
+    let k = i
+    while k >= 7 { at = b.f.types.arg(at, 7); k -= 7 }
+    let labels = b.f.types.get(at).labels
+    if labels == 0 { 0 } else { b.f.types.lists[(labels + k).to_u64()] }
 }
 
 /// Arrays, spans and strings to spans.
 priv fn bound.Body.span_conversion(mut b: bound.Body, d: code.Program, p: u32, q: u32) -> u8 {
     let y = b.f.types.get(q)
     let k = d.w.known
-    if y.kind != types.NAMED || y.count != 1 { return bound.NO_CONVERSION }
+    if y.kind != types.NAMED || y.count != 1 || d.language < code.CS14 { return bound.NO_CONVERSION }
     let read_only = y.of == k[import.READONLY_SPAN.to_u64()]
     if !read_only && y.of != k[import.SPAN.to_u64()] { return bound.NO_CONVERSION }
     let to = b.f.types.arg(q, 0)
@@ -264,8 +291,8 @@ pub fn bound.Body.explicit(mut b: bound.Body, d: code.Program, from: u32, to: u3
     let q = b.f.types.plain(to)
     let x = b.f.types.get(p)
     let y = b.f.types.get(q)
-    let from_number = types.is_numeric(p)
-    let to_number = types.is_numeric(q)
+    let from_number = types.is_numeric(p) && !d.is_handle(p)
+    let to_number = types.is_numeric(q) && !d.is_handle(q)
     if from_number && to_number { return bound.NUMERIC_EXPLICIT }
     let from_enum = b.is_enum(d, p)
     let to_enum = b.is_enum(d, q)
@@ -273,8 +300,8 @@ pub fn bound.Body.explicit(mut b: bound.Body, d: code.Program, from: u32, to: u3
     let from_pointer = x.kind == types.POINTER || x.kind == types.FN_POINTER
     let to_pointer = y.kind == types.POINTER || y.kind == types.FN_POINTER
     if from_pointer && to_pointer { return bound.POINTER_TO_POINTER }
-    if from_pointer { return if types.is_integral(q) { bound.POINTER_TO_INTEGER } else { bound.NO_CONVERSION } }
-    if to_pointer { return if types.is_integral(p) { bound.INTEGER_TO_POINTER } else { bound.NO_CONVERSION } }
+    if from_pointer { return if types.is_integral(q) && !d.is_handle(q) { bound.POINTER_TO_INTEGER } else { bound.NO_CONVERSION } }
+    if to_pointer { return if types.is_integral(p) && !d.is_handle(p) { bound.INTEGER_TO_POINTER } else { bound.NO_CONVERSION } }
     if from == types.DYNAMIC { return bound.FROM_DYNAMIC }
     if b.is_nullable(d, p) || b.is_nullable(d, q) {
         let s = b.strip_nullable(d, p)
@@ -284,8 +311,8 @@ pub fn bound.Body.explicit(mut b: bound.Body, d: code.Program, from: u32, to: u3
             return if k == bound.IDENTITY || k == bound.NUMERIC || k == bound.NUMERIC_EXPLICIT || k == bound.ENUMERATION_EXPLICIT || k == bound.TUPLE_CONVERSION { bound.NULLABLE_EXPLICIT } else { bound.NO_CONVERSION }
         }
     }
-    if b.is_tuple(d, p) && b.is_tuple(d, q) && x.count == y.count {
-        for i in 0..y.count { if b.explicit(d, b.f.types.arg(p, i), b.f.types.arg(q, i)) == bound.NO_CONVERSION { return bound.NO_CONVERSION } }
+    if b.is_tuple(d, p) && b.is_tuple(d, q) && b.width(d, p) == b.width(d, q) {
+        for i in 0..b.width(d, q) { if b.explicit(d, b.element(p, i), b.element(q, i)) == bound.NO_CONVERSION { return bound.NO_CONVERSION } }
         return bound.TUPLE_CONVERSION
     }
     if b.is_type_param(p) || b.is_type_param(q) {
@@ -460,7 +487,7 @@ priv const NOWHERE: u32 = 0xFFFFFFFF
 priv fn bound.Body.may_convert(b: bound.Body, d: code.Program, ty: u32) -> bool {
     if b.is_type_param(ty) { return true }
     let t = b.f.types.get(ty)
-    if t.kind != types.NAMED || ty != types.DECIMAL && ty < types.DECIMAL || ty == types.STRING { return false }
+    if t.kind != types.NAMED || ty != types.DECIMAL && ty < types.DECIMAL || ty == types.STRING && d.language >= code.CS14 { return false }
     let k = b.def(d, t.of).kind
     k == world.CLASS || k == world.STRUCT
 }
@@ -568,8 +595,8 @@ pub fn bound.Body.standard(mut b: bound.Body, d: code.Program, id: u32, to: u32)
             let t = b.strip_nullable(d, to)
             if b.is_tuple(d, t) {
                 let count = b.count(n.a)
-                if b.f.types.get(t).count != count || count > 7 { return NONE }
-                for i in 0..count { if !b.classify(d, b.item(n.a, i), b.f.types.arg(t, i)).exists() { return NONE } }
+                if b.width(d, t) != count { return NONE }
+                for i in 0..count { if !b.classify(d, b.item(n.a, i), b.element(t, i)).exists() { return NONE } }
                 return plain(if t != to { bound.NULLABLE } else { bound.TUPLE_LITERAL })
             }
             if n.ty == types.ERROR { return NONE }
@@ -645,11 +672,11 @@ pub fn bound.Body.classify_cast(mut b: bound.Body, d: code.Program, id: u32, to:
 pub fn bound.Body.tuple_converts(mut b: bound.Body, d: code.Program, from: u32, to: u32, cast: bool) -> u8 {
     let p = b.strip_nullable(d, from)
     let q = b.strip_nullable(d, to)
-    if !b.is_tuple(d, p) || !b.is_tuple(d, q) || b.f.types.get(p).count != b.f.types.get(q).count { return bound.NO_CONVERSION }
+    if !b.is_tuple(d, p) || !b.is_tuple(d, q) || b.width(d, p) != b.width(d, q) { return bound.NO_CONVERSION }
     if p != from && q == to && !cast { return bound.NO_CONVERSION }
-    for i in 0..b.f.types.get(p).count {
-        let x = b.f.types.arg(p, i)
-        let y = b.f.types.arg(q, i)
+    for i in 0..b.width(d, p) {
+        let x = b.element(p, i)
+        let y = b.element(q, i)
         if b.implicit(d, x, y) != bound.NO_CONVERSION || cast && b.explicit(d, x, y) != bound.NO_CONVERSION { continue }
         if b.tuple_converts(d, x, y, cast) == bound.NO_CONVERSION && !b.user_conversion(d, 0xFFFFFFFF, x, y, cast).exists() { return bound.NO_CONVERSION }
     }

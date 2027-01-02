@@ -95,7 +95,7 @@ priv fn bound.Body.lies_in(mut b: bound.Body, d: code.Program, ty: u32, def: u32
 }
 
 /// Says something about a token of the current file.
-priv fn bound.Body.tell_token(mut b: bound.Body, d: code.Program, code: u16, token: u32, parts: [str]) {
+pub fn bound.Body.tell_token(mut b: bound.Body, d: code.Program, code: u16, token: u32, parts: [str]) {
     let t = d.units[b.at.file.to_u64()].tokens
     b.f.log.add(code, b.at.file, t.starts[token.to_u64()], t.ends[token.to_u64()], parts)
 }
@@ -149,7 +149,7 @@ priv fn bound.Body.attribute_names(mut b: bound.Body, d: code.Program, list: u32
         if u.kind(a) != node.ATTRIBUTE { continue }
         let said = b.f.log.all.len()
         let ty = write.attribute_type(mut b, d, b.at, a)
-        if ty != 0 { b.reserved(d, ty, a); b.f.uses_type(d, ty, b.at.file, u.kid(a, 0)) }
+        if ty != 0 { b.reserved(d, ty, a); b.f.uses_type(d, ty, b.at, u.kid(a, 0)); b.f.eclipse(d, b.at, ty, d.w.def(b.f.types.def(ty)).name, u.last_name(u.kid(a, 0))) }
         if ty != 0 || b.f.log.failed_since(said) { b.f.need = NONE; continue }
         b.f.need = NONE
         let name = u.kid(a, 0)
@@ -260,9 +260,11 @@ priv fn bound.Body.type_checks(mut b: bound.Body, d: code.Program, t: u32, parts
         b.at.def = x.outer
         b.hiding_check(d, (world.TYPES, t), main, d.w.def(x.outer), mods)
         b.at = at
+        b.tell_protected(d, (world.TYPES, t), mods, main)
     }
     if x.outer != NONE && x.arity > x.outer_arity { for p in parts { b.at.file = p.file; b.same_as_outer(d, p.node, x.outer) } }
     b.clashes_of_names(d, t)
+    b.tell_unequal(d, t, main)
     fill_rows(d, t, mut rows)
     for p in parts {
         let u = d.units[p.file.to_u64()]
@@ -408,7 +410,7 @@ pub fn row_of(d: code.Program, def: u32, file: u32, id: u32) -> (u32, u32) {
     field
 }
 
-priv fn bound.Body.row_name(b: bound.Body, d: code.Program, r: (u32, u32), owner: u32) -> str {
+pub fn bound.Body.row_name(b: bound.Body, d: code.Program, r: (u32, u32), owner: u32) -> str {
     match r.0 {
         world.METHODS => b.method_name(d, r.1, owner, 0)
         world.PROPERTIES => b.property_name(d, r.1, owner)
@@ -456,6 +458,7 @@ priv fn bound.Body.member_checks(mut b: bound.Body, d: code.Program, id: u32, ou
     if k == node.FIELD_DECLARATION {
         for v in fields { let r = row_in(rows, b.at.file, v); if r.1 != NONE && r.0 == world.FIELDS { b.hiding_check(d, r, u.node(v).main, x, mods) } }
         if mods & code.CONST != 0 { for v in fields { if u.find(v, node.EQUALS_VALUE_CLAUSE) == NONE { b.tell_token(d, err.CONST_VALUE_REQUIRED, u.node(v).main, []) } } }
+        for v in fields { b.tell_protected(d, row_in(rows, b.at.file, v), mods, u.node(v).main) }
         for v in fields { let r = row_in(rows, b.at.file, v); if r.1 != NONE && r.0 == world.FIELDS { b.less_visible(d, d.w.field(r.1).ty, d.w.field(r.1).flags, x, err.BAD_VIS_FIELD_TYPE, u.node(v).main, r) } }
         return
     }
@@ -489,7 +492,16 @@ priv fn bound.Body.member_checks(mut b: bound.Body, d: code.Program, id: u32, ou
         else if fields.len() == 0 { b.hiding_check(d, row, name, x, mods) }
         else { for v in fields { let r = row_in(rows, b.at.file, v); if r.1 != NONE { b.hiding_check(d, r, u.node(v).main, x, mods) } } }
     }
+    if !explicit && fields.len() == 0 { b.tell_protected(d, row, mods, name) }
+    for v in fields { b.tell_protected(d, row_in(rows, b.at.file, v), mods, u.node(v).main) }
     let accessors = u.find(id, node.ACCESSOR_LIST)
+    if accessors != NONE && row.0 == world.PROPERTIES {
+        let p = d.w.properties[row.1.to_u64()]
+        for a in u.kids(accessors) {
+            let m = if u.kind(a) == node.GET_ACCESSOR_DECLARATION { p.getter } else { p.setter }
+            if m != NONE { b.tell_protected(d, (world.METHODS, m), u.modifiers(a) | mods & code.OVERRIDE, u.node(a).main) }
+        }
+    }
     if row.0 == world.METHODS {
         let body = has_body(u, id)
         if k == node.CONSTRUCTOR_DECLARATION && mods & code.EXTERN != 0 && body { b.tell_token(d, err.EXTERN_HAS_BODY, name, [b.row_name(d, row, x.this)]) }
@@ -916,8 +928,22 @@ priv fn bound.Body.stands(mut b: bound.Body, d: code.Program, def: u32, at: u32,
     // An interface below it may do it.
     for t in b.interfaces_in(d, d.w.def(def).this) {
         let i = b.f.types.def(t)
+        if i < d.first && o.flags & world.STATIC != 0 && b.f.types.plain(t) != plain && says_static(d, i, o.name) { return true }
         if i < d.first || i >= world.MADE { if i < d.first && b.f.types.plain(t) != plain { for z in d.w.members_of(i) { if world.member_kind(z) == world.METHODS && d.w.method(world.member_index(z)).marks & world.EXPLICIT == 0 && d.w.method(world.member_index(z)).flags & (world.FINAL | 7) == world.FINAL | 1 { return true } } }; continue }
         for e in d.explicit[(i - d.first).to_u64()].clone() { if e.target == target { return true } }
+    }
+    false
+}
+
+/// Does an interface from elsewhere give a static member of another one a body? It is private there and has the full name.
+priv fn says_static(d: code.Program, def: u32, name: u32) -> bool {
+    let end = d.names.text(name)
+    for z in d.w.members_of(def) {
+        if world.member_kind(z) != world.METHODS { continue }
+        let y = d.w.method(world.member_index(z))
+        if y.flags & (world.STATIC | 7) != world.STATIC | 1 { continue }
+        let t = d.names.text(y.name)
+        if t.len() > end.len() && t[t.len() - end.len() - 1] == '.' && std.slice.eq(t[t.len() - end.len()..t.len()], end) { return true }
     }
     false
 }

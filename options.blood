@@ -6,6 +6,10 @@ priv struct Command {
     references: Vec<str>
     symbols: Vec<str>
     out: str
+    /// Where the reference assembly goes, if there is to be one.
+    reference: str
+    /// Where the documentation goes, likewise.
+    doc: str
     key: str
     options: write.Options
     nullable: bool
@@ -45,6 +49,21 @@ priv struct Command {
     doubtful: Vec<str>
     /// Messages have whole paths, even in the folder that the compiler was started in.
     whole: bool
+    /// What to keep in the PDB: files, or all sources; and the file for Source Link.
+    embed: Vec<str>
+    embed_all: bool
+    link: str
+    /// Files to keep in the assembly: as what, and whether others may see it.
+    resources: Vec<(str, str, bool)>
+    manifest: str
+    no_manifest: bool
+    /// Files that say how grave warnings are.
+    rulesets: Vec<str>
+    /// Configuration files, and what they say of our warnings for each source file; empty if nothing.
+    configs: Vec<str>
+    configured: Vec<Vec<(u32, u8)>>
+    /// The version of C#, as a PDB has it.
+    language: str
 }
 
 /// The words in a response file: apart where there is space, unless in quotes, up to `#`.
@@ -54,7 +73,13 @@ priv fn words(text: str, mut all: Vec<str>) {
         let quoted = false
         let any = false
         for c in std.bytes.of_str(line) {
-            if c == '"' { quoted = !quoted; any = true; continue }
+            if c == '"' {
+                quoted = !quoted
+                any = true
+                // In a list of files they also say what is one path.
+                if std.bytes.starts_with(word.view_of(), std.bytes.of_str("/embed:")) || std.bytes.starts_with(word.view_of(), std.bytes.of_str("-embed:")) { word.push_byte(c) }
+                continue
+            }
             if !quoted && (c == ' ' || c == '\t' || c == '\r') { if any { all.push(std.text.from_utf8_lossy(word.view_of())); word.clear(); any = false }; continue }
             if c == '#' && !any { break }
             word.push_byte(c)
@@ -66,10 +91,69 @@ priv fn words(text: str, mut all: Vec<str>) {
 
 /// Options that change nothing in the assembly, or only say what is done anyway. What is for analyzers and generators
 /// `host/Session.cs` reads for itself.
-priv const IGNORED: [str; 16] = [
-    "errorreport", "utf8output", "nologo", "noconfig", "nostdlib", "nostdlib+", "checksumalgorithm",
-    "additionalfile", "analyzerconfig", "generatedfilesout", "features", "langversion", "deterministic", "deterministic+", "delaysign-", "checked-",
+priv const IGNORED: [str; 13] = [
+    "errorreport", "utf8output", "nologo", "noconfig", "nostdlib", "nostdlib+",
+    "additionalfile", "generatedfilesout", "features", "deterministic", "deterministic+", "delaysign-", "checked-",
 ]
+
+/// The paths in a list, apart by `,` or `;` unless in quotes.
+priv fn listed(value: str) -> Vec<str> {
+    let r: Vec<str> = []
+    let one = std.bytes.Bytes.new()
+    let quoted = false
+    for c in std.bytes.of_str(value) {
+        if c == '"' { quoted = !quoted; continue }
+        if !quoted && (c == ',' || c == ';') { if one.len() > 0 { r.push(std.text.from_utf8_lossy(one.view_of())) }; one.clear(); continue }
+        one.push_byte(c)
+    }
+    if one.len() > 0 { r.push(std.text.from_utf8_lossy(one.view_of())) }
+    r
+}
+
+/// `FILE[,NAME[,public|private]]`; the name is that of the file if it is not there.
+priv fn resource_in(value: str) -> Option<(str, str, bool)> {
+    let w = value.replace("\"", "").split(",")
+    if w.len() > 3 || w[0] == "" { return .None }
+    let name: str = if w.len() > 1 && w[1] != "" { w[1].clone() } else { file_name(w[0]) }
+    let how: str = if w.len() > 2 { w[2].lower() } else { "public" }
+    if how != "public" && how != "private" { return .None }
+    .Some((w[0].clone(), name, how == "public"))
+}
+
+/// `6.00` as two numbers.
+priv fn system_in(value: str) -> Option<[u32; 2]> {
+    let w = value.split(".")
+    if w.len() != 2 { return .None }
+    let a = std.num.parse_u64(w[0]) catch { _ => return .None }
+    let b = std.num.parse_u64(w[1]) catch { _ => return .None }
+    if a > 65535 || b > 65535 { return .None }
+    .Some([a.to_u32(), b.to_u32()])
+}
+
+/// What a rule set says of the compiler's own warnings. Those with other files in them are not understood.
+priv fn Command.rules(mut c: Command, text: str) -> bool {
+    if text.contains("<Include ") { return false }
+    for part in text.split("<IncludeAll")[1..] { if value_of(part, "Action") != "Warning" { return false } }
+    for part in text.split("<Rule ")[1..] {
+        let id = value_of(part, "Id")
+        if !id.starts_with("CS") { continue }
+        match value_of(part, "Action") {
+            "Error" => numbers(id, mut c.strict)
+            "Warning" => numbers(id, mut c.lenient)
+            "None" | "Hidden" | "Info" => numbers(id, mut c.off)
+            _ => return false
+        }
+    }
+    true
+}
+
+/// The value of an attribute in the tag that `text` begins in.
+priv fn value_of(text: str, name: str) -> str {
+    let tag = text[0..text.find(">") ?? text.len()].clone()
+    let at = tag.find("$name=\"") ?? { return "" }
+    let rest = tag[at + name.len() + 2..].clone()
+    rest[0..rest.find("\"") ?? 0].clone()
+}
 
 /// The numbers in a list of warnings, `CS0168;219;nullable`. Others have a number made from their letters.
 priv fn numbers(value: str, mut all: Vec<u32>) {
@@ -86,11 +170,25 @@ priv fn holds(all: Vec<u32>, x: diag.Item) -> bool {
 
 /// What the command line makes of something that was found: 0 nothing, 1 a warning, 2 an error.
 priv fn Command.weight(c: Command, x: diag.Item) -> u8 {
-    if diag.is_experimental(x.code) { return if holds(c.off, x) { 0 } else { 2 } }
+    if diag.is_experimental(x.code) { return if holds(c.off, x) || !holds(c.strict, x) && c.said_of(x) is .Some(0) { 0 } else { 2 } }
     let level = diag.level(x.code)
     if level == 0 { return 2 }
     if level.to_u32() > c.level || holds(c.off, x) { return 0 }
-    if holds(c.strict, x) || c.all_strict && !holds(c.lenient, x) { 2 } else { 1 }
+    if holds(c.strict, x) { return 2 }
+    let soft = holds(c.lenient, x)
+    match c.said_of(x) {
+        .Some(0) => 0
+        .Some(2) if !soft => 2
+        _ => if c.all_strict && !soft { 2 } else { 1 }
+    }
+}
+
+/// What the configuration files say of something where it was found.
+priv fn Command.said_of(c: Command, x: diag.Item) -> Option<u8> {
+    if c.configured.len() == 0 || x.code == 0 || x.id != 0 { return .None }
+    let r: Option<u8> = .None
+    for y in c.configured[std.num.min(x.file.to_u64(), c.configured.len() - 1)] { if y.0 == x.code.to_u32() { r = .Some(y.1) } }
+    r
 }
 
 /// Prints what was found as `csc` does; true if there is an error. Reading the text of a file for its lines is only done here.
@@ -138,7 +236,7 @@ priv fn Command.in_doubt(c: Command, mut l: diag.Log, d: code.Program, doubtful:
 priv fn command(args: Vec<str>) -> Command needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let all: Vec<str> = []
     for a in args { if a.starts_with("@") { words(std.sys.Fs.read_text(a[1..].clone())?, mut all) } else { all.push(a.clone()) } }
-    let r = Command { sources: [], references: [], symbols: [], out: "", key: "", options: write.Options.new("a"), nullable: false, pdb: false, pdb_path: "", parallel: true, times: false, level: 4, off: [], strict: [], lenient: [], all_strict: false, refused: [], args: args.clone(), analyzers: [], analyze: true, roslyn: "", shared: false, serve: "", aot: "", only_aot: false, libraries: [], hashes: [], doubtful: [], whole: false }
+    let r = Command { sources: [], references: [], symbols: [], out: "", reference: "", doc: "", key: "", options: write.Options.new("a"), nullable: false, pdb: false, pdb_path: "", parallel: true, times: false, level: 4, off: [], strict: [], lenient: [], all_strict: false, refused: [], args: args.clone(), analyzers: [], analyze: true, roslyn: "", shared: false, serve: "", aot: "", only_aot: false, libraries: [], hashes: [], doubtful: [], whole: false, embed: [], embed_all: false, link: "", resources: [], manifest: "", no_manifest: false, rulesets: [], configs: [], configured: [], language: "" }
     r.options.allow_unsafe = false
     r.aot = "${std.path.parent(std.sys.Process.self_path() ?? "") ?? "/"}/aot"
     let optimize = false
@@ -149,9 +247,11 @@ priv fn command(args: Vec<str>) -> Command needs { std.sys.Fs, std.sys.Process }
         let name = body[0..colon].lower()
         let value: str = if colon < body.len() { body[colon + 1..].clone() } else { "" }
         match name {
-            "reference" | "r" => for p in value.split(";") { if p.contains("=") { r.refused.push(a.clone()) } else if p != "" { r.references.push(p.clone()) } }
+            "reference" | "r" => for p in value.split(";") { if p.starts_with("global=") || aliased(p).0 != "" && value.contains(";") { r.refused.push(a.clone()) } else if p != "" { r.references.push(p.clone()) } }
             "define" | "d" => for s in value.replace(",", ";").split(";") { if s != "" { r.symbols.push(s.clone()) } }
             "out" => r.out = value.clone()
+            "refout" => r.reference = value.clone()
+            "doc" => r.doc = value.clone()
             "keyfile" => r.key = value.clone()
             "publicsign" | "publicsign+" => r.options.public_sign = true
             "publicsign-" => r.options.public_sign = false
@@ -180,11 +280,21 @@ priv fn command(args: Vec<str>) -> Command needs { std.sys.Fs, std.sys.Process }
             "warnaserror" | "warnaserror+" => if value == "" { r.all_strict = true; r.lenient.clear() } else { numbers(value, mut r.strict) }
             "warnaserror-" => if value == "" { r.all_strict = false; r.strict.clear() } else { numbers(value, mut r.lenient) }
             "nullable-" => r.nullable = false
-            "debug" => { r.pdb = true; if value != "" && value != "portable" && value != "full" && value != "pdbonly" { r.refused.push(a.clone()) } }
+            "debug" => { r.pdb = true; r.options.debug.inside = value == "embedded"; if value != "" && value != "portable" && value != "full" && value != "pdbonly" && value != "embedded" { r.refused.push(a.clone()) } }
             "debug+" => { r.pdb = true; r.options.debug.plus = true }
             "debug-" => { r.pdb = false; r.options.debug.plus = false }
             "pdb" => r.pdb_path = value.clone()
-            "target" | "t" => if value != "library" { r.refused.push(a.clone()) }
+            "target" | "t" => match value.lower() { "library" => r.options.kind = write.LIBRARY, "exe" => r.options.kind = write.PROGRAM, "winexe" => r.options.kind = write.WINDOWED, _ => r.refused.push(a.clone()) }
+            "sourcelink" => r.link = value.clone()
+            "embed" => if value == "" { r.embed_all = true } else { for p in listed(value) { r.embed.push(p.clone()) } }
+            "resource" | "res" => if resource_in(value) is .Some(x) { r.resources.push(x) } else { r.refused.push(a.clone()) }
+            "subsystemversion" => if system_in(value) is .Some(v) { r.options.system = v } else { r.refused.push(a.clone()) }
+            "win32manifest" => r.manifest = value.clone()
+            "nowin32manifest" => r.no_manifest = true
+            "ruleset" => r.rulesets.push(value.clone())
+            "analyzerconfig" => for p in listed(value) { r.configs.push(p.clone()) }
+            "langversion" => r.language = value.lower()
+            "checksumalgorithm" => if value.lower() != "sha256" { r.refused.push(a.clone()) }
             "filealign" => if value != "512" { r.refused.push(a.clone()) }
             _ => {
                 let known = false
@@ -239,16 +349,53 @@ priv fn Command.conclude(mut c: Command, mut h: Host, move made: Option<Made>, e
     bad
 }
 
+/// Reads what the PDB is to keep, and finds what compresses it.
+priv fn Command.keep_sources(mut c: Command, d: code.Program) needs { std.sys.Fs, std.sys.Env, std.os.Libc, accel.Zlib } fails { std.sys.IoError, NoHost, accel.Stuck } {
+    if c.embed_all { for p in c.sources { c.embed.push(p.clone()) } }
+    if c.embed.len() == 0 && !c.options.debug.inside { return }
+    let folder = roslyn_folder(c)?
+    let root = folder.clone()
+    for _ in 0..4 { root = std.path.parent(root) ?? "/" }
+    if !there("$root/host/fxr") { root = dotnet_root() }
+    let libraries = accel.libraries(root, "$folder/csc")
+    if libraries.len() == 0 { fail NoHost { why: "there is no .NET; DOTNET_ROOT can say where it is" } }
+    c.options.debug.library = libraries[0].clone()
+    let sources: Map<str, u64> = Map.new()
+    for i in 0..d.units.len() - 1 { sources.insert(write.full_path(c.options.debug.folder, d.units[i].path), i) }
+    for p in c.embed {
+        let path = write.full_path(c.options.debug.folder, p)
+        let text: Vec<u8> = []
+        if sources.lookup(path) is .Some(i) {
+            if d.units[i].tokens.marks.len() > 0 { fail accel.Stuck { why: "/embed of a file with #line" } }
+            text = d.units[i].text[0..d.units[i].text.len() - lex.PADDING].to_vec()
+        } else { text = std.sys.Fs.read(p)? }
+        c.options.debug.with.insert(path, write.Embedded { packed: accel.packed_file(c.options.debug.library, text)?, hash: std.crypto.sha256(text).to_vec() })
+    }
+}
+
 /// `csc @file.rsp ..`: compiles into an assembly.
-priv fn compile_to_file(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Native, Managed, std.mem.Arena } fails { std.sys.IoError, std.Malformed, NoHost } {
+priv fn compile_to_file(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Native, Managed, std.mem.Arena, accel.Zlib } fails { std.sys.IoError, std.Malformed, NoHost, accel.Stuck } {
     let c = command(args)?
     if c.serve != "" { return serve(c)? }
     if c.refused.len() > 0 { for s in c.refused { std.sys.Stdio.eprintln("not supported: $s") }; return 1 }
     if c.key != "" {
         c.options.key = write.public_key(std.sys.Fs.read(c.key)?)
         if c.options.key.len() == 0 { std.sys.Stdio.eprintln("${c.key}: not a key"); return 1 }
-        if !c.options.public_sign { std.sys.Stdio.eprintln("not supported: signing; use /publicsign+"); return 1 }
+        if !c.options.public_sign {
+            c.options.secret = std.sys.Fs.read(c.key)?
+            if c.options.secret.len() < 20 || c.options.secret[0] != 7 { std.sys.Stdio.eprintln("not supported: a key file without the private key; use /publicsign+"); return 1 }
+        }
     }
+    for p in c.rulesets.clone() { if !c.rules(std.sys.Fs.read_text(p)?) { std.sys.Stdio.eprintln("not supported: rule set $p"); return 1 } }
+    let configs: Configs = configs_in(c.configs, folder_of_start())? ?? { std.sys.Stdio.eprintln("not supported: what a configuration file says of the compiler's warnings"); return 1 }
+    for (path, name, public) in c.resources { c.options.resources.push(write.Resource { name: name.clone(), data: std.sys.Fs.read(path)?, public }) }
+    if c.manifest != "" && !c.no_manifest { c.options.manifest = std.sys.Fs.read(c.manifest)? }
+    let roslyn = roslyn_of(c)?
+    if roslyn.manifest.len() > 0 { c.options.manifest = roslyn.manifest.clone() }
+    c.options.debug.compiler = roslyn.version.clone()
+    c.options.debug.runtime = roslyn.runtime.clone()
+    c.options.debug.language = language_of(c.language, roslyn.level)
+    if c.options.debug.language == "" { std.sys.Stdio.eprintln("not supported: /langversion:${c.language}"); return 1 }
     let missing = false
     for p in c.analyzers { if !there(p) { std.sys.Stdio.write_out("error CS0006: Metadata file '$p' could not be found\n")?; missing = true } }
     if missing { return 1 }
@@ -257,6 +404,7 @@ priv fn compile_to_file(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, s
     let us: str = if file.ends_with(".dll") { file[0..file.len() - 4].clone() } else { file.clone() }
     let f = find.Finder.new(types.Types.new())
     f.nullable = c.nullable
+    f.program = c.options.kind != write.LIBRARY
     if c.analyzers.len() > 0 { c.libraries = libraries(c.aot) }
     let extras = extras_of(c.analyzers, c.libraries.len() > 0)
     if c.libraries.len() > 0 { for x in extras { c.hashes.push(x.hash.clone()) } }
@@ -273,17 +421,32 @@ priv fn compile_to_file(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, s
         if c.times { std.sys.Stdio.write_out("waiting for generators ${(std.perf.now_ns() - t0) / 1000} us, ${m.files.len()} files\n")? }
         made = .Some(move m)
     }
+    let folder = folder_of_start()
+    for i in 0..read.units.len() {
+        if configs.says() { c.configured.push(configs.of(write.full_path(folder, read.units[i].path))) }
+        let full = write.full_path(folder, read.units[i].path)
+        if full != read.units[i].path { read.units[i].full = full }
+    }
+    f.folder = move folder
+    // For what is in none of them.
+    if configs.says() { c.configured.push(configs.of("")) }
     let d = declare_all(move read, c.symbols, c.times, mut f)?
     let pdb = ""
     d.debug = c.options.debug.plain
     d.debug_plus = c.options.debug.plus
+    if roslyn.level != 0 { d.roslyn = roslyn.level }
+    if c.options.debug.language != "preview" { let v = numbers_of(c.options.debug.language); d.language = (v[0] * 100 + v[1]).to_u32() }
+    if d.language < 1200 { std.sys.Stdio.eprintln("not supported: C# ${c.options.debug.language}"); return 1 }
     if c.pdb {
         d.pdb = true
-        pdb = if c.pdb_path != "" { c.pdb_path.clone() } else if c.out.ends_with(".dll") { "${c.out[0..c.out.len() - 4]}.pdb" } else { "${c.out}.pdb" }
+        pdb = if c.pdb_path != "" { c.pdb_path.clone() } else { std.path.with_extension(c.out, "pdb") ?? "${c.out}.pdb" }
         c.options.debug.folder = folder_of_start()
-        c.options.debug.path = std.bytes.of_str(write.full_path(c.options.debug.folder, pdb))
+        // One inside the assembly has no folder.
+        c.options.debug.path = std.bytes.of_str(if c.options.debug.inside { file_name(pdb) } else { write.full_path(c.options.debug.folder, pdb) })
         c.options.debug.symbols = c.symbols.clone()
         if made is .Some(m) { c.options.debug.own = own; for x in m.files { c.options.debug.written.push(x.kept.clone()) } }
+        if c.link != "" { c.options.debug.linked = true; c.options.debug.link = std.sys.Fs.read(c.link)? }
+        c.keep_sources(d)?
         for u in d.units { if u.tokens.odd { std.sys.Stdio.eprintln("not supported with /debug: #line with a span or #pragma checksum, in ${u.path}"); return 1 } }
     }
     let b = bound.Body.new(move f)
@@ -293,6 +456,16 @@ priv fn compile_to_file(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, s
     d.explicit = b.all_explicit(d)
     b.check_declarations(d)
     compile.prepare(mut d, mut b, c.symbols)
+    if d.old_ints {
+        for word in ["nint", "nuint"] {
+            let name = d.names.find(std.bytes.of_str(word))
+            if name == world.NONE { continue }
+            for i in 0..d.units.len() { if i != d.made.file.to_u64() { for t in d.units[i].tokens.names { if t == name { std.sys.Stdio.eprintln("not supported: $word where IntPtr is no number, in ${d.units[i].path}"); return 1 } } } }
+        }
+    }
+    let (start_with, waited) = b.find_start(d, c.options.kind != write.LIBRARY)
+    c.options.start = start_with
+    d.waited = waited
     d.explicit = b.all_explicit(d)
     if c.times { std.sys.Stdio.write_out("checking declarations ${(std.perf.now_ns() - start) / 1000} us\n")? }
     if b.f.log.has_errors() { let _ = c.conclude(mut h, move made, extras, mut b.f.log, d, false)?; return 1 }
@@ -300,16 +473,22 @@ priv fn compile_to_file(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, s
     let kept = compile_all(mut d, mut b, if c.parallel { std.tasks.Tasks.width() } else { 1 }, false, c.times, mut why)?
     b.watch_assembly(d)
     b.tell_unused(d)
+    let words: Vec<u8> = []
+    if c.doc != "" && !b.f.log.has_errors() { words = doc.write(mut b, d, us) }
     if c.conclude(mut h, move made, extras, mut b.f.log, d, true)? { return 1 }
     if why.len() > 0 { std.sys.Stdio.eprintln(std.text.from_utf8_lossy(why.view_of())); return 1 }
     let t0 = std.perf.now_ns()
     let failed: Vec<u64> = []
     let symbols: Vec<u8> = []
-    let image = write.assembly(mut b, d, kept, c.options, mut failed, mut symbols)
+    let other: Vec<u8> = []
+    c.options.reference = c.reference != ""
+    let image = write.assembly(mut b, d, kept, c.options, mut failed, mut symbols, mut other)?
     let t1 = std.perf.now_ns()
     if failed.len() > 0 { if b.failure.len() > 0 { std.sys.Stdio.eprintln(b.failure) }; for x in failed { std.sys.Stdio.eprintln("attribute not understood: ${d.place((x >> 32).to_u32(), (x & 0xFFFFFFFF).to_u32())}") }; return 1 }
     if c.times { std.sys.Stdio.write_out("writing ${(t1 - t0) / 1000} us, ${image.len()} bytes\n")? }
-    if c.pdb { std.sys.Fs.write(pdb, symbols)? }
+    if c.pdb && !c.options.debug.inside { std.sys.Fs.write(pdb, symbols)? }
+    if c.doc != "" { std.sys.Fs.write(c.doc, words)? }
+    if c.reference != "" { std.sys.Fs.write(c.reference, other)? }
     std.sys.Fs.write(c.out, image)?
     0
 }

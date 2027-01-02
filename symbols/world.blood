@@ -143,6 +143,9 @@ pub struct Method {
     pub node: u32
 }
 
+/// Is this, or the half of a partial method that it stands for, the one that does something? One that is `extern` does it elsewhere.
+pub fn Method.is_made(m: Method) -> bool { m.marks & HAS_BODY != 0 || m.flags & ELSEWHERE != 0 }
+
 @derive(Copy)
 pub struct Param {
     pub name: u32
@@ -247,6 +250,10 @@ pub fn member(name: u32, kind: u32, index: u32) -> u64 { name.to_u64() << 32 | (
 @derive(Copy)
 pub struct Space { pub parent: u32, pub name: u32 }
 
+/// The global namespace of references that are only there by an alias.
+@derive(Copy)
+pub struct Root { pub alias: u32, pub space: u32 }
+
 /// Who a referenced assembly is.
 /// `file` is the name of its file; `stamp` tells the file from others: time, size in memory and id.
 /// `new_rules`: its signatures say what may be kept as they do since there are `ref` fields.
@@ -273,6 +280,9 @@ pub struct World {
     pub text: Vec<u16>
     pub decimals: Vec<Decimal>
     pub spaces: Vec<Space>
+    pub roots: Vec<Root>
+    /// For each image the global namespace that its types are in, 0 for most.
+    pub root_of: Vec<u32>
     /// (container, name, arity) -> definition or namespace.
     pub index: Table
     /// For each reference: does it let our internals in?
@@ -308,9 +318,9 @@ pub struct World {
     pub accessor_next: Vec<(u32, u32)>
 }
 
-/// The parts are names: `text` is NONE without a message, `id` is 0 if the attribute gives no code of its own.
+/// The parts are names: `text` is NONE without a message, `id` is 0 if the attribute gives no code of its own, `url` if it has no link.
 @derive(Copy)
-pub struct Old { pub text: u32, pub id: u32, pub is_error: bool, pub experimental: bool }
+pub struct Old { pub text: u32, pub id: u32, pub url: u32, pub is_error: bool, pub experimental: bool }
 
 // ---- A hash table from u64 to u32 ----
 
@@ -388,6 +398,22 @@ pub fn World.add_space(mut w: World, parent: u32, name: u32) -> u32 {
     s
 }
 
+/// The global namespace behind an alias, a new one if there is none yet.
+pub fn World.add_root(mut w: World, alias: u32) -> u32 {
+    for r in w.roots { if r.alias == alias { return r.space } }
+    let space = w.spaces.len().to_u32()
+    w.spaces.push(Space { parent: 0, name: 0 })
+    w.roots.push(Root { alias, space })
+    space
+}
+
+/// Is it a global namespace, the usual one or that of an alias?
+pub fn World.is_root(w: World, space: u32) -> bool {
+    if space == 0 { return true }
+    for r in w.roots { if r.space == space { return true } }
+    false
+}
+
 /// The first of the types of that name and number of (own) type parameters in a namespace, or in a
 /// type if `container` has IN_TYPE. The others follow by `twin`.
 @inline
@@ -427,7 +453,7 @@ pub fn World.named(w: World, def: u32, name: u32) -> [u64] from { w } {
 pub fn World.new() -> World {
     World {
         conditional_types: [], assemblies: [], types: types.Types.new(), defs: [], methods: [], params: [], fields: [], properties: [], events: [], type_params: [],
-        members: [], consts: [Const { ty: 0, bits: 0 }], text: [], decimals: [], spaces: [Space { parent: 0, name: 0 }],
+        members: [], consts: [Const { ty: 0, bits: 0 }], text: [], decimals: [], spaces: [Space { parent: 0, name: 0 }], roots: [], root_of: [],
         index: Table.new(1 << 16), friends: [], extensions: [], builders: [], added: [], added_order: [], files: [], known: [], takes: [0], said: Vec.filled(SAID_KINDS, []), note_bytes: [], old: Table.new(1 << 10), olds: [], flows: Table.new(1 << 12), flow_marks: [],
         accessor_property: [], accessor_event: [], accessor_heads: Table.new(1 << 12), accessor_next: [],
     }
@@ -490,6 +516,12 @@ pub struct Made {
     pub properties: Vec<Property>
     pub impls: Vec<Impl>
     pub machines: Vec<Machine>
+    /// Which machine is a type (an even key) or runs a method (an odd one); there once `index` was called.
+    pub machine_at: Table
+    /// And which of `holders` a field is.
+    pub holder_at: Table
+    /// The methods of `forwarders` and `sealed`.
+    pub forwards: Table
     /// For each method, when it took its place in its type: methods of lambdas do once the code around them is done.
     pub placed: Vec<u32>
     pub places: u32
@@ -512,7 +544,27 @@ pub const AN_ASYNC_ITERATOR: u8 = 3
 
 pub const MADE: u32 = 0x40000000
 
-pub fn Made.new() -> Made { Made { defs: [], methods: [], params: [], fields: [], type_params: [], origins: [], consts: [], decimals: [], strings: [], notes: [], wrappers: [], forwarders: [], sealed: [], seals: [], holders: [], properties: [], impls: [], machines: [], placed: [], places: 0, text: [], ends: [0] } }
+/// Makes the tables for finding these, once everything is made.
+pub fn Made.index(mut m: Made) {
+    m.machine_at = Table.new(1024)
+    m.holder_at = Table.new(1024)
+    m.forwards = Table.new(1024)
+    for i in 0..m.holders.len() { m.holder_at.set(m.holders[i].method.to_u64(), i.to_u32()) }
+    for i in 0..m.forwarders.len() { m.forwards.set(m.forwarders[i].method.to_u64(), i.to_u32()) }
+    for i in 0..m.sealed.len() { m.forwards.set(m.sealed[i].method.to_u64(), i.to_u32()) }
+    for i in 0..m.machines.len() {
+        m.machine_at.set(m.machines[i].def.to_u64() << 1, i.to_u32())
+        if m.machine_at.get(m.machines[i].method.to_u64() << 1 | 1) == NONE { m.machine_at.set(m.machines[i].method.to_u64() << 1 | 1, i.to_u32()) }
+    }
+}
+
+/// The machine that a type is, if it is one.
+pub fn Made.machine_of(m: Made, def: u32) -> Option<Machine> { let i = m.machine_at.get(def.to_u64() << 1); if i == NONE { .None } else { .Some(m.machines[i.to_u64()]) } }
+
+/// The machine that runs a method, if there is one.
+pub fn Made.machine_for(m: Made, method: u32) -> Option<Machine> { let i = m.machine_at.get(method.to_u64() << 1 | 1); if i == NONE { .None } else { .Some(m.machines[i.to_u64()]) } }
+
+pub fn Made.new() -> Made { Made { defs: [], methods: [], params: [], fields: [], type_params: [], origins: [], consts: [], decimals: [], strings: [], notes: [], wrappers: [], forwarders: [], sealed: [], seals: [], holders: [], properties: [], impls: [], machines: [], machine_at: Table.new(16), holder_at: Table.new(16), forwards: Table.new(16), placed: [], places: 0, text: [], ends: [0] } }
 
 /// Puts a method after all others.
 pub fn Made.place(mut m: Made, method: u32) {
@@ -554,7 +606,7 @@ pub fn any_name(names: intern.Names, ts: types.Types, id: u32) -> [u8] from { na
 
 pub fn World.show_space(w: World, names: intern.Names, id: u32, mut out: std.bytes.Bytes) {
     let s = w.spaces[id.to_u64()]
-    if s.parent != 0 {
+    if !w.is_root(s.parent) {
         w.show_space(names, s.parent, mut out)
         out.push_byte('.')
     }

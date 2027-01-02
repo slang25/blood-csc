@@ -1,0 +1,145 @@
+/// The Roslyn that we are to write the same as: its version, that of the .NET it would run on, and what it has inside.
+namespace csc
+
+priv struct Roslyn {
+    /// As it writes them into PDBs.
+    version: str
+    runtime: str
+    /// 5.9 as 0x50009, to tell what it does in another way than the one that we follow.
+    level: u32
+    /// The manifest of a program that has none itself.
+    manifest: Vec<u8>
+}
+
+priv const MANIFEST: str = "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+
+/// The `ProductVersion` among the resources of a PE file, or "".
+priv fn product_version(data: [u8]) -> str {
+    if data.len() < 0x200 { return "" }
+    let pe = std.bytes.load_u32_le(data, 0x3C).to_u64()
+    if pe + 0x200 > data.len() { return "" }
+    let wide = std.bytes.load_u16_le(data, pe + 24) == 0x20B
+    let at = std.bytes.load_u32_le(data, pe + 24 + (if wide { 112 } else { 96 }) + 16).to_u64()
+    let size = std.bytes.load_u32_le(data, pe + 24 + (if wide { 112 } else { 96 }) + 20).to_u64()
+    let table = pe + 24 + std.bytes.load_u16_le(data, pe + 20).to_u64()
+    for i in 0..std.bytes.load_u16_le(data, pe + 6).to_u64() {
+        let s = table + 40 * i
+        if s + 40 > data.len() { return "" }
+        let (start, raw, from) = (std.bytes.load_u32_le(data, s + 12).to_u64(), std.bytes.load_u32_le(data, s + 16).to_u64(), std.bytes.load_u32_le(data, s + 20).to_u64())
+        if at < start || at >= start + raw { continue }
+        let first = from + at - start
+        let end = std.num.min(first + size, data.len())
+        if first >= end { return "" }
+        let key: Vec<u8> = []
+        for c in std.bytes.of_str("ProductVersion") { key.push(c); key.push(0) }
+        let k = std.bytes.find(data, first, end, key)
+        if k >= end { return "" }
+        k += key.len() + 2
+        while k + 1 < end && data[k] == 0 && data[k + 1] == 0 { k += 2 }
+        let out = std.bytes.Bytes.new()
+        while k + 1 < end && (data[k] != 0 || data[k + 1] != 0) { out.push_byte(data[k]); k += 2 }
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    ""
+}
+
+/// Reads a file as it is, without a copy of all of it.
+priv fn version_in(path: str) -> str needs { std.sys.Fs } {
+    let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return "" }
+    let r = product_version(m.view_of())
+    std.ReadMap.close(move m) catch { _ => () }
+    r
+}
+
+/// The Roslyn that the command names, or else the one that we follow.
+priv fn roslyn_of(c: Command) -> Roslyn needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { NoHost, accel.Stuck } {
+    let r = Roslyn { version: write.COMPILER.clone(), runtime: write.RUNTIME.clone(), level: 0, manifest: [] }
+    let program = c.options.kind != write.LIBRARY && c.manifest == "" && !c.no_manifest
+    if c.roslyn != "" || program {
+        let folder = roslyn_folder(c)?
+        let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$folder/Microsoft.CodeAnalysis.dll")) catch { _ => fail NoHost { why: "$folder/Microsoft.CodeAnalysis.dll cannot be read" } }
+        if c.roslyn != "" { r.version = product_version(m.view_of()) }
+        if program { r.manifest = usual_manifest(m.view_of()) }
+        std.ReadMap.close(move m) catch { _ => () }
+        if r.version == "" { fail NoHost { why: "the Roslyn in $folder does not say its version" } }
+        if program && r.manifest.len() == 0 { fail accel.Stuck { why: "a program without a manifest: that of Roslyn was not found" } }
+        if c.roslyn != "" && c.pdb { r.runtime = runtime_of(folder) }
+    }
+    let n = numbers_of(r.version)
+    r.level = (n[0] << 16 | n[1]).to_u32()
+    r
+}
+
+/// What Windows is told of a program that says nothing itself: Roslyn has it inside, and its line ends depend on where that
+/// was built.
+priv fn usual_manifest(data: [u8]) -> Vec<u8> {
+    let at = std.bytes.find(data, 0, data.len(), std.bytes.of_str(MANIFEST))
+    if at == data.len() { return [] }
+    // Before this are its length, a mark and the line that says that it is XML.
+    for back in 50..90u64 {
+        if at < back + 4 || data[at - back] != 0xEF || data[at - back + 1] != 0xBB { continue }
+        let size = std.bytes.load_u32_le(data, at - back - 4).to_u64()
+        if size > back && size < 2000 && at - back + size <= data.len() { return data[at - back..at - back + size].to_vec() }
+    }
+    []
+}
+
+/// The numbers a version starts with: `10.0.16-servicing` as 10, 0 and 16.
+priv fn numbers_of(text: str) -> [u64; 3] {
+    let v: [u64; 3] = [0; 3]
+    let i: u64 = 0
+    for c in std.bytes.of_str(text) {
+        if c == '.' { i += 1; if i == 3 { break }; continue }
+        if c < '0' || c > '9' { break }
+        if v[i] < 1_000_000 { v[i] = v[i] * 10 + (c - '0').to_u64() }
+    }
+    v
+}
+
+priv fn before(a: [u64; 3], b: [u64; 3]) -> bool {
+    for i in 0..3u64 { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+
+/// The version of the .NET that `dotnet` takes for the compiler in `folder`.
+priv fn runtime_of(folder: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let root = folder.clone()
+    for _ in 0..4 { root = std.path.parent(root) ?? "/" }
+    if !there("$root/host/fxr") { root = dotnet_root() }
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("$folder/csc.runtimeconfig.json") ?? Vec.new<u8>())
+    let said = text.split("\"version\": \"")
+    let wanted = numbers_of(if said.len() > 1 { said[1] } else { "" })
+    let latest = (std.sys.Env.var("DOTNET_ROLL_FORWARD") ?? "") == "LatestMajor"
+    let best: [u64; 3] = [0; 3]
+    let name = ""
+    for e in std.sys.Fs.list("$root/shared/Microsoft.NETCore.App") ?? Vec.new<std.sys.DirEntry>() {
+        // Previews only count if there is nothing else.
+        if e.name.contains("-") { continue }
+        let v = numbers_of(e.name)
+        if before(v, wanted) { continue }
+        // The nearest of the others, but the newest fix of that.
+        let near = v[0] == best[0] && v[1] == best[1]
+        if name == "" || (if latest || near { before(best, v) } else { before(v, best) }) { best = v; name = e.name.clone() }
+    }
+    version_in("$root/shared/Microsoft.NETCore.App/$name/System.Private.CoreLib.dll")
+}
+
+/// The version of C# as a PDB has it; what a Roslyn takes for the latest depends on which it is. Nothing if it is unknown.
+priv fn language_of(said: str, level: u32) -> str {
+    let latest = if level >= 0x5000C { "15.0" } else { "14.0" }
+    match said.lower() {
+        "" | "default" | "latest" | "latestmajor" => latest
+        "preview" => "preview"
+        "7.1" | "7.2" | "7.3" => said.clone()
+        _ => {
+            let n = numbers_of(said)
+            if n[1] != 0 || n[0] == 0 || n[0] > numbers_of(latest)[0] || !std.bytes.of_str(said.replace(".0", "")).all({ c => c >= '0' && c <= '9' }) { return "" }
+            if n[0] < 7 { "${n[0]}" } else { "${n[0]}.0" }
+        }
+    }
+}
+
+test "versions of C#" {
+    assert language_of("latest", 0x50009) == "14.0" && language_of("", 0x5000C) == "15.0" && language_of("12", 0x50009) == "12.0"
+    assert language_of("15.0", 0x50009) == "" && language_of("7.3", 0x50009) == "7.3" && language_of("5", 0x50009) == "5" && language_of("new", 0x50009) == ""
+}

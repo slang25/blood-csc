@@ -2,7 +2,7 @@
 namespace import
 
 /// Names with a meaning of their own, interned right after the C# words.
-priv const KNOWN: [str; 149] = [
+priv const KNOWN: [str; 150] = [
     "", "ExtensionAttribute", "ParamArrayAttribute", "ParamCollectionAttribute", "DefaultMemberAttribute", "IsReadOnlyAttribute",
     "TupleElementNamesAttribute", "DynamicAttribute", "ConditionalAttribute", "OverloadResolutionPriorityAttribute",
     "DecimalConstantAttribute", "IsByRefLikeAttribute", "CallerArgumentExpressionAttribute", "CallerMemberNameAttribute",
@@ -26,7 +26,7 @@ priv const KNOWN: [str; 149] = [
     // From ALLOW_NULL on: in the order of the bits in `marks`.
     "AllowNullAttribute", "DisallowNullAttribute", "MaybeNullAttribute", "NotNullAttribute", "MaybeNullWhenAttribute", "NotNullWhenAttribute",
     "NotNullIfNotNullAttribute", "DoesNotReturnAttribute", "DoesNotReturnIfAttribute", "MemberNotNullAttribute", "MemberNotNullWhenAttribute", "FlagsAttribute",
-    "UnscopedRefAttribute", "RefSafetyRulesAttribute",
+    "UnscopedRefAttribute", "RefSafetyRulesAttribute", "EmbeddedAttribute",
 ]
 /// The empty name.
 pub const UNNAMED: u32 = 0
@@ -134,6 +134,8 @@ pub const FLAGS: u32 = 146
 pub const UNSCOPED: u32 = 147
 /// On a module: its signatures follow the rules for references that came with `ref` fields.
 pub const SAFETY_RULES: u32 = 148
+/// On a type that a compiler added for its own assembly only, not even for friends.
+pub const EMBEDDED: u32 = 149
 
 /// The name id of a `KNOWN` entry.
 @inline
@@ -177,10 +179,10 @@ priv fn name_at(d: [u8], im: metadata.Image, at: u32, mut names: intern.Names) -
 }
 
 /// The namespace called `at` in the string heap.
-priv fn space_at(mut w: world.World, d: [u8], im: metadata.Image, at: u32, mut names: intern.Names) -> u32 {
+priv fn space_at(mut w: world.World, d: [u8], im: metadata.Image, at: u32, root: u32, mut names: intern.Names) -> u32 {
     let p = im.strings + at.to_u64()
     let end = p + metadata.cstr_len(d, p)
-    let space: u32 = 0
+    let space = root
     while p < end {
         let q = p
         while q < end && d[q] != '.' { q += 1 }
@@ -200,7 +202,8 @@ pub fn public_token(key: [u8]) -> Vec<u8> {
 }
 
 /// First step: a definition for every type, so that references can find them.
-pub fn open(mut w: world.World, d: [u8], mut names: intern.Names) -> Loaded fails { metadata.BadImage } {
+/// `alias` is the name under which its types are, or NONE if that is not needed.
+pub fn open(mut w: world.World, d: [u8], alias: u32, mut names: intern.Names) -> Loaded fails { metadata.BadImage } {
     let im = metadata.Image.open(d)?
     let first = w.defs.len().to_u32()
     let count = im.count(metadata.TYPE_DEF)
@@ -210,13 +213,15 @@ pub fn open(mut w: world.World, d: [u8], mut names: intern.Names) -> Loaded fail
     }
     let id = w.friends.len().to_u32()
     w.friends.push(false)
+    let root = if alias == world.NONE { 0u32 } else { w.add_root(alias) }
+    w.root_of.push(root)
     let last: u32 = 0
-    let space: u32 = 0
+    let space = root
     for r in 1..=count {
         let at = im.get(d, metadata.TYPE_DEF, r, 2)
         if at != last {
             last = at
-            space = space_at(mut w, d, im, at, mut names)
+            space = space_at(mut w, d, im, at, root, mut names)
         }
         let p = im.strings + im.get(d, metadata.TYPE_DEF, r, 1).to_u64()
         let len = metadata.cstr_len(d, p)
@@ -282,33 +287,44 @@ pub fn world.World.public_def(w: world.World, space: u32, name: u32, arity: u32)
     first
 }
 
+/// Not looked at yet.
+priv const UNSEEN: u32 = world.NONE - 1
+
 /// Second step: which definition each TypeRef means.
 pub fn Loaded.link(mut l: Loaded, mut w: world.World, d: [u8], images: Vec<u32>, mut names: intern.Names) {
-    let im = l.image
-    let count = im.count(metadata.TYPE_REF)
-    for r in 1..=count {
-        let scope = metadata.target(metadata.RESOLUTION_SCOPE, im.get(d, metadata.TYPE_REF, r, 0))
-        let p = im.strings + im.get(d, metadata.TYPE_REF, r, 1).to_u64()
-        let len = metadata.cstr_len(d, p)
-        let own: u32 = 0
-        if len > 2 && d[p + len - 2] == '`' { own = (d[p + len - 1] - '0').to_u32(); len -= 2 }
-        else if len > 3 && d[p + len - 3] == '`' { own = (d[p + len - 2] - '0').to_u32() * 10 + (d[p + len - 1] - '0').to_u32(); len -= 3 }
-        let name = names.intern(d, p, len)
-        let def = world.NONE
-        if scope.table == metadata.TYPE_REF {
-            let outer = l.refs[(scope.row - 1).to_u64()]
-            if outer != world.NONE { def = w.find_def(outer | world.IN_TYPE, name, own) }
-        } else {
-            let space = space_at(mut w, d, im, im.get(d, metadata.TYPE_REF, r, 2), mut names)
-            let from: u32 = if scope.table == metadata.ASSEMBLY_REF { name_at(d, im, im.get(d, metadata.ASSEMBLY_REF, scope.row, 6), mut names) } else { l.name }
-            def = w.find_def(space, name, own)
-            // The one in the assembly named, else the public one it forwards to.
-            let k = def
-            while k != world.NONE && images[w.def(k).image.to_u64()] != from { k = w.def(k).twin }
-            def = if k != world.NONE { k } else { w.public_def(space, name, own) }
-        }
-        l.refs.push(def)
+    let count = l.image.count(metadata.TYPE_REF)
+    l.refs = Vec.filled(count.to_u64(), UNSEEN)
+    for r in 1..=count { if l.refs[(r - 1).to_u64()] == UNSEEN { l.link_one(mut w, d, images, mut names, r) } }
+}
+
+priv fn Loaded.link_one(mut l: Loaded, mut w: world.World, d: [u8], images: Vec<u32>, mut names: intern.Names, r: u32) {
+    // In case that it says to be in itself.
+    l.refs[(r - 1).to_u64()] = world.NONE
+    let scope = metadata.target(metadata.RESOLUTION_SCOPE, l.image.get(d, metadata.TYPE_REF, r, 0))
+    let p = l.image.strings + l.image.get(d, metadata.TYPE_REF, r, 1).to_u64()
+    let len = metadata.cstr_len(d, p)
+    let own: u32 = 0
+    if len > 2 && d[p + len - 2] == '`' { own = (d[p + len - 1] - '0').to_u32(); len -= 2 }
+    else if len > 3 && d[p + len - 3] == '`' { own = (d[p + len - 2] - '0').to_u32() * 10 + (d[p + len - 1] - '0').to_u32(); len -= 3 }
+    let name = names.intern(d, p, len)
+    let def = world.NONE
+    if scope.table == metadata.TYPE_REF {
+        // Mostly the type around it has an earlier row, but not with every compiler.
+        if l.refs[(scope.row - 1).to_u64()] == UNSEEN { l.link_one(mut w, d, images, mut names, scope.row) }
+        let outer = l.refs[(scope.row - 1).to_u64()]
+        if outer != world.NONE { def = w.find_def(outer | world.IN_TYPE, name, own) }
+    } else {
+        let from: u32 = if scope.table == metadata.ASSEMBLY_REF { name_at(d, l.image, l.image.get(d, metadata.ASSEMBLY_REF, scope.row, 6), mut names) } else { l.name }
+        let root: u32 = 0
+        if w.roots.len() > 0 { for i in 0..images.len() { if images[i] == from { root = w.root_of[i]; break } } }
+        let space = space_at(mut w, d, l.image, l.image.get(d, metadata.TYPE_REF, r, 2), root, mut names)
+        def = w.find_def(space, name, own)
+        // The one in the assembly named, else the public one it forwards to.
+        let k = def
+        while k != world.NONE && images[w.def(k).image.to_u64()] != from { k = w.def(k).twin }
+        def = if k != world.NONE { k } else { w.public_def(space, name, own) }
     }
+    l.refs[(r - 1).to_u64()] = def
 }
 
 /// What precedes a type in a signature.
@@ -668,7 +684,7 @@ priv fn Loaded.attribute_name(l: Loaded, w: world.World, d: [u8], v: u32) -> u32
     }
     if def == world.NONE { return 0 }
     let n = w.def(def).name
-    if n > kind.KNOWN && (n < kind.KNOWN + 30 || n == name_of(HANDLER_ARGUMENT) || n == name_of(COLLECTION_BUILDER) || n == name_of(METHOD_BUILDER) || n == name_of(NULLABLE_NOTE) || n == name_of(NULLABLE_CONTEXT) || n == name_of(PRESERVE) || n == name_of(OBSOLETE) || n >= name_of(EXPERIMENTAL) && n <= name_of(SAFETY_RULES)) { n - kind.KNOWN } else { 0 }
+    if n > kind.KNOWN && (n < kind.KNOWN + 30 || n == name_of(HANDLER_ARGUMENT) || n == name_of(COLLECTION_BUILDER) || n == name_of(METHOD_BUILDER) || n == name_of(NULLABLE_NOTE) || n == name_of(NULLABLE_CONTEXT) || n == name_of(PRESERVE) || n == name_of(OBSOLETE) || n >= name_of(EXPERIMENTAL) && n <= name_of(EMBEDDED)) { n - kind.KNOWN } else { 0 }
 }
 
 /// How many arguments the constructor of an attribute takes.
@@ -684,7 +700,7 @@ priv fn Loaded.arguments_of(l: Loaded, d: [u8], t: metadata.Target) -> u32 {
 priv fn Loaded.old(l: Loaded, mut w: world.World, d: [u8], on: metadata.Target, k: u32, given: u32, from: u64, len: u32, mut names: intern.Names) {
     let p = from
     let end = from - 2 + len.to_u64()
-    let r = world.Old { text: world.NONE, id: 0, is_error: false, experimental: k == EXPERIMENTAL }
+    let r = world.Old { text: world.NONE, id: 0, url: 0, is_error: false, experimental: k == EXPERIMENTAL }
     if given > 0 && d[p] != 0xFF {
         let n = metadata.number(d, mut p).to_u64()
         let s = names.intern(d, p, n)
@@ -711,7 +727,7 @@ priv fn Loaded.old(l: Loaded, mut w: world.World, d: [u8], on: metadata.Target, 
             let m = metadata.number(d, mut p).to_u64()
             let s = names.intern(d, p, m)
             p += m
-            if std.slice.eq(names.text(name), "DiagnosticId") && m > 0 { r.id = s } else if std.slice.eq(names.text(name), "Message") { r.text = s }
+            if std.slice.eq(names.text(name), "DiagnosticId") && m > 0 { r.id = s } else if std.slice.eq(names.text(name), "UrlFormat") { r.url = s } else if std.slice.eq(names.text(name), "Message") { r.text = s }
         }
     }
     let row = on.row - 1
@@ -758,6 +774,8 @@ priv fn Loaded.attributes(l: Loaded, mut w: world.World, d: [u8], us: str, place
             continue
         }
         if k == SAFETY_RULES { if on.table == 0 && std.bytes.load_u32_le(d, p) == 11 { w.assemblies[l.id.to_u64()].new_rules = true }; continue }
+        // As if private, which nobody else sees.
+        if k == EMBEDDED { if on.table == metadata.TYPE_DEF { let x = w.defs[(l.def + on.row - 1).to_u64()]; w.defs[(l.def + on.row - 1).to_u64()].flags = x.flags & ~world.ACCESS | 3 }; continue }
         if k >= ALLOW_NULL { l.flows(mut w, d, on, k - ALLOW_NULL, l.arguments_of(d, t), p, place, mut names); continue }
         if k == NULLABLE_NOTE || k == NULLABLE_CONTEXT { l.note(mut w, d, on, k, p, len, place, lists); continue }
         if on.table == metadata.METHOD {
@@ -1026,7 +1044,7 @@ priv fn world.World.relabelled(mut w: world.World, ty: u32, k: u32, given: Vec<u
 /// Is it `System.ValueTuple` with two or more elements?
 pub fn world.World.is_tuple(w: world.World, ty: u32) -> bool {
     let t = w.types.get(ty)
-    t.kind == types.NAMED && t.count >= 2 && t.count <= 8 && w.tuple_def(t.count) == t.of
+    t.kind == types.NAMED && t.count >= 2 && t.count <= 8 && w.tuple_def(t.count) == t.of && (t.count < 8 || { let r = w.types.get(w.types.arg(ty, 7)); r.kind == types.NAMED && r.count >= 1 && r.count <= 8 && w.tuple_def(r.count) == r.of })
 }
 
 pub fn world.World.tuple_def(w: world.World, count: u32) -> u32 { w.known[(TUPLES + count).to_u64()] }

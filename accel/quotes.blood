@@ -1,0 +1,220 @@
+/// What the package MarkdownSnippets goes by. With every build its task puts marked pieces of code, and whole files, into
+/// the Markdown of a repository. We do not do that ourselves: while nothing that it reads has changed, it would write
+/// nothing, and when something has, the build is recorded again.
+namespace accel
+
+/// Whether `kind` is that task, of a version whose rules we have read.
+priv fn quotes(kind: str, assembly: str, packages: str) -> bool {
+    if kind != "MarkdownSnippets.DocoTask" { return false }
+    let home = "$packages/markdownsnippets.msbuild/"
+    for v in ["28.", "29.", "30.", "31."] { if assembly.starts_with("$home$v") { return true } }
+    false
+}
+
+priv struct Quoted {
+    digest: Digest
+    /// Why we cannot tell what it goes by, if so.
+    why: str
+    /// What it goes by, and when each was last written.
+    files: Vec<(str, i64)>
+}
+
+priv struct Leaf { path: str, text: Vec<u8>, whole: bool, modified: i64 }
+
+/// The folder it takes for the repository, or nothing if there is none.
+priv fn quoting_root(folder: str) -> str needs { std.sys.Fs } {
+    for name in [".git", ".gitignore"] {
+        let at = folder.clone()
+        while at != "" && at != "/" {
+            if !look("$at/$name").is_gone() { return at }
+            at = std.path.parent(at) ?? ""
+        }
+    }
+    ""
+}
+
+/// Every file below `folder` that it may look at, and maybe some more. It never looks in these folders.
+priv fn leaves_below(folder: str, mut all: Vec<str>, mut why: str) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(folder) ?? Vec.new<std.sys.DirEntry>() {
+        let path = "$folder/${e.name}"
+        let small = e.name.lower()
+        let left_out = small.starts_with(".") || small == "bin" || small == "obj" || small == "dist" || small == "packages" || small == "node_modules"
+        match e.kind {
+            .Dir => if !left_out { leaves_below(path, mut all, mut why) }
+            .Symlink => {
+                let s = try std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? "")
+                if s is .Ok(t) && t.kind == std.sys.FileKind.Dir { if !left_out { why = "$path is a link to a folder" } } else { all.push(path) }
+            }
+            _ => all.push(path)
+        }
+    }
+}
+
+priv fn is_markdown(small: str) -> bool { small.ends_with(".md") || small.ends_with(".mdx") }
+
+/// Whether the text `b` has a marked piece of code in it, or is in an encoding that we do not search.
+priv fn has_marks(b: [u8]) -> bool {
+    if b.len() > 1 && (b[0] == 0xFF && b[1] == 0xFE || b[0] == 0xFE && b[1] == 0xFF) { return true }
+    if std.bytes.find(b, 0, b.len(), b"begin-snippet: ") < b.len() { return true }
+    let at = std.bytes.find(b, 0, b.len(), b"#region ")
+    while at < b.len() {
+        // a name of several words is not one that can be asked for
+        let from = at + 8
+        while from < b.len() && (b[from] == ' ' || b[from] == '\t') { from += 1 }
+        let to = from
+        while to < b.len() && b[to] != ' ' && b[to] != '\t' && b[to] != '\n' && b[to] != '\r' { to += 1 }
+        while to < b.len() && (b[to] == ' ' || b[to] == '\t') { to += 1 }
+        if to >= b.len() || b[to] == '\n' || b[to] == '\r' { return true }
+        at = std.bytes.find(b, from, b.len(), b"#region ")
+    }
+    false
+}
+
+/// Everything that the text `s` may ask for, a piece of code or a file: as it is there, and without what may follow it.
+priv fn asked_in(s: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in s.lines() {
+        let small = line.lower()
+        for word in ["snippet:", "include:"] {
+            let i = next(small, word, 0)
+            while i < small.len() && small.len() == line.len() {
+                let rest = line[i + word.len()..].clone()
+                let end = next(rest, "-->", 0)
+                for k in [rest.trim().clone(), rest[0..end].trim().clone(), rest[0..next(rest, ". path:", 0)].trim().clone(), rest[0..next(rest[0..end], " (", 0)].trim().clone()] {
+                    if k != "" && !found.contains(k) { found.push(k.clone()) }
+                }
+                i = next(small, word, i + 1)
+            }
+        }
+    }
+    found
+}
+
+/// What stands for all that it goes by in the repository `root`: the same there, the same written.
+priv fn quoted(root: str) -> Quoted needs { std.sys.Fs, std.tasks.Tasks } {
+    let paths: Vec<str> = []
+    let why = ""
+    leaves_below(root, mut paths, mut why)
+    paths.sort()
+    let at = root.len() + 1
+    // which marks the ends of lines
+    let above = root.clone()
+    while above != "" {
+        for n in [".gitattributes", ".editorconfig"] { let p = if above == "/" { "/$n" } else { "$above/$n" }; if above != root && !look(p).is_gone() { paths.push(p) } }
+        if above == "/" { break }
+        above = std.path.parent(above) ?? ""
+    }
+    let leaves = std.tasks.par_map_dynamic(paths, 16) { p =>
+        let small = leaf(p).lower()
+        let text = std.sys.Fs.read(p) ?? Vec.new<u8>()
+        let whole = is_markdown(small) || small == "mdsnippets.json" || small == ".gitattributes" || small == ".editorconfig" || has_marks(text)
+        if !whole { text = Vec.new<u8>() }
+        Leaf { path: p.clone(), text: move text, whole, modified: if whole { look(p).modified } else { 0 } }
+    }
+    // files that are asked for by name, and what those ask for in turn
+    let by_name = Map.new<str, Vec<u64>>()
+    for i in 0..leaves.len() {
+        let n = leaf(leaves[i].path).lower()
+        let there = by_name.lookup(n) ?? Vec.new<u64>()
+        there.push(i)
+        by_name.insert(n, there)
+    }
+    let taken: Vec<bool> = Vec.filled(leaves.len(), false)
+    let next_ones: Vec<u64> = []
+    for i in 0..leaves.len() { if leaves[i].whole { taken[i] = true; next_ones.push(i) } }
+    let b = std.bytes.Bytes.new()
+    let files: Vec<(str, i64)> = []
+    let asked = Set.new<str>()
+    while next_ones.len() > 0 {
+        let i = next_ones[next_ones.len() - 1]
+        next_ones.truncate(next_ones.len() - 1)
+        let f = leaves[i].path.clone()
+        let text: Vec<u8> = if leaves[i].whole { leaves[i].text.clone() } else { std.sys.Fs.read(f) ?? Vec.new<u8>() }
+        files.push((f.clone(), if leaves[i].whole { leaves[i].modified } else { look(f).modified }))
+        let s = std.text.from_utf8_lossy(text)
+        if leaf(f).lower() == "mdsnippets.json" && s.lower().contains("urlsassnippets") { why = "$f asks for pages of the web" }
+        for k in asked_in(s) {
+            if k.lower().starts_with("http") { if why == "" { why = "$f quotes $k" }; continue }
+            let name = leaf(k.replace("\\", "/")).lower()
+            if by_name.lookup(name) is .Some(same) { for j in same { if !taken[j] { taken[j] = true; next_ones.push(j) } } }
+            if !k.contains(".") { continue }
+            // also where it does not look for files by itself
+            for p in ["$root/$k", "${std.path.parent(f) ?? "/"}/$k", k.clone()] {
+                if !p.starts_with("/") || !asked.insert(p.clone()) { continue }
+                let q = std.path.normalize(p)
+                if q.starts_with("$root/") && by_name.contains(name) { continue }
+                let d = read_digest(q)
+                if d != GONE { b.push_str("? $k ${d.a} ${d.b}\n") }
+            }
+        }
+    }
+    // in the order of their names, whatever asked for them first
+    for i in 0..leaves.len() {
+        if !taken[i] { continue }
+        let d = if leaves[i].whole { digest(leaves[i].text) } else { read_digest(leaves[i].path) }
+        b.push_str("${if leaves[i].path.starts_with("$root/") { leaves[i].path[at..].clone() } else { leaves[i].path.clone() }}\n${d.a} ${d.b}\n")
+    }
+    Quoted { digest: digest(b.view_of()), why, files: move files }
+}
+
+/// The time of a file can be this much before the time at which it was written.
+priv const TICK: i64 = 20_000_000
+
+/// The first file that somebody wrote too late for the task to see it, or nothing. `starts` and `ends`: of every run of the
+/// task. What it wrote itself does not count: it would write that again.
+pub fn Quoted.late(q: Quoted, starts: Vec<i64>, ends: Vec<i64>) -> str {
+    let last: i64 = 0
+    for s in starts { if s > last { last = s } }
+    for (f, t) in q.files {
+        if t + TICK < last { continue }
+        // whether one of them was at work then
+        let begun: u64 = 0
+        let over: u64 = 0
+        for s in starts { if s <= t + TICK { begun += 1 } }
+        for e in ends { if e < t { over += 1 } }
+        if begun <= over || !is_markdown(leaf(f).lower()) { return f.clone() }
+    }
+    ""
+}
+
+test "what is written while the task runs is its own" {
+    let second: i64 = 1_000_000_000
+    let files: Vec<(str, i64)> = []
+    files.push(("/r/a.md", 5 * second))
+    files.push(("/r/a.cs", second))
+    let q = Quoted { digest: GONE, why: "", files: move files }
+    assert q.late([4 * second].to_vec(), [6 * second].to_vec()) == "" && q.late([2 * second].to_vec(), [3 * second].to_vec()) == "/r/a.md"
+    // between two of them, and a source, which is never its own
+    assert q.late([second * 2, second * 7].to_vec(), [second * 3, second * 8].to_vec()) == "" && q.late([second / 2].to_vec(), [6 * second].to_vec()) == "/r/a.cs"
+}
+
+test "what documents ask for, and what is marked" {
+    assert asked_in("<!-- snippet: A.cs -->\nx\n") == ["A.cs -->", "A.cs"].to_vec()
+    assert asked_in("a <!-- include: b c. path: /d/b.md -->").contains("b c")
+    assert asked_in("include: x.txt") == ["x.txt"].to_vec()
+    assert has_marks(std.bytes.of_str("// begin-snippet: A\n")) && has_marks(std.bytes.of_str("  #region One\r\n"))
+    assert !has_marks(std.bytes.of_str("  #region Several words\r\nclass A;")) && has_marks(std.bytes.of_str("#region Two words\n#region One"))
+    assert quotes("MarkdownSnippets.DocoTask", "/p/markdownsnippets.msbuild/31.0.0/task/x.dll", "/p") && !quotes("MarkdownSnippets.DocoTask", "/p/markdownsnippets.msbuild/32.0.0/task/x.dll", "/p")
+}
+
+test "documents change with what they quote, and with nothing else" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for p in [("/r/.git/HEAD", "x"), ("/r/readme.md", "snippet: One\ninclude: text.txt\n"), ("/r/a/A.cs", "// begin-snippet: One\nx\n// end-snippet"), ("/r/a/B.cs", "class B;"), ("/r/a/text.txt", "1"), ("/r/a/other.txt", "1"), ("/r/a/obj/C.cs", "#region One\n")] {
+            std.sys.Fs.make_dir_all(std.path.parent(p.0)?)?
+            std.sys.Fs.write(p.0, std.bytes.of_str(p.1))?
+        }
+        assert quoting_root("/r/a") == "/r"
+        let was = quoted("/r")
+        assert was.why == ""
+        for p in ["/r/a/B.cs", "/r/a/other.txt", "/r/a/obj/C.cs"] { std.sys.Fs.write(p, std.bytes.of_str("other"))?; assert quoted("/r").digest == was.digest }
+        for p in ["/r/readme.md", "/r/a/A.cs", "/r/a/text.txt", "/r/a/B.cs"] {
+            let text = std.sys.Fs.read(p)?
+            std.sys.Fs.write(p, std.bytes.of_str(if p.ends_with("B.cs") { "#region One\n" } else { "snippet: text.txt" }))?
+            assert quoted("/r").digest != was.digest
+            std.sys.Fs.write(p, text)?
+            assert quoted("/r").digest == was.digest
+        }
+        std.sys.Fs.write("/r/b.md", std.bytes.of_str("snippet: https://example.com/a.cs"))?
+        assert quoted("/r").why != ""
+    }
+}

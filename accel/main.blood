@@ -10,14 +10,25 @@ priv struct Asked {
     restores: bool
     /// With one framework of several MSBuild restores in a command of its own, which on a terminal says nothing.
     apart: bool
+    /// Only errors are printed, and at the end how many there were of each kind.
+    only_errors: bool
+    /// It asks for something of the lines that are not for a terminal. On a terminal we do not know what comes of that.
+    for_lines: bool
+    /// The project or solution as it was written, or nothing for what is in the folder.
+    target: str
+    /// The options that make it another build, each in one spelling.
+    options: Vec<str>
     /// It is for `dotnet run`, which says this first.
     run: Option<Notice>
 }
 
+/// `dotnet build` and nothing else.
+priv fn bare() -> Asked { Asked { quiet: false, restores: true, apart: false, only_errors: false, for_lines: false, target: "", options: [], run: .None } }
+
 /// Reads the arguments after `build`. Nothing if there is one that we do not know, or that asks for
 /// something other than an ordinary build.
 priv fn asked(args: [str]) -> Option<Asked> {
-    let a = Asked { quiet: false, restores: true, apart: false, run: .None }
+    let a = bare()
     let i: u64 = 0
     let target = false
     while i < args.len() {
@@ -27,6 +38,7 @@ priv fn asked(args: [str]) -> Option<Asked> {
             // what to build; not a list of a solution's projects, nor a single source file
             if target || w.ends_with(".slnf") || w.ends_with(".cs") { return .None }
             target = true
+            a.target = w
             continue
         }
         let end = w.len()
@@ -36,6 +48,17 @@ priv fn asked(args: [str]) -> Option<Asked> {
         match name {
             "-no-restore" => { a.restores = false; continue }
             "-nologo" => continue
+            // how to build, and not what comes of it; their values are never an argument of their own
+            "-nodereuse" | "-nr" | "-maxcpucount" | "-m" => { if !is_how(name, value, end < w.len()) { return .None }; continue }
+            // with `on` it prints for a terminal where there is none
+            "-terminallogger" | "-tl" => { if !is_in(value.lower(), ["off", "false"]) { return .None }; a.for_lines = true; continue }
+            "-consoleloggerparameters" | "-clp" => {
+                if value == "" { return .None }
+                // `dotnet build` asks for a summary itself, and after that `NoSummary` takes nothing away
+                for v in value.lower().replace(",", ";").split(";") { match v { "errorsonly" => a.only_errors = true, "summary" | "nosummary" | "" => {}, _ => return .None } }
+                a.for_lines = true
+                continue
+            }
             "-c" | "-configuration" | "-f" | "-framework" | "-r" | "-runtime" | "-p" | "-property" | "-o" | "-output" | "-version-suffix" | "-a" | "-arch" | "-os" | "-v" | "-verbosity" => {}
             _ => return .None
         }
@@ -47,9 +70,33 @@ priv fn asked(args: [str]) -> Option<Asked> {
         if name == "-f" || name == "-framework" || (name == "-p" || name == "-property") && value.lower().contains("targetframework=") { a.apart = true }
         if name == "-v" || name == "-verbosity" {
             match value { "q" | "quiet" => a.quiet = true, "m" | "minimal" => a.quiet = false, _ => return .None }
-        }
+        } else { a.options.push(short(name)); a.options.push(value) }
     }
     .Some(a)
+}
+
+/// Whether `name`, one of the options that only say how MSBuild is to work, has a value that it takes. `valued`: whether it has one.
+priv fn is_how(name: str, value: str, valued: bool) -> bool {
+    match name {
+        "-nodereuse" | "-nr" => is_in(value.lower(), ["true", "false"])
+        _ => if !valued { true } else { (std.num.parse_u64(value) ?? 0) > 0 && value.len() < 5 }
+    }
+}
+
+/// The short form of an option, as `-c` for `--configuration`.
+priv fn short(name: str) -> str {
+    let n = option_name(name)
+    match n { "-configuration" => "-c", "-framework" => "-f", "-runtime" => "-r", "-property" => "-p", "-output" => "-o", "-arch" => "-a", _ => n }
+}
+
+/// What a build is kept under: the same for all ways to ask for it. How it is done and what is printed of it does not
+/// count, so `dotnet build -v q -m:2` goes on from `dotnet build`. `project`: its path, or as it was written if that is not clear.
+priv fn build_like(project: str, options: Vec<str>, restores: bool, here: str) -> Vec<str> needs { std.sys.Fs } {
+    let like: Vec<str> = ["build"].to_vec()
+    if project != "" && !is_only_one(project, here) { like.push(project.clone()) }
+    for o in options { if o != "--no-restore" { like.push(if o.starts_with("-") { short(o) } else { o.clone() }) } }
+    if !restores { like.push("--no-restore") }
+    like
 }
 
 /// `/p`, `-p` and `--P` are one option.
@@ -173,7 +220,7 @@ priv fn tidy(cache: str) needs { std.sys.Fs, std.sys.Clock } {
         if used < old { let _ = try std.sys.Fs.remove_tree("$cache/starts/${d.name}") }
     }
     for e in std.sys.Fs.list(cache) ?? Vec.new<std.sys.DirEntry>() {
-        let names = ["watch", "plan", "state", "sources", "failed", "unsettled", "recording", "shelving", "there", "adopting", "build"]
+        let names = ["watch", "plan", "state", "sources", "failed", "unsettled", "recording", "shelving", "there", "adopting", "checked", "build"]
         let used: i64 = look("$cache/${e.name}").modified
         for n in names { let s = look("$cache/${e.name}/$n"); if !s.is_gone() && s.modified > used { used = s.modified } }
         if used > old { continue }
@@ -228,12 +275,18 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Pr
     if dotnet == "" { std.sys.Stdio.eprintln("dotnet: there is no other dotnet on the PATH to pass this on to"); return 127 }
     let mode = std.sys.Env.var("BLOOD_DOTNET") ?? ""
     let explain = mode == "explain"
+    if args.len() == 1 && args[0] == PROVE { return prove_all() }
+    if args.len() == 2 && args[0] == LIST { return list_compilations(args[1]) }
     if args.len() > 4 && args[0] == SHELVE { return shelve(args, dotnet, explain) }
     if args.len() == 0 || args[0] != "build" && args[0] != "run" && args[0] != "test" || mode == "off" { return pass_on(dotnet, args) }
     let log = recorder()
     if log == "" { if explain { std.sys.Stdio.eprintln("accel: there is no recorder beside this program") }; return pass_on(dotnet, args) }
     let here = std.sys.Fs.resolve(".") ?? "/"
     let home = std.sys.Env.var("HOME") ?? "/"
+    // who asks for it by hand means this folder, whatever the settings say
+    let set = if mode == "" { settings_of(home) } else { Settings { only: [], check: 0, csc: .None } }
+    if !set.covers(here) { return pass_on(dotnet, args) }
+    tell_news()
     let env_pairs = std.sys.Env.vars()
     if args[0] == "run" { return run_program(args, dotnet, log, here, home, env_pairs, explain, t0) ?? pass_on(dotnet, args) }
     if args[0] == "test" { return test_program(args, dotnet, log, here, home, env_pairs, explain, t0) ?? pass_on(dotnet, args) }
@@ -243,10 +296,19 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Pr
         return pass_on(dotnet, args)
     }
 
-    let kept = kept_for(args, dotnet, here, home, log) ?? { return pass_on(dotnet, args) }
+    if ask.for_lines && prints_for_terminal() {
+        note("left", "it says how to print, on a terminal", t0)
+        if explain { std.sys.Stdio.eprintln("accel: left to MSBuild, because it says how to print, on a terminal") }
+        return pass_on(dotnet, args)
+    }
+
+    let like = build_like(if ask.target == "" { "" } else { target_of(ask.target, here) ?? ask.target }, ask.options, ask.restores, here)
+    let kept = kept_for(like, dotnet, here, home, log) ?? { return pass_on(dotnet, args) }
     // the same build may be running already: wait for it, and have less to do
     let guard = std.sys.Fs.lock_path("${kept.folder}/build") ?? { return pass_on(dotnet, args) }
-    let code = build(kept, here, dotnet, home, env_pairs, ask, args, args, log, explain, t0)
+    let recorded = false
+    let code = build(kept, here, dotnet, home, env_pairs, ask, like, args, log, explain, t0, mut recorded)
+    if code is .Some(c) && !recorded && (mode == "check" || set.check > 0 && t0 / 1000 % set.check == 0) { kept.check(args, dotnet, c, explain || mode == "check", t0) }
     std.sys.Fs.Lock.release(move guard)
     match code { .Some(c) => c, .None => pass_on(dotnet, args) }
 }
@@ -254,6 +316,7 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Pr
 /// What prints the build that was asked for. `sdk`: its version.
 priv fn console(ask: Asked, here: str, t0: u64, sdk: str) -> Console needs { std.sys.Stdio, std.sys.Env } {
     let out = Console.new(ask.quiet, ask.restores && !(ask.apart && prints_for_terminal()), prints_for_terminal(), here, t0)
+    out.only_errors = ask.only_errors
     out.run = ask.run.clone()
     out.sdk = sdk.clone()
     out.keys = keys_mode()
@@ -261,8 +324,9 @@ priv fn console(ask: Asked, here: str, t0: u64, sdk: str) -> Console needs { std
 }
 
 /// Does the build, by replay if we can and otherwise by recording it. Nothing if the real `dotnet`
-/// should just do it. `like`: what the build is kept under. `args`: what the real `dotnet` is given to record it.
-priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str, str)>, ask: Asked, like: Vec<str>, args: Vec<str>, log: str, explain: bool, t0: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Zlib, Keys } {
+/// should just do it. `like`: what the build is kept under. `args`: what the real `dotnet` is given to record it,
+/// and `recorded` whether it was.
+priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str, str)>, ask: Asked, like: Vec<str>, args: Vec<str>, log: str, explain: bool, t0: u64, mut recorded: bool) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Zlib, Keys } {
     let why = "this build is new"
     let loaded_plan: Option<Plan> = .None
     let have_plan = false
@@ -369,6 +433,7 @@ priv fn build(kept: Kept, here: str, dotnet: str, home: str, env_pairs: Vec<(str
         if not_run != "" { note("left", not_run, t0); if explain { std.sys.Stdio.eprintln("accel: left to the real dotnet ${asked_for(ask)}, because $not_run") }; return .None }
     }
     if explain { std.sys.Stdio.eprintln("accel: recording, because $why") }
+    recorded = true
     let old = if have_plan { move loaded_plan } else { kept.plan() }
     tidy(std.path.parent(kept.folder) ?? "")
     let since = std.sys.Clock.wall().ns
@@ -482,6 +547,13 @@ priv fn told_of(p: Plan, r: Recording, old: Option<Plan>, before: Option<State>)
     all
 }
 
+/// Whether the command or the environment asks for compilers that end with the build.
+priv fn asks_for_no_server(args: Vec<str>, environment: Vec<str>) -> bool {
+    for a in args { if a.lower().ends_with("usesharedcompilation=false") { return true } }
+    for e in environment { if e.lower() == "usesharedcompilation=false" { return true } }
+    false
+}
+
 /// Has the real `dotnet` do the build, with the recorder in it, and makes a plan of what it did.
 /// `said`: a file for what it prints, or nothing to have it printed. `since`: when the first command that belongs to it started.
 priv fn record(kept: Kept, old: Option<Plan>, at: Where, like: Vec<str>, args: Vec<str>, log: str, explain: bool, said: str, since: i64) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, Zlib } {
@@ -523,6 +595,8 @@ priv fn record(kept: Kept, old: Option<Plan>, at: Where, like: Vec<str>, args: V
         .Incomplete { why } => { kept.forget(); let _ = try std.sys.Fs.write_atomic(unsettled, ""); if explain { std.sys.Stdio.eprintln("accel: no plan yet, because $why") } }
         .Done { plan, sources } => {
             plan.starts = "${plan.made}-${leaf(kept.folder)}"
+            if asks_for_no_server(args, at.environment) { plan.serverless = true }
+            plan.note_temporary(at)
             let w = watch_of(plan)
             let s = state_of(plan, w, at)
             s.told = told_of(plan, r, old, before)
@@ -619,7 +693,7 @@ priv fn save(kept: Kept, args: Vec<str>, at: Where, r: Recording, there: Set<str
 test "builds that we follow" {
     assert asked(["-c", "Release", "x.csproj", "--no-restore"]) is .Some(_)
     assert asked(["-p:A=1", "--property:B=2", "-v:q"]) is .Some(_)
-    assert (asked(["-v", "quiet", "--no-restore"]) ?? Asked { quiet: false, restores: true, apart: false, run: .None }).quiet
+    assert (asked(["-v", "quiet", "--no-restore"]) ?? bare()).quiet
     let .Some(one) = asked(["-f", "net8.0"]) else { assert false; return }
     assert one.apart
     assert asked(["-t:Clean"]) is .None
@@ -627,4 +701,12 @@ test "builds that we follow" {
     assert asked(["app.cs"]) is .None
     assert asked(["-bl"]) is .None
     assert asked(["/home/me/x.csproj"]) is .Some(_)
+    assert asked(["x.csproj", "-nodeReuse:false", "-m:2", "/nr:false", "-m", "-tl:off", "-clp:NoSummary"]) is .Some(_)
+    assert (asked(["-clp:ErrorsOnly;Summary"]) ?? bare()).only_errors
+    for no in ["-nodeReuse", "-nodeReuse:maybe", "-m:", "-m:0", "-m:x", "-tl", "-tl:on", "-clp", "-clp:PerformanceSummary"] { assert asked([no.clone()]) is .None }
+}
+
+test "how a build is done does not make it another one" {
+    let .Some(a) = asked(["x", "-v", "q", "-nologo", "-m:2", "--nodeReuse:false", "-clp:ErrorsOnly", "--configuration", "Release", "-v:m", "--no-restore", "/p:B=2"]) else { assert false; return }
+    assert a.target == "x" && !a.restores && a.options == ["-c", "Release", "-p", "B=2"].to_vec()
 }
