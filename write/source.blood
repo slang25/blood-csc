@@ -15,8 +15,10 @@ priv const DROPPED: [str; 26] = [
 ]
 
 /// Where to look for attributes: a declaration, and the word before the colon that is meant.
-/// `default`: also those without such a word.
-priv struct Where { c: code.Context, node: u32, target: str, default: bool }
+/// `default`: also those without such a word. `teller` is for `[CallerMemberName]`.
+priv struct Where { c: code.Context, node: u32, target: str, default: bool, teller: u32 }
+
+priv fn teller_for(d: code.Program, method: u32) -> u32 { if method == NONE || method >= world.MADE { call.NOBODY } else { d.teller_of(method) } }
 
 /// Adds the attributes that a declaration has for one thing: all, or if there are any in `only` those with these full names.
 fn Refs.given(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, on: u64, at: u64, w: Where, only: [str]) {
@@ -30,7 +32,7 @@ fn Refs.given(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, on: u6
             let v = d.units[w.c.file.to_u64()]
             if v.kind(a) == node.ATTRIBUTE_TARGET_SPECIFIER { fits = std.slice.eq(v.token_text(v.node(a).first), w.target); continue }
             if !fits { break }
-            r.given_one(mut b, d, m, on, at, w.c, a, only)
+            r.given_one(mut b, d, m, on, at, w.c, w.teller, a, only)
         }
     }
 }
@@ -77,7 +79,7 @@ pub fn attribute_type(mut b: bound.Body, d: code.Program, c: code.Context, id: u
     b.f.inside(d, c, around, known, args).ty
 }
 
-priv fn is_attribute(b: bound.Body, d: code.Program, ty: u32) -> bool {
+fn is_attribute(b: bound.Body, d: code.Program, ty: u32) -> bool {
     let t = b.f.types.def(ty)
     while t != types.NO_DEF {
         let base = d.w.def(t).base
@@ -89,14 +91,14 @@ priv fn is_attribute(b: bound.Body, d: code.Program, ty: u32) -> bool {
 }
 
 /// Is an attribute class only for builds with a symbol that is not defined?
-priv fn is_conditional(b: bound.Body, d: code.Program, ty: u32) -> bool {
+priv fn is_conditional(b: bound.Body, d: code.Program, ty: u32, file: u32) -> bool {
     let any = false
     let t = b.f.types.def(ty)
     while t != types.NO_DEF {
         for c in d.w.conditional_types {
             if c.def != t { continue }
             any = true
-            for s in d.defines { if s == c.name { return false } }
+            if d.has_symbol(file, c.name) { return false }
         }
         let base = d.w.def(t).base
         t = if base == 0 { types.NO_DEF } else { b.f.types.def(base) }
@@ -104,8 +106,9 @@ priv fn is_conditional(b: bound.Body, d: code.Program, ty: u32) -> bool {
     any
 }
 
-priv fn Refs.given_one(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, on: u64, at: u64, c: code.Context, id: u32, only: [str]) {
+priv fn Refs.given_one(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, on: u64, at: u64, c: code.Context, teller: u32, id: u32, only: [str]) {
     b.reset()
+    b.teller = teller
     b.at = c
     b.me = if c.def == NONE { bound.NO_FUNCTION } else { bound.Function { ty: d.w.def(c.def).this, ..bound.NO_FUNCTION } }
     let ty = attribute_type(mut b, d, c, id)
@@ -117,7 +120,7 @@ priv fn Refs.given_one(mut r: Refs, mut b: bound.Body, d: code.Program, m: Modul
         for s in only { if std.slice.eq(name.view_of(), std.bytes.of_str(s)) { found = true } }
         if !found { return }
     }
-    if is_conditional(b, d, ty) { return }
+    if is_conditional(b, d, ty, c.file) { return }
     let u = d.units[c.file.to_u64()]
     let list = if u.kids(id).len() > 1 { u.kids(u.kid(id, 1)).to_vec() } else { [] }
     // The arguments of the constructor, then what is set.
@@ -139,6 +142,7 @@ priv fn Refs.given_one(mut r: Refs, mut b: bound.Body, d: code.Program, m: Modul
     let n = b.node(e)
     let items = b.items(n.c).to_vec()
     let order: Vec<u32> = if n.value == 0 { [] } else { b.items(n.value - 1).to_vec() }
+    if on == ON_ASSEMBLY && std.slice.eq(name.view_of(), std.bytes.of_str("System.Runtime.CompilerServices.InternalsVisibleToAttribute")) { r.a.friends = true }
     if on == ON_ASSEMBLY && items.len() == 1 { r.a.fact(b, name.view_of(), items[0]) }
     if dropped >= 0 { if !r.effect(mut b, d, c, on, at, dropped.to_u8(), items, sets) { r.a.fail(c, id) }; return }
     // Some are kept, and mean something for others as well.
@@ -237,7 +241,7 @@ priv fn Refs.value(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, f
     let size: u32 = match b.under(d, c.ty) {
         types.STRING => {
             let s = std.bytes.Bytes.new()
-            utf8(b.string_of(c), mut s)
+            encoded(b.string_of(c), true, mut s)
             put_string(mut out, s.view_of())
             return true
         }
@@ -253,13 +257,16 @@ priv fn Refs.value(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, f
 }
 
 /// UTF-16 as UTF-8; halves of pairs alone become U+FFFD.
-pub fn utf8(s: [u16], mut out: std.bytes.Bytes) {
+pub fn utf8(s: [u16], mut out: std.bytes.Bytes) { encoded(s, false, mut out) }
+
+/// The same, but where `alone` halves of pairs are written as if they were characters, as in attributes.
+fn encoded(s: [u16], alone: bool, mut out: std.bytes.Bytes) {
     let i: u64 = 0
     while i < s.len() {
         let c = s[i].to_u32()
         i += 1
         if c >= 0xD800 && c < 0xDC00 && i < s.len() && s[i] >= 0xDC00 && s[i] < 0xE000 { c = 0x10000 + ((c - 0xD800) << 10) + (s[i].to_u32() - 0xDC00); i += 1 }
-        else if c >= 0xD800 && c < 0xE000 { c = 0xFFFD }
+        else if c >= 0xD800 && c < 0xE000 && !alone { c = 0xFFFD }
         if c < 0x80 { out.push_byte(c.to_u8()) }
         else if c < 0x800 { out.push_byte((0xC0 | c >> 6).to_u8()); out.push_byte((0x80 | c & 0x3F).to_u8()) }
         else if c < 0x10000 { out.push_byte((0xE0 | c >> 12).to_u8()); out.push_byte((0x80 | c >> 6 & 0x3F).to_u8()); out.push_byte((0x80 | c & 0x3F).to_u8()) }
@@ -346,7 +353,7 @@ fn Refs.type_source(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, 
         // They see what is inside the type.
         let from = if d.w.def(def).kind == world.DELEGATE { d.w.def(def).outer } else { def }
         let c = code.Context { file: p.file, scope: p.scope, def: from, method: NONE }
-        r.given(mut b, d, m, on, at, Where { c, node: p.node, target: target.clone(), default }, only)
+        r.given(mut b, d, m, on, at, Where { c, node: p.node, target: target.clone(), default, teller: teller_for(d, c.method) }, only)
     }
 }
 
@@ -363,7 +370,7 @@ fn Refs.field_attributes(mut r: Refs, mut b: bound.Body, d: code.Program, m: Mod
     if x.name == import.name_of(import.VALUE) && d.w.def(x.owner).kind == world.ENUM { return }
     let id = field_source(u, x.node)
     let own = u.kind(id) == node.FIELD_DECLARATION || u.kind(id) == node.ENUM_MEMBER_DECLARATION
-    r.given(mut b, d, m, ON_FIELD, at, Where { c: context_for(d, b.f.types, x.owner, x.file, id), node: id, target: "field", default: own }, [])
+    r.given(mut b, d, m, ON_FIELD, at, Where { c: context_for(d, b.f.types, x.owner, x.file, id), node: id, target: "field", default: own, teller: call.NOBODY }, [])
 }
 
 /// The attributes for a method (`target` "method") or its result ("return"), those of its first half first.
@@ -386,14 +393,14 @@ fn Refs.method_source(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module
     let c = context_for(d, b.f.types, x.owner, x.file, x.node)
     if k == node.VARIABLE_DECLARATOR {
         // An accessor of an event declared like a field.
-        if default { r.given(mut b, d, m, on, at, Where { c, node: field_source(d.units[x.file.to_u64()], x.node), target: target.clone(), default: false }, only) }
+        if default { r.given(mut b, d, m, on, at, Where { c, node: field_source(d.units[x.file.to_u64()], x.node), target: target.clone(), default: false, teller: teller_for(d, c.method) }, only) }
         return
     }
     c.method = id
     if x.marks & world.PARTIAL != 0 {
-        for h in d.halves.clone() { if h.method == id { r.given(mut b, d, m, on, at, Where { c: code.Context { file: h.file, scope: d.scope_at(c.def, h.file, h.node), ..c }, node: h.node, target: target.clone(), default }, only) } }
+        for h in d.halves.clone() { if h.method == id { r.given(mut b, d, m, on, at, Where { c: code.Context { file: h.file, scope: d.scope_at(c.def, h.file, h.node), ..c }, node: h.node, target: target.clone(), default, teller: teller_for(d, c.method) }, only) } }
     }
-    r.given(mut b, d, m, on, at, Where { c, node: x.node, target: target.clone(), default }, only)
+    r.given(mut b, d, m, on, at, Where { c, node: x.node, target: target.clone(), default, teller: teller_for(d, c.method) }, only)
 }
 
 /// The property whose accessor a method is, or NONE.
@@ -403,7 +410,7 @@ fn Refs.property_source(mut r: Refs, mut b: bound.Body, d: code.Program, m: Modu
     let x = d.w.properties[p.to_u64()]
     let k = d.units[x.file.to_u64()].kind(x.node)
     if x.node == NONE || record.is_record(k) { return }
-    r.given(mut b, d, m, on, at, Where { c: context_for(d, b.f.types, x.owner, x.file, x.node), node: x.node, target: "property", default: k != node.PARAMETER }, only)
+    r.given(mut b, d, m, on, at, Where { c: context_for(d, b.f.types, x.owner, x.file, x.node), node: x.node, target: "property", default: k != node.PARAMETER, teller: x.name }, only)
 }
 
 /// What a property says about null goes to its accessors as well.
@@ -439,7 +446,7 @@ fn Refs.param_source(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module,
     let q = (k & 0xFFFFFFFF).to_u32()
     let c = context_for(d, b.f.types, x.owner, (k >> 32).to_u32(), q)
     c.method = id
-    r.given(mut b, d, m, on, at, Where { c, node: q, target: "param", default: true }, only)
+    r.given(mut b, d, m, on, at, Where { c, node: q, target: "param", default: true, teller: teller_for(d, c.method) }, only)
     if x.marks & world.PARTIAL == 0 { return }
     for h in d.halves.clone() {
         if h.method != id { continue }
@@ -449,7 +456,7 @@ fn Refs.param_source(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module,
         let p = u.kid(list, i.to_u64() - 1)
         let own = context_for(d, b.f.types, x.owner, h.file, p)
         own.method = id
-        r.given(mut b, d, m, on, at, Where { c: own, node: p, target: "param", default: true }, only)
+        r.given(mut b, d, m, on, at, Where { c: own, node: p, target: "param", default: true, teller: teller_for(d, own.method) }, only)
     }
 }
 
@@ -461,7 +468,7 @@ fn Refs.whole(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, on: u6
         if u.find(id, node.ATTRIBUTE_LIST) == NONE { continue }
         let scope = NONE
         for s in 0..d.scopes.len() { if d.scopes[s].file == i && d.scopes[s].node == id { scope = s.to_u32(); break } }
-        r.given(mut b, d, m, on, 0, Where { c: code.Context { file: i, scope, def: NONE, method: NONE }, node: id, target: target.clone(), default: false }, [])
+        r.given(mut b, d, m, on, 0, Where { c: code.Context { file: i, scope, def: NONE, method: NONE }, node: id, target: target.clone(), default: false, teller: call.NOBODY }, [])
     }
 }
 
@@ -469,7 +476,7 @@ fn Refs.whole(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, on: u6
 fn Refs.on_assembly(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module) {
     let extends = false
     for i in d.source.method..d.w.methods.len().to_u32() { if d.w.method(i).marks & world.EXTENSION != 0 { extends = true; break } }
-    if extends { r.own(mut b, d, m, ON_ASSEMBLY, 0, EXTENSION, []) }
+    if extends || d.blocks.len() > 0 { r.own(mut b, d, m, ON_ASSEMBLY, 0, EXTENSION, []) }
     r.own(mut b, d, m, ON_ASSEMBLY, 0, RELAXATIONS, [8, 0, 0, 0])
     let ctor = r.a.ctors[COMPATIBILITY]
     if ctor != NONE {
@@ -481,6 +488,7 @@ fn Refs.on_assembly(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module) 
     // That the runtime need not look for sequence points; in a debug build also that it should not optimize and that the
     // program may change while it runs.
     r.own(mut b, d, m, ON_ASSEMBLY, 0, DEBUGGABLE, if d.debug { [7, 1, 0, 0] } else { [2, 0, 0, 0] })
+    if r.cut { r.own(mut b, d, m, ON_ASSEMBLY, 0, REFERENCE, []) }
     r.whole(mut b, d, m, ON_ASSEMBLY, "assembly")
 }
 

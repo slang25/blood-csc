@@ -37,6 +37,10 @@ struct Flow {
     refers: Vec<u32>
     /// In a debug build, what was declared, in order: all of it is kept, for a debugger to find.
     declared: Vec<u32>
+    /// The fields of each variable that is a struct are looked at one by one: the first bit of theirs, or NONE.
+    first: Vec<u32>
+    /// The field for a bit of them, from bit `vars.len()` on.
+    parts: Vec<u32>
 }
 
 /// What is stale if a condition holds, and if not.
@@ -67,10 +71,48 @@ fn Flow.mention(mut s: Flow, b: bound.Body, d: code.Program, v: u32) { if s.stri
 fn Flow.read(mut s: Flow, b: bound.Body, d: code.Program, v: u32) {
     if b.vars[v.to_u64()].kind == bound.PARAMETER { s.keep(b, d, v); return }
     s.mention(b, d, v)
-    if s.stale[v.to_u64() >> 6] >> (v & 63) & 1 != 0 { s.keep(b, d, v) }
+    if s.is_stale(v) { s.keep(b, d, v) }
 }
 
-fn Flow.write(mut s: Flow, v: u32) { s.stale[v.to_u64() >> 6] &= ~(1u64 << (v & 63)) }
+fn Flow.is_stale(s: Flow, v: u32) -> bool { s.stale[v.to_u64() >> 6] >> (v & 63) & 1 != 0 }
+fn Flow.fresh(mut s: Flow, v: u32) { s.stale[v.to_u64() >> 6] &= ~(1u64 << (v & 63)) }
+
+fn Flow.write(mut s: Flow, v: u32) {
+    s.fresh(v)
+    let k = s.first[v.to_u64()]
+    if k != NONE { while s.parts[k.to_u64() - s.first.len()] != NONE { s.fresh(k); k += 1 } }
+}
+
+/// The bit for the field of a variable that `id` is, or NONE.
+fn Flow.part(s: Flow, b: bound.Body, id: u32) -> u32 {
+    let n = b.node(id)
+    if n.op != bound.FIELD || n.a == NONE || b.op(n.a) != bound.LOCAL { return NONE }
+    let k = s.first[b.node(n.a).a.to_u64()]
+    if k == NONE { return NONE }
+    while true {
+        let f = s.parts[k.to_u64() - s.first.len()]
+        if f == NONE || f == n.b { return if f == NONE { NONE } else { k } }
+        k += 1
+    }
+    NONE
+}
+
+/// The fields of a struct that the source made, closures among them.
+fn bound.Body.struct_parts(b: bound.Body, d: code.Program, v: bound.Var) -> Vec<u32> {
+    let r: Vec<u32> = []
+    if v.kind == bound.PARAMETER || v.ref_kind != 0 || v.ty < types.FIXED_COUNT || b.f.types.get(v.ty).kind != types.NAMED || !b.is_struct(d, v.ty) || b.is_enum(d, v.ty) { return r }
+    let def = b.f.types.get(v.ty).of
+    if def >= world.MADE {
+        for i in 0..b.f.types.made.fields.len() { let f = b.f.types.made.fields[i]; if f.owner == def && f.flags & world.STATIC == 0 { r.push(world.MADE + i.to_u32()) } }
+        return r
+    }
+    for m in d.w.members_of(def) {
+        let k = world.member_index(m)
+        let f = match world.member_kind(m) { world.FIELDS => k, world.PROPERTIES => d.w.properties[k.to_u64()].field, _ => NONE }
+        if f != NONE && d.w.field(f).flags & world.STATIC == 0 && !has(r, f) { r.push(f) }
+    }
+    r
+}
 
 /// Is this a local that a debug build keeps in a field, whether it has to or not?
 fn bound.Body.outlasts(b: bound.Body, d: code.Program, v: u32) -> bool {
@@ -105,7 +147,16 @@ fn Flow.reach(mut s: Flow, label: u32) {
 /// Finds what must be kept in the tree `body`.
 fn flow_of(b: bound.Body, d: code.Program, body: u32, later: bool) -> Flow {
     let count = b.vars.len()
-    let s = Flow { stale: Vec.filled((count + 63) / 64, 0u64), labels: [], changed: true, kept: [], order: [], this: false, seen: false, strict: false, own: [], paused: false, later, refers: Vec.filled(count, NONE), declared: [] }
+    let first: Vec<u32> = Vec.filled(count, NONE)
+    let parts: Vec<u32> = []
+    for v in 0..count {
+        let all = b.struct_parts(d, b.vars[v])
+        if all.len() == 0 { continue }
+        first[v] = (count + parts.len()).to_u32()
+        for f in all { parts.push(f) }
+        parts.push(NONE)
+    }
+    let s = Flow { stale: Vec.filled((count + parts.len() + 63) / 64, 0u64), first: move first, parts: move parts, labels: [], changed: true, kept: [], order: [], this: false, seen: false, strict: false, own: [], paused: false, later, refers: Vec.filled(count, NONE), declared: [] }
     while s.changed {
         s.changed = false
         s.stale = s.nothing()
@@ -258,7 +309,16 @@ fn Flow.target(mut s: Flow, b: bound.Body, d: code.Program, id: u32) {
     }
 }
 
-fn Flow.assigned(mut s: Flow, b: bound.Body, id: u32) { if b.op(id) == bound.LOCAL { s.write(b.node(id).a) } }
+fn Flow.assigned(mut s: Flow, b: bound.Body, id: u32) {
+    if b.op(id) == bound.LOCAL { s.write(b.node(id).a); return }
+    let k = s.part(b, id)
+    if k == NONE { return }
+    s.fresh(k)
+    let v = b.node(b.node(id).a).a
+    let i = s.first[v.to_u64()]
+    while s.parts[i.to_u64() - s.first.len()] != NONE { if s.is_stale(i) { return }; i += 1 }
+    s.fresh(v)
+}
 
 /// Runs `id` only sometimes.
 fn Flow.maybe(mut s: Flow, b: bound.Body, d: code.Program, id: u32) {
@@ -276,6 +336,13 @@ fn Flow.values(mut s: Flow, b: bound.Body, d: code.Program, list: u32) {
 fn Flow.value(mut s: Flow, b: bound.Body, d: code.Program, id: u32) {
     if id == NONE { return }
     let n = b.node(id)
+    let part = s.part(b, id)
+    if part != NONE {
+        let v = b.node(n.a).a
+        s.mention(b, d, v)
+        if s.is_stale(part) { s.keep(b, d, v) }
+        return
+    }
     match n.op {
         bound.LOCAL | bound.PARAM => s.read(b, d, n.a)
         bound.THIS | bound.BASE => s.keep_this()
@@ -535,6 +602,8 @@ fn bound.Body.full_name(b: bound.Body, d: code.Program, ty: u32, def: u32, mut o
     match t.kind {
         types.VAR => out.push_bytes(world.any_name(d.names, b.f.types, b.type_param_row(d, b.def(d, def).type_params + t.of).name))
         types.SZ_ARRAY => { b.full_name(d, t.of, def, mut out); out.push_str("[]") }
+        types.MD_ARRAY => { b.full_name(d, t.of, def, mut out); out.push_byte('['); for _ in 1..t.rank { out.push_byte(',') }; out.push_byte(']') }
+        types.NAMED if b.is_nullable(d, ty) => { b.full_name(d, b.f.types.arg(ty, 0), def, mut out); out.push_byte('?') }
         types.NAMED => b.full_def_name(d, ty, t.of, def, mut out)
         _ => d.w.show_type(b.f.types, d.names, ty, mut out)
     }
@@ -642,6 +711,12 @@ fn bound.Body.step_list(mut b: bound.Body, d: code.Program, mut m: Machine, mut 
 
 fn is_kept(w: Work, v: u32) -> bool { v.to_u64() < w.proxies.len() && w.proxies[v.to_u64()] != ~0u64 }
 
+/// The notes of a local that becomes a field. What an `async` method gives back after a `finally` has those of its result.
+fn bound.Body.said_of_kept(mut b: bound.Body, d: code.Program, m: Machine, v: u32) -> u32 {
+    if b.vars[v.to_u64()].role != bound.FOR_ASYNC_RESULT || m.builder == NONE { return b.said_of_var(d, v) }
+    b.said_inside(b.f.types.made.fields[(m.builder - world.MADE).to_u64()].value)
+}
+
 /// A field for a local (or for NONE), one that is free if there is one of its type.
 fn bound.Body.field_for(mut b: bound.Body, d: code.Program, mut m: Machine, v: u32, ty: u32) -> u32 {
     let plain = b.f.types.plain(ty)
@@ -659,7 +734,7 @@ fn bound.Body.field_for(mut b: bound.Body, d: code.Program, mut m: Machine, v: u
     let named = v != NONE && b.vars[v.to_u64()].kind == bound.USER_LOCAL
     let name = if named { b.name_around(d, "<", b.vars[v.to_u64()].name, ">5__${m.count + 1}") } else { b.made_name("<>7__wrap${m.count}") }
     let f = b.new_field(d, m.def, name, ty, 1)
-    if v != NONE { let said = b.said_of_var(d, v); b.says(f, said) }
+    if v != NONE { let said = b.said_of_kept(d, m, v); b.says(f, said) }
     if named { m.numbers.push(f.to_u64() << 32 | m.count.to_u64()) }
     m.fields.push(f)
     f
@@ -675,7 +750,7 @@ fn bound.Body.lasting_field(mut b: bound.Body, d: code.Program, mut m: Machine, 
         _ => b.made_name("<>s__${m.owned}")
     }
     let f = b.new_field(d, m.def, name, ty, 1)
-    if v != NONE { let said = b.said_of_var(d, v); b.says(f, said) }
+    if v != NONE { let said = b.said_of_kept(d, m, v); b.says(f, said) }
     m.fields.push(f)
     m.numbers.push(f.to_u64() << 32 | (m.owned - 1).to_u64())
     b.trace_field(d, m.kickoff, of, v == NONE)
@@ -1002,7 +1077,7 @@ fn machine_of(kickoff: u32, def: u32, ty: u32, item: u32, syntax: u32, move kept
 
 fn work_of(function: u32, map: u32, vars: u64) -> Work {
     Work {
-        cached: [], scopes: [], envs: [], nested: [nested(0, NONE, NONE), nested(function, 0, NONE)], framed: [], nodes: [], of_function: [], of_var: [], proxies: Vec.filled(vars, ~0u64), after: [],
+        cached: [], scopes: [], envs: [], nested: [nested(0, NONE, NONE), nested(function, 0, NONE)], framed: [], nodes: [], of_function: [], of_var: [], proxies: Vec.filled(vars, ~0u64), after: [], guard: NONE,
         scope: NONE, fun: 1, ordinal: 0, names: 1, singleton: NONE, map, inner: NONE, this_env: NONE, me: 0, late: NONE, called: false, this_var: NONE, exprs: Vec.filled(vars, NONE),
     }
 }

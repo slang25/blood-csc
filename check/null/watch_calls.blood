@@ -81,7 +81,12 @@ fn Walk.call(mut w: Walk, mut b: bound.Body, d: code.Program, id: u32) -> u32 {
     let handed: Vec<Handed> = []
     let r = w.arguments(mut b, d, id, n, t, me, mut handed)
     if m.ret == types.BOOL { w.learn_equals(mut b, d, n, t, v, handed) }
-    w.outcome(mut b, d, t.method, r, n.ty)
+    let all = w.outcome(mut b, d, t.method, r, n.ty)
+    // What a clause of a query gives says nothing of null.
+    let u = d.units[w.file.to_u64()]
+    if n.syntax.to_u64() >= u.tree.nodes.len() || u.kind(n.syntax) < node.FROM_CLAUSE || u.kind(n.syntax) > node.GROUP_CLAUSE { return all }
+    w.place = NONE
+    w.plain(b, n.ty) << 2
 }
 
 /// Is it what a clause of a query calls something on? What clauses give counts as not null, all but what `Cast` is called on.
@@ -544,6 +549,13 @@ fn Walk.infer(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Target, 
         if form >> 2 == 0 || b.f.types.get(w.shapes.ty(form)).has & types.HAS_MVAR == 0 { continue }
         if h.waits { late = true; continue }
         if h.ref_kind == world.OUT { if h.place != NONE && !w.is_new_var(b, d, h.id) { w.limit(mut b, d, h.place, form, shape.EXACTLY, mut limits) }; continue }
+        // What is left out is of the type found before anything was known of null.
+        if h.silent && h.value >> 2 == 0 && is_null(b, d, h.operand) {
+            let m = b.method(d, t.method)
+            let ty = b.f.types.subst(b.param(d, m, h.param).ty, call.subst_for(b.f.types, t.owner, t.args))
+            w.limit(mut b, d, w.plain(b, ty) << 2 | shape.MAYBE, form, shape.OUT, mut limits)
+            continue
+        }
         if h.value >> 2 == 0 {
             // `null` says that it may be that.
             let k = b.f.types.get(w.shapes.ty(form))
@@ -682,6 +694,11 @@ priv fn Walk.limit(mut w: Walk, mut b: bound.Body, d: code.Program, said: u32, f
     }
 }
 
+/// What two bounds say together; `p` may be NONE.
+priv fn Walk.agree(mut w: Walk, mut b: bound.Body, d: code.Program, p: u32, q: u32, how: u8) -> u32 {
+    if p == NONE { q } else { w.shapes.merge(mut b, d, p >> 2, q >> 2, how) << 2 | shape.both(p & 3, q & 3, how) }
+}
+
 /// Puts the bounds together.
 priv fn Walk.settle(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Target, limits: Vec<Limit>, null: Vec<bool>) -> u32 {
     let count = b.f.types.get(t.args).count
@@ -692,14 +709,12 @@ priv fn Walk.settle(mut w: Walk, mut b: bound.Body, d: code.Program, t: bound.Ta
         // A local function takes those of the method around as they are.
         if i < outer { out.push(w.plain(b, ty) << 2 | shape.NEVER); continue }
         let r = NONE
-        // Exact ones first, then what comes in, then what goes out.
-        for how in [shape.EXACTLY, shape.OUT, shape.IN] {
-            for l in limits {
-                if l.param != i || l.how != how || !same(b, w.shapes.ty(l.said), ty) { continue }
-                if r == NONE { r = l.said; continue }
-                r = w.shapes.merge(mut b, d, r >> 2, l.said >> 2, how) << 2 | shape.both(r & 3, l.said & 3, how)
-            }
-        }
+        // First the exact ones, or if there are none what comes in and then what goes out.
+        for l in limits { if l.param == i && l.how == shape.EXACTLY && same(b, w.shapes.ty(l.said), ty) { r = w.agree(mut b, d, r, l.said, shape.EXACTLY) } }
+        if r == NONE { for how in [shape.OUT, shape.IN] { for l in limits { if l.param == i && l.how == how && same(b, w.shapes.ty(l.said), ty) { r = w.agree(mut b, d, r, l.said, how) } } } }
+        // Then all that are not just that have a say again, as Roslyn does it.
+        let first = r
+        for how in [shape.OUT, shape.IN] { for l in limits { if l.param == i && l.how == how && l.said != first && same(b, w.shapes.ty(l.said), ty) { r = w.agree(mut b, d, r, l.said, how) } } }
         // One of another type that was given up for this one still says whether it may be null, unless that was exact.
         let null_too = null[i.to_u64()]
         let exact = false

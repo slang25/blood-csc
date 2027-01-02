@@ -61,7 +61,7 @@ pub fn State.new() -> State {
     State { slots: [], free: [], addressed: [], tracking: 0, deferred: [], deferring: false, temps: [], tries: 0, try_id: 0, try_count: 0, filters: 0, return_label: NONE, return_temp: NONE, indirect: 0, body: NONE, plain: false, apart: false, saved: [] }
 }
 
-priv fn State.reset(mut s: State) {
+fn State.reset(mut s: State) {
     s.slots.clear()
     s.free.clear()
     s.addressed.clear()
@@ -84,7 +84,7 @@ pub fn bound.Body.stays_plain(b: bound.Body, d: code.Program) -> bool { d.debug 
 
 /// Does every local that is not only for one statement have a slot of its own in the method? `/debug+` is enough for that.
 pub fn bound.Body.stays_apart(b: bound.Body, d: code.Program) -> bool {
-    (d.debug || d.debug_plus) && b.told.says && (b.at.file != d.made.file || b.method(d, b.at.method).owner != d.made.types[generated.DETAILS])
+    (d.debug || d.debug_plus) && (b.told.says || b.told.program) && (b.at.file != d.made.file || b.method(d, b.at.method).owner != d.made.types[generated.DETAILS])
 }
 
 /// Emits a whole body into `il`; `realize` it after that.
@@ -104,7 +104,7 @@ pub fn bound.Body.emit(mut b: bound.Body, d: code.Program, body: u32) {
     // The tree's labels have the same numbers here.
     for _ in 0..b.labels { let _ = b.il.label() }
     b.e.return_label = b.il.label()
-    if b.at.file == d.made.file && generated.probes(d, b.at.method) {
+    if d.roslyn >= code.V5_12 && b.at.file == d.made.file && generated.probes(d, b.at.method) {
         b.il.load_arg(0)
         b.il.op(op.LDIND_U1)
         b.il.op(op.POP)
@@ -2010,10 +2010,10 @@ pub fn bound.Body.can_change(b: bound.Body, d: code.Program, id: u32, locals_too
     }
 }
 
-/// Constants of these types cost one instruction.
+/// Constants of these types are as good as read again.
 priv fn bound.Body.is_simple(b: bound.Body, d: code.Program, ty: u32) -> bool {
     let p = b.primitive(d, ty)
-    p >= types.BOOL && p <= types.UINT || p == types.FLOAT || p == types.NINT || p == types.NUINT || p == bound.POINTER || ty == types.STRING
+    p >= types.BOOL && p <= types.ULONG || p == types.NINT || p == types.NUINT || ty == types.STRING
 }
 
 priv fn bound.Body.access(mut b: bound.Body, d: code.Program, id: u32, used: bool) {
@@ -2274,7 +2274,7 @@ pub fn bound.Body.statement(mut b: bound.Body, d: code.Program, id: u32) {
         bound.THROW => b.throw(d, n.a)
         bound.THROW_SWITCH => {
             if n.a != NONE { b.expression(d, n.a, true) }
-            let helper = b.helper(d, if n.a != NONE { generated.THROW_SWITCH_1 } else { generated.THROW_SWITCH_0 })
+            let helper = b.helper(d, if n.a != NONE { generated.THROW_SWITCH_1 } else if d.lib[lib.SWITCH_EXCEPTION_0] != NONE { generated.THROW_SWITCH_0 } else { generated.THROW_INVALID })
             b.il.call(op.CALL, helper, if n.a != NONE { -1 } else { 0 })
             if b.e.plain { b.il.op(op.NOP) }
         }
@@ -2397,7 +2397,7 @@ priv fn bound.Body.try_(mut b: bound.Body, d: code.Program, n: bound.Node, catch
     let catches = b.count(n.b)
     let nested = !catches_only && catches > 0 && n.c != NONE
     let deferring = false
-    if !nested && !b.e.deferring { for i in 0..catches { if b.catches[b.node(b.item(n.b, i)).c.to_u64()].filter != NONE { deferring = true } } }
+    if !nested && !b.e.deferring && d.roslyn >= code.V5_16 { for i in 0..catches { if b.catches[b.node(b.item(n.b, i)).c.to_u64()].filter != NONE { deferring = true } } }
     if deferring {
         b.e.deferring = true
         b.e.deferred.clear()

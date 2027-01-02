@@ -123,7 +123,17 @@ priv fn bound.Body.joined(mut b: bound.Body, parts: Vec<u32>, id: u32) -> u32 {
 pub fn bound.Body.interpolated_sum(mut b: bound.Body, x: u32, y: u32, id: u32) -> u32 {
     let parts: Vec<u32> = b.items(b.parts_of(x)).to_vec()
     for p in b.items(b.parts_of(y)).to_vec() { parts.push(p) }
-    b.of_parts(parts, b.op(x) == bound.LITERAL && b.op(y) == bound.LITERAL, id)
+    let r = b.of_parts(parts, b.op(x) == bound.LITERAL && b.op(y) == bound.LITERAL, id)
+    if b.op(r) == bound.INTERPOLATED { b.nodes[r.to_u64()].b = x + 1; b.nodes[r.to_u64()].c = y + 1 }
+    r
+}
+
+/// Lowers each string of a sum by itself, the last one first, and gathers the parts of them.
+priv fn bound.Body.gather_apart(mut b: bound.Body, d: code.Program, e: u32, mut parts: Vec<u32>) {
+    let n = b.node(e)
+    if n.op != bound.INTERPOLATED || n.b == 0 { b.gather_parts(d, e, mut parts); return }
+    b.gather_apart(d, n.c - 1, mut parts)
+    b.gather_apart(d, n.b - 1, mut parts)
 }
 
 // ---- Conversions ----
@@ -259,13 +269,19 @@ pub fn bound.Body.lower_interpolated(mut b: bound.Body, d: code.Program, id: u32
     // A handler cannot live through an `await`.
     let pauses = false
     if b.functions[b.s.function.to_u64()].waits && (!texts || count > 4) { for p in b.items(n.a) { if waits(d.units[b.at.file.to_u64()], b.node(p).syntax) { pauses = true } } }
-    if pauses && !texts {
+    let none = d.lib[lib.HANDLER_TO_STRING] == NONE
+    // Strings that are added up share a handler, but nothing else.
+    if (pauses || none) && n.b != 0 {
+        let parts: Vec<u32> = []
+        b.gather_apart(d, id, mut parts)
+        return b.concat(d, parts, n.syntax)
+    }
+    if (pauses || none) && !texts {
         let r = b.formatted(d, id, types.STRING, import.name_of(import.STRING_FORMAT))
         return b.lower(d, r, true)
     }
-    if !texts || count > 4 && !pauses {
+    if !texts || count > 4 && !pauses && !none {
         let ty = b.def_type(d, d.lib[lib.HANDLER_TO_STRING])
-        if ty == 0 { return b.give_up("no string handler", n.syntax) }
         let h = b.handler(d, id, ty, true, [])
         if b.stop { return h }
         return b.lower_handler(d, h)
@@ -318,7 +334,8 @@ pub fn bound.Body.lower_handler(mut b: bound.Body, d: code.Program, id: u32) -> 
         let steps: Vec<u32> = [b.effect(stores[0], n.syntax), b.branch(b.local(ok, n.syntax), false, after, n.syntax)]
         for c in calls { steps.push(b.effect(c, n.syntax)) }
         steps.push(b.mark(after, n.syntax))
-        return b.spill(locals, steps, b.local(me, n.syntax), b.outer)
+        // It belongs to what a pattern made last, and to the whole body if there was none.
+        return b.spill(locals, steps, b.local(me, n.syntax), if b.trace.last == NONE { b.outer } else { b.trace.last })
     } else { for c in calls { stores.push(c) } }
     let v = b.local(me, n.syntax)
     let r = if n.flags & bound.EXPLICIT != 0 { b.library(d, lib.HANDLER_TO_STRING, v, [], n.syntax) } else { v }

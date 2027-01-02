@@ -4,9 +4,10 @@ namespace write
 
 
 /// `failed` gets the attributes that could not be understood: file and node.
-pub fn assembly(mut b: bound.Body, d: code.Program, kept: Bodies, o: Options, mut failed: Vec<u64>, mut symbols: Vec<u8>) -> Vec<u8> {
+pub fn assembly(mut b: bound.Body, d: code.Program, kept: Bodies, o: Options, mut failed: Vec<u64>, mut symbols: Vec<u8>, mut other: Vec<u8>) -> Vec<u8> needs { accel.Zlib } fails { accel.Stuck } {
     let defs = b.f.types.made.defs.len()
     let fields = b.f.types.made.fields.len()
+    b.f.types.made.index()
     let m = arrange(mut b, d, kept)
     let x = implemented(mut b, d, m)
     let r = Refs.new(d, b.f.types)
@@ -27,7 +28,7 @@ pub fn assembly(mut b: bound.Body, d: code.Program, kept: Bodies, o: Options, mu
         b.embedded = r.embedded
         b.f.types.made.defs.truncate(defs)
         b.f.types.made.fields.truncate(fields)
-        return assembly(mut b, d, kept, o, mut failed, mut symbols)
+        return assembly(mut b, d, kept, o, mut failed, mut symbols, mut other)?
     }
     let il: Vec<u8> = []
     let places = r.instructions(mut b, d, m, kept, mut il)
@@ -36,13 +37,23 @@ pub fn assembly(mut b: bound.Body, d: code.Program, kept: Bodies, o: Options, mu
     r.fill(mut b, d, m, x, places, mut data, o, secured)
     failed = r.a.failed.clone()
     let entries: Vec<Entry> = []
+    let start = if o.start == NONE { 0 } else { 0x6000000 | m.method_rows.at(o.start) }
     if told is .Some(p) {
         let hash: [u8; 32] = [0u8; 32]
-        symbols = p.write(r.t.rows(), mut hash)
+        symbols = p.write(r.t.rows(), start, mut hash)
         entries = entries_of(o.debug.path, hash)
     }
     entries.push(Entry { stamp: 0, version: 0, kind: REPRODUCIBLE, data: [] })
-    container(mut r.t, il, data, r.a, o, entries)
+    if o.debug.inside {
+        let all: Vec<u8> = []
+        put_text(mut all, "MPDB")
+        put_u32(mut all, symbols.len().to_u32())
+        for c in accel.packed_debug(o.debug.library, symbols)? { all.push(c) }
+        entries.push(Entry { stamp: 0, version: 0x1000100, kind: INSIDE, data: move all })
+        symbols.clear()
+    }
+    if o.reference { other = reference(mut b, d, kept, o, m, x, said, r.a.friends)? }
+    container(mut r.t, il, data, r.a, o, entries, start, false)?
 }
 
 // ---- Definitions ----
@@ -125,7 +136,7 @@ fn Refs.walk_method(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, 
         r.visit(d, mut b.f.types, m, p.ty, false)
     }
     let body = m.body[m.method_rows.at(i).to_u64() - 1]
-    if body == 0 { return }
+    if body == 0 || r.cut { return }
     for t in kept.constants_of(body.to_u64() - 1) { r.visit(d, mut b.f.types, m, t, false) }
     for s in kept.slots_of(body.to_u64() - 1) { r.visit(d, mut b.f.types, m, s.ty, false) }
     for c in kept.regions_of(body.to_u64() - 1) { if c.kind == il.CATCH { r.visit(d, mut b.f.types, m, b.symbols[c.ty.to_u64()].a, false) } }
@@ -133,7 +144,7 @@ fn Refs.walk_method(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, 
     let s = if i < world.MADE { compile.imports_of(d, r.source_fields, i) } else { NONE }
     while s != NONE && !r.imported[s.to_u64()] {
         r.imported[s.to_u64()] = true
-        for t in d.scopes[s.to_u64()].statics { r.visit(d, mut b.f.types, m, t, true) }
+        for y in d.scopes[s.to_u64()].uses { if y.ty != 0 { r.visit(d, mut b.f.types, m, y.ty, true) } }
         let names: Vec<u32> = []
         for k in 0..d.scopes[s.to_u64()].aliases.len() { if d.scopes[s.to_u64()].aliases[k].ty != 0 { names.push(k.to_u32()) } }
         for k in 1..names.len() {
@@ -174,6 +185,8 @@ priv fn pad(mut out: Vec<u8>, n: u64) { while out.len() % n != 0 { out.push(0) }
 
 /// Where the instructions start in memory.
 const IL_AT: u32 = 0x2050
+/// How much further on everything is in a reference assembly, which has its id in a section before.
+const MORE: u32 = 0x2000
 
 /// Writes all bodies; the address of each method's by row, or 0.
 fn Refs.instructions(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, kept: Bodies, mut out: Vec<u8>) -> Vec<u32> {
@@ -213,8 +226,8 @@ fn Refs.instructions(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module,
         } else {
             pad_bytes(mut buf, 4)
             places.push(IL_AT + buf.len().to_u32())
-            // The body before counted already.
-            let clean: u32 = if dirty.len() > 0 && dirty[places.len() - 1] { 0 } else { 0x10 }
+            // The body before counted already. That of the module never says that its locals are clean.
+            let clean: u32 = if r.within == m.types[0] || dirty.len() > 0 && dirty[places.len() - 1] { 0 } else { 0x10 }
             buf.push_u16_le(((if regions.len() > 0 { 0x300Bu32 } else { 0x3003u32 }) | clean).to_u16())
             buf.push_u16_le(kept.all[i].max.to_u16())
             buf.push_u32_le(raw.len().to_u32())
@@ -348,6 +361,13 @@ fn Refs.fill(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, has: Im
             r.put_attributes(ON_INTERFACE, at(row, i), metadata.INTERFACE_IMPL, impl)
         }
     }
+    let place_of: u32 = 0
+    for x in o.resources {
+        if r.cut { break }
+        let name = r.text(std.bytes.of_str(x.name))
+        let _ = r.t.add(metadata.RESOURCE, [place_of, if x.public { 1 } else { 2 }, name, 0])
+        place_of += (x.data.len().to_u32() + 4 + 7) / 8 * 8
+    }
     // Methods and their parameters.
     let params: u32 = 1
     let place: u64 = 0
@@ -358,21 +378,21 @@ fn Refs.fill(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, has: Im
         let sig = r.method_sig(d, ts, m, id)
         if has.virtual[i] && x.flags & world.VIRTUAL == 0 { x.flags |= 0x160 }
         if has.slot[i] { x.flags |= 0x100 }
-        let how: u32 = if d.w.any_def(ts, x.owner).kind == world.DELEGATE { 3 } else { more.how[i] }
+        let how: u32 = if d.w.any_def(ts, x.owner).kind == world.DELEGATE { 3 } else if owner_is_shell(d, x.owner) { 0 } else { more.how[i] }
         let _ = r.t.add(metadata.METHOD, [places[i], how, x.flags & ~world.ELSEWHERE | more.methods[i], name, sig, params])
         for _ in 0..x.count + 1 { if param_rows[place] != 0 { params += 1 }; place += 1 }
     }
     next = 1
     for p in m.properties.items {
         let x = d.w.any_property(ts, p)
-        for (a, what) in [(x.getter, 2u32), (x.setter, 1u32)] { if a != NONE { let _ = r.t.add(metadata.SEMANTICS, [what, m.method_rows.at(a), metadata.coded(metadata.HAS_SEMANTICS, metadata.PROPERTY, next)]) } }
+        for (a, what) in [(x.getter, 2u32), (x.setter, 1u32)] { if a != NONE && m.method_rows.at(a) != 0 { let _ = r.t.add(metadata.SEMANTICS, [what, m.method_rows.at(a), metadata.coded(metadata.HAS_SEMANTICS, metadata.PROPERTY, next)]) } }
         for i in 0..ts.made.seals.len() { if ts.made.seals[i] == p { let _ = r.t.add(metadata.SEMANTICS, [if x.getter == NONE { 2 } else { 1 }, m.method_rows.at(ts.made.sealed[i].method), metadata.coded(metadata.HAS_SEMANTICS, metadata.PROPERTY, next)]) } }
         next += 1
     }
     next = 1
     for e in m.events.items {
         let x = d.w.events[e.to_u64()]
-        for (a, what) in [(x.adder, 8u32), (x.remover, 16u32)] { if a != NONE { let _ = r.t.add(metadata.SEMANTICS, [what, m.method_rows.at(a), metadata.coded(metadata.HAS_SEMANTICS, metadata.EVENT, next)]) } }
+        for (a, what) in [(x.adder, 8u32), (x.remover, 16u32)] { if a != NONE && m.method_rows.at(a) != 0 { let _ = r.t.add(metadata.SEMANTICS, [what, m.method_rows.at(a), metadata.coded(metadata.HAS_SEMANTICS, metadata.EVENT, next)]) } }
         next += 1
     }
     r.t.sort(metadata.SEMANTICS, 2, 2)
@@ -393,7 +413,7 @@ fn Refs.fill(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, has: Im
             if param_rows[place - 1] == 0 { continue }
             let p = d.w.any_param(ts, x, k)
             // A partial method has the names that its half without a body gives.
-            let name = r.named(d, ts, if id < world.MADE && x.marks & (world.PARTIAL | world.HAS_BODY) == world.PARTIAL | world.HAS_BODY { d.half_name(id, k, p.name) } else { p.name })
+            let name = r.named(d, ts, if id < world.MADE && x.marks & world.PARTIAL != 0 && x.is_made() { d.half_name(id, k, p.name) } else { p.name })
             let flags = match p.ref_kind { world.IN | world.REF_READONLY => 1u32, world.OUT => 2u32, _ => 0u32 }
             if p.marks & world.OPTIONAL != 0 { flags |= 0x10 }
             if p.value != 0 && !is_decimal(d, ts, p.value) { flags |= 0x1000 }

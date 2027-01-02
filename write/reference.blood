@@ -1,0 +1,112 @@
+/// The reference assembly: what others can see of an assembly, for `/refout`. It is the same module once more, without most
+/// of what is private and with the same few instructions in each method.
+namespace write
+
+/// What a type, method or field is to others: the low bits of its flags.
+priv const PRIVATE: u32 = 1
+priv const FAMILY_AND_ASSEMBLY: u32 = 2
+priv const ASSEMBLY: u32 = 3
+
+/// The instructions of each method: `throw null`.
+priv const NO_BODY: [u8; 3] = [0x0A, 0x14, 0x7A]
+
+/// What stays, by the rows that it has in the whole module.
+priv struct Cut { fields: Vec<u32>, methods: Vec<u32>, properties: Vec<u32>, events: Vec<u32> }
+
+/// Can others see a member with these flags? `friends`: is there an assembly that sees what is internal?
+priv fn is_seen(flags: u32, friends: bool) -> bool {
+    match flags & 7 { PRIVATE => false, FAMILY_AND_ASSEMBLY | ASSEMBLY => friends, _ => true }
+}
+
+priv fn picked(all: Vec<u32>, rows: Vec<u32>) -> Vec<u32> { let r: Vec<u32> = []; for i in rows { r.push(all[i.to_u64() - 1]) }; r }
+
+/// The module `m` as others see it, with what was found out of it: that is about the whole of it.
+priv fn cut(b: bound.Body, d: code.Program, m: Module, has: Implemented, said: Said, start: u32, friends: bool) -> (Module, Implemented, Said) {
+    let ts = b.f.types
+    let n = Module {
+        types: [], type_rows: m.type_rows.none(), fields: Lists.new(), field_rows: m.field_rows.none(), inner: [], methods: Lists.new(), method_rows: m.method_rows.none(),
+        properties: Lists.new(), events: Lists.new(), body: [], data: m.data.clone(), details: m.details,
+    }
+    let y = Implemented { impls: [], from: [0], virtual: [], slot: [] }
+    let c = Cut { fields: [], methods: [], properties: [], events: [] }
+    let s = Said { type_context: [], method_context: [], methods: [], fields: [], properties: [], events: [], bases: [], ..said.clone() }
+    let implements: Vec<bool> = Vec.filled(m.methods.items.len(), false)
+    for e in has.impls { let row = m.method_rows.at(e.method); if row != 0 { implements[row.to_u64() - 1] = true } }
+    for i in 0..m.types.len() {
+        let t = m.types[i]
+        // Only those without a name are not there at all.
+        if d.is_anonymous(t) { continue }
+        let row = i.to_u32() + 1
+        let x = d.w.any_def(ts, t)
+        n.types.push(t)
+        n.type_rows.set(t, n.types.len().to_u32())
+        n.inner.push(m.inner[i].clone())
+        s.bases.push(said.bases[i])
+        s.type_context.push(said.type_context[i])
+        for e in has.of(row) { y.impls.push(e) }
+        y.from.push(y.impls.len().to_u32())
+        // What Roslyn makes for itself it does not go through.
+        let all = i == 0 || t == m.details
+        for f in m.fields.of(row) { if all || x.kind == world.STRUCT || is_seen(d.w.any_field(ts, f).flags, friends) { n.fields.items.push(f); c.fields.push(m.field_rows.at(f)) } }
+        let attribute = t < world.MADE && is_attribute(b, d, x.this)
+        for k in m.methods.of(row) {
+            let z = d.w.any_method(ts, k)
+            let at = m.method_rows.at(k)
+            if all || is_seen(z.flags, friends) || z.flags & world.VIRTUAL != 0 || has.virtual[at.to_u64() - 1] || implements[at.to_u64() - 1] || k == start
+                || attribute && z.name == import.name_of(import.CTOR) { n.methods.items.push(k); c.methods.push(at); n.method_rows.set(k, n.methods.items.len().to_u32()) }
+        }
+        for p in m.properties.of(row) {
+            let z = d.w.any_property(ts, p)
+            let any = z.getter != NONE && n.method_rows.at(z.getter) != 0 || z.setter != NONE && n.method_rows.at(z.setter) != 0
+            if any { n.properties.items.push(p) }
+        }
+        for e in m.events.of(row) {
+            let z = d.w.events[e.to_u64()]
+            if z.adder != NONE && n.method_rows.at(z.adder) != 0 || z.remover != NONE && n.method_rows.at(z.remover) != 0 { n.events.items.push(e) }
+        }
+        n.fields.end()
+        n.methods.end()
+        n.properties.end()
+        n.events.end()
+    }
+    for i in 0..n.fields.items.len() { n.field_rows.set(n.fields.items[i], i.to_u32() + 1) }
+    c.properties = rows_of(m.properties.items, n.properties.items)
+    c.events = rows_of(m.events.items, n.events.items)
+    for i in c.methods { n.body.push(m.body[i.to_u64() - 1]); y.virtual.push(has.virtual[i.to_u64() - 1]); y.slot.push(has.slot[i.to_u64() - 1]); s.method_context.push(said.method_context[i.to_u64() - 1]) }
+    s.methods = picked(said.methods, c.methods)
+    s.fields = picked(said.fields, c.fields)
+    s.properties = picked(said.properties, c.properties)
+    s.events = picked(said.events, c.events)
+    (move n, move y, move s)
+}
+
+/// The rows that `some` have in `all`, both in the same order.
+priv fn rows_of(all: Vec<u32>, some: Vec<u32>) -> Vec<u32> {
+    let r: Vec<u32> = []
+    let at: u64 = 0
+    for x in some { while all[at] != x { at += 1 }; r.push(at.to_u32() + 1) }
+    r
+}
+
+/// Writes it. `friends`: does the assembly name others that see what is internal?
+fn reference(mut b: bound.Body, d: code.Program, kept: Bodies, o: Options, whole: Module, has: Implemented, said: Said, friends: bool) -> Vec<u8> fails { accel.Stuck } {
+    let (m, x, s) = cut(b, d, whole, has, said, o.start, friends)
+    let r = Refs.new(d, b.f.types)
+    r.cut = true
+    let core = d.w.def(b.f.types.get(types.OBJECT).of).image
+    let _ = r.assembly(d, core)
+    r.own_attributes(mut b, d)
+    r.find_required(d)
+    r.on_assembly(mut b, d, m)
+    let secured = o.allow_unsafe && r.on_security(mut b, d, m)
+    r.on_module(mut b, d, m, o.allow_unsafe)
+    r.walked = Vec.filled(m.methods.items.len(), false)
+    r.walk(mut b, d, m, kept, s, x)
+    let places: Vec<u32> = []
+    let any = false
+    for i in m.body { if i != 0 { any = true }; places.push(if i != 0 { IL_AT + MORE } else { 0 }) }
+    let data: Vec<u8> = []
+    r.fill(mut b, d, m, x, places, mut data, o, secured)
+    let start = if o.start == NONE { 0 } else { 0x6000000 | m.method_rows.at(o.start) }
+    container(mut r.t, if any { NO_BODY.to_vec() } else { [] }, data, r.a, o, [Entry { stamp: 0, version: 0, kind: REPRODUCIBLE, data: [] }], start, true)?
+}

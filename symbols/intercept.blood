@@ -1,0 +1,143 @@
+/// `[InterceptsLocation]`: a method, mostly one that a generator wrote, that takes the place of another in one call. The
+/// attribute names the call by the hash of its file and a position in that.
+namespace intercept
+
+// ---- XXH3 with 128 bits, of what is longer than 240 bytes ----
+
+const PRIME32_1: u64 = 0x9E3779B1
+const PRIME64_1: u64 = 0x9E3779B185EBCA87
+const PRIME64_2: u64 = 0xC2B2AE3D27D4EB4F
+const SECRET: str = "b8fe6c3923a44bbe7c01812cf721ad1cded46de9839097db7240a4a4b7b3671fcb79e64eccc0e578825ad07dccff7221b8084674f743248ee03590e6813a264c3c2852bb91c300cb88d0658b1b532ea371644897a20df94e3819ef46a9deacd8a8fa763fe39c343ff9dcbbc7c70b4f1d8a51e04bcdb45931c89f7ec9d9787364eac5ac8334d3ebc3c581a0fffa1363eb170ddd51b7f0da49d316552629d4689e2b16be587d47a1fc8ff8b8d17ad031ce45cb3a8f95160428afd7fbcabb4b407e"
+
+@inline
+fn at64(d: [u8], i: u64) -> u64 { std.bytes.load_u64_le(d, i) }
+
+/// The halves of the product of two numbers, one laid over the other.
+@overflow(wrap)
+fn folded(x: u64, y: u64) -> u64 {
+    let (a, b, c, e) = (x & 0xFFFFFFFF, x >> 32, y & 0xFFFFFFFF, y >> 32)
+    let low = a * c
+    let m = b * c + (low >> 32)
+    let n = a * e + (m & 0xFFFFFFFF)
+    (b * e + (m >> 32) + (n >> 32)) ^ (n << 32 | low & 0xFFFFFFFF)
+}
+
+@overflow(wrap)
+fn gather(mut acc: [u64; 8], d: [u8], at: u64, secret: [u8], key: u64) {
+    for i in 0..8u64 {
+        let v = at64(d, at + 8 * i)
+        let k = v ^ at64(secret, key + 8 * i)
+        acc[i ^ 1] += v
+        acc[i] += (k & 0xFFFFFFFF) * (k >> 32)
+    }
+}
+
+@overflow(wrap)
+fn joined(acc: [u64; 8], secret: [u8], key: u64, start: u64) -> u64 {
+    let r = start
+    for i in 0..4u64 { r += folded(acc[2 * i] ^ at64(secret, key + 16 * i), acc[2 * i + 1] ^ at64(secret, key + 16 * i + 8)) }
+    r ^= r >> 37
+    r *= 0x165667919E3779F9
+    r ^ r >> 32
+}
+
+/// The two halves, the higher first; nothing for what is short.
+@overflow(wrap)
+fn hash(d: [u8]) -> Option<(u64, u64)> {
+    let n = d.len()
+    if n <= 240 { return .None }
+    let secret: Vec<u8> = []
+    let digits = std.bytes.of_str(SECRET)
+    for i in 0..192u64 { secret.push(digit(digits[2 * i]) << 4 | digit(digits[2 * i + 1])) }
+    let acc: [u64; 8] = [0xC2B2AE3D, PRIME64_1, PRIME64_2, 0x165667B19E3779F9, 0x85EBCA77C2B2AE63, 0x85EBCA77, 0x27D4EB2F165667C5, PRIME32_1]
+    let blocks = (n - 1) / 1024
+    for b in 0..blocks {
+        for i in 0..16u64 { gather(mut acc, d, b * 1024 + i * 64, secret, i * 8) }
+        for i in 0..8u64 { acc[i] = (acc[i] ^ acc[i] >> 47 ^ at64(secret, 128 + 8 * i)) * PRIME32_1 }
+    }
+    for i in 0..(n - 1 - blocks * 1024) / 64 { gather(mut acc, d, blocks * 1024 + i * 64, secret, i * 8) }
+    gather(mut acc, d, n - 64, secret, 121)
+    .Some((joined(acc, secret, 117, ~(n * PRIME64_2)), joined(acc, secret, 11, n * PRIME64_1)))
+}
+
+fn digit(c: u8) -> u8 { if c <= '9' { c - '0' } else { c - 'a' + 10 } }
+
+// ---- Finding the calls ----
+
+/// The characters of a file as .NET has them.
+fn characters(u: code.Unit) -> Vec<u8> {
+    let units: Vec<u16> = []
+    let t = u.text[0..u.text.len() - lex.PADDING]
+    literal.as_is(if std.bytes.starts_with(t, [0xEF, 0xBB, 0xBF]) { t[3..t.len()] } else { t }, mut units)
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2)
+    for c in units { out.push((c & 0xFF).to_u8()); out.push((c >> 8).to_u8()) }
+    out
+}
+
+/// The byte of a file that its character `n` starts at.
+fn byte_of(u: code.Unit, n: u64) -> u64 {
+    let t = u.text.view_of()
+    let i: u64 = if std.bytes.starts_with(t, [0xEF, 0xBB, 0xBF]) { 3 } else { 0 }
+    let k: u64 = 0
+    while k < n && i < t.len() {
+        let size: u64 = if t[i] < 0x80 { 1 } else if t[i] < 0xE0 { 2 } else if t[i] < 0xF0 { 3 } else { 4 }
+        k += if size == 4 { 2 } else { 1 }
+        i += size
+    }
+    i
+}
+
+/// The name that a call is made by, as a token, or NONE.
+pub fn name_of_call(u: code.Unit, id: u32) -> u32 {
+    if u.kind(id) != node.INVOCATION_EXPRESSION { return world.NONE }
+    let e = u.kid(id, 0)
+    match u.kind(e) {
+        node.SIMPLE_MEMBER_ACCESS_EXPRESSION | node.POINTER_MEMBER_ACCESS_EXPRESSION => e = u.kid(e, 1)
+        node.MEMBER_BINDING_EXPRESSION => e = u.kid(e, 0)
+        _ => {}
+    }
+    if u.kind(e) == node.IDENTIFIER_NAME || u.kind(e) == node.GENERIC_NAME { u.node(e).main } else { world.NONE }
+}
+
+/// Fills in `Program.detoured`; says which attributes cannot be followed.
+pub fn code.Program.find_detours(mut d: code.Program) -> Vec<code.Starter> {
+    let wrong: Vec<code.Starter> = []
+    let hashes: std.Map<str, u32> = std.Map.new()
+    for s in d.detours.clone() {
+        let u = d.units[s.file.to_u64()]
+        let args: Vec<u32> = if u.kids(s.node).len() < 2 { [] } else { u.kids(u.kid(s.node, 1)).to_vec() }
+        // By path, line and column: Roslyn warns of those.
+        if args.len() != 2 || u.kind(u.kid(args[0], 0)) != node.NUMERIC_LITERAL_EXPRESSION || u.kind(u.kid(args[1], 0)) != node.STRING_LITERAL_EXPRESSION { wrong.push(s); continue }
+        let t = u.token_text(u.node(u.kid(args[1], 0)).main)
+        let from: u64 = if t[0] == '@' { 2 } else { 1 }
+        let data = std.enc.base64_decode_vec(t[from..t.len() - 1], .Standard) catch { _ => Vec.new<u8>() }
+        if data.len() < 20 { wrong.push(s); continue }
+        if hashes.len() == 0 {
+            for i in 0..d.units.len() { if hash(characters(d.units[i])) is .Some((high, low)) { hashes.insert("$high $low", i.to_u32()) } }
+        }
+        let (high, low) = (std.bytes.load_u64_be(data, 0), std.bytes.load_u64_be(data, 8))
+        let .Some(file) = hashes.lookup("$high $low") else { wrong.push(s); continue }
+        let to = d.units[file.to_u64()]
+        let place = byte_of(to, std.bytes.load_u32_le(data, 16).to_u64()).to_u32()
+        // The token that this is in, or in front of.
+        let (low_token, high_token) = (0u64, to.node(to.tree.nodes.len().to_u32() - 1).end.to_u64())
+        while low_token < high_token { let m = (low_token + high_token) / 2; if to.tokens.ends[m] > place { high_token = m } else { low_token = m + 1 } }
+        d.detoured.insert(file.to_u64() << 32 | low_token, s.method)
+    }
+    wrong
+}
+
+/// The method that takes the place of the one that a call names, or NONE.
+pub fn code.Program.detour(d: code.Program, file: u32, id: u32) -> u32 {
+    if d.detoured.len() == 0 || file.to_u64() >= d.units.len() { return world.NONE }
+    let t = name_of_call(d.units[file.to_u64()], id)
+    if t == world.NONE { world.NONE } else { d.detoured.lookup(file.to_u64() << 32 | t.to_u64()) ?? world.NONE }
+}
+
+test "hash of a text" {
+    let d: Vec<u8> = []
+    for i in 0..3000u64 { d.push((i % 251).to_u8()) }
+    let out = ""
+    for n in [241u64, 1024, 1025, 2048, 3000] { if hash(d[0..n]) is .Some((high, low)) { out = "$out$high $low " } }
+    assert out == "2135211318988808865 209643423615708418 15036427871503472569 16561859741171264165 2919154761388036444 16815387850662484078 11895166595819880879 2680644961774736774 15214489843752631079 1982823290609869994 "
+}

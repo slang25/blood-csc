@@ -9,6 +9,10 @@ pub fn Implemented.of(x: Implemented, row: u32) -> [world.Impl] from { x } { x.i
 
 pub fn implemented(mut b: bound.Body, d: code.Program, m: Module) -> Implemented {
     let r = Implemented { impls: [], from: [0], virtual: Vec.filled(m.methods.items.len(), false), slot: Vec.filled(m.methods.items.len(), false) }
+    let made: Vec<Vec<world.Impl>> = Vec.filled(b.f.types.made.defs.len(), [])
+    for e in b.f.types.made.impls { made[(b.f.types.made.methods[(e.method - world.MADE).to_u64()].owner - world.MADE).to_u64()].push(e) }
+    let forwarders: Vec<Vec<world.Impl>> = Vec.filled(d.w.defs.len() - d.first.to_u64(), [])
+    for e in b.f.types.made.forwarders { let o = b.f.types.made.methods[(e.method - world.MADE).to_u64()].owner; if o < world.MADE { forwarders[(o - d.first).to_u64()].push(e) } }
     // Explicit ones first: what they are is known from their declarations.
     for i in 0..m.types.len() {
         let t = m.types[i]
@@ -30,10 +34,10 @@ pub fn implemented(mut b: bound.Body, d: code.Program, m: Module) -> Implemented
                 if own.len() > 0 { r.impls.push(world.Impl { method: k, ty: types.OBJECT, target: world.member_index(own[0]) }) }
             }
         }
-        if t >= world.MADE { for e in b.f.types.made.impls { if b.f.types.made.methods[(e.method - world.MADE).to_u64()].owner == t { r.impls.push(e) } } }
+        if t >= world.MADE { for e in made[(t - world.MADE).to_u64()] { r.impls.push(e) } }
         else if x.kind == world.CLASS || x.kind == world.STRUCT {
             b.implicit_ones(d, m, t, mut r)
-            for e in b.f.types.made.forwarders { if b.f.types.made.methods[(e.method - world.MADE).to_u64()].owner == t { r.impls.push(e) } }
+            for e in forwarders[(t - d.first).to_u64()] { r.impls.push(e) }
         }
         r.from.push(r.impls.len().to_u32())
     }
@@ -117,9 +121,7 @@ priv fn last_part(d: code.Program, name: u32) -> u32 {
 
 /// Marks the methods that implement by their name what the interfaces of a type ask for.
 priv fn bound.Body.implicit_ones(mut b: bound.Body, d: code.Program, m: Module, def: u32, mut r: Implemented) {
-    let x = d.w.def(def)
-    for i in 0..x.interface_count {
-        let at = b.f.types.lists[(x.interfaces + i).to_u64()]
+    for at in b.by_need(d, def) {
         for target in asked_for(d, b.f.types.def(at)) {
             let found = b.implementing(d, def, at, target)
             if found == NONE || b.must_forward(d, def, at, target, found) { continue }
@@ -128,6 +130,37 @@ priv fn bound.Body.implicit_ones(mut b: bound.Body, d: code.Program, m: Module, 
             else if d.w.method(found).owner == def { r.impls.push(world.Impl { method: found, ty: at, target }) }
         }
     }
+}
+
+/// The interfaces of a type of the source, each before those that it stands for itself.
+priv fn bound.Body.by_need(mut b: bound.Body, d: code.Program, def: u32) -> Vec<u32> {
+    let x = d.w.def(def)
+    let all = b.f.types.lists[x.interfaces.to_u64()..(x.interfaces + x.interface_count).to_u64()].to_vec()
+    // Of a single one they are in this order already.
+    let listed = d.listed[(def - d.first).to_u64()].clone()
+    if listed.len() < 2 || all.len() == listed.len() { return all }
+    let seen: Vec<u32> = []
+    let r: Vec<u32> = []
+    for k in 0..listed.len() { b.need(d, listed[listed.len() - 1 - k], mut seen, mut r) }
+    let out: Vec<u32> = []
+    for k in 0..r.len() { out.push(r[r.len() - 1 - k]) }
+    out
+}
+
+priv fn bound.Body.need(mut b: bound.Body, d: code.Program, ty: u32, mut seen: Vec<u32>, mut r: Vec<u32>) {
+    if seen.contains(ty) { return }
+    seen.push(ty)
+    let def = b.f.types.def(ty)
+    if def == types.NO_DEF { return }
+    let x = d.w.def(def)
+    let s = b.f.types.subst_of(ty)
+    let own = b.f.types.lists[x.interfaces.to_u64()..(x.interfaces + x.interface_count).to_u64()].to_vec()
+    if def >= d.first && def < world.MADE {
+        own.truncate(1)
+        if d.listed[(def - d.first).to_u64()].len() > 1 { own = d.listed[(def - d.first).to_u64()].clone() }
+    }
+    for k in 0..own.len() { b.need(d, b.f.types.subst(own[own.len() - 1 - k], s), mut seen, mut r) }
+    r.push(ty)
 }
 
 /// The methods that an interface asks for, in their order.
@@ -198,8 +231,7 @@ pub fn bound.Body.forwarders(mut b: bound.Body, d: code.Program, def: u32) {
     b.reset()
     b.home = d.source.method
     b.at = code.Context { file: 0, scope: NONE, def, method: NONE }
-    for i in 0..x.interface_count {
-        let at = b.f.types.lists[(x.interfaces + i).to_u64()]
+    for at in b.by_need(d, def) {
         for target in asked_for(d, b.f.types.def(at)) {
             let found = b.implementing(d, def, at, target)
             if found == NONE || !b.must_forward(d, def, at, target, found) { continue }

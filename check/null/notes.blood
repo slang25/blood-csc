@@ -76,8 +76,9 @@ pub fn Notes.enabled(mut n: Notes, d: code.Program, file: u32, id: u32) -> bool 
     let f = file.to_u64()
     let k = n.known[f]
     if k == 0 { n.read(d, file); k = n.known[f] }
-    if k != 3 { return k == 2 }
     let u = d.units[f]
+    if u.is_added(u.node(id).first) { return false }
+    if k != 3 { return k == 2 }
     let at = u.tokens.starts[u.node(id).first.to_u64()].to_u64()
     let r = d.nullable
     for c in n.changes[f] { if c >> 1 > at { break }; r = c & 1 == 1 }
@@ -421,6 +422,40 @@ pub fn Notes.loses(mut n: Notes, d: code.Program, ts: types.Types, at: At, ty: u
         _ => ()
     }
     false
+}
+
+/// The notes without what is lost like that.
+pub fn Notes.without(mut n: Notes, d: code.Program, ts: types.Types, at: At, ty: u32, mut all: Vec<u8>, mut i: u64) {
+    let k = i
+    if !is_bare(d, ts, ty) { i += 1 }
+    let t = ts.get(ty)
+    match t.kind {
+        types.MVAR => { let of = param_row(d, ts, ty, at.def, at.method); if k < all.len() && all[k] == NEVER && of != NONE && !n.is_strict(d, ts, of) { all[k] = SILENT } }
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER | types.BYREF => n.without(d, ts, at, t.of, mut all, mut i)
+        types.NAMED | types.FN_POINTER => { for j in 0..t.count { n.without(d, ts, at, ts.arg(ty, j), mut all, mut i) } }
+        _ => ()
+    }
+}
+
+/// Takes away what notes in a bound of a copied type parameter say of other copies that may stand for what can be null:
+/// Roslyn puts the copy in with a note of its own, which says nothing.
+pub fn Notes.forget(mut n: Notes, d: code.Program, ts: types.Types, at: At, ty: u32, mut all: Vec<u8>, mut i: u64) {
+    let k = i
+    if !is_bare(d, ts, ty) { i += 1 }
+    let t = ts.get(ty)
+    match t.kind {
+        types.VAR | types.MVAR => {
+            // That of a class in the source, around what was made, stays what it is.
+            let owner = at.def
+            if t.kind == types.VAR { while owner != NONE && t.of < d.w.any_def(ts, owner).outer_arity { owner = d.w.any_def(ts, owner).outer } }
+            if t.kind == types.VAR && owner < world.MADE { return }
+            let of = param_row(d, ts, ty, at.def, at.method)
+            if k < all.len() && all[k] == NEVER && of != NONE && of >= world.MADE && ts.made.origins[(of - world.MADE).to_u64()] != NONE && !n.is_strict(d, ts, of) { all[k] = SILENT }
+        }
+        types.SZ_ARRAY | types.MD_ARRAY | types.POINTER | types.BYREF => n.forget(d, ts, at, t.of, mut all, mut i)
+        types.NAMED | types.FN_POINTER => { for j in 0..t.count { n.forget(d, ts, at, ts.arg(ty, j), mut all, mut i) } }
+        _ => ()
+    }
 }
 
 priv const OF_METHOD: u32 = 0x80000000

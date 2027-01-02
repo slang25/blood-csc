@@ -24,11 +24,20 @@ priv fn Before.follow(mut w: Before, late: Before) { if late.on && w.syntax == N
 
 /// Rewrites the whole body in place.
 pub fn bound.Body.unspill(mut b: bound.Body, d: code.Program, body: u32) {
-    b.trace.spilling = b.outer
+    b.trace.spilling = NONE
     let _ = b.spill_statement(d, body)
+    b.functions[b.s.function.to_u64()].spilled = b.trace.spilling
     if !d.debug && !d.debug_plus { return }
     // Temporaries that statements share now last as long as others that do.
     for i in 0..b.vars.len() { if b.vars[i].kind == bound.TEMP && b.vars[i].role == bound.FOR_SPILL { b.vars[i].kind = bound.LONG_TEMP } }
+}
+
+/// Roslyn does all functions of a method in one go, and what was last in one of them goes for what comes after it.
+priv fn bound.Body.after_function(mut b: bound.Body, f: u32) {
+    let last = b.functions[f.to_u64()].spilled
+    // One that had nothing to do can have others in it.
+    if last == NONE { for i in (f + 1).to_u64()..b.functions.len() { if b.functions[i].parent == f { b.after_function(i.to_u32()) } } }
+    else { b.trace.spilling = last }
 }
 
 // ---- Statements ----
@@ -90,6 +99,7 @@ priv fn bound.Body.spill_statement(mut b: bound.Body, d: code.Program, id: u32) 
             let y = b.spill_statement(d, c.body)
             b.catches[n.c.to_u64()].body = y
         }
+        bound.FUNCTION_HERE => b.after_function(n.a)
         _ => {}
     }
     id
@@ -131,7 +141,8 @@ priv fn bound.Body.spill_parts_of(mut b: bound.Body, d: code.Program, id: u32, m
     let n = b.node(id)
     let i = id.to_u64()
     match n.op {
-        bound.LITERAL | bound.LOCAL | bound.PARAM | bound.THIS | bound.BASE | bound.TYPE | bound.DEFAULT | bound.TYPE_OF | bound.SIZE_OF | bound.RECEIVER | bound.FUNCTION | bound.CLOSURE | bound.TREE | bound.QUOTED | bound.METHOD_INFO | bound.FIELD_INFO => {}
+        bound.LITERAL | bound.LOCAL | bound.PARAM | bound.THIS | bound.BASE | bound.TYPE | bound.DEFAULT | bound.TYPE_OF | bound.SIZE_OF | bound.RECEIVER | bound.FUNCTION | bound.TREE | bound.QUOTED | bound.METHOD_INFO | bound.FIELD_INFO => {}
+        bound.CLOSURE => b.after_function(n.a)
         bound.CONVERT | bound.BY_COPY | bound.UNARY | bound.ADDRESS_OF | bound.REF_ACCESS | bound.LENGTH | bound.DEREF | bound.THROW_VALUE | bound.SPAN_OF_ARRAY | bound.IS | bound.AS | bound.FIELD | bound.NEW_DELEGATE | bound.AWAIT => {
             let x = b.spill_value(d, n.a, mut w)
             b.nodes[i].a = x
@@ -158,7 +169,7 @@ priv fn bound.Body.spill_parts_of(mut b: bound.Body, d: code.Program, id: u32, m
             // Roslyn makes these long-lived; what counts is only that they are not our own temporaries.
             for v in b.items(n.a).to_vec() {
                 w.locals.push(v)
-                if b.vars[v.to_u64()].kind == bound.TEMP { b.vars[v.to_u64()].role = bound.FOR_SPILL; b.vars[v.to_u64()].syntax = b.trace.spilling }
+                if b.vars[v.to_u64()].kind == bound.TEMP { b.vars[v.to_u64()].role = bound.FOR_SPILL; b.vars[v.to_u64()].syntax = b.belongs() }
             }
             for e in b.items(effects).to_vec() { w.statements.push(b.effect(e, b.node(e).syntax)) }
             w.include(late)
@@ -318,10 +329,13 @@ priv fn bound.Body.spill_list(mut b: bound.Body, d: code.Program, list: u32, mut
     list
 }
 
+/// What a temporary that is made now belongs to.
+priv fn bound.Body.belongs(b: bound.Body) -> u32 { if b.trace.spilling == NONE { b.outer } else { b.trace.spilling } }
+
 priv fn bound.Body.spill_temp(mut b: bound.Body, ty: u32, syntax: u32) -> u32 {
     let v = b.temp(ty, 0, syntax)
     b.vars[v.to_u64()].kind = bound.SPILL_TEMP
-    b.vars[v.to_u64()].syntax = b.trace.spilling
+    b.vars[v.to_u64()].syntax = b.belongs()
     v
 }
 
@@ -377,7 +391,9 @@ priv fn bound.Body.spill_out(mut b: bound.Body, d: code.Program, id: u32, how: u
                     b.spill_items(d, n.c, mut w)
                     return at
                 }
-                if how == 0 && m != NONE && m == d.lib[lib.STRING_TO_SPAN] {
+                let part = how != 0 && m == d.made.first + generated.INLINE_ELEMENT
+                let all = how == 0 && (m == d.made.first + generated.INLINE_AS_SPAN || m == d.made.first + generated.INLINE_AS_RSPAN)
+                if how == 0 && m != NONE && m == d.lib[lib.STRING_TO_SPAN] || d.made.first != NONE && (part || all) {
                     b.spill_items(d, n.c, mut w)
                     return at
                 }
@@ -398,7 +414,7 @@ priv fn bound.Body.spill_out(mut b: bound.Body, d: code.Program, id: u32, how: u
         let stores: Vec<u32> = []
         let v = b.store(d, at, how, mut stores)
         b.vars[v.to_u64()].kind = bound.SPILL_TEMP
-        b.vars[v.to_u64()].syntax = b.trace.spilling
+        b.vars[v.to_u64()].syntax = b.belongs()
         w.locals.push(v)
         for s in stores { w.statements.push(b.effect(s, n.syntax)) }
         return b.local(v, n.syntax)

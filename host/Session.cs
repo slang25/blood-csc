@@ -71,6 +71,8 @@ sealed class Session
         var severities = new Severities(set.GlobalConfigOptions, trees, results);
         var options = a.CompilationOptions
             .WithStrongNameProvider(new DesktopStrongNameProvider(a.KeyFileSearchPaths))
+            .WithSourceReferenceResolver(new SourceFileResolver([], a.BaseDirectory, a.PathMap))
+            .WithXmlReferenceResolver(new XmlFileResolver(a.BaseDirectory))
             .WithAssemblyIdentityComparer(DesktopAssemblyIdentityComparer.Default)
             .WithSyntaxTreeOptionsProvider(severities);
         Compilation c = CSharpCompilation.Create(a.CompilationName, trees, a.MetadataReferences.Select(r => Shared.Reference(Find(r.Reference, a), r.Properties)), options);

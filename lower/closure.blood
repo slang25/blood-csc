@@ -93,6 +93,8 @@ struct Work {
     proxies: Vec<u64>
     /// (label, scope opened after it)
     after: Vec<u64>
+    /// Syntax of the innermost `try` around what is being visited, in functions around this one too.
+    guard: u32
     scope: u32
     fun: u32
     ordinal: u32
@@ -118,8 +120,7 @@ struct Work {
 pub struct Output { pub method: u32, pub body: u32, pub is_static: bool, pub function: u32, pub told: bound.Told }
 
 /// A delegate kept for a static method.
-@derive(Copy)
-struct Cached { container: u32, ty: u32, method: u32, owner: u32, args: u32, field: u32 }
+struct Cached { container: u32, ty: u32, method: u32, owner: u32, args: u32, field: u32, named: u32, left: Vec<u8> }
 
 /// What the types of the program have been given so far.
 pub struct PerType {
@@ -220,7 +221,7 @@ priv fn extension_members(d: code.Program, def: u32, mut out: Vec<u64>) {
 }
 
 /// Behind all places in the source.
-const LAST: u64 = 0xFFFFFFFFF
+const LAST: u64 = 0xFFFFFFFFF0
 
 /// A key that sorts by place, then kind of member; `method` counts from the first of the source.
 priv fn place(at: u64, what: u64, method: u32) -> u64 { at << 24 | what << 21 | (if method == NONE { 0 } else { method.to_u64() + 1 }) }
@@ -230,6 +231,7 @@ pub fn method_place(d: code.Program, method: u32) -> u64 {
     if m.marks & world.PARTIAL != 0 {
         for h in d.halves { if h.method == method { return place(position(d, h.file, h.node), 1, method - d.source.method) } }
     }
+    if program.is_waiting(d, m) { return place(LAST + 1, 1, method - d.source.method) }
     // What a record gets comes after the rest, the last first.
     if m.marks & world.SYNTHESIZED != 0 && m.marks & world.ACCESSOR == 0 { return place(LAST - 2 - (method - d.source.method).to_u64(), 1, method - d.source.method) }
     place(if m.marks & world.IMPLICIT == 0 { position(d, m.file, m.node) } else if m.name == import.name_of(import.CCTOR) { LAST } else { LAST - 1 }, 1, method - d.source.method)
@@ -239,6 +241,8 @@ pub fn position(d: code.Program, file: u32, id: u32) -> u64 {
     let u = d.units[file.to_u64()]
     // What a record gets for its whole declaration stands with its constructor.
     let list = if record.is_record(u.kind(id)) { u.find(id, node.PARAMETER_LIST) } else { NONE }
+    // The statements of a file are its whole text.
+    if u.is_added(u.node(id).main) { return file.to_u64() << 24 }
     file.to_u64() << 24 | u.node(if list != NONE { list } else { id }).main.to_u64()
 }
 
@@ -310,6 +314,8 @@ priv fn Work.enter(mut w: Work, mut b: bound.Body, d: code.Program, f: u32, is_d
     w.scopes[w.scope.to_u64()].functions.push(k)
     let fun = w.fun
     w.fun = k
+    // The block around a body that may not seem to end is Roslyn's `try` around the function, if there is one.
+    if w.guard != NONE && b.is_closed_by_throw(x.body) { b.nodes[x.body.to_u64()].syntax = w.guard }
     w.open(x.body, b.node(x.body).syntax)
     for v in x.first..x.first + x.count { w.of_var[v.to_u64()] = w.scope }
     let n = b.node(x.body)
@@ -355,6 +361,25 @@ priv fn Work.scan_list(mut w: Work, mut b: bound.Body, d: code.Program, list: u3
     }
 }
 
+/// Visits strings that are joined. Roslyn lowers the last first, which the delegates in them are numbered by.
+priv fn Work.scan_joined(mut w: Work, mut b: bound.Body, d: code.Program, list: u32) {
+    let first = w.cached.len()
+    let ends: Vec<u64> = [first]
+    for i in 0..b.count(list) { w.scan(mut b, d, b.item(list, i)); ends.push(w.cached.len()) }
+    if w.cached.len() < first + 2 { return }
+    let all = w.cached[first..].to_vec()
+    w.cached.truncate(first)
+    for i in 1..ends.len() { let k = ends.len() - 1 - i; for x in all[ends[k] - first..ends[k + 1] - first] { w.cached.push(x) } }
+}
+
+/// The strings that a call made for `+` or an interpolated string joins, or NONE for any other call.
+priv fn bound.Body.joined_by(b: bound.Body, d: code.Program, n: bound.Node) -> u32 {
+    if n.flags & bound.JOINED == 0 { return NONE }
+    if b.targets[n.b.to_u64()].method != d.lib[lib.CONCAT_N] { return n.c }
+    let a = b.node(b.item(n.c, 0))
+    if a.op == bound.NEW_ARRAY && a.b != NONE { b.node(a.b).a } else { NONE }
+}
+
 /// The local function that a method is, or NONE.
 priv fn local_function(b: bound.Body, method: u32) -> u32 {
     if method == NONE || method < world.MADE { return NONE }
@@ -376,7 +401,8 @@ priv fn Work.scan(mut w: Work, mut b: bound.Body, d: code.Program, id: u32) {
             if n.op != bound.NEW { w.scan(mut b, d, n.a) }
             let f = if n.op == bound.CALL { local_function(b, b.targets[n.b.to_u64()].method) } else { NONE }
             if f != NONE { w.refer(b, FUNCTION | f) }
-            w.scan_list(mut b, d, n.c)
+            let joined = if n.op == bound.CALL { b.joined_by(d, n) } else { NONE }
+            if joined != NONE { w.scan_joined(mut b, d, joined) } else { w.scan_list(mut b, d, n.c) }
         }
         bound.FUNCTION => {
             let f = local_function(b, b.targets[n.b.to_u64()].method)
@@ -413,8 +439,11 @@ priv fn Work.scan(mut w: Work, mut b: bound.Body, d: code.Program, id: u32) {
         // The variables of a SCOPE belong to the block around it as well.
         bound.SCOPE => w.scan_list(mut b, d, n.b)
         bound.BLOCK => {
-            let own = n.a != NONE && b.count(n.a) > 0
-            if own { w.open(id, n.syntax); w.declare(b, n.a) }
+            // What the call of the other constructor declares is beside the parameters, as Roslyn adds the initializers of
+            // the fields before it later.
+            let own = n.a != NONE && b.count(n.a) > 0 && !(w.fun == 0 && w.scope == 0 && b.me.is_ctor && n.syntax == b.outer)
+            if own { w.open(id, n.syntax) }
+            w.declare(b, n.a)
             w.scan_list(mut b, d, n.b)
             if own { w.close() }
         }
@@ -422,7 +451,14 @@ priv fn Work.scan(mut w: Work, mut b: bound.Body, d: code.Program, id: u32) {
         bound.GOTO => w.jumps(n.a)
         bound.LABEL => w.scopes[w.scope.to_u64()].labels.push(n.a)
         bound.BRANCH => { w.jumps(n.b); w.scan(mut b, d, n.a) }
-        bound.TRY => { w.scan(mut b, d, n.a); w.scan_list(mut b, d, n.b); w.scan(mut b, d, n.c) }
+        bound.TRY => {
+            let guard = w.guard
+            w.guard = n.syntax
+            w.scan(mut b, d, n.a)
+            w.scan_list(mut b, d, n.b)
+            w.scan(mut b, d, n.c)
+            w.guard = guard
+        }
         bound.CATCH => {
             let own = n.a != NONE && b.count(n.a) > 0
             if own { w.open(id, n.syntax); w.declare(b, n.a) }
@@ -519,20 +555,27 @@ priv fn Work.cache(mut w: Work, mut b: bound.Body, d: code.Program, id: u32) {
         if c.ty == ty && c.method == t.method && c.owner == in_type && c.args == args { field = c.field }
     }
     let said = b.said_of_delegate(d, id, NONE)
+    let left = b.past.left.clone()
+    let asked = if b.is_plain(w.fun) { b.past.asked.clone() } else { left.clone() }
+    // What it is kept as comes from the first use: this one may say something else of null, or call the items of a tuple
+    // something else.
+    b.past.changed = inner(asked) != inner(left)
+    let kept = n.ty
+    for c in b.per_type.cached { if c.field == field && field != NONE { kept = c.named; b.past.changed = kept != n.ty || inner(c.left) != inner(asked) } }
     if field == NONE {
         let text = std.bytes.Bytes.new()
         text.push_str("<$count>__")
         text.push_bytes(world.any_name(d.names, b.f.types, b.method(d, t.method).name))
         field = b.new_field(d, container, b.f.types.made.name(text), b.moved(d, n.ty, total, b.def(d, def).arity), 0x16)
         b.says(field, said)
-        b.per_type.cached.push(Cached { container, ty, method: t.method, owner: in_type, args, field })
+        b.per_type.cached.push(Cached { container, ty, method: t.method, owner: in_type, args, field, named: n.ty, left })
     }
     let at = b.frame_type(d, container, total, 0)
     let new = b.push(bound.Node { flags: n.flags & ~bound.CACHED, ..n })
     let x = b.add(bound.FIELD, n.ty, NONE, field, at, n.syntax)
     let y = b.add(bound.FIELD, n.ty, NONE, field, at, n.syntax)
     let set = b.assign(y, new, false, n.syntax)
-    b.nodes[id.to_u64()] = bound.Node { op: bound.COALESCE, mode: bound.IDENTITY, flags: if b.past.changed { bound.CAST_SECOND | bound.CACHED } else { 0 }, ty: n.ty, a: x, b: set, c: 0, value: 0, syntax: n.syntax, point: 0 }
+    b.nodes[id.to_u64()] = bound.Node { op: bound.COALESCE, mode: bound.IDENTITY, flags: if b.past.changed { bound.CAST_SECOND | bound.CACHED } else { 0 }, ty: kept, a: x, b: set, c: 0, value: 0, syntax: n.syntax, point: 0 }
 }
 
 // ---- New definitions ----
@@ -914,7 +957,8 @@ pub fn code.Unit.path(u: code.Unit, id: u32) -> Vec<u32> {
         }
         if lo == kids.len() { break }
         let k = kids[lo]
-        if u.node(k).first > t.first || u.node(k).end < t.end { break }
+        // What is put in around statements does not stand around them in the text.
+        if (u.node(k).first > t.first || u.node(k).end < t.end) && !u.is_added(u.node(k).first) { break }
         at = k
     }
     all
@@ -969,7 +1013,7 @@ priv fn bound.Body.make_methods(mut b: bound.Body, d: code.Program, mut w: Work)
                 text.push_byte('|')
             }
             text.push_str(if kind == GENERAL { "$number" } else { "${w.ordinal}_$number" })
-            let m = b.new_method(where, b.f.types.made.name(text), if kind == STATIC { 0x91 } else if kind == THIS_ONLY { 0x81 } else { 0x83 })
+            let m = b.new_method(where, b.f.types.made.name(text), if kind == STATIC { if d.roslyn >= code.V5_16 { 0x91 } else { 0x93 } } else if kind == THIS_ONLY { 0x81 } else { 0x83 })
             b.f.types.made.methods[(m - world.MADE).to_u64()].node = x.syntax
             b.f.types.made.methods[(m - world.MADE).to_u64()].file = x.file
             let map = b.new_map(total, dropped, arity)
@@ -1444,7 +1488,11 @@ pub fn bound.Body.passes_on(mut b: bound.Body, d: code.Program, q: u32, ty: u32,
     b.f.types.made.methods[row].ret_ref = m.ret_ref
     b.f.types.made.methods[row].count = m.count
     b.f.types.made.methods[row].arity = m.arity
-    b.f.types.made.methods[row].type_params = m.type_params
+    // Rows of its own where the method is not of this assembly: those of others cannot be written.
+    let apart = m.arity > 0 && m.type_params < world.MADE && d.w.def(b.f.types.def(ty)).image != d.image
+    let own = if apart { b.copy_params(d, m.type_params, m.arity, 0, 0) } else { m.type_params }
+    if apart { for i in 0..m.arity { b.f.types.made.origins[(own - world.MADE + i).to_u64()] = NONE } }
+    b.f.types.made.methods[row].type_params = own
     b.f.types.made.methods[row].params = world.MADE + b.f.types.made.params.len().to_u32()
     for p in params { b.f.types.made.params.push(p) }
     b.targets.push(bound.Target { method: to.method, owner: to.owner, args: b.new_map(m.arity, 0, 0), ret, ret_ref: m.ret_ref })
@@ -1520,6 +1568,13 @@ priv fn bound.Body.close_function(mut b: bound.Body, d: code.Program, mut w: Wor
     w.me = me
 }
 
+/// The notes of a delegate without that on the delegate itself, which is not part of its type.
+priv fn inner(all: Vec<u8>) -> Vec<u8> { if all.len() == 0 { [] } else { all[1..].to_vec() } }
+
+/// Is it the method itself, and not one that becomes a state machine? What is in others stands for something else twice,
+/// and then the type parameters that a kept delegate has are those around it again.
+priv fn bound.Body.is_plain(b: bound.Body, fun: u32) -> bool { fun == 0 && !b.functions[0].waits && !b.functions[0].iterates }
+
 /// The delegate for a lambda, kept if it would be made again and again.
 priv fn bound.Body.close_lambda(mut b: bound.Body, d: code.Program, mut w: Work, n: bound.Node) -> u32 {
     let k = w.of_function[n.a.to_u64()]
@@ -1542,6 +1597,7 @@ priv fn bound.Body.close_lambda(mut b: bound.Body, d: code.Program, mut w: Work,
     let name = if x.kind == GENERAL { "<>9__${x.number}" } else { "<>9__${w.ordinal}_${x.number}" }
     let field = b.new_field(d, def, b.f.types.made.name(std.bytes.of_str(name)), kept, if x.kind == SINGLETON { 0x16 } else { 6 })
     let said = b.said_of_delegate(d, NONE, x.function)
+    b.past.changed = b.past.changed && b.is_plain(w.fun)
     b.says(field, said)
     let one = b.add(bound.FIELD, ty, if x.kind == SINGLETON { NONE } else { b.frame(d, w, x.container, n.syntax) }, field, of.owner, n.syntax)
     let two = b.add(bound.FIELD, ty, if x.kind == SINGLETON { NONE } else { b.frame(d, w, x.container, n.syntax) }, field, of.owner, n.syntax)
@@ -1571,7 +1627,7 @@ priv fn bound.Body.repeats(b: bound.Body, d: code.Program, id: u32, scope: u32) 
 pub fn bound.Body.close_all(mut b: bound.Body, d: code.Program, body: u32) {
     let ordinal = b.ordinal(d, b.home)
     let w = Work {
-        cached: [], scopes: [], envs: [], nested: [nested(0, NONE, NONE)], framed: [], nodes: [], of_function: Vec.filled(b.functions.len(), NONE), of_var: Vec.filled(b.vars.len(), NONE), proxies: Vec.filled(b.vars.len(), ~0u64), after: [],
+        cached: [], scopes: [], envs: [], nested: [nested(0, NONE, NONE)], framed: [], nodes: [], of_function: Vec.filled(b.functions.len(), NONE), of_var: Vec.filled(b.vars.len(), NONE), proxies: Vec.filled(b.vars.len(), ~0u64), after: [], guard: NONE,
         scope: NONE, fun: 0, ordinal, names: 1, singleton: NONE, map: 0, inner: NONE, this_env: NONE, me: NONE, late: NONE, called: false, this_var: NONE, exprs: [],
     }
     w.of_function[0] = 0

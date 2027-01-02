@@ -42,6 +42,14 @@ pub fn bound.Body.free_handlers(mut b: bound.Body, d: code.Program, body: u32) -
     b.block_of(NONE, [r, b.add(bound.THROW, 0, b.null(types.OBJECT, id), 0, 0, id)], b.outer)
 }
 
+/// Is it a body that `free_handlers` has put a `throw` after?
+pub fn bound.Body.is_closed_by_throw(b: bound.Body, id: u32) -> bool {
+    let n = b.node(id)
+    if n.op != bound.BLOCK || n.a != NONE || n.syntax != b.outer || b.count(n.b) != 2 { return false }
+    let last = b.node(b.item(n.b, 1))
+    last.op == bound.THROW && last.a != NONE && b.node(last.a).op == bound.LITERAL
+}
+
 /// Is there an `await` in the statement?
 priv fn waits(b: bound.Body, id: u32) -> bool {
     if id == NONE { return false }
@@ -106,7 +114,11 @@ priv fn labels_in(b: bound.Body, id: u32, mut out: Vec<u32>) {
 priv fn labels_of_try(b: bound.Body, id: u32, mut out: Vec<u32>) {
     let n = b.node(id)
     labels_in(b, n.a, mut out)
-    for i in 0..b.count(n.b) { labels_in(b, b.catches[b.node(b.item(n.b, i)).c.to_u64()].body, mut out) }
+    for i in 0..b.count(n.b) {
+        let c = b.catches[b.node(b.item(n.b, i)).c.to_u64()]
+        if c.prologue != NONE { for s in b.items(c.prologue) { labels_in(b, s, mut out) } }
+        labels_in(b, c.body, mut out)
+    }
     labels_in(b, n.c, mut out)
 }
 

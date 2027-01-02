@@ -60,6 +60,15 @@ pub fn bound.Body.infer(mut b: bound.Body, d: code.Program, p: call.Pick, base: 
     }
     let left = m.arity - m.outer_arity
     while left > 0 {
+        // Lambdas and method groups whose inputs are known give bounds for what they return.
+        if later {
+            for i in 0..n {
+                let a = b.s.args[base + i.to_u64()]
+                if b.f.types.get(tys[i.to_u64()]).has & types.HAS_INFER == 0 { continue }
+                let _ = b.output(d, mut w, a.node, tys[i.to_u64()])
+                if b.stop { return NONE }
+            }
+        }
         let any = false
         // Parameters that nothing else depends on being known first; else all that have bounds.
         for round in 0..2 {
@@ -79,17 +88,7 @@ pub fn bound.Body.infer(mut b: bound.Body, d: code.Program, p: call.Pick, base: 
             }
             break
         }
-        if left == 0 { break }
-        if !later { return NONE }
-        // Lambdas and method groups whose inputs are known now give bounds for what they return.
-        let more = false
-        for i in 0..n {
-            let a = b.s.args[base + i.to_u64()]
-            if b.f.types.get(tys[i.to_u64()]).has & types.HAS_INFER == 0 { continue }
-            if b.output(d, mut w, a.node, tys[i.to_u64()]) { more = true }
-            if b.stop { return NONE }
-        }
-        if !any && !more { return NONE }
+        if !any { return NONE }
     }
     for t in w.fixed { b.f.types.stack.push(t) }
     b.f.types.make(types.LIST, 0, 0, m.arity, 0)
@@ -155,10 +154,10 @@ pub fn bound.Body.first_phase(mut b: bound.Body, d: code.Program, mut w: Work, a
     let e = b.node(a.node)
     if e.op == bound.TUPLE {
         let t = b.strip_nullable(d, ty)
-        if b.is_tuple(d, t) && b.f.types.get(t).count == b.count(e.a) {
+        if b.is_tuple(d, t) && b.width(d, t) == b.count(e.a) {
             for i in 0..b.count(e.a) {
                 let x = b.item(e.a, i)
-                b.first_phase(d, mut w, call.Arg { node: x, ref_kind: 0, name: 0, syntax: a.syntax }, b.f.types.arg(t, i))
+                b.first_phase(d, mut w, call.Arg { node: x, ref_kind: 0, name: 0, syntax: a.syntax }, b.element(t, i))
             }
             return
         }
@@ -209,7 +208,8 @@ pub fn bound.Body.bound_by(mut b: bound.Body, d: code.Program, mut w: Work, from
     }
     if y.kind != types.NAMED { return }
     if b.is_tuple(d, to) && b.is_tuple(d, from) {
-        if x.count == y.count { for i in 0..y.count { b.bound_by(d, mut w, b.f.types.arg(from, i), b.f.types.arg(to, i), how) } }
+        let count = b.width(d, to)
+        if b.width(d, from) == count { for i in 0..count { b.bound_by(d, mut w, b.element(from, i), b.element(to, i), how) } }
         return
     }
     if how == EXACT { return if x.kind == types.NAMED && x.of == y.of { b.arguments_by(d, mut w, from, to, EXACT) } else { {} } }
@@ -223,8 +223,8 @@ pub fn bound.Body.bound_by(mut b: bound.Body, d: code.Program, mut w: Work, from
     let k = d.w.known
     if y.count == 1 && (y.of == k[import.SPAN.to_u64()] || y.of == k[import.READONLY_SPAN.to_u64()]) {
         let read_only = y.of == k[import.READONLY_SPAN.to_u64()]
-        let of = if x.kind == types.SZ_ARRAY { x.of }
-            else if x.kind == types.NAMED && x.count == 1 && (x.of == y.of || read_only && x.of == k[import.SPAN.to_u64()]) { b.f.types.arg(from, 0) } else { 0 }
+        let of = if x.kind == types.SZ_ARRAY { if d.language < code.CS14 { 0 } else { x.of } }
+            else if x.kind == types.NAMED && x.count == 1 && (x.of == y.of || d.language >= code.CS14 && read_only && x.of == k[import.SPAN.to_u64()]) { b.f.types.arg(from, 0) } else { 0 }
         if of != 0 { b.bound_by(d, mut w, of, b.f.types.arg(to, 0), if read_only && b.is_reference(d, of) { LOWER } else { EXACT }) }
         return
     }
@@ -320,8 +320,8 @@ priv fn bound.Body.fix(mut b: bound.Body, d: code.Program, w: Work, i: u32) -> u
             if x.param != i || typed && x.natural || b.f.types.plain(x.ty) == b.f.types.plain(t) { continue }
             ok = match x.how {
                 EXACT => false
-                LOWER => b.implicit(d, x.ty, t) != bound.NO_CONVERSION
-                _ => b.implicit(d, t, x.ty) != bound.NO_CONVERSION
+                LOWER => b.type_converts(d, x.ty, t)
+                _ => b.type_converts(d, t, x.ty)
             }
             if !ok { break }
         }
@@ -330,7 +330,7 @@ priv fn bound.Body.fix(mut b: bound.Body, d: code.Program, w: Work, i: u32) -> u
     let best: u32 = 0
     for t in kept {
         let ok = true
-        for u in kept { if u != t && b.implicit(d, u, t) == bound.NO_CONVERSION { ok = false } }
+        for u in kept { if u != t && !b.type_converts(d, u, t) { ok = false } }
         if ok { if best != 0 { return 0 }; best = t }
     }
     best
@@ -341,9 +341,9 @@ priv fn bound.Body.output(mut b: bound.Body, d: code.Program, mut w: Work, e: u3
     let n = b.node(e)
     if n.op == bound.TUPLE {
         let t = b.strip_nullable(d, ty)
-        if !b.is_tuple(d, t) || b.f.types.get(t).count != b.count(n.a) { return false }
+        if !b.is_tuple(d, t) || b.width(d, t) != b.count(n.a) { return false }
         let any = false
-        for i in 0..b.count(n.a) { if b.output(d, mut w, b.item(n.a, i), b.f.types.arg(t, i)) { any = true } }
+        for i in 0..b.count(n.a) { if b.output(d, mut w, b.item(n.a, i), b.element(t, i)) { any = true } }
         return any
     }
     if n.op == bound.COLLECTION {

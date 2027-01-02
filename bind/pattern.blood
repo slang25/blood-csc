@@ -32,6 +32,8 @@ pub const BROKEN: u8 = 11
 pub const IS_VAR: u8 = 1
 /// Asks for nothing but that there is a value.
 pub const EXPLICIT: u8 = 2
+/// A list whose items come from an indexer that takes an `Index`.
+pub const BY_INDEX: u8 = 4
 /// The mode of a list that is really a tuple.
 pub const TUPLE: u8 = 1
 
@@ -123,8 +125,15 @@ priv fn bound.Body.pattern_of(mut b: bound.Body, d: code.Program, id: u32, input
         node.SLICE_PATTERN => {
             let path = u.path(id)
             if path.len() == 0 || u.kind(path[path.len() - 1]) != node.LIST_PATTERN { let _ = b.err(d, err.MISPLACED_SLICE_PATTERN, id, []); return b.pat(blank(BROKEN, input, id)) }
-            if kids.len() > 0 { let _ = b.give_up("slice with a pattern", id) }
-            b.pat(blank(SLICE, input, id))
+            if kids.len() == 0 || input == types.ERROR { return b.pat(blank(SLICE, input, id)) }
+            // What `[a..b]` would give.
+            let me = b.add(bound.PLACEHOLDER, input, NONE, 0, 0, id)
+            let range = b.add(bound.PLACEHOLDER, b.def_type(d, d.lib[lib.RANGE_NEW]), NONE, 0, 0, id)
+            let part = if b.f.types.kind(input) == types.SZ_ARRAY { b.index_implicitly(d, me, range, id) } else { b.index_by(d, me, range, id) }
+            if b.stop { return b.pat(blank(BROKEN, input, id)) }
+            let of = b.pattern(d, kids[0], b.ty(part))
+            if b.looks_inside(of) { let _ = b.give_up("a list within a slice", id) }
+            b.pat(Pat { a: of, c: part, ..blank(SLICE, input, id) })
         }
         _ => {
             let _ = b.give_up("pattern kind ${u.kind(id)}", id)
@@ -219,8 +228,8 @@ pub fn bound.Body.positional(mut b: bound.Body, d: code.Program, kids: Vec<u32>,
     let tys: Vec<u32> = []
     if of == types.ERROR { p.kind = BROKEN }
     else if b.is_tuple(d, of) {
-        let count = b.f.types.get(of).count
-        if count == 8 || kids.len() > 7 && !b.careful { let _ = b.give_up("tuple pattern of another size", p.syntax); return }
+        let count = b.width(d, of)
+        if count > 7 || kids.len() > 7 && !b.careful { let _ = b.give_up("tuple pattern of another size", p.syntax); return }
         if count.to_u64() != kids.len() { let _ = b.err(d, err.WRONG_NUMBER_OF_SUBPATTERNS, at, [b.type_name(d, of), "$count", "${kids.len()}"]); if b.over() { return }; p.kind = BROKEN }
         for i in 0..std.num.min(count, kids.len().to_u32()) { tys.push(b.f.types.arg(of, i)) }
     } else if loose && b.any_tuple(d, of, kids.len().to_u32(), at, mut p) {
@@ -416,6 +425,17 @@ priv fn bound.Body.member_asked(mut b: bound.Body, d: code.Program, id: u32, inp
 }
 
 /// `[a, .., b] x`
+/// Does it ask for items or the length of what it is given? Of a slice those are of what was sliced.
+priv fn bound.Body.looks_inside(b: bound.Body, pat: u32) -> bool {
+    let p = b.pat_at(pat)
+    match p.kind {
+        LIST | RECURSIVE => true
+        NOT => b.looks_inside(p.a)
+        AND | OR => b.looks_inside(p.a) || b.looks_inside(p.b)
+        _ => false
+    }
+}
+
 priv fn bound.Body.list_pattern(mut b: bound.Body, d: code.Program, id: u32, input: u32) -> u32 {
     let u = d.units[b.at.file.to_u64()]
     let kids = u.kids(id).to_vec()
@@ -434,7 +454,9 @@ priv fn bound.Body.list_pattern(mut b: bound.Body, d: code.Program, id: u32, inp
     let zero = b.int(0, id)
     if of == types.ERROR { p.kind = BROKEN }
     else if b.careful && b.countable(d, of).method == NONE && of != types.STRING { let _ = b.err(d, err.LIST_PATTERN_REQUIRES_LENGTH, id, [b.type_name(d, of)]); if b.over() { return b.pat(p) }; p.kind = BROKEN }
-    let item = if of == types.ERROR { zero } else { b.index_by(d, hold, zero, id) }
+    let own = b.takes_index(d, of)
+    let item = if of == types.ERROR { zero } else { b.index_by(d, hold, if own { b.add(bound.PLACEHOLDER, b.def_type(d, d.lib[lib.INDEX_NEW]), NONE, 0, 0, id) } else { zero }, id) }
+    if own { p.flags |= BY_INDEX }
     if b.stop { if b.over() { return b.pat(p) }; p.kind = BROKEN }
     let each = if p.kind == BROKEN && (of == types.ERROR || b.op(item) == bound.BAD) { types.ERROR } else { b.ty(item) }
     if p.kind != BROKEN && b.length_of(d, of).method == NONE { let _ = b.wrong("list pattern on something without a length", id); return b.pat(p) }
@@ -449,6 +471,20 @@ priv fn bound.Body.list_pattern(mut b: bound.Body, d: code.Program, id: u32, inp
     }
     p.a = b.list(items)
     b.pat(p)
+}
+
+/// Has the type an indexer that takes an `Index`?
+priv fn bound.Body.takes_index(mut b: bound.Body, d: code.Program, ty: u32) -> bool {
+    if b.f.types.kind(ty) != types.NAMED || ty == types.STRING { return false }
+    let from = b.found.len()
+    b.indexers(d, ty)
+    let found = false
+    for i in from..b.found.len() {
+        let m = b.method(d, b.found[i].method)
+        if m.ret != types.VOID && m.count == 1 && b.f.types.def(b.param(d, m, 0).ty) == d.w.known[import.INDEX.to_u64()] { found = true }
+    }
+    b.found.truncate(from)
+    found
 }
 
 /// The `Length` or `Count` that tells how many items there are, if the type can be indexed.
@@ -556,7 +592,7 @@ pub fn bound.Body.is_pattern(mut b: bound.Body, d: code.Program, id: u32) -> u32
 
 /// `e is t` where `t` turned out to be a constant.
 pub fn bound.Body.is_constant(mut b: bound.Body, d: code.Program, e: u32, t: u32, id: u32) -> u32 {
-    let p = b.constant_pattern(d, t, b.ty(e), id)
+    let p = b.constant_pattern(d, t, b.ty(e), d.units[b.at.file.to_u64()].kid(id, 1))
     b.add(bound.IS_PATTERN, types.BOOL, e, p, 0, id)
 }
 
@@ -610,6 +646,7 @@ pub fn bound.Body.switch_to(mut b: bound.Body, d: code.Program, e: u32, to: u32,
         let more = b.close(s)
         if b.stop { return e }
         if x != v {
+            if b.op(x) == bound.LITERAL || b.op(x) == bound.DEFAULT { b.nodes[x.to_u64()].flags |= b.node(v).flags & bound.SUPPRESSED }
             b.nodes[x.to_u64()].point = b.node(v).point
             b.nodes[v.to_u64()].point = bound.NO_POINT
         }

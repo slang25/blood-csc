@@ -363,6 +363,30 @@ pub fn bound.Body.method_name(b: bound.Body, d: code.Program, method: u32, owner
     text_of(move out)
 }
 
+/// The same for a method in the type `owner`, with what its parameters say of null: `C<int>.M(string?)`.
+pub fn bound.Body.method_as_used(mut b: bound.Body, mut s: shape.Shapes, mut n: notes.Notes, d: code.Program, method: u32, owner: u32) -> str {
+    let whole = b.method_name(d, method, owner, 0)
+    let m = b.method(d, method)
+    if m.count == 0 || m.marks & world.ACCESSOR != 0 { return whole }
+    let x = Inside { def: m.owner, method, owner, args: 0, ..b.around() }
+    let plain = std.bytes.Bytes.new()
+    b.f.put_params(d, m, m.count, x, mut plain)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(std.bytes.of_str(whole)[0..whole.len() - plain.len() - 1])
+    let def = b.def(d, m.owner)
+    let me = if owner == def.this { 0 } else { s.plain(b.f.types, owner) }
+    let given = shape.Given { owner: me, args: 0, class: def.type_params, own: m.type_params }
+    for i in 0..m.count {
+        if i > 0 { out.push_str(", ") }
+        put_passing(b.param(d, m, i), mut out)
+        let said = s.of_method(mut b, d, mut n, method, i + 1)
+        if me != 0 { said = s.put(mut b, d, mut n, said, given) }
+        b.f.put_shape(d, s, said, x, false, mut out)
+    }
+    out.push_byte(')')
+    text_of(move out)
+}
+
 /// `C.P` or `C.this[int]`
 pub fn bound.Body.property_name(b: bound.Body, d: code.Program, index: u32, owner: u32) -> str {
     let out = std.bytes.Bytes.new()
@@ -753,10 +777,14 @@ priv fn bound.Body.method_in_full(mut b: bound.Body, mut s: shape.Shapes, mut n:
         put_passing(q, mut out)
         let said = s.of_method(mut b, d, mut n, method, i + 1)
         if !((own || me == 0) && args == 0) { said = s.put(mut b, d, mut n, said, given) }
-        b.f.put_shape(d, s, said, x, false, mut out)
+        let one = std.bytes.Bytes.new()
+        b.f.put_shape(d, s, said, x, false, mut one)
+        let shown = text_of(move one)
+        out.push_str(shown)
         out.push_byte(' ')
         b.f.put_name(d, q.name, mut out)
-        if q.marks & world.OPTIONAL != 0 && q.value != 0 { out.push_str(" = "); out.push_str(b.default_text(d, q)) }
+        if said >> 2 != 0 && !((own || me == 0) && args == 0) { q.ty = s.ty(said) }
+        if q.marks & world.OPTIONAL != 0 && q.value != 0 { out.push_str(" = "); out.push_str(b.default_text(d, q, shown)) }
     }
     out.push_byte(if property != NONE { ']' } else { ')' })
     out.push_str(end)
@@ -764,7 +792,7 @@ priv fn bound.Body.method_in_full(mut b: bound.Body, mut s: shape.Shapes, mut n:
 }
 
 /// The default value of a parameter as it is written.
-priv fn bound.Body.default_text(b: bound.Body, d: code.Program, q: world.Param) -> str {
+priv fn bound.Body.default_text(b: bound.Body, d: code.Program, q: world.Param, shown: str) -> str {
     if q.value >= world.MADE { return "default" }
     let v = d.w.consts[q.value.to_u64()]
     if v.ty == types.STRING {
@@ -776,7 +804,7 @@ priv fn bound.Body.default_text(b: bound.Body, d: code.Program, q: world.Param) 
     }
     if v.ty == types.DECIMAL { return decimal.text(d.w.decimals[v.bits]) }
     match v.ty {
-        types.NULL => if b.is_reference(d, q.ty) || b.is_nullable(d, q.ty) { "null" } else { let out = std.bytes.Bytes.new(); out.push_str("default("); b.f.put_type(d, q.ty, Inside { bare: true, ..b.around() }, mut out); out.push_str(")"); text_of(move out) }
+        types.NULL => if b.is_reference(d, q.ty) || b.is_nullable(d, q.ty) { "null" } else { "default($shown)" }
         types.BOOL => if v.bits != 0 { "true" } else { "false" }
         types.CHAR => "'${b.value_text(v)}'"
         _ => {

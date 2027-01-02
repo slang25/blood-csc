@@ -5,29 +5,29 @@ namespace obsolete
 const NONE: u32 = 0xFFFFFFFF
 
 /// `kind` and `index` as in `world.member`; `ty` is the type itself or the one a member is in. `adds`: it is the `Add` of a
-/// collection initializer.
+/// collection initializer. `def` and `method`: where it is, whose type parameters `ty` may have.
 @derive(Copy)
-pub struct Use { pub kind: u32, pub index: u32, pub ty: u32, pub file: u32, pub syntax: u32, pub adds: bool }
+pub struct Use { pub kind: u32, pub index: u32, pub ty: u32, pub file: u32, pub def: u32, pub method: u32, pub syntax: u32, pub adds: bool }
 
 pub fn key_of(kind: u32, index: u32) -> u64 { kind.to_u64() << 32 | index.to_u64() }
 
 /// Notes that `id` names the type `ty`.
 @inline
-pub fn find.Finder.uses_type(mut f: find.Finder, d: code.Program, ty: u32, file: u32, id: u32) {
+pub fn find.Finder.uses_type(mut f: find.Finder, d: code.Program, ty: u32, c: code.Context, id: u32) {
     let def = f.types.def(ty)
-    if def < world.MADE && d.w.defs[def.to_u64()].marks & world.OLD != 0 { f.olds.push(Use { kind: world.TYPES, index: def, ty, file, syntax: id, adds: false }) }
+    if def < world.MADE && d.w.defs[def.to_u64()].marks & world.OLD != 0 { f.olds.push(Use { kind: world.TYPES, index: def, ty, file: c.file, def: c.def, method: c.method, syntax: id, adds: false }) }
 }
 
 /// Notes the use of a method in `owner`.
 @inline
 pub fn bound.Body.uses_method(mut b: bound.Body, d: code.Program, method: u32, owner: u32, id: u32) {
-    if method < world.MADE && d.w.methods[method.to_u64()].marks & world.OLD != 0 && b.careful { b.used_old(Use { kind: world.METHODS, index: method, ty: owner, file: b.at.file, syntax: id, adds: b.s.adding }) }
+    if method < world.MADE && d.w.methods[method.to_u64()].marks & world.OLD != 0 && b.careful { b.used_old(Use { kind: world.METHODS, index: method, ty: owner, file: b.at.file, def: b.at.def, method: b.at.method, syntax: id, adds: b.s.adding }) }
 }
 
 pub fn bound.Body.uses_member(mut b: bound.Body, d: code.Program, kind: u32, index: u32, owner: u32, id: u32) {
     if index >= world.MADE || !b.careful { return }
     let marks = match kind { world.FIELDS => d.w.fields[index.to_u64()].marks, world.PROPERTIES => d.w.properties[index.to_u64()].marks, _ => d.w.events[index.to_u64()].marks }
-    if marks & world.OLD != 0 { b.used_old(Use { kind, index, ty: owner, file: b.at.file, syntax: id, adds: false }) }
+    if marks & world.OLD != 0 { b.used_old(Use { kind, index, ty: owner, file: b.at.file, def: b.at.def, method: b.at.method, syntax: id, adds: false }) }
 }
 
 /// The name at `id` turned out to mean something else.
@@ -115,17 +115,18 @@ priv fn declares_type(k: u16) -> bool {
 pub fn bound.Body.tell_old(mut b: bound.Body, d: code.Program) {
     if b.f.olds.len() == 0 { return }
     let all = std.mem.replace(mut b.f.olds, [])
+    let shapes = shape.Shapes.new()
+    let said_by = notes.Notes.new(d)
     for x in all {
         if x.file == d.made.file || x.file.to_u64() >= d.units.len() { continue }
         let i = d.w.old.get(key_of(x.kind, x.index))
         if i == NONE { continue }
         let n = d.w.olds[i.to_u64()]
         if is_quiet(d, x, n.experimental) { continue }
-        b.at.file = x.file
-        b.at.def = NONE
+        b.at = code.Context { file: x.file, scope: b.at.scope, def: x.def, method: x.method }
         let what = match x.kind {
             world.TYPES => b.type_name(d, x.ty)
-            world.METHODS => b.method_name(d, x.index, x.ty, 0)
+            world.METHODS => b.method_as_used(mut shapes, mut said_by, d, x.index, x.ty)
             world.PROPERTIES => b.property_name(d, x.index, x.ty)
             world.EVENTS => b.event_name(d, x.index, x.ty)
             _ => b.field_name(d, x.index, x.ty)
@@ -139,6 +140,7 @@ pub fn bound.Body.tell_old(mut b: bound.Body, d: code.Program) {
         let at = d.span(x.file, x.syntax)
         if u.kind(x.syntax) == node.FOR_EACH_STATEMENT { let t = u.node(x.syntax).first.to_u64(); at.start = u.tokens.starts[t]; at.end = u.tokens.ends[t] }
         b.f.log.add_as(if n.id == 0 { "" } else { std.text.from_utf8_lossy(d.names.text(n.id)) }, code, x.file, at.start, at.end, [what, said])
+        if n.url != 0 { b.f.log.link(std.text.from_utf8_lossy(d.names.text(n.url))) }
     }
 }
 

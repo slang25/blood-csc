@@ -68,13 +68,15 @@ fn Rows.new(first: u32, end: u64, made: u64) -> Rows {
 fn Rows.slot(r: Rows, id: u32) -> u64 { (if id < world.MADE { id - r.first } else { r.sources + (id - world.MADE) }).to_u64() }
 @inline
 pub fn Rows.at(r: Rows, id: u32) -> u32 { r.all[r.slot(id)] }
+/// The same, with nothing in it yet.
+fn Rows.none(r: Rows) -> Rows { Rows { first: r.first, sources: r.sources, all: Vec.filled(r.all.len(), 0u32) } }
 fn Rows.set(mut r: Rows, id: u32, row: u32) { let i = r.slot(id); r.all[i] = row }
 
 /// Lists by the row of what they belong to: those of row `r` are `items[from[r - 1]..from[r]]`.
 pub struct Lists { pub items: Vec<u32>, pub from: Vec<u32> }
 
-priv fn Lists.new() -> Lists { Lists { items: [], from: [0] } }
-priv fn Lists.end(mut l: Lists) { l.from.push(l.items.len().to_u32()) }
+fn Lists.new() -> Lists { Lists { items: [], from: [0] } }
+fn Lists.end(mut l: Lists) { l.from.push(l.items.len().to_u32()) }
 pub fn Lists.of(l: Lists, row: u32) -> [u32] from { l } { l.items[l.from[row.to_u64() - 1].to_u64()..l.from[row.to_u64()].to_u64()] }
 
 /// Everything the assembly defines. An item's row is its place in its list plus 1.
@@ -104,7 +106,9 @@ pub fn Module.types_in(m: Module, row: u32) -> [u32] from { m } { m.inner[row.to
 priv fn type_place(d: code.Program, def: u32) -> u64 {
     let best: u64 = 0xFFFFFFFFFFFFFFFF
     for p in d.parts_of(def) {
-        let at = p.file.to_u64() << 32 | d.units[p.file.to_u64()].node(p.node).main.to_u64()
+        let u = d.units[p.file.to_u64()]
+        let main = u.node(p.node).main
+        let at = p.file.to_u64() << 32 | (if u.is_added(main) { 0 } else { main.to_u64() })
         if at < best { best = at }
     }
     best
@@ -274,6 +278,7 @@ pub fn arrange(mut b: bound.Body, d: code.Program, kept: Bodies) -> Module {
     let inner = b.f.types.made.name(std.bytes.of_str("<Module>"))
     let module = world.MADE + b.f.types.made.defs.len().to_u32()
     b.f.types.made.defs.push(blank_def(inner, 0, 0, world.CLASS))
+    for i in 0..b.f.types.made.methods.len() { if b.f.types.made.methods[i].owner == NONE { b.f.types.made.methods[i].owner = module } }
     let ts = b.f.types
     let r = Module {
         types: [], type_rows: Rows.new(d.first, end, ts.made.defs.len()), fields: Lists.new(), field_rows: Rows.new(d.source.field, d.w.fields.len(), ts.made.fields.len()),
@@ -305,9 +310,14 @@ pub fn arrange(mut b: bound.Body, d: code.Program, kept: Bodies) -> Module {
 
     // The types that are in no other.
     r.types.push(module)
-    for i in 0..d.made.extra.len() { if b.embedded >> i.to_u32() & 1 != 0 { r.types.push(d.made.extra[i]) } }
     for s in d.shapes { r.types.push(s.def) }
+    // By their names, as text: 20 before 2, as a digit is less than what follows the number.
+    for first in 1u32..10 {
+        for i in first * 10..first * 10 + 10 { if i < generated.INLINES && b.inlines >> i & 1 != 0 { r.types.push(d.made.inlines[i.to_u64()]) } }
+        if b.inlines >> first & 1 != 0 { r.types.push(d.made.inlines[first.to_u64()]) }
+    }
     for i in [generated.ARRAY, generated.LIST, generated.ONE] { if b.used >> i.to_u32() & 1 != 0 { r.types.push(d.made.types[i]) } }
+    for i in 0..d.made.extra.len() { if b.embedded >> i.to_u32() & 1 != 0 && d.made.extra[i] != NONE { r.types.push(d.made.extra[i]) } }
     let all = spaces(d)
     for i in d.first..end.to_u32() {
         let x = d.w.def(i)

@@ -1,0 +1,175 @@
+/// What `.editorconfig` and global configuration files say of the compiler's own warnings, as in Roslyn's `AnalyzerConfigSet`.
+namespace csc
+
+priv const KEY: str = "dotnet_diagnostic.cs"
+priv const SAYS_NOTHING: u8 = 0
+priv const SAYS_WARNING: u8 = 1
+priv const SAYS_ERROR: u8 = 2
+
+/// The files that a part of a configuration is for, and the severities in it.
+struct Rules {
+    pattern: str,
+    rules: Vec<(u32, u8)>,
+}
+
+struct Config {
+    folder: str,
+    root: bool,
+    global: bool,
+    parts: Vec<Rules>,
+}
+
+/// Reads one; nothing if it says something of a warning of ours that is not understood.
+priv fn config_in(path: str, text: str) -> Option<Config> {
+    let r = Config { folder: std.path.parent(path) ?? "/", root: false, global: file_name(path) == ".globalconfig", parts: [Rules { pattern: "", rules: [] }] }
+    for l in text.lines() {
+        let line: str = l.replace("\u{FEFF}", "").trim()
+        if line == "" || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            // The last one before a comment.
+            let end: Option<u64> = .None
+            for i in 0..line.len() { if line.byte(i) == ']' { end = .Some(i) } else if line.byte(i) == '#' || line.byte(i) == ';' { break } }
+            if end is .Some(i) { r.parts.push(Rules { pattern: line[1..i].clone(), rules: [] }) }
+            continue
+        }
+        let at = line.len()
+        for i in 0..line.len() { if line.byte(i) == '=' || line.byte(i) == ':' { at = i; break } }
+        if at == line.len() { continue }
+        let key: str = line[0..at].trim().lower()
+        let value: str = line[at + 1..].clone()
+        for i in 0..value.len() { if value.byte(i) == '#' || value.byte(i) == ';' { value = value[0..i].clone(); break } }
+        value = value.trim().lower()
+        if r.parts.len() == 1 && key == "root" { r.root = value == "true" }
+        if r.parts.len() == 1 && key == "is_global" { r.global = value == "true" }
+        if !key.starts_with(KEY) || !key.ends_with(".severity") { continue }
+        let id = diag.number_of(std.bytes.of_str(key[KEY.len() - 2..key.len() - 9]))
+        if id >= 0x80000000 { continue }
+        let how = match value {
+            "none" | "silent" => SAYS_NOTHING
+            "warning" => SAYS_WARNING
+            "error" => SAYS_ERROR
+            "default" => continue
+            _ => return .None
+        }
+        let last = r.parts.len() - 1
+        r.parts[last].rules.push((id, how))
+    }
+    .Some(r)
+}
+
+/// The patterns without choices that one with `{a,b}` stands for; nothing if it is not understood.
+priv fn choices(pattern: str) -> Option<Vec<str>> {
+    let open = pattern.find("{") ?? { return if pattern.contains("}") || pattern.contains("[") || pattern.contains("\\") { .None } else { .Some([pattern.clone()]) } }
+    let before: str = pattern[0..open].clone()
+    if before.contains("}") || before.contains("[") || before.contains("\\") { return .None }
+    let depth: u32 = 1
+    let from = open + 1
+    let parts: Vec<str> = []
+    let i = from
+    while i < pattern.len() && depth > 0 {
+        let c = pattern.byte(i)
+        if c == '{' { depth += 1 }
+        if c == '}' { depth -= 1 }
+        if depth == 0 || c == ',' && depth == 1 { parts.push(pattern[from..i].clone()); from = i + 1 }
+        i += 1
+    }
+    // `{1..3}` is a range of numbers.
+    if depth > 0 || parts.len() == 1 && parts[0].contains("..") { return .None }
+    let after: str = pattern[i..].clone()
+    let r: Vec<str> = []
+    for p in parts { for x in choices("$before$p$after")? { r.push(x.clone()) } }
+    .Some(r)
+}
+
+/// Does a path match a pattern without choices? `*` stands for anything in a folder and `**` also for what is in others.
+priv fn fits(p: str, i: u64, s: str, k: u64) -> bool {
+    let at = i
+    let to = k
+    while at < p.len() {
+        let c = p.byte(at)
+        if c == '*' {
+            let all = at + 1 < p.len() && p.byte(at + 1) == '*'
+            let next = at + (if all { 2u64 } else { 1 })
+            while true {
+                if fits(p, next, s, to) { return true }
+                if to >= s.len() || !all && s.byte(to) == '/' { return false }
+                to += 1
+            }
+        }
+        if to >= s.len() || c != '?' && c != s.byte(to) { return false }
+        at += 1
+        to += 1
+    }
+    to == s.len()
+}
+
+/// All that is said of the compiler's warnings in some files.
+struct Configs {
+    /// From the shortest folder to the longest.
+    all: Vec<Config>,
+    global: Vec<(u32, u8)>,
+}
+
+/// Reads the files; nothing if it is not clear what they say.
+fn configs_in(paths: Vec<str>, folder: str) -> Option<Configs> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let texts: Vec<str> = []
+    let any = false
+    for p in paths {
+        let text = std.sys.Fs.read_text(p)?
+        if text.lower().contains(KEY) { any = true }
+        texts.push(text)
+    }
+    let r = Configs { all: [], global: [] }
+    if !any { return .Some(r) }
+    for i in 0..paths.len() {
+        let c = config_in(write.full_path(folder, paths[i]), texts[i]) ?? { return .None }
+        if !c.global { r.all.push(c); continue }
+        for k in 0..c.parts.len() {
+            // Two of them may not agree, and then their levels matter.
+            for x in c.parts[k].rules { if k > 0 || (r.global.any { y => y.0 == x.0 }) { return .None }; r.global.push(x) }
+        }
+    }
+    for c in r.all { for p in c.parts { if p.rules.len() > 0 && p.pattern != "" && choices(p.pattern).is_none() { return .None } } }
+    std.slice.sort_by(mut r.all, { a, b => a.folder.len().cmp(b.folder.len()) })
+    .Some(r)
+}
+
+/// What holds for a file: the last that is said of a warning counts.
+fn Configs.of(c: Configs, path: str) -> Vec<(u32, u8)> {
+    let r = c.global.clone()
+    for x in c.all {
+        let folder: str = if x.folder == "/" { "" } else { x.folder.clone() }
+        if !path.starts_with("$folder/") { continue }
+        if x.root { r.truncate(c.global.len()) }
+        let inside: str = path[folder.len()..].clone()
+        for p in x.parts {
+            if p.pattern == "" || p.rules.len() == 0 { continue }
+            let pattern = if !p.pattern.contains("/") { "**/${p.pattern}" } else if p.pattern.starts_with("/") { p.pattern.clone() } else { "/${p.pattern}" }
+            let hit = false
+            for one in choices(pattern) ?? [] { if fits(one, 0, inside, 0) { hit = true } }
+            if hit { for y in p.rules { r.push(y) } }
+        }
+    }
+    r
+}
+
+/// Is anything said?
+fn Configs.says(c: Configs) -> bool { c.global.len() > 0 || (c.all.any { x => (x.parts.any { p => p.rules.len() > 0 }) }) }
+
+test "patterns of configuration files" {
+    let yes: Vec<(str, str)> = [("**/*.cs", "/a/b.cs"), ("**/*.{cs,vb}", "/b.cs"), ("/a/**.cs", "/a/b/c.cs"), ("/a/*.cs", "/a/b.cs"), ("**/{A,B{1,2}}.cs", "/x/B2.cs"), ("**/*", "/a")]
+    for x in yes { let all = choices(x.0) ?? []; assert (all.any { p => fits(p, 0, x.1, 0) }) }
+    let no: Vec<(str, str)> = [("**/*.cs", "/a/b.vb"), ("/a/*.cs", "/a/b/c.cs"), ("**/{A,B}.cs", "/x/C.cs")]
+    for x in no { let all = choices(x.0) ?? ["**"]; assert !(all.any { p => fits(p, 0, x.1, 0) }) }
+    assert choices("**/[ab].cs").is_none()
+    assert choices("**/{1..3}.cs").is_none()
+}
+
+test "severities in a configuration file" {
+    let c = config_in("/w/.editorconfig", "root = true\n[*.cs]\n# x\ndotnet_diagnostic.CS0618.severity = none ; why\nDotnet_Diagnostic.cs168.severity=ERROR\ndotnet_diagnostic.CA1000.severity = none\n") ?? Config { folder: "", root: false, global: false, parts: [] }
+    assert c.root && !c.global && c.parts.len() == 2
+    assert c.parts[1].rules == [(618u32, SAYS_NOTHING), (168u32, SAYS_ERROR)]
+    let all = Configs { all: [c], global: [(219u32, SAYS_ERROR)] }
+    assert all.of("/w/a/b.cs") == [(219u32, SAYS_ERROR), (618u32, SAYS_NOTHING), (168u32, SAYS_ERROR)]
+    assert all.of("/v/b.cs") == [(219u32, SAYS_ERROR)]
+}

@@ -28,6 +28,7 @@ priv fn is_variable_node(n: bound.Node) -> bool {
         bound.INCREMENT | bound.COMPOUND | bound.COALESCE | bound.COALESCE_ASSIGN | bound.CONVERT | bound.CONDITIONAL_ACCESS | bound.SWITCH_VALUE | bound.IS_PATTERN => false
         bound.COLLECTION | bound.MADE_COLLECTION | bound.NEW | bound.TUPLE | bound.WITH | bound.QUERY_VARIABLE | bound.DECONSTRUCT | bound.HANDLER | bound.INTERPOLATED => false
         bound.BINARY | bound.UNARY | bound.LIFTED_BINARY | bound.LIFTED_UNARY | bound.USER_LOGICAL | bound.AS | bound.IS | bound.TUPLE_EQUAL => false
+        bound.PLACEHOLDER => n.mode != 2
         _ => true
     }
 }
@@ -311,6 +312,8 @@ priv fn bound.Body.movable(b: bound.Body, id: u32, how: u8) -> bool {
             bound.PARAM => return how != 0 && b.vars[n.a.to_u64()].ref_kind == 0
             bound.LOCAL => return how != 0 && (b.vars[n.a.to_u64()].ref_kind == 0 || b.vars[n.a.to_u64()].kind != bound.USER_LOCAL)
             bound.BY_COPY => at = n.a
+            bound.NEW => return n.flags & bound.FOR_CONSTANT != 0
+            bound.FIELD => return n.ty == types.DECIMAL && (n.mode == bound.CONSTANT || n.mode == bound.NUMERIC)
             bound.CONVERT => {
                 if n.mode == bound.USER || n.mode == bound.USER_EXPLICIT { return false }
                 if n.mode == bound.CONSTANT { return true }
@@ -359,7 +362,12 @@ priv fn bound.Body.ready_for(mut b: bound.Body, d: code.Program, m: world.Method
         r.refs.push(b.arg_ref(list, i))
     }
     if b.stop { return r }
-    for i in 0..r.items.len() { r.items[i] = b.empty_array(d, b.unnamed(r.items[i])) }
+    for i in 0..r.items.len() {
+        let e = b.unnamed(r.items[i])
+        // If it is kept over an `await`, its items have the names that the parameter gives them.
+        if e != r.items[i] && b.op(e) == bound.NEW { b.nodes[e.to_u64()].ty = b.ty(r.items[i]) }
+        r.items[i] = b.empty_array(d, e)
+    }
     if value == 0 {
         for i in 0..n { r.refs[i.to_u64()] = effective(b.param(d, m, i).ref_kind, r.refs[i.to_u64()]) }
         return r
@@ -457,8 +465,37 @@ priv fn bound.Body.lower_call(mut b: bound.Body, d: code.Program, id: u32) -> u3
     if t.method == d.lib[lib.REFERENCE_EQUALS] {
         return b.binary_node(Op { mode: bound.EQ, flags: 0, kind: bound.ON_OBJECT, target: 0, ty: types.BOOL, syntax: n.syntax }, r.items[0], r.items[1])
     }
+    let other = d.detour(b.at.file, n.syntax)
+    if other != NONE { me = b.take_detour(d, n.b, other, me, mut r, n.syntax); n.flags &= ~bound.NOT_VIRTUAL; if b.stop { return id } }
     b.nodes[id.to_u64()] = bound.Node { op: bound.CALL, mode: 0, flags: n.flags & (bound.NOT_VIRTUAL | bound.CHECKED), ty: n.ty, a: me, b: n.b, c: b.arg_list(r.items, r.refs), value: 0, syntax: n.syntax, point: 0 }
     b.sequence(locals, [], id, n.syntax)
+}
+
+/// Makes a call one of an interceptor; gives the receiver that it then has.
+priv fn bound.Body.take_detour(mut b: bound.Body, d: code.Program, target: u32, other: u32, me: u32, mut r: Ready, syntax: u32) -> u32 {
+    let t = b.targets[target.to_u64()]
+    let m = d.w.method(other)
+    let args: u32 = 0
+    if m.arity > 0 {
+        let all: Vec<u32> = []
+        for i in 0..b.f.types.get(t.owner).count { all.push(b.f.types.arg(t.owner, i)) }
+        for x in b.f.types.listed(t.args) { all.push(x) }
+        if all.len() != m.arity.to_u64() { return b.give_up("interceptor with other type parameters", syntax) }
+        args = b.f.types.list_of(all)
+    }
+    b.targets[target.to_u64()] = bound.Target { method: other, owner: d.w.def(m.owner).this, args, ..t }
+    if me == NONE || m.flags & world.STATIC == 0 { return me }
+    // What was an instance method is called as an extension method now.
+    let p = d.w.param(m, 0)
+    let to = if args == 0 { p.ty } else { b.f.types.subst(p.ty, types.Subst { class_at: 0, class_count: 0, method_at: b.f.types.get(args).args, method_count: m.arity }) }
+    if p.ref_kind != 0 || !b.is_reference(d, b.ty(me)) { return b.give_up("interceptor of a call on a struct", syntax) }
+    let items: Vec<u32> = [if b.f.types.plain(b.ty(me)) == b.f.types.plain(to) { me } else { b.convert_to(d, me, to, 0, syntax) }]
+    let refs: Vec<u8> = [0]
+    for x in r.items { items.push(x) }
+    for x in r.refs { refs.push(x) }
+    r.items = move items
+    r.refs = move refs
+    NONE
 }
 
 priv fn bound.Body.handler_needs_receiver(b: bound.Body, list: u32) -> bool {
@@ -658,10 +695,22 @@ priv fn bound.Body.lower_initializer(mut b: bound.Body, d: code.Program, me: u32
             if b.node(n.a).c != NONE && b.op(n.a) == bound.PROPERTY { let _ = b.give_up("empty nested initializer", n.syntax) }
             continue
         }
+        // A key that is a tuple with other names goes to its temporary as a converted one, which is not made in place.
+        let renamed: Vec<u32> = []
+        let keys: Vec<u32> = []
+        let given = b.node(n.a)
+        if given.op == bound.PROPERTY { for k in 0..b.count(given.c) { let e = b.item(given.c, k); keys.push(e); renamed.push(if b.unnamed(e) != e && b.ty(b.unnamed(e)) != b.ty(e) { b.ty(e) } else { 0 }) } }
         let place = b.lower_place(d, n.a)
         if b.stop { break }
         let p = b.node(place)
         let indexes = if p.op == bound.PROPERTY { p.c } else if p.op == bound.ELEMENT { p.b } else { NONE }
+        for k in 0..renamed.len() {
+            if renamed[k] == 0 { continue }
+            let e = b.item(indexes, k.to_u32())
+            let r = b.add_as(bound.CONVERT, bound.IDENTITY, 0, renamed[k], e, 0, 0, b.node(e).syntax)
+            b.past.became.push(r.to_u64() << 32 | keys[k].to_u64())
+            b.lists[indexes.to_u64() + 1 + k] = r
+        }
         for k in 0..b.count(indexes) {
             let e = b.item(indexes, k)
             let y = b.captured(d, e, mut locals, mut stores)
@@ -794,7 +843,8 @@ priv fn bound.Body.kept_receiver(mut b: bound.Body, d: code.Program, me: u32, ow
     let n = b.node(me)
     let variant = n.op == bound.ELEMENT && !b.is_invariant(d, b.ty(n.a))
     if how != 0 && variant && b.is_reference(d, ty) { how = 0 }
-    if how != 0 && !b.has_home(d, me, 0) { how = if b.has_home(d, me, 2) { emit.STRICT_IN } else { 0 } }
+    // Before, also a value that is nowhere or read only was kept by a reference, to a copy.
+    if how != 0 && d.roslyn >= code.V5_14 && !b.has_home(d, me, 0) { how = if b.has_home(d, me, 2) { emit.STRICT_IN } else { 0 } }
     if how == world.REF && variant { return b.spilled(d, me, mut locals, mut stores) }
     if how != 0 && b.is_type_param(ty) && !b.is_reference(d, ty) && !b.is_value(d, ty) { return b.give_up("receiver that may be a reference", n.syntax) }
     let v = b.store(d, me, how, mut stores)
@@ -1423,8 +1473,32 @@ priv fn bound.Body.lifted_arithmetic(mut b: bound.Body, d: code.Program, o: Op, 
 
 /// `&` and `|` on `bool?`.
 priv fn bound.Body.lifted_logic(mut b: bound.Body, d: code.Program, o: Op, x: u32, y: u32) -> u32 {
-    if b.never_has(d, x) || b.never_has(d, y) || b.always_has(d, x) != NONE || b.always_has(d, y) != NONE { return b.give_up("bool? with a constant", o.syntax) }
+    let no_x = b.never_has(d, x)
+    let no_y = b.never_has(d, y)
+    let v = b.always_has(d, x)
+    let w = b.always_has(d, y)
+    if no_x && no_y { return b.default_value(o.ty, o.syntax) }
+    if v != NONE && w != NONE { return b.nullable_new(d, b.unlifted(d, o, v, w), o.ty, o.syntax) }
     let stores: Vec<u32> = []
+    if no_x || no_y || v != NONE || w != NONE {
+        // What the result is if the operand that has a value decides it: `false` for `&`, `true` for `|`.
+        let or = o.mode == bound.OR
+        let sure = b.nullable_new(d, b.bool(or, o.syntax), o.ty, o.syntax)
+        if no_x || no_y {
+            let none = b.default_value(o.ty, o.syntax)
+            let known = if no_x { w } else { v }
+            if known != NONE { return b.cond(known, if or { sure } else { none }, if or { none } else { sure }, o.ty, o.syntax) }
+            let t = b.store(d, if no_x { y } else { x }, 0, mut stores)
+            let check = b.value_of(d, b.local(t, o.syntax), o.syntax)
+            let r = b.cond(check, if or { b.local(t, o.syntax) } else { none }, if or { none } else { b.local(t, o.syntax) }, o.ty, o.syntax)
+            return b.sequence([t], stores, r, o.syntax)
+        }
+        let s = b.store(d, if v != NONE { v } else { x }, 0, mut stores)
+        let t = b.store(d, if w != NONE { w } else { y }, 0, mut stores)
+        let other = b.local(if v != NONE { t } else { s }, o.syntax)
+        let r = b.cond(b.local(if v != NONE { s } else { t }, o.syntax), if or { sure } else { other }, if or { other } else { sure }, o.ty, o.syntax)
+        return b.sequence([s, t], stores, r, o.syntax)
+    }
     let s = b.store(d, x, 0, mut stores)
     let t = b.store(d, y, 0, mut stores)
     let p = b.value_of(d, b.local(s, o.syntax), o.syntax)
@@ -1524,6 +1598,9 @@ priv fn bound.Body.convert_to(mut b: bound.Body, d: code.Program, e: u32, to: u3
         let c = b.fold_conversion(d, e, k, to, syntax)
         if c != NONE { return c }
     }
+    if (k == bound.NUMERIC || k == bound.NUMERIC_EXPLICIT) && b.is_default_value(e) && types.is_numeric(b.ty(e)) {
+        return if to == types.DECIMAL || to == types.NINT || to == types.NUINT || !types.is_numeric(to) { b.default_value(to, syntax) } else { b.constant(to, to, 0, syntax) }
+    }
     b.conversion(d, e, k, flags, to, syntax)
 }
 
@@ -1557,6 +1634,7 @@ priv fn bound.Body.converted(mut b: bound.Body, d: code.Program, e: u32, kind: u
         }
         bound.CONSTANT => return b.conversion(d, e, bound.NUMERIC_EXPLICIT, flags & ~bound.CHECKED, to, syntax)
         bound.NUMERIC | bound.NUMERIC_EXPLICIT | bound.ENUMERATION | bound.ENUMERATION_EXPLICIT => {
+            if b.is_default_value(e) { return if to == types.DECIMAL { b.default_value(to, syntax) } else { b.default_of(d, to, syntax) } }
             if to == types.DECIMAL || from == types.DECIMAL {
                 let u = b.under(d, from)
                 let v = b.under(d, to)
@@ -1569,7 +1647,6 @@ priv fn bound.Body.converted(mut b: bound.Body, d: code.Program, e: u32, kind: u
                 let r = b.decimal_conversion(d, x, u, if v == types.NINT { types.LONG } else if v == types.NUINT { types.ULONG } else { v }, syntax)
                 return if b.stop || b.ty(r) == to { r } else { b.add_as(bound.CONVERT, if v == to { bound.NUMERIC_EXPLICIT } else { bound.ENUMERATION_EXPLICIT }, node_flags, to, r, 0, 0, syntax) }
             }
-            if b.op(e) == bound.DEFAULT { return b.default_value(to, syntax) }
             if kind == bound.ENUMERATION && b.is_const(e) && b.under(d, to) != types.NINT && b.under(d, to) != types.NUINT {
                 let u = b.under(d, to)
                 return b.constant(to, u, fold.convert(b.under(d, from), b.constant_of(e).bits, u), syntax)
@@ -1692,8 +1769,20 @@ pub fn bound.Body.make_span(mut b: bound.Body, d: code.Program, was: u32, to: u3
 pub fn bound.Body.tuple_new(mut b: bound.Body, d: code.Program, ty: u32, items: [u32], syntax: u32) -> u32 {
     let def = b.f.types.def(ty)
     let ctor = NONE
+    if items.len() > 7 {
+        // All but seven go into another one.
+        let rest = b.tuple_new(d, b.f.types.arg(ty, 7), items[7..items.len()], syntax)
+        if b.stop { return rest }
+        let all = items[0..7].to_vec()
+        all.push(rest)
+        for x in d.w.named(def, import.name_of(import.CTOR)) { if b.method(d, world.member_index(x)).count == 8 { ctor = world.member_index(x) } }
+        if ctor == NONE { return b.give_up("tuple constructor", syntax) }
+        b.targets.push(bound.Target { method: ctor, owner: ty, args: 0, ret: types.VOID, ret_ref: 0 })
+        let list = b.list(all)
+        return b.add(bound.NEW, ty, NONE, b.targets.len().to_u32() - 1, list, syntax)
+    }
     for x in d.w.named(def, import.name_of(import.CTOR)) { if b.method(d, world.member_index(x)).count == items.len().to_u32() { ctor = world.member_index(x) } }
-    if ctor == NONE || items.len() > 7 { return b.give_up("tuple constructor", syntax) }
+    if ctor == NONE { return b.give_up("tuple constructor", syntax) }
     b.targets.push(bound.Target { method: ctor, owner: ty, args: 0, ret: types.VOID, ret_ref: 0 })
     let list = b.list(items)
     b.add(bound.NEW, ty, NONE, b.targets.len().to_u32() - 1, list, syntax)
@@ -1710,14 +1799,13 @@ priv fn bound.Body.lower_tuple(mut b: bound.Body, d: code.Program, id: u32) -> u
 
 priv fn bound.Body.tuple_conversion(mut b: bound.Body, d: code.Program, e: u32, flags: u16, to: u32, syntax: u32) -> u32 {
     let from = b.ty(e)
-    let count = b.f.types.get(from).count
-    if count > 7 { return b.give_up("long tuple", syntax) }
+    let count = b.width(d, from)
     let stores: Vec<u32> = []
     let t = b.store(d, e, 0, mut stores)
     let items: Vec<u32> = []
     for i in 0..count {
-        let x = b.item_field(d, b.local(t, syntax), from, i, syntax)
-        items.push(b.convert_to(d, x, b.f.types.arg(to, i), flags, syntax))
+        let x = b.nth_element(d, b.local(t, syntax), from, i, syntax)
+        items.push(b.convert_to(d, x, b.element(to, i), flags, syntax))
         if b.stop { return e }
     }
     b.sequence([t], stores, b.tuple_new(d, to, items, syntax), syntax)
@@ -1767,7 +1855,7 @@ priv fn bound.Body.int32(mut b: bound.Body, x: u32, syntax: u32) -> u32 { b.int(
 priv fn bound.Body.decimal_new(mut b: bound.Body, d: code.Program, which: u64, items: [u32], syntax: u32) -> u32 {
     b.targets.push(bound.Target { method: d.lib[which], owner: types.DECIMAL, args: 0, ret: types.VOID, ret_ref: 0 })
     let list = b.list(items)
-    b.add(bound.NEW, types.DECIMAL, NONE, b.targets.len().to_u32() - 1, list, syntax)
+    b.add_as(bound.NEW, 0, bound.FOR_CONSTANT, types.DECIMAL, NONE, b.targets.len().to_u32() - 1, list, syntax)
 }
 
 // ---- ?? and ?. ----
@@ -1779,7 +1867,7 @@ pub fn bound.Body.coalesce_of(mut b: bound.Body, d: code.Program, x: u32, y: u32
         if b.is_default_value(x) { return y }
         if b.is_const(x) { return b.conversion(d, x, how, 0, ty, syntax) }
         if from == types.STRING && b.is_const(y) && b.is_concat_call(d, x) { return x }
-        if !nullable && b.is_reference(d, from) && (how == bound.IDENTITY || how == bound.REFERENCE) { return b.add(bound.COALESCE, ty, x, y, 0, syntax) }
+        if !nullable && b.is_reference(d, from) && (how == bound.IDENTITY || how == bound.REFERENCE) { return b.add(bound.COALESCE, ty, if how == bound.REFERENCE { b.conversion(d, x, how, 0, ty, syntax) } else { x }, y, 0, syntax) }
     }
     if !nullable {
         // A type parameter: compared as an object.
@@ -1858,7 +1946,7 @@ priv fn bound.Body.lower_coalesce_assign(mut b: bound.Body, d: code.Program, id:
         stores.push(b.assign(b.local(t, n.syntax), value, false, n.syntax))
         let check = b.nullable_call(d, lib.NULLABLE_HAS, x, n.syntax)
         let put = b.assign(b.local(t, n.syntax), right, false, n.syntax)
-        let set = b.assign_to(d, place, b.nullable_new(d, b.local(t, n.syntax), ty, n.syntax), false, false, n.syntax)
+        let set = b.assign_to(d, place, b.nullable_new(d, b.local(t, n.syntax), ty, n.syntax), false, true, n.syntax)
         let other = b.add(bound.SEQUENCE, n.ty, NONE, b.list([put, set]), b.local(t, n.syntax), n.syntax)
         return b.sequence(locals, stores, b.cond(check, b.local(t, n.syntax), other, n.ty, n.syntax), n.syntax)
     }
@@ -2039,7 +2127,7 @@ pub fn bound.Body.concat(mut b: bound.Body, d: code.Program, parts: Vec<u32>, sy
     if chars && !objects && all.len() <= 4 && b.can_concat_spans(d, all.len()) { return b.concat_spans(d, all, syntax) }
     for k in 0..all.len() { all[k] = b.as_string(d, all[k]) }
     if b.stop { return b.bad(syntax) }
-    match all.len() {
+    let r = match all.len() {
         2 => b.library(d, lib.CONCAT_2, NONE, all, syntax)
         3 => b.library(d, lib.CONCAT_3, NONE, all, syntax)
         4 => b.library(d, lib.CONCAT_4, NONE, all, syntax)
@@ -2051,6 +2139,8 @@ pub fn bound.Body.concat(mut b: bound.Body, d: code.Program, parts: Vec<u32>, sy
             b.library(d, lib.CONCAT_N, NONE, [array], syntax)
         }
     }
+    b.nodes[r.to_u64()].flags |= bound.JOINED
+    r
 }
 
 priv fn bound.Body.can_concat_spans(b: bound.Body, d: code.Program, count: u64) -> bool {
@@ -2074,6 +2164,7 @@ priv fn bound.Body.concat_spans(mut b: bound.Body, d: code.Program, all: Vec<u32
         items.push(b.sequence([], stores, made, syntax))
     }
     let c = b.call_of(d, join, types.STRING, NONE, items, syntax)
+    b.nodes[c.to_u64()].flags |= bound.JOINED
     b.sequence(locals, [], c, syntax)
 }
 

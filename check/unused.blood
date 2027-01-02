@@ -7,6 +7,8 @@ pub const READ: u8 = 1
 pub const WRITTEN: u8 = 2
 /// The initializer was looked at.
 pub const INITIALIZED: u8 = 4
+/// It was there when something of its type was lent, see `lend`.
+priv const LENT: u8 = 8
 
 pub fn bound.Body.use_field(mut b: bound.Body, d: code.Program, field: u32, how: u8) {
     if field < d.source.field || field.to_u64() >= d.w.fields.len() { return }
@@ -16,6 +18,21 @@ pub fn bound.Body.use_field(mut b: bound.Body, d: code.Program, field: u32, how:
 
 pub fn bound.Body.used_as(b: bound.Body, d: code.Program, field: u32, how: u8) -> bool {
     b.uses.len() > 0 && field >= d.source.field && field.to_u64() < d.w.fields.len() && b.uses[(field - d.source.field).to_u64()] & how != 0
+}
+
+/// Something of this type is lent to where nobody knows what is done to it, so all of its fields may be read and set.
+pub fn bound.Body.lend(mut b: bound.Body, d: code.Program, ty: u32) {
+    if !b.careful { return }
+    let k = b.f.types.kind(ty)
+    if k == types.SZ_ARRAY || k == types.MD_ARRAY { b.lend(d, b.f.types.get(ty).of); return }
+    let def = b.f.types.def(ty)
+    if def == types.NO_DEF || def < d.first || def >= world.MADE || d.w.def(def).kind != world.CLASS && d.w.def(def).kind != world.STRUCT { return }
+    for m in d.w.members_of(def) {
+        let f = world.member_index(m)
+        if world.member_kind(m) != world.FIELDS || b.used_as(d, f, LENT) { continue }
+        b.use_field(d, f, READ | WRITTEN | LENT)
+        b.lend(d, d.w.field(f).ty)
+    }
 }
 
 /// Takes over the notes of another worker.

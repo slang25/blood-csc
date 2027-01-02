@@ -16,16 +16,28 @@ pub struct Debug {
     /// What generators wrote comes after `own` other sources, and is kept in the PDB.
     pub own: u64
     pub written: Vec<Embedded>
+    /// Goes inside the assembly, compressed by this library of .NET.
+    pub inside: bool
+    pub library: str
+    /// The file that says where sources are on the web, if there is one.
+    pub linked: bool
+    pub link: Vec<u8>
+    /// Files that are kept in the PDB, by their full path. Those that are no sources get documents of their own.
+    pub with: std.Map<str, Embedded>
+    /// The Roslyn whose work this is, the .NET that it runs on and the version of C#: a PDB names them.
+    pub compiler: str
+    pub runtime: str
+    pub language: str
 }
 
 /// A text as a PDB keeps it: its length and then the text, packed; and its hash, SHA-1 if that is 20 bytes.
 pub struct Embedded { pub packed: Vec<u8>, pub hash: Vec<u8> }
 
-pub fn Debug.new() -> Debug { Debug { plain: false, plus: false, path: [], folder: "/", symbols: [], own: 0, written: [] } }
+pub fn Debug.new() -> Debug { Debug { plain: false, plus: false, path: [], folder: "/", symbols: [], own: 0, written: [], inside: false, library: "", linked: false, link: [], with: std.Map.new(), compiler: COMPILER.clone(), runtime: RUNTIME.clone(), language: "preview" } }
 
-/// The compiler whose work this is byte for byte, and the .NET that it runs on: a PDB names both.
-priv const COMPILER: str = "5.16.0-1.26618.5+73470d978c7389401c92365a7161ebe6efef58ba"
-priv const RUNTIME: str = "11.0.1-servicing.26569.104+d203efbcc95e6e682202de9bfe890a1bfd20a3f9"
+/// The Roslyn that we follow, and the .NET that it was tried on.
+pub const COMPILER: str = "5.16.0-1.26618.5+73470d978c7389401c92365a7161ebe6efef58ba"
+pub const RUNTIME: str = "11.0.1-servicing.26569.104+d203efbcc95e6e682202de9bfe890a1bfd20a3f9"
 
 // ---- What it is built from ----
 
@@ -79,6 +91,7 @@ priv const REFERENCES: [u8; 16] = [0x08, 0x47, 0x4D, 0x7E, 0x6E, 0x09, 0x5C, 0x4
 priv const OPTIONS: [u8; 16] = [0x05, 0xEC, 0xFE, 0xB5, 0xD0, 0x8C, 0x83, 0x4A, 0x96, 0xDA, 0x46, 0x62, 0x84, 0xBB, 0x4B, 0xD8]
 priv const TYPE_DOCUMENTS: [u8; 16] = [0xBC, 0x74, 0x2E, 0x93, 0xA9, 0xDB, 0x78, 0x44, 0x8D, 0x46, 0x0F, 0x32, 0xA7, 0xBA, 0xB3, 0xD3]
 priv const EMBEDDED_SOURCE: [u8; 16] = [0x1B, 0x57, 0x8A, 0x0E, 0x26, 0x69, 0x6E, 0x46, 0xB4, 0xAD, 0x8A, 0xB0, 0x46, 0x11, 0xF5, 0xFE]
+priv const SOURCE_LINK: [u8; 16] = [0x56, 0x05, 0x11, 0xCC, 0x91, 0xA0, 0x38, 0x4D, 0x9F, 0xEC, 0x25, 0xAB, 0x9A, 0x35, 0x1A, 0x6A]
 priv const SLOTS: [u8; 16] = [0xA8, 0x52, 0x5F, 0x75, 0xC5, 0x91, 0xBE, 0x45, 0xB4, 0xB8, 0x20, 0x95, 0x71, 0xE5, 0x52, 0xBD]
 priv const LAMBDAS: [u8; 16] = [0x4C, 0x00, 0x43, 0xA6, 0x40, 0x02, 0x6F, 0x49, 0xA7, 0x83, 0x30, 0xD6, 0x4F, 0x49, 0x79, 0xDE]
 priv const STATES: [u8; 16] = [0x68, 0xCD, 0x78, 0x8B, 0xDE, 0x2E, 0x0B, 0x42, 0x98, 0x0B, 0xE1, 0x58, 0x84, 0xB8, 0xAA, 0xA3]
@@ -314,6 +327,15 @@ priv fn Pdb.import(mut p: Pdb, parent: u32, what: [u8]) -> u32 {
     row
 }
 
+/// The first reference whose types are in a namespace that is only there by an alias, else NONE.
+priv fn aliased_image(d: code.Program, space: u32) -> u32 {
+    let at = space
+    while !d.w.is_root(at) { at = d.w.spaces[at.to_u64()].parent }
+    if at == 0 { return NONE }
+    for i in 0..d.w.root_of.len() { if d.w.root_of[i] == at { return i.to_u32() } }
+    NONE
+}
+
 priv fn Refs.import_row(mut r: Refs, mut p: Pdb, ts: types.Types, d: code.Program, m: Module, scope: u32) -> u32 {
     let i = scope.to_u64()
     if p.scopes[i] != 0 { return p.scopes[i] }
@@ -326,28 +348,38 @@ priv fn Refs.import_row(mut r: Refs, mut p: Pdb, ts: types.Types, d: code.Progra
         while u.kind(name) == node.QUALIFIED_NAME { up = p.import(up, []); name = u.kid(name, 0) }
     }
     let s: Vec<u8> = []
+    for y in x.aliases {
+        if y.node != NONE { continue }
+        s.push(5)
+        tables.push_number(mut s, p.place(d.names.text(y.name)))
+    }
     for y in x.uses {
         if y.ty != 0 { s.push(3); tables.push_number(mut s, r.type_token(d, ts, m, y.ty).to_u64()); continue }
         let name = std.bytes.Bytes.new()
         space_name(d, y.space, mut name)
-        s.push(1)
+        let apart = aliased_image(d, y.space)
+        s.push(if apart == NONE { 1u8 } else { 2u8 })
+        if apart != NONE { tables.push_number(mut s, r.assembly(d, apart).to_u64()) }
         let at = p.place(name.view_of())
         tables.push_number(mut s, at)
     }
     let order: Vec<u64> = []
     for k in 0..x.aliases.len() {
-        let at = k
+        if x.aliases[k].node == NONE { continue }
+        let at = order.len()
         order.push(k)
         while at > 0 && std.slice.cmp(d.names.text(x.aliases[order[at]].name), d.names.text(x.aliases[order[at - 1]].name)) == .Less { order.swap(at, at - 1); at -= 1 }
     }
     for k in order {
         let y = x.aliases[k]
-        s.push(if y.ty != 0 { 9u8 } else { 7u8 })
+        let apart = if y.ty != 0 { NONE } else { aliased_image(d, y.space) }
+        s.push(if y.ty != 0 { 9u8 } else if apart == NONE { 7u8 } else { 8u8 })
         let at = p.place(d.names.text(y.name))
         tables.push_number(mut s, at)
         if y.ty != 0 { tables.push_number(mut s, r.type_token(d, ts, m, y.ty).to_u64()); continue }
         let name = std.bytes.Bytes.new()
         space_name(d, y.space, mut name)
+        if apart != NONE { tables.push_number(mut s, r.assembly(d, apart).to_u64()) }
         let to = p.place(name.view_of())
         tables.push_number(mut s, to)
     }
@@ -468,7 +500,7 @@ priv fn Pdb.build(mut p: Pdb, d: code.Program, o: Options) {
     // Our own file is none of the sources.
     let count = d.units.len() - 1
     let level = if o.debug.plain { if o.debug.plus { "debug-plus" } else { "" } } else if o.debug.plus { "release-debug-plus" } else { "release" }
-    for (key, value) in [("version", "2"), ("compiler-version", COMPILER), ("language", "C#"), ("source-file-count", "$count"), ("output-kind", "DynamicallyLinkedLibrary"), ("optimization", level), ("platform", "AnyCpu"), ("runtime-version", RUNTIME), ("language-version", "preview")] { if value != "" { put_pair(mut s, key, value) } }
+    for (key, value) in [("version", "2"), ("compiler-version", o.debug.compiler.clone()), ("language", "C#"), ("source-file-count", "$count"), ("output-kind", match o.kind { LIBRARY => "DynamicallyLinkedLibrary", PROGRAM => "ConsoleApplication", _ => "WindowsApplication" }), ("optimization", level), ("platform", "AnyCpu"), ("runtime-version", o.debug.runtime.clone()), ("language-version", o.debug.language.clone())] { if value != "" { put_pair(mut s, key, value) } }
     if d.nullable { put_pair(mut s, "nullable", "Enable") }
     if o.allow_unsafe { put_pair(mut s, "unsafe", "True") }
     if o.debug.symbols.len() > 0 { put_pair(mut s, "define", std.text.join(o.debug.symbols, ",")) }
@@ -478,6 +510,7 @@ priv fn Pdb.build(mut p: Pdb, d: code.Program, o: Options) {
         let x = d.w.assemblies[i]
         put_text(mut s, x.file)
         s.push(0)
+        for a in d.w.roots { if a.space == d.w.root_of[i] { for c in d.names.text(a.alias) { s.push(c) } } }
         s.push(0)
         s.push(1)
         for c in x.stamp { s.push(c) }
@@ -498,12 +531,25 @@ fn Refs.pdb(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, kept: Bo
             let x = o.debug.written[kept]
             document = p.document(path, x.hash)
             if document == p.count(DOCUMENT) { p.inform(document << 5 | FOR_DOCUMENT, EMBEDDED_SOURCE, x.packed) }
+        } else if o.debug.with.get_view(path) is .Some(x) {
+            document = p.document(path, x.hash)
+            if document == p.count(DOCUMENT) { p.inform(document << 5 | FOR_DOCUMENT, EMBEDDED_SOURCE, x.packed) }
         } else { document = p.document(path, std.crypto.sha256(u.text[0..u.text.len() - lex.PADDING])) }
         p.paths.push(path)
         p.files.push(Lined { done: false, starts: [], shifts: [], document })
     }
-    let _ = p.import(0, [])
+    let roots: Vec<u8> = []
+    for i in 0..d.w.root_of.len() {
+        for a in d.w.roots {
+            if a.space != d.w.root_of[i] { continue }
+            roots.push(6)
+            tables.push_number(mut roots, p.place(d.names.text(a.alias)))
+            tables.push_number(mut roots, r.assembly(d, i.to_u32()).to_u64())
+        }
+    }
+    let _ = p.import(0, roots)
     p.type_documents(d, b.f.types, m, kept)
+    if o.debug.linked { p.inform(1 << 5 | FOR_MODULE, SOURCE_LINK, o.debug.link) }
     p.build(d, o)
     let seen: Vec<Seen> = []
     for at in 0..m.body.len() {
@@ -519,6 +565,13 @@ fn Refs.pdb(mut r: Refs, mut b: bound.Body, d: code.Program, m: Module, kept: Bo
             if kind[0] == SLOTS[0] { trace.write_slots(all, mut s) } else if kind[0] == LAMBDAS[0] { trace.write_lambdas(all, mut s) } else { trace.write_states(all, mut s) }
             if s.len() > 0 { p.inform(row << 5 | FOR_METHOD, kind, s) }
         }
+    }
+    // The other files that it keeps.
+    let more: Vec<str> = []
+    for path in o.debug.with.keys_view() { if !p.documents.contains(path) { more.push(path.clone()) } }
+    more.sort()
+    for path in more {
+        if o.debug.with.get_view(path) is .Some(x) { let document = p.document(path, x.hash); p.inform(document << 5 | FOR_DOCUMENT, EMBEDDED_SOURCE, x.packed) }
     }
     p
 }
@@ -585,7 +638,7 @@ priv fn Pdb.sort(mut p: Pdb, table: u64, one: u64, two: u64) {
 }
 
 /// The file, and the hash of it that is its id. `rows` are those of the assembly.
-fn Pdb.write(mut p: Pdb, rows: [u32; 64], mut hash: [u8; 32]) -> Vec<u8> {
+fn Pdb.write(mut p: Pdb, rows: [u32; 64], start: u32, mut hash: [u8; 32]) -> Vec<u8> {
     p.sort(STATE_MACHINE, 0, 0)
     p.sort(INFO, 0, 1)
     let strings: Vec<u8> = []
@@ -596,7 +649,8 @@ fn Pdb.write(mut p: Pdb, rows: [u32; 64], mut hash: [u8; 32]) -> Vec<u8> {
     let wide_blobs = blobs.len() > 0xFFFF
     let there: u64 = 0
     let most: u32 = 0
-    let head: Vec<u8> = Vec.filled(24, 0u8)
+    let head: Vec<u8> = Vec.filled(20, 0u8)
+    put_u32(mut head, start)
     for i in 0..45u64 { if rows[i] > 0 { there |= 1u64 << i.to_u32() } }
     for x in [(there & 0xFFFFFFFF).to_u32(), (there >> 32).to_u32()] { put_u32(mut head, x) }
     for i in 0..45u64 { if rows[i] > 0 { put_u32(mut head, rows[i]); if rows[i] > most { most = rows[i] } } }
